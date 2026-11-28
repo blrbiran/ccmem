@@ -221,11 +221,16 @@ export function selectStableRows(db, projectKey, { disableScopeIsolation = false
     return [];
   }
 
+  // #585: the same status/decay clause rebuildInjectionCache uses to fill member_ids. Without it a cache that still
+  // names a row archived or expired after the last rebuild injected content the person had already forgotten, and the
+  // 4 KiB stable section is full on real data, so each stale row also crowded out a live rule.
   const byId = new Map(
     db.prepare(
       `SELECT id, scope, content, pinned
        FROM memories
-       WHERE id IN (SELECT value FROM json_each(?))`
+       WHERE id IN (SELECT value FROM json_each(?))
+         AND status = 'active'
+         AND decay_status IN ('active', 'probation')`
     ).all(JSON.stringify(ids)).map((row) => [row.id, row])
   );
   return ids.map((id) => byId.get(id)).filter(Boolean);

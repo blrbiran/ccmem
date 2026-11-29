@@ -96,3 +96,46 @@ test('a stale cache row alone (no rebuild at all) is dropped by the reader', asy
     db.close();
   }
 });
+
+// Tester #585, third round: the reader's hand-copied WHERE had two of the writer's three terms, so a retrieval-only row
+// that a stale cache still named stayed injectable from the reader while the writer had already dropped it. The three
+// callers now share `injectableWhere`, and this pins the term the copy was missing.
+test('a retrieval-only row a stale cache still names is dropped by the reader', async () => {
+  const db = openDb();
+  try {
+    db.prepare('DELETE FROM memories').run();
+    db.prepare('DELETE FROM injection_cache').run();
+    const key = 'github.com/blrbiran/retrieval-only-stale';
+    const live = seedProjectRule(db, key, 'an ordinary rule');
+    const correction = seedProjectRule(db, key, 'an Orca correction', '');
+    db.prepare(`UPDATE memories SET source = 'external', tags = ? WHERE id = ?`).run(JSON.stringify(['retrieval_only']), correction);
+    // The writer would never put it in member_ids; a cache written before the tag, or by any other path, can.
+    assert.deepEqual(rebuildInjectionCache(db, key) ?? null, null);
+    db.prepare(`DELETE FROM injection_cache`).run();
+    db.prepare(
+      `INSERT INTO injection_cache (scope, rendered_text, member_ids, rendered_at) VALUES (?, 'x', ?, ?)`
+    ).run(`project:${key}`, JSON.stringify([live, correction]), Date.now());
+    assert.deepEqual(archivedIds(db, key), [live]);
+  } finally {
+    db.close();
+  }
+});
+
+// And the writer itself: the same two rows through a real rebuild never name the correction.
+test('a rebuild never projects a retrieval-only row, so the reader predicate and the writer agree', async () => {
+  const db = openDb();
+  try {
+    db.prepare('DELETE FROM memories').run();
+    db.prepare('DELETE FROM injection_cache').run();
+    const key = 'github.com/blrbiran/retrieval-only-rebuild';
+    const live = seedProjectRule(db, key, 'an ordinary rule');
+    const correction = seedProjectRule(db, key, 'an Orca correction');
+    db.prepare(`UPDATE memories SET source = 'external', tags = ? WHERE id = ?`).run(JSON.stringify(['retrieval_only']), correction);
+    rebuildInjectionCache(db, key);
+    const cached = db.prepare(`SELECT member_ids FROM injection_cache WHERE scope = ?`).get(`project:${key}`);
+    assert.deepEqual(JSON.parse(cached.member_ids), [live]);
+    assert.deepEqual(archivedIds(db, key), [live]);
+  } finally {
+    db.close();
+  }
+});

@@ -10,6 +10,7 @@ import {
   writeFileSync
 } from 'node:fs';
 import path from 'node:path';
+import { INJECTABLE_WHERE } from './injectable.mjs';
 import { renderRetrievedBlock, renderStableContext } from './render.mjs';
 
 export const CONTEXT_DIR = '.ccmem';
@@ -221,16 +222,16 @@ export function selectStableRows(db, projectKey, { disableScopeIsolation = false
     return [];
   }
 
-  // #585: the same status/decay clause rebuildInjectionCache uses to fill member_ids. Without it a cache that still
+  // #585: the same predicate the cache writers fill member_ids with (`injectableWhere`). Without it a cache that still
   // names a row archived or expired after the last rebuild injected content the person had already forgotten, and the
-  // 4 KiB stable section is full on real data, so each stale row also crowded out a live rule.
+  // 4 KiB stable section is full on real data, so each stale row also crowded out a live rule. The reader's earlier
+  // hand-copy had dropped the retrieval-only term, so an Orca correction could still be injected here.
   const byId = new Map(
     db.prepare(
       `SELECT id, scope, content, pinned
        FROM memories
        WHERE id IN (SELECT value FROM json_each(?))
-         AND status = 'active'
-         AND decay_status IN ('active', 'probation')`
+       ${INJECTABLE_WHERE}`
     ).all(JSON.stringify(ids)).map((row) => [row.id, row])
   );
   return ids.map((id) => byId.get(id)).filter(Boolean);

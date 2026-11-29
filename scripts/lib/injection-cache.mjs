@@ -1,6 +1,6 @@
 import { computePriority } from './priority.mjs';
 import { renderStableContext } from './render.mjs';
-import { notRetrievalOnlySql } from './retrieval-only.mjs';
+import { injectableWhere } from './injectable.mjs';
 
 function rankRows(rows) {
   return [...rows].sort((a, b) =>
@@ -16,9 +16,7 @@ export function rebuildInjectionCache(db, projectKey = null) {
             half_life_days, last_touched_at, consolidation_depth, temporal_type
      FROM memories
      WHERE scope = 'global'
-       AND status = 'active'
-       AND decay_status IN ('active', 'probation')
-       AND ${notRetrievalOnlySql()}`
+       ${injectableWhere()}`
   ).all();
 
   const rankedGlobalRows = rankRows(globalRows);
@@ -42,9 +40,7 @@ export function rebuildInjectionCache(db, projectKey = null) {
      FROM memories
      WHERE scope = 'project'
        AND project_key = ?
-       AND status = 'active'
-       AND decay_status IN ('active', 'probation')
-       AND ${notRetrievalOnlySql()}`
+       ${injectableWhere()}`
   ).all(projectKey);
 
   const rankedProjectRows = rankRows(projectRows);

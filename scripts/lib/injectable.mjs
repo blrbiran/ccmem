@@ -1,0 +1,24 @@
+import { notRetrievalOnlySql } from './retrieval-only.mjs';
+
+// #585: "injectable" was written out three times — twice in injection-cache.mjs (the global and project cache writers)
+// and once in context-file.mjs (the reader that turns cached member_ids back into rows). The reader's copy omitted the
+// retrieval-only term, so an Orca correction that reached a cache by any path stayed injectable after the writers would
+// have dropped it. The tester measured the gap and could inject a row the writer excludes. One predicate now, used by
+// all three, so a fourth caller cannot copy two thirds of it.
+//
+// `alias` is the memories table alias ('' when there is none). A caller that adds a term here changes what every
+// injection path admits at once — which is the point.
+const TERMS = [
+  "status = 'active'",
+  "decay_status IN ('active', 'probation')",
+];
+
+/** The WHERE fragment that decides whether a memories row may be injected into a session's stable section. */
+export function injectableWhere(alias = '') {
+  const prefix = alias ? `${alias}.` : '';
+  const own = TERMS.map((term) => `AND ${term.replace(/^(\w+)/, (_m, column) => `${prefix}${column}`)}`);
+  return [...own, `AND ${notRetrievalOnlySql(alias)}`].join('\n       ');
+}
+
+/** The same predicate for a bare `id IN (…)` reader, whose columns need no alias. */
+export const INJECTABLE_WHERE = injectableWhere();

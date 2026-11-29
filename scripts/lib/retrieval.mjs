@@ -423,6 +423,9 @@ function lexicalRetrieve(db, promptText, promptTokens, projectKey, config, limit
       })),
       total: fallbackRows.length,
       ...(gate ? { gated: rescued.length - fallbackRows.length } : {}),
+      // #584: the candidate set this prompt was scored against (the rescued rows),
+      // so the diagnose readout names the same denominator on the B path too.
+      candidates: rescued.length,
       timing: null
     };
   }
@@ -454,6 +457,8 @@ function lexicalRetrieve(db, promptText, promptTokens, projectKey, config, limit
     })),
     total: kept.length,
     ...(gate ? { gated: scored.length - kept.length } : {}),
+    // #584: the candidate set this prompt was scored against, mirroring the A path.
+    candidates: scored.length,
     timing: null
   };
 }
@@ -515,6 +520,7 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
       rows: lexical.rows,
       total: lexical.total,
       ...(gate ? { gated: lexical.gated } : {}),
+      candidates: lexical.candidates,
       queryVec: null,
       cosineContribution: null,
       timing: lexical.timing,
@@ -541,6 +547,7 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
         rows: lexical.rows,
         total: lexical.total,
         ...(gate ? { gated: lexical.gated } : {}),
+        candidates: lexical.candidates,
         queryVec: null,
         cosineContribution: null,
         retrievalPath: 'B-fail',
@@ -649,6 +656,10 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
     })),
     total: relevant.length,
     gated: scored.length - relevant.length,
+    // #584: the candidate set this prompt was scored against (cosine top 2×limit ∪ FTS/LIKE)
+    // before the relevance floor removed rows. prompt-submit records it so the diagnose
+    // readout can name the true denominator instead of deriving it from matched + gated.
+    candidates: scored.length,
     queryVec,
     // The signature queryVec was produced under. Returned alongside it because
     // any consumer that cosines this vector against stored ones must filter by

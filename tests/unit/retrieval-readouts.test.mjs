@@ -46,6 +46,29 @@ test('a row whose scores text is malformed is skipped, not counted as a hit (#58
   assert.deepEqual(summarizeLexical(rows), { scored: 1, with_fts: 1 });
 });
 
+// The production caller is diagnose, which feeds rows from collectInjectionRows; those already carry a parsed array,
+// not the TEXT column. Counting that shape as "no scores" would report a zero-store when the signal was present.
+test('summarizeLexical reads the parsed array diagnose actually passes (#583)', () => {
+  const rows = [
+    { scores: [{ fts: 0.5, jac: 0.1, cos: 0.7 }] },
+    { scores: [{ fts: 0, jac: 0, cos: 0.6 }] }
+  ];
+  assert.deepEqual(summarizeLexical(rows), { scored: 2, with_fts: 1 });
+});
+
+// #584: once prompt-submit records the authoritative candidate-set size, it wins over the matched+gated reconstruction
+// (which only equals the pool while the relevance floor is not binding). Rows written before the field existed still
+// fall back, so old metrics keep reading.
+test('summarizeCandidates prefers the recorded candidate size and falls back to matched+gated (#584)', () => {
+  const rows = [
+    { retrieval_candidates: 353, matched: 6, gated: 24, retrieval_pool: 353 },
+    { matched: 2, gated: 27, retrieval_pool: 353 }
+  ];
+  const r = summarizeCandidates(rows);
+  assert.equal(r.matched_gated_p50, 353);
+  assert.equal(r.pool_p50, 353);
+});
+
 // #584 acceptance 5: the fact "the denominator is the candidate set" must be readable in one line, not only in code.
 test('the candidate line names both numbers and the ratio (#584)', async () => {
   const { candidateLine } = await import('../../scripts/lib/admin/retrievalReadouts.mjs');

@@ -172,6 +172,9 @@ export async function handlePromptSubmit(hookData) {
         retrieval_db_ms: retrieval.timing?.dbReadMs ?? null,
         retrieval_cosine_ms: retrieval.timing?.cosineMs ?? null,
         retrieval_pool: retrieval.timing?.candidatePool ?? null,
+        // #584: the candidate set the fused score ranked (cosine top 2×limit ∪ FTS/LIKE).
+        // Recorded so the diagnose readout's denominator is measured, not reconstructed.
+        retrieval_candidates: retrieval.candidates ?? null,
         retrieval_stale_vecs: retrieval.timing?.retrieval_stale_vecs ?? null,
         prompt_chars: String(hookData.prompt ?? '').slice(0, 2000).length,
         retrieval_path: path,

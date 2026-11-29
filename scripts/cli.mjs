@@ -5,6 +5,7 @@ import { cmdAdminDaemon } from './lib/admin/daemon.mjs';
 import { cmdAdminDiagnose, cmdDiagnoseCost, cmdDiagnoseFeedback } from './lib/admin/diagnose.mjs';
 import { cmdAdminLlm, formatLlmStatus } from './lib/admin/llm.mjs';
 import { cmdRetrievalCheck } from './lib/admin/retrieval-check.mjs';
+import { candidateLine, lexicalLine } from './lib/admin/retrievalReadouts.mjs';
 import { cmdAdminSemantic } from './lib/admin/semantic.mjs';
 import { getSchemaVersion, MigrationRequiredError, openDb } from './lib/db.mjs';
 import { readFileSync } from 'node:fs';
@@ -544,6 +545,15 @@ function printRetrieval(result) {
     process.stdout.write(` until ${formatLocalTimestamp(retrieval.circuit_open_until)}`);
   }
   process.stdout.write('\n');
+  // #583 / #584: make the two facts readable — how much the lexical channel actually contributed,
+  // and what the candidate denominator is. Pure lines live in retrievalReadouts so the wording is
+  // one place and the test pins it.
+  if (retrieval.lexical) {
+    process.stdout.write(`${lexicalLine(retrieval.lexical, retrieval.lexical.weight)}\n`);
+  }
+  if (retrieval.candidate_ratio) {
+    process.stdout.write(`${candidateLine(retrieval.candidate_ratio)}\n`);
+  }
   if (retrieval.benchmark) {
     process.stdout.write(`Benchmark: recall@3=${retrieval.benchmark.recall_at_3 ?? 'n/a'} total=${retrieval.benchmark.total} last run=${formatLocalTimestamp(retrieval.benchmark.run_at ?? retrieval.benchmark.ts)}\n`);
   }

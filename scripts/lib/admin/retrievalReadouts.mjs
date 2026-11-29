@@ -11,6 +11,11 @@
  */
 
 function parseScores(text) {
+  // Two callers: the TEXT column (raw string) and collectInjectionRows, which
+  // returns the scores already parsed into an array. Both shapes must count.
+  if (Array.isArray(text)) {
+    return text.filter((item) => item && typeof item === 'object');
+  }
   try {
     const value = JSON.parse(text ?? '[]');
     return Array.isArray(value) ? value.filter((item) => item && typeof item === 'object') : [];
@@ -41,10 +46,21 @@ export function summarizeCandidates(rows) {
   const counts = [];
   const pools = [];
   for (const row of rows) {
+    // prompt-submit now records the authoritative candidate-set size (`scored.length` from
+    // the retrieval result). It wins over `matched + gated`, which only equals the pool when the
+    // relevance floor is not binding. Rows written before that field existed keep the fallback.
+    const recorded = row.retrieval_candidates == null ? NaN : Number(row.retrieval_candidates);
     const matched = row.matched == null ? NaN : Number(row.matched);
-    const gated = row.gated == null ? NaN : Number(row.gated);
+    // prompt-submit writes `retrieval_gated` into the metric line; older callers
+    // (the unit test, any hand-built row) used `gated`. Accept both, prefer the field
+    // that is actually written.
+    const gatedRaw = row.retrieval_gated ?? row.gated;
+    const gated = gatedRaw == null ? NaN : Number(gatedRaw);
     const pool = row.retrieval_pool == null ? NaN : Number(row.retrieval_pool);
-    if (Number.isFinite(matched) && Number.isFinite(gated)) counts.push(matched + gated);
+    const candidateSet = Number.isFinite(recorded) && recorded >= 0
+      ? recorded
+      : (Number.isFinite(matched) && Number.isFinite(gated) ? matched + gated : NaN);
+    if (Number.isFinite(candidateSet)) counts.push(candidateSet);
     if (Number.isFinite(pool) && pool > 0) pools.push(pool);
   }
   const matchedGated = percentile(counts, 0.5);

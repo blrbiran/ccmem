@@ -701,6 +701,64 @@ test('admin tasks-prune previews by default and only applies the two explicit cu
   }
 });
 
+test('cli admin diagnose --retrieval reports the lexical channel and the candidate denominator (#583 #584)', async () => {
+  const db = openDb();
+  resetDiagnoseTables(db);
+  const metricsPath = path.join(dataRoot, 'metrics.jsonl');
+  rmSync(metricsPath, { force: true });
+  rmSync(`${metricsPath}.1`, { force: true });
+  const now = Date.now();
+  // Two recent injections: one carried an FTS signal, one had none. Scored rows
+  // (not injection count) must be the denominator, so a store where every row is
+  // fts=0 must read as such rather than being silently omitted.
+  const mem = await cmdSave(db, { cwd: diagnoseCwd, content: 'lexical readout fixture memory' });
+  db.prepare(
+    `INSERT INTO recent_injections (session_id, prompt_idx, inject_source, mem_ids, scores, created_at)
+     VALUES (?, 1, 'user_prompt_submit', ?, ?, ?)`
+  ).run('sess-readout', JSON.stringify([mem.id]), JSON.stringify([{ id: mem.id, f: 0.5, fts: 0.33, jac: 0.1, cos: 0.7, sem: 0.7 }]), now - 1000);
+  db.prepare(
+    `INSERT INTO recent_injections (session_id, prompt_idx, inject_source, mem_ids, scores, created_at)
+     VALUES (?, 2, 'user_prompt_submit', ?, ?, ?)`
+  ).run('sess-readout', JSON.stringify([mem.id]), JSON.stringify([{ id: mem.id, f: 0.4, fts: 0, jac: 0.2, cos: 0.6, sem: 0.6 }]), now);
+  // The candidate-set size is recorded on prompt_submit metrics. Row 1 carries the
+  // explicit count; row 3's matched+gated (25) differs from its recorded count (30),
+  // so the median 30 proves the explicit field was used; row 2 predates the field
+  // and falls back to matched+gated (20).
+  const t = Date.now();
+  recordMetric({ hook: 'prompt_submit', ts: t, ms_total: 12, retrieval_path: 'A', retrieval_candidates: 40, matched: 6, retrieval_gated: 34, retrieval_pool: 40 });
+  recordMetric({ hook: 'prompt_submit', ts: t + 1, ms_total: 13, retrieval_path: 'A', matched: 2, retrieval_gated: 18, retrieval_pool: 20 });
+  recordMetric({ hook: 'prompt_submit', ts: t + 2, ms_total: 14, retrieval_path: 'A', retrieval_candidates: 30, matched: 10, retrieval_gated: 15, retrieval_pool: 30 });
+  db.close();
+
+  const output = execFileSync(NODE, [CLI, 'admin', '--', 'diagnose', '--retrieval'], {
+    cwd: diagnoseCwd,
+    env,
+    encoding: 'utf8'
+  });
+
+  // 1 of 2 scored rows had an FTS signal.
+  assert.match(output, /lexical: 1\/2 scored rows had an FTS signal/);
+  // Candidate denominator is the recorded set size, named, not left to be derived.
+  assert.match(output, /candidates: 30 of 30/);
+  assert.match(output, /denominator is the candidate set/);
+});
+
+test('cli admin diagnose --retrieval says the lexical weight is unmeasurable when nothing was scored (#583)', async () => {
+  const db = openDb();
+  resetDiagnoseTables(db);
+  rmSync(path.join(dataRoot, 'metrics.jsonl'), { force: true });
+  rmSync(path.join(dataRoot, 'metrics.jsonl.1'), { force: true });
+  db.close();
+
+  const output = execFileSync(NODE, [CLI, 'admin', '--', 'diagnose', '--retrieval'], {
+    cwd: diagnoseCwd,
+    env,
+    encoding: 'utf8'
+  });
+
+  assert.match(output, /lexical: no scored rows in the window \(weight 0\.4 cannot be measured\)/);
+});
+
 test('cli admin diagnose --retrieval shows kv-aware embedding state and open circuit', async () => {
   const db = openDb();
   resetDiagnoseTables(db);

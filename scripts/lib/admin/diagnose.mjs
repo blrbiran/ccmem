@@ -15,6 +15,7 @@ import { collectInjectionRows, countNeverInjected } from '../recent-injections.m
 import { getMode } from '../mode.mjs';
 import { maybeRunTier15 } from '../tier15.mjs';
 import { describeInstalledPlistHealth } from './daemon.mjs';
+import { summarizeCandidates, summarizeLexical } from './retrievalReadouts.mjs';
 
 const SESSION_LIMIT = 10;
 const RECENT_INJECTION_LIMIT = 3;
@@ -71,12 +72,23 @@ function getRetrievalDiagnostics(db, cfg = loadConfig(), { days = 14 } = {}) {
        AND status = 'active'
        AND decay_status IN ('active', 'probation')`
   ).get(sig)?.n ?? 0);
+  // #583 / #584: what the fused score actually did, so neither the "40% lexical
+  // weight" nor the candidate-set denominator has to be inferred from raw rows.
+  const injectionRows = collectInjectionRows(db, days);
+  const lexicalSummary = summarizeLexical(injectionRows);
+  const candidateRows = readMetricsLines(days).filter((row) => row.hook === 'prompt_submit');
+  const candidateSummary = summarizeCandidates(candidateRows);
+  const weight = Number(cfg.retrieval?.weights?.fts ?? 0.4);
   return {
     embedding_enabled: resolveEmbeddingEnabled(cfg, db),
     embedding_provider: resolveEmbeddingProvider(cfg, db),
     circuit: Number.isFinite(circuitOpenUntil) && circuitOpenUntil > Date.now() ? 'OPEN' : 'CLOSED',
     circuit_open_until: Number.isFinite(circuitOpenUntil) ? circuitOpenUntil : null,
     stale_vectors: staleVectors,
+    // A zero is a finding here, not an omission: with no scored row the counts
+    // stay 0 and lexicalLine says the weight cannot be measured.
+    lexical: { ...lexicalSummary, weight },
+    candidate_ratio: candidateSummary,
     metrics
   };
 }

@@ -64,6 +64,14 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
+### 1.最新 2026-11-29（Orca 会话 `f24a1838`，交接后接手轮）—— #583/#584 读数接线、#581 daemon 代码新鲜度、生产库升到 schema 22
+
+- **#583/#584 读数接线**（`feat(diagnose): wire the lexical channel and candidate denominator into --retrieval`）：`retrieval.mjs` 在 A 路径和两条词法路径上都返回 `candidates`（A 是 `scored.length`，词法路径是候选集大小）；`prompt-submit.mjs` 记 `retrieval_candidates`；`diagnose.mjs` 的 `getRetrievalDiagnostics` 加 `lexical`（`summarizeLexical`：有 FTS 信号的已评分行 / 已评分行总数）与 `candidate_ratio`（`summarizeCandidates`：`matched+gated` 或已记录的 `retrieval_candidates` 对候选集 `pool` 的中位比）；`cli.mjs` 的 `printRetrieval` 各打一行。**读数口径**：`summarizeCandidates` 优先用 `retrieval_candidates`（度量值），回退 `matched+gated`（仅在 relevance floor 未生效时等于 pool）；`retrieval_gated` 与旧 `gated` 两个键都认（prompt-submit 实际写的是 `retrieval_gated`）。判据：`tests/unit/retrieval-readouts.test.mjs` 8 条、`tests/integration/admin-diagnose-command.test.mjs` 43 条。
+- **#581 daemon 代码新鲜度**（`fix(daemon): status reports stale code and stale schema`）：`describeCodeFreshness`（纯函数，`daemon.mjs`）、`daemonCodeStamp`（`self-restart.mjs`，`scripts/daemon/main.mjs` 的 mtime+size）、`latestMigrationVersion`（`db.mjs`）；`writeDaemonStartupState` 写 `daemon_startup_code_stamp`；`loadDaemonStatus` 加 `code_stale`／`schema_stale`／`freshness_reason`；CLI status 行在漂移时附 `code/schema STALE`。缺 startup stamp ⇒ `code_stale:true`（`unknown-startup-stamp`），缺 startup schema ⇒ **不**猜 schema stale（`unknown-startup-schema`）。判据：`tests/unit/daemon-code-freshness.test.mjs` 6 条、`admin-daemon-command.test.mjs` 39 条、`self-restart.test.mjs` 4 条。
+- **门（现测）**：隔离全套 `npm test` **1195/1195，0 fail 0 skip**（`/tmp/ccmem-full-test.log`）。
+- **生产库已迁移到 schema 22**（人本会话授权「帮我重启」）：停 daemon → `/usr/bin/sqlite3 .backup` 到 `global.db.bak.1795919197139`（quick_check ok，schema 20）→ `ccmem admin migrate`（它自己又备份 `.1795919616318`）→ 复核 schema 22 且 022 四列 `version/root_id/parent_id/superseded_by` 都在 → 启动。**#569 的迁移因此在生产生效。** daemon 现在 pid 6732、`startup_schema=22`、plist=in_sync（前提：启动/查询命令行里 unset 掉 agent shell 的 `ANTHROPIC_*` 六个变量，否则 `renderPlist()` 会把它们算进 drift；**真实 plist 文件只有 4 个 CCMEM/PATH 键，没有凭据泄露**）。**#581 生产证据**：daemon 启动写下 `daemon_startup_code_stamp={"mtime_ms":…,"size":5579}`，status 读到它且不报 STALE。
+- **操作顺序教训**：在 Orca 全量门 `test:full` **跑到一半**时做 ccmem 生产迁移，会让 `tests/setup/relocateCcmem.ts` 的 Rule-17 守卫报「test changed the real ~/.claude/ccmem」（备份文件在跑中途出现）⇒ 19 个套件假红。以后把生产迁移放在全量门之前或之后。
+
 ### 1.最新 2026-11-28（Orca 会话 `1cdb9811`）—— #569 合成合并改为版本化历史 + `ccmem revert`
 
 - `feat(synthesis): weekly synthesis keeps versioned history and a revert path (issue #569)` 与 `test(schema): latest schema is 22 after migration 022` 已合入本地 main（未推，push 由本会话统一做）。
@@ -359,7 +367,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-2026-11-28，Orca 会话 `8fa3052e`（接 `1cdb9811`）。ccmem 本轮只更新交接，daemon／生产库未动；#569 版本化合成与 `ccmem revert` 已在远端，迁移 022 尚未上生产。#525/#559/#532/#566/#524 的代码与隔离验证见 §1。Orca 本轮做 #544/#542/#557 与验收完整性，接手以 Orca handoff §3 最新一节为准。ccmem 待办：#446 回填、#453 付费 A/B、#507 历史汇总、#571/#576 召回语料与 agent 归因。
+2026-11-29，Orca 会话 `f24a1838`（接 `8fa3052e`）。ccmem 本轮落了 #583/#584 读数接线与 #581 daemon 代码新鲜度（隔离门 1195/1195），并把**生产库从 schema 20 迁到 22、daemon 重启跑新代码**（#569 的迁移因此在生产生效；#581 生产现场已验证 code stamp 写入且 status 不报 STALE）。详见 §1.最新。Orca 本轮只做全量门与面板重启、无代码改动，接手以 Orca handoff §3 最新一节为准。ccmem 待办：#446 溯源回填、#453 付费 A/B、#507 历史汇总、#571/#576/#587 召回语料与 agent 归因、#446/#570 可证伪性。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

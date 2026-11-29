@@ -31,13 +31,19 @@ import { getDataRoot } from './lib/paths.mjs';
 import { resolveProjectKey } from './lib/project-key.mjs';
 
 let db = null;
+let warnedStale = false;
 const [verb, ...rawArgs] = process.argv.slice(2);
 const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs;
 
 function getDb() {
   if (!db) {
     try {
-      db = openDb({ forDaemonStop: verb === 'admin' && args[0] === 'daemon' && args[1] === 'stop' });
+      db = openDb({
+        forDaemonStop: verb === 'admin' && args[0] === 'daemon' && args[1] === 'stop',
+        // #593: diagnosis must work on a store the code is ahead of. These verbs only read, and the migration gate stays
+        // for every write path. `admin migrate` is its own verb above and never reaches this function.
+        readOnly: isReadOnlyVerb(verb, args)
+      });
     } catch (error) {
       if (!(error instanceof MigrationRequiredError)) throw error;
       process.stderr.write(`ccmem: ${error.message}\n`);
@@ -45,7 +51,30 @@ function getDb() {
     }
   }
 
+  // #593: a read-only view says so before the command's own output; an answer that came from an older schema must never
+  // look like a complete one.
+  if (!warnedStale && db?.pendingMigration !== undefined) { warnedStale = true; warnStaleSchema(process.stderr); }
   return db;
+}
+
+/**
+ * #593: which verbs may open a store whose schema is older than this code. Only reads, and only ones whose answer is
+ * useful in exactly that state — the gate used to refuse them while the migration requires `daemon stop` first, a loop
+ * with no exit. A verb that writes anything stays on the blocking path; `admin migrate` is the documented way forward
+ * and is handled before this function, so it is never in this list.
+ */
+function isReadOnlyVerb(currentVerb, currentArgs) {
+  if (['stats', 'export', 'list', 'show', 'audit'].includes(currentVerb)) return true;
+  if (currentVerb === 'admin' && currentArgs[0] === 'diagnose') return true;
+  if (currentVerb === 'admin' && currentArgs[0] === 'daemon' && currentArgs[1] === 'status') return true;
+  return false;
+}
+
+/** The banner `getDb` promises when it opened a stale store read-only (#593). Never silent: a read-only view says so. */
+function warnStaleSchema(stream = process.stdout) {
+  if (db?.pendingMigration === undefined) return;
+  const { version, target } = db.pendingMigration;
+  stream.write(`ccmem: schema ${version}, code expects ${target} — read-only view; run \`ccmem admin daemon stop && ccmem admin migrate\`\n`);
 }
 
 function printHelp() {

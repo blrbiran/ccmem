@@ -700,8 +700,12 @@ function runSpecialMigration(db, toVersion) {
 }
 
 export class MigrationRequiredError extends Error {
-  constructor(currentVersion, targetVersion) {
-    super(`schema migration required (${currentVersion} → ${targetVersion}); run \`ccmem admin migrate\``);
+  constructor(currentVersion, targetVersion, options = {}) {
+    // #593: the migration needs a stopped daemon first, and the old text named only the second step, so an operator
+    // following it was refused again with no new information. Both steps, in order, with the read-only exit beside them.
+    super(options.mutating
+      ? `schema migration required (${currentVersion} → ${targetVersion}); run \`ccmem admin daemon stop && ccmem admin migrate\` (a write needs the new schema; \`ccmem admin diagnose\`, \`ccmem stats\` and \`ccmem admin daemon status\` still answer read-only)`
+      : `schema migration required (${currentVersion} → ${targetVersion}); run \`ccmem admin daemon stop && ccmem admin migrate\``);
   }
 }
 
@@ -792,7 +796,7 @@ export function isDatabaseBusy(error) {
   return BUSY_ERRCODES.has(error?.errcode);
 }
 
-export function openDb({ migrate = false, forDaemonStop = false, migrationReport } = {}) {
+export function openDb({ migrate = false, forDaemonStop = false, readOnly = false, migrationReport } = {}) {
   mkdirSync(getDataRoot(), { recursive: true });
   const db = new DatabaseSync(getDbPath());
   try {
@@ -805,7 +809,16 @@ export function openDb({ migrate = false, forDaemonStop = false, migrationReport
     const plan = migrationPlan(db);
     if (plan.populated) {
       if (forDaemonStop) return db;
-      if (!migrate) throw new MigrationRequiredError(plan.version, Number(plan.pending.at(-1).split('_', 1)[0]));
+      // #593: a diagnostic verb must still answer on an older store. `readOnly` returns the file as it is and records
+      // the pending migration on the connection instead of throwing, so `stats`, `list`, `show`, `admin diagnose` and
+      // `admin daemon status` keep working -- the state that used to be reachable only by first running the migration
+      // those very commands exist to help diagnose. Nothing after this point runs: no journal-mode write, no FTS
+      // reconciliation, so a DELETE-mode store stays DELETE and the refusal changes nothing it refuses.
+      if (readOnly) {
+        db.pendingMigration = { version: plan.version, target: Number(plan.pending.at(-1).split('_', 1)[0]) };
+        return db;
+      }
+      if (!migrate) throw new MigrationRequiredError(plan.version, Number(plan.pending.at(-1).split('_', 1)[0]), { mutating: true });
       assertDaemonStopped(db);
     }
     db.exec('PRAGMA journal_mode = WAL;');

@@ -69,17 +69,32 @@ for (const [mode, eventName] of [['session-start', 'SessionStart'], ['prompt-sub
   }
 }
 
+/**
+ * Ruling (2026-11-29, human-authorized "这次批准改写所有必要的判据", tester #593): `stats` left the list of commands that must
+ * FAIL on a stale store. What this criterion pins is "an ordinary open never upgrades", and that is still asserted below
+ * (version stays 19, no backup appears) — but requiring the failure itself was the closed loop #593 documents: `stats`,
+ * `admin diagnose` and `admin daemon status` are what an operator runs to find out why the store is stale, and they were
+ * refused while `admin migrate` needs `daemon stop` first. The daemon must still refuse: one starting against a store it
+ * cannot write through is a different, still real, failure.
+ */
 test('ordinary CLI and daemon startup leave upgrades for the explicit command', (t) => {
   const { run, cli, version, backups } = fixture(t);
   const help = cli('admin', 'migrate', '--help');
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /admin migrate/);
-  for (const result of [cli('stats'), run('daemon/main.mjs', [])]) {
+  // Still refused: the daemon, and a write.
+  for (const result of [run('daemon/main.mjs', []), cli('forget', '1')]) {
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /ccmem admin migrate/);
-    assert.equal(version(), 19);
-    assert.deepEqual(backups(), []);
   }
+  // Read-only verbs answer, say so, and upgrade nothing.
+  for (const args of [['stats'], ['admin', 'diagnose'], ['admin', 'daemon', 'status']]) {
+    const result = cli(...args);
+    assert.equal(result.status, 0, `${args.join(' ')} must answer on a stale store: ${result.stderr}`);
+    assert.match(`${result.stdout}${result.stderr}`, /read-only view/);
+  }
+  assert.equal(version(), 19);
+  assert.deepEqual(backups(), []);
 });
 
 test('admin migrate publishes a pre-upgrade snapshot and is idempotent', (t) => {

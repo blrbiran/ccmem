@@ -10,7 +10,8 @@ import { loadConfig } from '../config.mjs';
 import { daemonCostFile } from '../metrics.mjs';
 import { QUEUE_OVERDUE_MS } from './cron.mjs';
 import { lastWakeAt } from '../../daemon/wake.mjs';
-import { DB_BUSY_TIMEOUT_MS, getDataRoot } from '../db.mjs';
+import { DB_BUSY_TIMEOUT_MS, getDataRoot, latestMigrationVersion } from '../db.mjs';
+import { daemonCodeStamp } from '../../daemon/self-restart.mjs';
 import {
   comparePlist,
   EMPTY_LISTS,
@@ -745,6 +746,28 @@ function loadRunningTask(db) {
     : null;
 }
 
+/**
+ * #581: the daemon's self-restart watches only the schema version, so a pure code fix with no
+ * migration never reaches a long-running process — status still reports plist=in_sync and
+ * failed_24h=0 while the running code is old. This decides freshness from the code stamp
+ * (scripts/daemon/main.mjs mtime+size recorded at startup) plus the schema pair, so a person
+ * can see the process is running code that has since changed.
+ *
+ * Pure so the unit test feeds it stamps without a database.
+ */
+export function describeCodeFreshness({ recorded, current, startupSchema, latestMigration }) {
+  const codeStale = recorded == null || current == null || recorded.mtime_ms !== current.mtime_ms || recorded.size !== current.size;
+  const codeReason = recorded == null ? 'unknown-startup-stamp' : (codeStale ? 'code-changed' : null);
+
+  // If we cannot read the running schema we must NOT guess stale: an operator would then be
+  // sent to a migration that may not be needed. The daemon writes this key on every startup,
+  // so null means a pre-#581 process or a missing row.
+  const schemaStale = startupSchema != null && latestMigration != null && startupSchema < latestMigration;
+  const schemaReason = startupSchema == null ? 'unknown-startup-schema' : (schemaStale ? 'schema-behind' : null);
+
+  return { code_stale: codeStale, schema_stale: schemaStale, code_reason: codeReason, schema_reason: schemaReason };
+}
+
 function loadDaemonStatus(db) {
   const lock = db.prepare(
     `SELECT holder_pid, hostname, acquired_at, heartbeat_at
@@ -757,6 +780,25 @@ function loadDaemonStatus(db) {
      WHERE key = 'daemon_startup_schema_version'`
   ).get();
   const startupSchemaVersion = startupSchemaRow?.value == null ? null : Number(startupSchemaRow.value);
+  // #581: code freshness — the running process's recorded entry-file stamp versus the file on
+  // disk now. A pure fix with no migration only shows up here, not in the schema.
+  const startupCodeRow = db.prepare(
+    `SELECT value
+     FROM config_kv
+     WHERE key = 'daemon_startup_code_stamp'`
+  ).get();
+  let recordedStamp = null;
+  try {
+    recordedStamp = startupCodeRow?.value ? JSON.parse(startupCodeRow.value) : null;
+  } catch {
+    recordedStamp = null;
+  }
+  const freshness = describeCodeFreshness({
+    recorded: recordedStamp,
+    current: daemonCodeStamp(),
+    startupSchema: Number.isFinite(startupSchemaVersion) ? startupSchemaVersion : null,
+    latestMigration: latestMigrationVersion()
+  });
   const installState = readInstallState();
   const wrapperPid = readWrapperPid();
   const wrapperAlive = isProcessAlive(wrapperPid);
@@ -769,6 +811,9 @@ function loadDaemonStatus(db) {
     heartbeat_at: lock?.heartbeat_at ?? null,
     heartbeat_age_ms: lock ? Math.max(0, Date.now() - lock.heartbeat_at) : null,
     startup_schema_version: Number.isFinite(startupSchemaVersion) ? startupSchemaVersion : null,
+    code_stale: freshness.code_stale,
+    schema_stale: freshness.schema_stale,
+    freshness_reason: freshness.code_reason ?? freshness.schema_reason ?? null,
     uptime_sec: lock?.acquired_at ? Math.max(0, Math.floor((Date.now() - lock.acquired_at) / 1000)) : null,
     running_task: loadRunningTask(db),
     install_variant: installState?.variant ?? null,

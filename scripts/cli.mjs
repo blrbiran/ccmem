@@ -992,8 +992,11 @@ try {
         const plistStatus = drift?.status === 'in_sync' && differences.length > 0
           ? `differs (no alarm; restart may leave it unchanged if a rewrite check fails): ${differences.join(', ')}`
           : drift?.status ?? 'unknown';
+        const freshness = result.code_stale || result.schema_stale
+          ? ` (code/schema ${result.code_stale ? 'STALE' : ''}${result.code_stale && result.schema_stale ? '+' : ''}${result.schema_stale ? 'STALE' : ''}: ${result.freshness_reason ?? 'stale'})`
+          : '';
         process.stdout.write(
-          `ccmem: daemon alive pid=${result.pid} host=${result.hostname} heartbeat_ms=${result.heartbeat_age_ms} startup_schema=${result.startup_schema_version ?? 'unknown'} uptime_sec=${result.uptime_sec ?? 'unknown'} running=${running}${source} plist=${plistStatus}\n`
+          `ccmem: daemon alive pid=${result.pid} host=${result.hostname} heartbeat_ms=${result.heartbeat_age_ms} startup_schema=${result.startup_schema_version ?? 'unknown'} uptime_sec=${result.uptime_sec ?? 'unknown'} running=${running}${source} plist=${plistStatus}${freshness}\n`
         );
         if (plistStatus === 'drifted') {
           // Key names only — never the values (same standing rule as the G2/G3

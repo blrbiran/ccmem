@@ -672,6 +672,55 @@ test('cli admin daemon status prints live daemon summary', () => {
   assert.match(output, /running=summarize_pending#\d+/);
 });
 
+// #581: seedAliveDaemon records no code stamp, so status must say the running code's freshness
+// is unknown rather than claim it fresh. A daemon started before this feature (or one whose
+// code has since changed on disk) must not read as healthy.
+test('cli admin daemon status reports stale code when no startup code stamp was recorded (#581)', () => {
+  const db = openDb();
+  resetAdminTables(db);
+  db.prepare(`DELETE FROM config_kv WHERE key LIKE 'daemon_startup_code_stamp'`).run();
+  seedAliveDaemon(db);
+  db.close();
+
+  const output = execFileSync(NODE, [CLI, 'admin', '--', 'daemon', 'status'], {
+    cwd: REPO_ROOT,
+    env,
+    encoding: 'utf8'
+  });
+
+  assert.match(output, /code\/schema STALE/);
+  assert.match(output, /unknown-startup-stamp/);
+});
+
+test('cli admin daemon status reports the code fresh when the stamp matches the file on disk (#581)', async () => {
+  const { daemonCodeStamp } = await import('../../scripts/daemon/self-restart.mjs');
+  const db = openDb();
+  resetAdminTables(db);
+  seedAliveDaemon(db);
+  const stamp = daemonCodeStamp();
+  db.prepare(
+    `INSERT INTO config_kv (key, value, set_at)
+     VALUES ('daemon_startup_code_stamp', ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, set_at = excluded.set_at`
+  ).run(JSON.stringify(stamp), Date.now());
+  // Align the schema pair so only the code verdict is under test.
+  const latest = (await import('../../scripts/lib/db.mjs')).latestMigrationVersion();
+  db.prepare(
+    `INSERT INTO config_kv (key, value, set_at)
+     VALUES ('daemon_startup_schema_version', ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, set_at = excluded.set_at`
+  ).run(String(latest), Date.now());
+  db.close();
+
+  const output = execFileSync(NODE, [CLI, 'admin', '--', 'daemon', 'status'], {
+    cwd: REPO_ROOT,
+    env,
+    encoding: 'utf8'
+  });
+
+  assert.doesNotMatch(output, /code\/schema STALE/);
+});
+
 // Tester #445: the daemon read "alive" for weeks while every summarize_pending
 // run failed (backend exit 1), so status must say when extraction last worked.
 // The newest success is a pre-#444 'completed' row: older stores still carry

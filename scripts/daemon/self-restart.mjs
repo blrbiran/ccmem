@@ -1,6 +1,23 @@
+import { statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { writeAudit } from '../lib/audit.mjs';
 import { loadConfig } from '../lib/config.mjs';
 import { getSchemaVersion } from '../lib/db.mjs';
+
+// #581: the file whose bytes are the running daemon's code. Recorded as a stamp at startup so
+// status can tell when the running process predates the code on disk (a pure fix with no
+// migration never trips the schema-only self-restart).
+const DAEMON_ENTRY = join(dirname(fileURLToPath(import.meta.url)), 'main.mjs');
+
+export function daemonCodeStamp(file = DAEMON_ENTRY) {
+  try {
+    const stat = statSync(file);
+    return { mtime_ms: stat.mtimeMs, size: stat.size };
+  } catch {
+    return null;
+  }
+}
 
 let pendingRestart = null;
 
@@ -28,6 +45,13 @@ export function writeDaemonStartupState(db, startupVersion, pid = process.pid) {
      VALUES ('daemon_startup_pid', ?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, set_at = excluded.set_at`
   ).run(String(pid), now);
+  // #581: record the code stamp too, so status can name a process running pre-fix code.
+  const stamp = daemonCodeStamp();
+  db.prepare(
+    `INSERT INTO config_kv (key, value, set_at)
+     VALUES ('daemon_startup_code_stamp', ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, set_at = excluded.set_at`
+  ).run(JSON.stringify(stamp), now);
 }
 
 export function checkSchemaStaleness(db, startupVersion) {

@@ -7,6 +7,7 @@ import { resolveProjectKey } from '../lib/project-key.mjs';
 import { writeRecentInjection } from '../lib/recent-injections.mjs';
 import { runSessionStartMiniPrelude } from '../lib/tier15.mjs';
 import { proposalNotice } from '../daemon/backend-state.mjs';
+import { INJECTABLE_WHERE } from '../lib/injectable.mjs';
 import {
   boundedInlineContext,
   cleanupStaleContextFiles,
@@ -27,6 +28,21 @@ const COMPACTION_WORDING = {
   codex: { after: 'context compaction', afterCap: 'After context compaction' },
   omp: { after: 'compaction', afterCap: 'After compaction' }
 };
+
+/**
+ * #568: the cached rendered_text, minus a stale blob. In legacy inline mode the cache is injected verbatim; an expired row
+ * still named in member_ids must not reach the model. The blob is dropped whole only when a named id is a real row the
+ * injectable predicate now excludes (expired/archived); an id with no memories row at all is left as recorded -- that is the
+ * legacy cache shape, not evidence of expiry.
+ */
+function renderedLive(row, db) {
+  const ids = parseMemberIds(row.member_ids);
+  if (!ids.length) return row.rendered_text;
+  const present = db.prepare('SELECT id FROM memories WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(ids)).map((entry) => Number(entry.id));
+  if (present.length === 0) return row.rendered_text;
+  const live = new Set(db.prepare(`SELECT id FROM memories WHERE id IN (SELECT value FROM json_each(?)) ${INJECTABLE_WHERE}`).all(JSON.stringify(ids)).map((entry) => Number(entry.id)));
+  return present.some((id) => !live.has(id)) ? '' : row.rendered_text;
+}
 
 export function buildReadInstruction(sessionId, agent = 'claude-code') {
   const fileName = contextFileName(sessionId);
@@ -97,7 +113,8 @@ export async function handleSessionStart(hookData) {
     const config = loadConfig();
     const disableScopeIsolation = config?.eval?.disable_scope_isolation === true;
     const useFileBased = config.injection?.file_based !== false;
-    // #453: the capped stable section goes into additionalContext instead of a read instruction.
+    
+// #453: the capped stable section goes into additionalContext instead of a read instruction.
     // Off by default; see docs/superpowers/specs/2026-11-25-bounded-inline-injection-design.md.
     const inlineBounded = useFileBased && config.injection?.inline_bounded === true;
     const scopeClause = disableScopeIsolation ? '' : "WHERE scope = 'global' OR scope = ?";
@@ -119,7 +136,9 @@ export async function handleSessionStart(hookData) {
       // shadow mode discards the result.
       process.stderr.write(SCOPE_ISOLATION_NOTICE);
     }
-    const stableContext = rows.map((row) => row.rendered_text).filter(Boolean).join('\n\n');
+    // #568: rendered_text is stale until the next cache rebuild, so the legacy inline path filters the ids it names through
+    // the same predicate the writers use; an expired row is not injected here either.
+    const stableContext = useFileBased ? '' : rows.map((row) => renderedLive(row, db)).filter(Boolean).join('\n\n');
 
     if (mode === 'shadow') {
       process.stderr.write(SHADOW_NOTICE);
@@ -153,11 +172,11 @@ export async function handleSessionStart(hookData) {
       }
       // Only the rows that landed in the file count as injected.
       if (hookData.session_id && injectedIds.length && !disableScopeIsolation) {
-        writeRecentInjection(db, hookData.session_id, 0, 'session_start', injectedIds);
+        writeRecentInjection(db, hookData.session_id, 0, 'session_start', injectedIds, null, agent);
       }
     } else if (hookData.session_id && stableContext && !disableScopeIsolation) {
       const injectedIds = [...new Set(rows.flatMap((row) => parseMemberIds(row.member_ids)))];
-      writeRecentInjection(db, hookData.session_id, 0, 'session_start', injectedIds);
+      writeRecentInjection(db, hookData.session_id, 0, 'session_start', injectedIds, null, agent);
     }
 
     try {

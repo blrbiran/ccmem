@@ -120,5 +120,6 @@ export async function handleStop(db, hookData, deps = {}) {
 
   touchWakeFile();
 
+  // #576: the agent on the metrics line (the stop hook writes no recent_injections/memory_feedback row).
   return { additionalContext: '' };
 }

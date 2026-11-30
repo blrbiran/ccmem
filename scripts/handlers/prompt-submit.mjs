@@ -52,7 +52,10 @@ export async function handlePromptSubmit(hookData) {
 
     const config = loadConfig();
     const projectKey = resolveProjectKey(hookData.cwd);
-    upsertSessionContext(db, hookData.session_id, projectKey, hookData.ccmem_agent ?? 'claude-code');
+    // #576: the agent at this write, for the injection and feedback rows and the metrics line (session_context is
+    // last-writer-wins on a reused session, so it cannot answer this later).
+    const agent = hookData.ccmem_agent ?? 'claude-code';
+    upsertSessionContext(db, hookData.session_id, projectKey, agent);
 
     const retrieval = await retrieveMemories(db, hookData.prompt ?? '', projectKey, config, { relevanceFloor: true });
     const disableScopeIsolation = config?.eval?.disable_scope_isolation === true;
@@ -136,7 +139,8 @@ export async function handlePromptSubmit(hookData) {
               cos: Number((row.score?.semantic ?? 0).toFixed(3)),
               f: Number((row.score?.fused ?? 0).toFixed(3))
             }))
-          : null
+          : null,
+        agent
       );
       db.prepare(
         `INSERT INTO memory_feedback (
@@ -144,9 +148,10 @@ export async function handlePromptSubmit(hookData) {
           injection_source,
           injected_ids,
           outcome,
+          agent,
           recorded_at
-        ) VALUES (?, 'user_prompt_submit', ?, 'unknown', ?)`
-      ).run(hookData.session_id, JSON.stringify(injectedIds), Date.now());
+        ) VALUES (?, 'user_prompt_submit', ?, 'unknown', ?, ?)`
+      ).run(hookData.session_id, JSON.stringify(injectedIds), agent, Date.now());
     }
 
     if (useFileBased) {

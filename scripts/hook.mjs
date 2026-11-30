@@ -72,6 +72,16 @@ async function isBlacklistedSession(sessionId) {
   }
 }
 
+/**
+ * #576: every hook's metrics line carries the agent, without each handler's own return value growing a field (the handlers'
+ * results are asserted deep-equal by their tests; `_metricFields` is the channel withHookSafety already merges into the line).
+ */
+function withAgentMetric(result, agent) {
+  const answered = result && typeof result === 'object' ? result : {};
+  const fields = answered._metricFields && typeof answered._metricFields === 'object' ? answered._metricFields : {};
+  return { ...answered, _metricFields: { ...fields, agent: agent ?? 'claude-code' } };
+}
+
 async function runHook() {
   if (process.env.CCMEM_INTERNAL === '1' || await isBlacklistedSession(hookData.session_id)) {
     await writeHookOutput(mode, '');
@@ -81,13 +91,13 @@ async function runHook() {
   if (mode === 'session-start') {
     const { withHookSafety, HOOK_BUDGET_MS } = await import('./lib/hook-safety.mjs');
     const { handleSessionStart } = await import('./handlers/session-start.mjs');
-    await withHookSafety('session_start', HOOK_BUDGET_MS.session_start, () => handleSessionStart(hookData), T_ENTRY);
+    await withHookSafety('session_start', HOOK_BUDGET_MS.session_start, async () => withAgentMetric(await handleSessionStart(hookData), hookData.ccmem_agent), T_ENTRY);
   }
 
   if (mode === 'prompt-submit') {
     const { withHookSafety, PROMPT_SUBMIT_BUDGET_MS } = await import('./lib/hook-safety.mjs');
     const { handlePromptSubmit } = await import('./handlers/prompt-submit.mjs');
-    await withHookSafety('prompt_submit', PROMPT_SUBMIT_BUDGET_MS, () => handlePromptSubmit(hookData), T_ENTRY);
+    await withHookSafety('prompt_submit', PROMPT_SUBMIT_BUDGET_MS, async () => withAgentMetric(await handlePromptSubmit(hookData), hookData.ccmem_agent), T_ENTRY);
   }
 
   if (mode === 'stop') {
@@ -97,7 +107,7 @@ async function runHook() {
     const db = openDb();
     await withHookSafety('stop', HOOK_BUDGET_MS.stop, async () => {
       try {
-        return await handleStop(db, hookData);
+        return withAgentMetric(await handleStop(db, hookData), hookData.ccmem_agent);
       } finally {
         db.close();
       }

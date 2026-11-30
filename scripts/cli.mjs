@@ -432,6 +432,24 @@ function getOptionValue(flag) {
   return idx >= 0 ? args[idx + 1] ?? null : null;
 }
 
+/**
+ * #568: read a `--expires` value as epoch ms, or null when it is neither an ISO 8601 date nor `+<n>[d|h|m]` (relative to
+ * `now`). Relative units are days, hours, minutes; the result must be a positive integer.
+ */
+function parseExpiry(raw, now) {
+  const text = String(raw).trim();
+  const relative = /^\+(\d+)([dhm])$/i.exec(text);
+  if (relative) {
+    const amount = Number(relative[1]);
+    const unit = relative[2].toLowerCase();
+    const step = unit === 'd' ? 86400000 : unit === 'h' ? 3600000 : 60000;
+    const at = now + amount * step;
+    return amount > 0 && Number.isSafeInteger(at) ? at : null;
+  }
+  const parsed = Date.parse(text);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 function positionalArgs(optionFlagsWithValue = []) {
   const skip = new Set();
   for (const flag of optionFlagsWithValue) {
@@ -773,10 +791,18 @@ try {
       }
     }
   } else if (verb === 'save') {
-    const content = args.filter((arg) => !arg.startsWith('--')).join(' ');
+    // #568: --expires takes a value, so the content must skip it (positionalArgs), or "+7d fix this" would be the memory.
+    const content = positionalArgs(['--expires']).join(' ');
     const scope = args.includes('--global') ? 'global' : 'project';
-    const result = await cmdSave(getDb(), { cwd: process.cwd(), content, scope });
-    process.stdout.write(`ccmem: saved memory #${result.id} (${result.scope} ${result.type})\n`);
+    const expiresRaw = getOptionValue('--expires');
+    const expiresAt = expiresRaw === null ? null : parseExpiry(expiresRaw, Date.now());
+    if (expiresRaw !== null && expiresAt === null) {
+      process.stderr.write(`ccmem: --expires could not read ${JSON.stringify(expiresRaw)}; give an ISO 8601 date or +<n>[dhm]\n`);
+      process.exitCode = 64;
+    } else {
+      const result = await cmdSave(getDb(), { cwd: process.cwd(), content, scope, ...(expiresAt === null ? {} : { expiresAt }) });
+      process.stdout.write(`ccmem: saved memory #${result.id} (${result.scope} ${result.type})\n`);
+    }
   } else if (verb === 'list') {
     const query = positionalArgs(['--limit', '--days', '--offset', '--scope']).join(' ') || null;
     const showScore = args.includes('--score');

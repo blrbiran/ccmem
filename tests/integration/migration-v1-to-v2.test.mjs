@@ -30,7 +30,7 @@ test.afterEach(() => {
 
 test('migration upgrades schema to latest version', () => {
   const db = openDb();
-  assert.equal(getSchemaVersion(db), 22);
+  assert.equal(getSchemaVersion(db), 23);
   assert.ok(columns(db, 'memories').includes('temporal_type'));
   assert.ok(columns(db, 'memories').includes('summary_meta'));
   assert.ok(columns(db, 'metrics_daily_rollup').includes('embed_error_rate'));
@@ -78,6 +78,15 @@ test('partial schema-14 database is repaired to schema 15', () => {
     );
     -- every real schema-14 DB has this table (002); 017 alters it
     CREATE TABLE session_context (session_id TEXT PRIMARY KEY);
+    -- likewise 002's two tables; 023 alters them (a real store always has both)
+    CREATE TABLE recent_injections (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, prompt_idx INTEGER,
+      inject_source TEXT, mem_ids TEXT, created_at INTEGER
+    );
+    CREATE TABLE memory_feedback (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, injection_source TEXT,
+      injected_ids TEXT, outcome TEXT, recorded_at INTEGER
+    );
     -- Schema 14 already has the tasks table that migration 21 extends.
     CREATE TABLE tasks (
       id INTEGER PRIMARY KEY, started_at INTEGER, finished_at INTEGER,
@@ -87,14 +96,14 @@ test('partial schema-14 database is repaired to schema 15', () => {
   seed.close();
 
   let db = openDb({ migrate: true });
-  assert.equal(getSchemaVersion(db), 22);
+  assert.equal(getSchemaVersion(db), 23);
   assert.ok(columns(db, 'memories').includes('summary_meta'));
   assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='query_embedding_cache'").get());
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM memories WHERE temporal_type = 'temporary'").get().n, 0);
   db.close();
 
   db = openDb();
-  assert.equal(getSchemaVersion(db), 22);
+  assert.equal(getSchemaVersion(db), 23);
   assert.ok(columns(db, 'metrics_daily_rollup').includes('path_b_circuit_count'));
   db.close();
 });

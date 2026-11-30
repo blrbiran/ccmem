@@ -79,6 +79,7 @@ export function discriminativeTerms(db, promptText, projectKey, config, disableS
        FROM memories
        WHERE status = 'active'
          AND decay_status IN ('active', 'probation')
+       AND (expires_at IS NULL OR expires_at > (strftime('%s','now') * 1000))
          ${scopeClause}`
     ).get(...candidates, ...scopeParams);
     const n = Number(row?.n ?? 0);
@@ -196,7 +197,8 @@ function loadRowsByIds(db, ids) {
      FROM memories
      WHERE id IN (${ids.map(() => '?').join(',')})
        AND status = 'active'
-       AND decay_status IN ('active', 'probation')`
+       AND decay_status IN ('active', 'probation')
+       AND (expires_at IS NULL OR expires_at > (strftime('%s','now') * 1000))`
   ).all(...ids);
 }
 
@@ -217,6 +219,7 @@ export function ftsSearch(db, ftsQuery, projectKey, limit, disableScopeIsolation
        ${scopeClause}
        AND m.status = 'active'
        AND m.decay_status IN ('active', 'probation')
+       AND (m.expires_at IS NULL OR m.expires_at > (strftime('%s','now') * 1000))
      ORDER BY m.pinned DESC, rank ASC
      LIMIT ?`
   ).all(ftsQuery, ...scopeParams, limit);
@@ -239,6 +242,7 @@ export function likeSearch(db, prompt, projectKey, limit, disableScopeIsolation 
      WHERE ${scopeClause}
        status = 'active'
        AND decay_status IN ('active', 'probation')
+       AND (expires_at IS NULL OR expires_at > (strftime('%s','now') * 1000))
        AND (${clauses})
      ORDER BY pinned DESC, last_touched_at DESC
      LIMIT ?`
@@ -260,6 +264,7 @@ export function legacySubstringSearch(db, prompt, projectKey, limit, disableScop
      WHERE ${scopeClause}
        status = 'active'
        AND decay_status IN ('active', 'probation')
+       AND (expires_at IS NULL OR expires_at > (strftime('%s','now') * 1000))
      ORDER BY pinned DESC, last_touched_at DESC`
   ).all(...scopeParams);
 
@@ -585,6 +590,7 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
      WHERE embedding IS NOT NULL AND embedding_sig = ?
        AND status = 'active'
        AND decay_status IN ('active', 'probation')
+       AND (expires_at IS NULL OR expires_at > (strftime('%s','now') * 1000))
        ${vecScopeClause}`
   ).all(sig, ...vecScopeParams);
   // Same population vec_backfill will actually touch (status/decay_status

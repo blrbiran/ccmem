@@ -138,5 +138,101 @@ Note (review): `recent_injections` already has `session_id`; only `agent` is mis
    downgrade fixtures carrying the 023 rollback (as they carry 022's).
 5. A prompt-submit against a fake agent records `agent` in `recent_injections`, `memory_feedback` and
    the metrics line; diagnose reports per-agent counts with `unknown` explicit.
-6. Production is untouched by every test (isolated data root), verified by the existing Rule 17
-   snapshot guard.
+6. Production is untouched by every test (isolated data root). The runner (`scripts/run-tests.sh`) gives every test a
+   temp HOME/data root/TMPDIR; there is no snapshot-diff guard for the real `~/.claude/ccmem` today, so this criterion says
+   "the runner's temp root isolates every test", not "verified unchanged".
+
+## Review corrections (independent subagent, against HEAD)
+
+A read-only review against HEAD verified the column claims and the shared `injectableWhere` (exactly three call sites:
+`injection-cache.mjs:19`, `:43`, `context-file.mjs:234`), the upgrade order (`README.md:259-268`, `db.mjs:748,822`), and
+that 023 is the next free number. It also corrected the following; this section supersedes the text above wherever they
+disagree.
+
+### Critical
+
+- **C1 — the expiry predicate must be bindless.** The cache writers bind zero or one positional parameter
+  (`injection-cache.mjs:20` `.all()`, `:44` `.all(projectKey)`, `context-file.mjs:235` `.all(JSON.stringify(ids))`), so a
+  named `:now` (unbound → NULL) would drop every row that carries a date, and a bare `?` breaks those calls. Write the term
+  with a literal: `AND (expires_at IS NULL OR expires_at > (strftime('%s','now') * 1000))`. The same literal goes in every
+  retrieval statement. A golden test where every row has NULL still passes (all existing fixtures are NULL); the failure
+  mode is a useful canary.
+- **C2 — a SessionStart-only session DOES get a `session_context` row.** `session-start.mjs:129` upserts it (function at
+  `:55-73`), as prompt-submit and stop do. The real defect is only last-writer-wins on a reused session; say that, not
+  "no row".
+- **C3 — there is no "Rule 17 snapshot guard"** in ccmem; acceptance 6 is reworded above.
+
+### Important
+
+- **I1 — `origin_agent` from `summarize_pending` is already implemented** (`summarize-pending.mjs:241-243,267,431`;
+  `insertMemory` persists it; `transcript-parsers.test.mjs:434` pins it). Part B's new work is the rows that stay NULL:
+  weekly/monthly consolidated (`weekly-synthesis.mjs:403-416`, `monthly-meta-synthesis.mjs:100-110`), import
+  (`cmd/import.mjs:35`), Orca corrections (`cmd/orca-correction.mjs:97`), resurrect-merged (`cmd/resurrect.mjs:305`), and
+  person saves (`cmd/save.mjs:208-215`).
+- **I2 — the insert sites are: `recent_injections` from `session-start.mjs:156,160` AND `prompt-submit.mjs:125`;
+  `memory_feedback` only from `prompt-submit.mjs:141-149`; `stop.mjs` inserts neither.** Metrics lines all go through
+  `hook-safety.mjs:80-86`, whose only extensible channel is the handler's returned `_metricFields`
+  (`prompt-submit.mjs:166`), so session-start and stop must return `{agent, session_id}` there (or `withHookSafety` gains
+  a parameter; the agent is in scope at `hook.mjs:84,90,98`). `prompt-submit.mjs` has no local `agent` binding — hoist it
+  above `:125` and `:166`.
+- **I3 — a fourth injection path bypasses the predicate.** With `injection.file_based` false, `session-start.mjs:109-114`
+  injects `rendered_text`/`member_ids` straight from the cache. Either apply `INJECTABLE_WHERE` to those ids too or state
+  that file_based=false is out of scope. Chosen: apply it (one extra read of the named rows).
+- **I4 — five candidate-population sites, not three.** `ftsSearch:203-223`, `likeSearch:225-246`,
+  `legacySubstringSearch:248-280`, the A-path vector scan `:582-589`, and `loadRowsByIds:189-201`. Also
+  `discriminativeTerms:77-83` computes the df denominator without the predicate, so adding expiry elsewhere changes
+  `max_df_ratio` ranking; decide and state it.
+- **I5 — `save --expires` needs `positionalArgs(['--expires'])`**, or the value is swallowed into the content
+  (`cli.mjs:775-777` joins every non-`--` arg). `cmdSave` does not forward `type`, so the permanent+expiry refusal can only
+  live in `insertMemory` and is unreachable from `save` today; say where the guard is and that it is INSERT-time.
+- **I6 — "a saved search" does not exist.** Diagnose's pattern is a tuning suggestion plus an audit row
+  (`admin/diagnose.mjs:433-441` `buildSuggestion`, `:1377-1382` `tuning_suggestion_emitted`), with matching ids in details.
+- **I7 — per-agent medians need storage.** `metrics_daily_rollup` stores scalar p50/p95 per day
+  (`metrics-rollup.mjs:277-340`); per-agent medians need new columns (a second schema change in 023) or a read-time scan of
+  `metrics.jsonl`, which contradicts "the rollup must not scan more". Chosen: read-time per-agent medians from
+  `metrics.jsonl` in `diagnose` only; the rollup is left scalar and that is stated.
+
+### Minor (all applied)
+
+- M1: write the expiry term with no leading identifier so the alias prefixer (`injectable.mjs:19`) cannot half-qualify it.
+- M2: keep the Part B `session_id` note out of the SQL fence (a literal paste would add a duplicate column).
+- M3: `stop.mjs` inserts neither table (see I2).
+- M4: only plain `list`/`show` keep expired rows; `list --query` routes through `retrieveMemories` and will drop them.
+- M5: `time-bound` is emitted from two prompts (`weekly-synthesis-v2.mjs:63`, `summarize-pending.mjs:40`).
+- M6: `agent` columns get the same `CHECK (… IN ('claude-code','codex','omp'))` as `origin_agent`, safe because
+  `hook.mjs:4-20` normalizes first.
+- M7: `decay_status` stays `active` until the next maintenance, so `metrics_daily_rollup.mems_active`
+  (`metrics-rollup.mjs:266-273`) over-counts for up to a day; accepted and stated.
+- M8: `expire_reason` is an archive-time marker only, written by maintenance.
+
+### Migration 023 rollback (mirror of 022, `022_…sql:5-15`)
+
+```sql
+BEGIN IMMEDIATE;
+ALTER TABLE memory_feedback DROP COLUMN agent;
+ALTER TABLE recent_injections DROP COLUMN agent;
+ALTER TABLE memories DROP COLUMN expire_reason;
+ALTER TABLE memories DROP COLUMN expires_at;
+DELETE FROM schema_migrations WHERE to_version = 23;
+UPDATE schema_meta SET version = 22;
+COMMIT;
+```
+Drop any index on `expires_at` before its column (SQLite refuses an indexed column drop), restore the `.bak.<epoch>` with
+every ccmem process stopped, and note that a rollback after maintenance has archived rows loses `decay_status='archived'` /
+`expire_reason` — 022's "no row is rewritten" cannot be repeated verbatim.
+
+### Version assertions and downgrade fixtures
+
+Version 22 is pinned at `tests/unit/db.test.mjs:40,64,87`, `tests/unit/self-restart.test.mjs:47,48,60`,
+`tests/integration/explicit-migration.test.mjs:106,177,360`, `db-write-transaction-busy.test.mjs:173`,
+`admin-diagnose-command.test.mjs:271,300`, `migration-v1-to-v2.test.mjs:33,90,97`, `migration-017.test.mjs:32,46,82`,
+`migration-016.test.mjs:17,36`. The v16 reconstruction (`migration-017.test.mjs:55-76`) and the migration-22 test's
+pre/post rollbacks (`explicit-migration.test.mjs:345-348,391-395`, plus `version(),22` at `:360`) must carry 023's steps.
+`explicit-migration`'s file-level fixture downgrade (`:28-37`) only reaches 19 and needs no 023 change — the sentence in
+"Acceptance 5" above overstated that.
+
+### Retrieval baselines
+
+Every existing and fixture row has `expires_at NULL`, so the filter leaves the golden corpus and the #583/#584 baselines
+unchanged; the evaluation spec's frozen configuration identity must nonetheless include the expiry filter, and the df
+denominator change (I4) is a genuine ranking change for prompts whose only matching rows are expired.

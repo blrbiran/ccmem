@@ -23,16 +23,18 @@ export function getNextPromptIdx(db, sessionId) {
   return (row?.max_prompt_idx ?? 0) + 1;
 }
 
-export function writeRecentInjection(db, sessionId, promptIdx, injectSource, memIds, scores = null) {
+export function writeRecentInjection(db, sessionId, promptIdx, injectSource, memIds, scores = null, agent = null) {
   db.prepare(
-    `INSERT INTO recent_injections (session_id, prompt_idx, inject_source, mem_ids, scores, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)`
+    `INSERT INTO recent_injections (session_id, prompt_idx, inject_source, mem_ids, scores, agent, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
   ).run(
     sessionId,
     promptIdx,
     injectSource,
     JSON.stringify(memIds),
     scores ? JSON.stringify(scores) : null,
+    // #576: the agent at the moment of the write; session_context.agent is last-writer-wins, so it cannot answer this later.
+    agent ?? null,
     Date.now()
   );
 }

@@ -817,8 +817,31 @@ export function computeTuningSuggestions(db, cfg = loadConfig()) {
     computeTier15ClusterSuggestion(db, cfg, startMs),
     computeRevalidationThresholdSuggestion(db, cfg, startMs),
     computeEmbeddingWeightSuggestion(db, cfg, startMs),
-    computeL1PositiveThresholdSuggestion(db, cfg, startMs)
+    computeL1PositiveThresholdSuggestion(db, cfg, startMs),
+    // #568: `time-bound` with no date is a label nothing consumes; name the count so the field stops silently misleading.
+    computeInertTimeBoundSuggestion(db)
   ];
+}
+
+/**
+ * #568: rows labelled `time-bound` but carrying no `expires_at` never expire -- the field reads as a promise the system does
+ * not keep. This is information, not a tuning knob (`action: 'keep'`, so it does not raise `suggestion_count`); the ids ride
+ * in `rationale` so a person can see or `forget` them.
+ */
+function computeInertTimeBoundSuggestion(db) {
+  const rows = db.prepare(
+    `SELECT id FROM memories
+     WHERE temporal_type = 'time-bound' AND expires_at IS NULL
+       AND status = 'active' AND decay_status IN ('active', 'probation')
+     ORDER BY id`
+  ).all().map((row) => row.id);
+  return buildSuggestion(
+    'temporal.time_bound_without_expiry', 0, 0,
+    rows.length === 0
+      ? 'no active memory is labelled time-bound without an explicit expiry'
+      : `${rows.length} active memory(ies) are labelled time-bound but carry no expires_at, so they never expire: ${rows.join(', ')}`,
+    'set an expiry with `ccmem save --expires`, or forget the row'
+  );
 }
 
 /**

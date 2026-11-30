@@ -54,6 +54,19 @@ export async function runDailyMaintenance(db, task) {
          AND ((? - last_touched_at) / 86400000.0) > (half_life_days * 2)`
     ).run(now, now);
 
+    // #568: an explicit expiry archives the row when it passes -- never a hard delete (`forget` is the only destructive
+    // verb, and it archives too). The read paths already drop the row; this records why, once.
+    for (const row of db.prepare(
+      `SELECT id, expires_at FROM memories
+       WHERE expires_at IS NOT NULL AND expires_at <= ? AND decay_status != 'archived'`
+    ).all(now)) {
+      const updated = db.prepare(
+        `UPDATE memories SET decay_status = 'archived', expire_reason = 'explicit', updated_at = ?
+         WHERE id = ? AND decay_status != 'archived'`
+      ).run(now, row.id);
+      if (updated.changes > 0) writeAudit(db, 'memory_expired', row.id, { expires_at: row.expires_at, expired_at: now });
+    }
+
     db.prepare(
       `UPDATE memories
        SET decay_status = 'archived', updated_at = ?

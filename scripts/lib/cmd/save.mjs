@@ -49,6 +49,9 @@ export async function insertMemory(db, {
   embeddingBlob = undefined,
   summaryMeta = null,
   temporalType = null,
+  // #568: an explicit expiry (epoch ms). NULL means no explicit expiry; the permanent/expiry refusal lives here, at the
+  // single INSERT all callers funnel through. Default behaviour (no flag) is byte-identical to before.
+  expiresAt = null,
   originAgent = null,
   // Tester #446: where this memory came from, when the caller knows (a summarize run does; a person's
   // `save` does not, and NULL is the honest answer rather than a guess).
@@ -112,6 +115,11 @@ export async function insertMemory(db, {
   const resolvedParentIds = Array.isArray(parentIds) && parentIds.length ? JSON.stringify(parentIds.map((id) => Number(id))) : null;
   const resolvedSummaryMeta = typeof summaryMeta === 'string' && summaryMeta.trim() ? summaryMeta : null;
   const resolvedTemporalType = ['permanent', 'temporary', 'time-bound'].includes(temporalType) ? temporalType : null;
+  // #568: permanent (no decay) and an explicit expiry are different promises about the same row; refuse the combination.
+  const resolvedExpiresAt = Number.isFinite(expiresAt) ? Number(expiresAt) : null;
+  if (resolvedExpiresAt !== null && resolvedTemporalType === 'permanent') {
+    throw Object.assign(new Error('ccmem: refused save (permanent memory cannot also expire)'), { exitCode: 64 });
+  }
   let result;
   try {
     result = db.prepare(
@@ -121,6 +129,7 @@ export async function insertMemory(db, {
         type,
         content,
         temporal_type,
+        expires_at,
         summary_meta,
         embedding,
         embedding_sig,
@@ -139,13 +148,14 @@ export async function insertMemory(db, {
         transcript_path,
         created_at,
         updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       resolvedScope,
       resolvedProjectKey,
       resolvedType,
       content,
       resolvedTemporalType,
+      resolvedExpiresAt,
       resolvedSummaryMeta,
       embedding,
       embeddingSig,
@@ -200,7 +210,7 @@ export async function insertMemory(db, {
   };
 }
 
-export async function cmdSave(db, { cwd, content, scope = 'project', type = null }) {
+export async function cmdSave(db, { cwd, content, scope = 'project', type = null, expiresAt = null }) {
   try {
     maybeRunTier15(db);
   } catch {}
@@ -210,6 +220,8 @@ export async function cmdSave(db, { cwd, content, scope = 'project', type = null
     content,
     scope,
     type,
+    // #568: pass the parsed expiry through; insertMemory refuses permanent+expiry at its single INSERT.
+    ...(expiresAt === null ? {} : { expiresAt }),
     source: 'user_explicit',
     embedSync: true
   });

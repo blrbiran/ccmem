@@ -64,6 +64,12 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
+### 1.最新 2026-12-01（Orca 会话 `a166a5aa`）—— #496 抽取跳过状态
+
+- 主题 `fix(daemon): unusable summarize input is skipped, not counted a success (tester #496)`。空／不可读 transcript、过短会话、不完整快照、清理后为空都保留原审计原因并返回跳过标记。daemon 将其封存为 `skipped`，旧 CHECK 库将跳过标为 `failed` 并保留原因。模型正常返回零条记忆仍为已执行的成功。状态行增加 `skipped_24h`。
+- 独立干净 worktree 以 `env -u CCMEM_CONFIG_PATH CCMEM_INSTALL_NODE_PATH=/usr/local/bin/node NODE_OPTIONS=--no-warnings sh scripts/run-tests.sh tests/integration/daemon-loop.test.mjs tests/integration/admin-daemon-command.test.mjs` 在上述代码提交通过 129 项，0 跳过。
+- 此轮不迁移数据库，不重启生产 daemon。新代码需要在另获授权的生产重启后生效。#593 待迁移库诊断和冻结语料回放仍为后续，检索默认值维持原样。
+
 ### 1.最新 2026-11-29（Orca 会话 `f24a1838`，交接后接手轮）—— #583/#584 读数接线、#581 daemon 代码新鲜度、生产库升到 schema 22
 
 - **#583/#584 读数接线**（`feat(diagnose): wire the lexical channel and candidate denominator into --retrieval`）：`retrieval.mjs` 在 A 路径和两条词法路径上都返回 `candidates`（A 是 `scored.length`，词法路径是候选集大小）；`prompt-submit.mjs` 记 `retrieval_candidates`；`diagnose.mjs` 的 `getRetrievalDiagnostics` 加 `lexical`（`summarizeLexical`：有 FTS 信号的已评分行 / 已评分行总数）与 `candidate_ratio`（`summarizeCandidates`：`matched+gated` 或已记录的 `retrieval_candidates` 对候选集 `pool` 的中位比）；`cli.mjs` 的 `printRetrieval` 各打一行。**读数口径**：`summarizeCandidates` 优先用 `retrieval_candidates`（度量值），回退 `matched+gated`（仅在 relevance floor 未生效时等于 pool）；`retrieval_gated` 与旧 `gated` 两个键都认（prompt-submit 实际写的是 `retrieval_gated`）。判据：`tests/unit/retrieval-readouts.test.mjs` 8 条、`tests/integration/admin-diagnose-command.test.mjs` 43 条。
@@ -367,9 +373,9 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- **2026-11-30 深夜（Orca 会话 `53437b74`，接手上条）**：#568/#576 **已实现、已合本地 main、已推**。迁移 023（`memories.expires_at`/`expire_reason`、`recent_injections.agent`/`memory_feedback.agent`，CHECK 同 `origin_agent`）。`save --expires <ISO|+Nd|+Nh|+Nm>`（flag 从 content 中解析出；`permanent`＋到期在 INSERT 处拒）。过期行从 FTS/LIKE/legacy/vector/`loadRowsByIds`/df 分母、共享 `injectable` 谓词、legacy 内联 session-start 全部排除；maintenance 归档（`expire_reason='explicit'`，审计 `memory_expired`）不删；diagnose 列 `time-bound` 无日期。归因：三处写点带 agent，metrics 行由 `hook.mjs` 的 `_metricFields` 通道加 agent（handler 返回值形状不变）。**门**：干净 worktree（不传 `reference/`）`npm test` 1206/1206；6 条变异各自见红。**生产已迁移**：停 daemon（pid 6732）→ ccmem 自带 `createMigrationBackup` 备份 `global.db.bak.1796052243459`（1.58 GB、quick_check ok）→ `admin migrate` 22→23（20,108 行不变）→ 起 daemon pid 2452、`startup_schema=23`、抽取 `exit=0`。副本演练（迁移与回退）在 `/private/tmp` 上先做过。⚠️ `plist=drifted` 仅因本会话 shell 带 `CCMEM_CONFIG_PATH`，plist 字节未改（mtime 仍是 Nov 25）。**待人**：`~/.claude/ccmem/global.db.bak.*` 旧备份与 `.wt-568-base` 副本归人清；`--expires` 的 ISO/相对解析无真实用户样本。
-- **2026-11-30 晚（Orca 会话 `53437b74`，设计稿）**：本仓新增 `docs/superpowers/specs/2026-11-30-expiry-and-attribution-design.md`（#568 显式 `expires_at`＋`expire_reason`＋迁移 023、维护只归档不硬删、检索/注入同一 `injectable` 谓词过滤、`time-bound` 无日期由 diagnose 报矛盾；#576 `recent_injections`/`memory_feedback`/`metrics.jsonl` 带 agent 与 session，`summarize_pending` 写 `origin_agent`）。**已派独立 subagent 审阅**，审阅的 Critical/Important（谓词必须无参绑定、SessionStart 确实有行、`origin_agent` 早已实现、插入点清单、`--expires` 解析、五处检索 SQL）已写进 spec 的 Review corrections 并据此实现。口径：已有 `time-bound` 行不反推日期、不静默失效；默认行为不变。
-- **2026-11-30 晚，Orca 会话 `a07c0d29` 续轮**：本仓新增 `docs/superpowers/specs/2026-11-30-retrieval-evaluation-design.md`（#570/#571/#572/#573/#587，已合本地 main 并推），冻结语料回放、交付/读取/使用分层证据，不改生产库、不跑付费、不动 schema。独立审阅已完成并据此更正（`a964094`）：种子化 `query_embedding_cache` 是真实写路径（必要在 `CCMEM_DATA_ROOT` 副本上跑并前后快照）、stable 段从不带 id、生产已在用 `l1_positive` 按未校准余弦更新 trust、需冻结 `retrieval.fts.mode` 等配置身份。运行时代码、生产库、daemon 本轮未改。上一轮读数：本轮 ccmem 运行时代码及生产库、daemon 未改。#581 的设计稿已合入本地 main（`docs(superpowers/specs/2026-11-30-daemon-code-freshness-design.md`）：只比较启动后与当前 `scripts/` 的源码摘要，不声称证明 daemon 加载字节或进程身份；不改 launcher、不自动重启；混版锁身份、跨进程扫描限额与后台 worker 协调仍是实现前阻塞；flock 隔离原型只在 Darwin/Python/APFS 成立，不能据此引入 Python。复核测试者台账：#585 的缓存写入与读取已共用 injectable 谓词，陈旧缓存与挤出诊断仍待验；#593 的旧 schema 只读诊断已落地，daemon 启动拒绝与 hook 空注入的统一可见状态仍未完成。上一轮生产 schema 22 和 #581/#583/#584 的记录见 §1.最新。Orca 与跨仓工作、真 Codex 验收边界见 Orca handoff §3 最新一节；ccmem 待办仍包括 #446 溯源、#453 付费 A/B、#507 历史汇总、#570/#571/#576/#587 召回与归因。
+- 2026-12-01，Orca 会话 `a166a5aa`。#496 见 §1 最新记录，Orca 的 `ccmem export --json` 契约沿用 §6.1。Orca #605 的终态检查命令由 Orca 自己的 collector 提供，见 Orca handoff。
+- 2026-11-30，Orca 会话 `53437b74`。#568/#576 已合推，生产迁移 023 已完成，schema 23 启动和抽取现场见本文上一版。显式到期、旧 `time-bound` 不推定日期、注入/反馈 agent 归因的行为及判据见 `docs/superpowers/specs/2026-11-30-expiry-and-attribution-design.md`。仍有内联和指标归因边界。人已清理 `.wt-568-base` 和所选旧备份。
+- 冻结语料与阶段证据见 `docs/superpowers/specs/2026-11-30-retrieval-evaluation-design.md`（#570/#571/#572/#573/#587）。#581 扩展 freshness 仍为设计，#585 缓存诊断和 #593 迁移阻塞仍有余项。原过程可从本节更新前的 git 历史取回。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

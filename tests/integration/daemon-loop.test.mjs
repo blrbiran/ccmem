@@ -3539,6 +3539,64 @@ test('dispatchTask settles an excerpt the cleaner leaves too short as skipped, n
   db.close();
 });
 
+// Distinct from a skip: a model that ran and returned no new memories is a
+// benign no-new-content outcome, not missing input. It stays the ordinary
+// applied run with inserted_count=0, so 'skipped' keeps its narrow meaning
+// (the input was unusable) and a real extraction with nothing new is not
+// reported as one that never happened.
+test('dispatchTask keeps a zero-item model output as a benign success (#496)', async () => {
+  const db = openDb();
+  resetRuntimeTables(db);
+  const now = Date.now();
+  const transcript = path.join(process.env.CCMEM_DATA_ROOT, 'no-new-content.jsonl');
+  writeFileSync(
+    transcript,
+    '{"type":"user","message":{"content":[{"type":"text","text":"remember my preference"}]}}\n' +
+      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+  );
+  db.prepare(
+    `INSERT INTO session_context (
+      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run('s-no-new', 'demo/repo', 1, 3, 0, 2, now);
+  db.prepare(
+    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
+     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
+  ).run(JSON.stringify({
+    session_id: 's-no-new',
+    transcript_path: transcript,
+    last_message_seq: 2,
+    llm_output: JSON.stringify({ synthesized: [] })
+  }), now - 1000, now - 1000);
+
+  let stop = false;
+  await raceLoop(
+    mainLoop(db, () => stop, async (loopDb, task) => {
+      const result = await dispatchTask(loopDb, task);
+      stop = true;
+      return result;
+    })
+  );
+
+  const task = db.prepare(
+    `SELECT status, error_excerpt FROM tasks
+     WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = 's-no-new'`
+  ).get();
+  const applied = db.prepare(
+    `SELECT details FROM audit_log
+     WHERE action = 'summarize_pending_applied'
+       AND json_extract(details, '$.session_id') = 's-no-new'
+     ORDER BY id DESC LIMIT 1`
+  ).get();
+
+  assert.equal(task.status, 'success', 'a real run that found nothing new is not a skip');
+  assert.equal(task.error_excerpt, null);
+  assert.ok(applied, 'the applied audit row is written');
+  assert.equal(JSON.parse(applied.details).inserted_count, 0);
+  assert.equal(JSON.parse(applied.details).skipped_count, 0);
+  db.close();
+});
+
 test('dispatchTask runs weekly_synthesis stub route', async () => {
   const db = openDb();
   resetRuntimeTables(db);

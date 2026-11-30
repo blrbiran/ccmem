@@ -3297,8 +3297,11 @@ test('dispatchTask skips summarize_pending when transcript excerpt is empty', as
 
   await raceLoop(
     mainLoop(db, () => stop, async (loopDb, task) => {
-      await dispatchTask(loopDb, task);
+      // Forward the dispatcher's result, as scripts/daemon/main.mjs does: a skip
+      // sentinel only becomes the terminal 'skipped' status if runTask receives it.
+      const result = await dispatchTask(loopDb, task);
       stop = true;
+      return result;
     })
   );
 
@@ -3316,10 +3319,17 @@ test('dispatchTask skips summarize_pending when transcript excerpt is empty', as
   ).get();
   const details = JSON.parse(audit.details);
 
-  assert.equal(task.status, 'success');
+  // Ruling: tester #496 (remaining) — an empty excerpt is no input, so the run
+  // never extracted anything; the task must not read as a success.
+  assert.equal(task.status, 'skipped');
   assert.equal(audit.action, 'summarize_pending_skipped');
   assert.equal(details.reason, 'empty_transcript');
   assert.equal(details.session_id, 's-empty');
+  const settled = db.prepare(
+    `SELECT error_excerpt FROM tasks
+     WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = 's-empty'`
+  ).get();
+  assert.match(String(settled.error_excerpt), /skipped: empty_transcript/);
   db.close();
 });
 
@@ -3349,8 +3359,11 @@ test('dispatchTask skips summarize_pending when session is too short', async () 
 
   await raceLoop(
     mainLoop(db, () => stop, async (loopDb, task) => {
-      await dispatchTask(loopDb, task);
+      // Forward the dispatcher's result, as scripts/daemon/main.mjs does: a skip
+      // sentinel only becomes the terminal 'skipped' status if runTask receives it.
+      const result = await dispatchTask(loopDb, task);
       stop = true;
+      return result;
     })
   );
 
@@ -3368,10 +3381,17 @@ test('dispatchTask skips summarize_pending when session is too short', async () 
   ).get();
   const details = JSON.parse(audit.details);
 
-  assert.equal(task.status, 'success');
+  // Ruling: tester #496 (remaining) — a session too short to extract from is
+  // missing input; the row must settle skipped with the reason on it.
+  assert.equal(task.status, 'skipped');
   assert.equal(audit.action, 'summarize_pending_skipped');
   assert.equal(details.reason, 'short_session');
   assert.equal(details.session_id, 's-short');
+  const settled = db.prepare(
+    `SELECT error_excerpt FROM tasks
+     WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = 's-short'`
+  ).get();
+  assert.match(String(settled.error_excerpt), /skipped: short_session/);
   db.close();
 });
 
@@ -3409,6 +3429,113 @@ test('dispatchTask marks bad summarize payload via audit', async () => {
   assert.equal(task.status, 'skipped');
   assert.equal(audit.action, 'summarize_pending_bad_payload');
   assert.equal(details.task_id > 0, true);
+  db.close();
+});
+
+// Tester #496 (remaining): before this, three more input problems returned
+// normally -- an incomplete snapshot, an excerpt the cleaner emptied out -- and
+// the daemon recorded each as 'success'. They are all skips with a named reason,
+// and none of them is the success a health read treats as "extraction worked".
+test('dispatchTask settles an incomplete-snapshot summarize_pending as skipped (#496)', async () => {
+  const db = openDb();
+  resetRuntimeTables(db);
+  const now = Date.now();
+  const transcript = path.join(process.env.CCMEM_DATA_ROOT, 'incomplete-snapshot.jsonl');
+  writeFileSync(
+    transcript,
+    `${JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: 'remember my preference' }] } })}\n`
+  );
+  db.prepare(
+    `INSERT INTO session_context (
+      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run('s-incomplete', 'demo/repo', 0, 3, 0, 1, now);
+  db.prepare(
+    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
+     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
+  ).run(JSON.stringify({
+    session_id: 's-incomplete',
+    transcript_path: transcript,
+    last_message_seq: 1,
+    transcript_window: { startByte: 0, endByte: 10, completeLinesOnly: false, complete: false }
+  }), now - 1000, now - 1000);
+
+  let stop = false;
+  await raceLoop(
+    mainLoop(db, () => stop, async (loopDb, task) => {
+      const result = await dispatchTask(loopDb, task);
+      stop = true;
+      return result;
+    })
+  );
+
+  const task = db.prepare(
+    `SELECT status, error_excerpt
+     FROM tasks
+     WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = 's-incomplete'`
+  ).get();
+  const audit = db.prepare(
+    `SELECT details FROM audit_log
+     WHERE action = 'summarize_pending_skipped' ORDER BY id DESC LIMIT 1`
+  ).get();
+
+  assert.equal(task.status, 'skipped');
+  assert.match(String(task.error_excerpt), /skipped: incomplete-snapshot/);
+  assert.equal(JSON.parse(audit.details).reason, 'incomplete-snapshot');
+  db.close();
+});
+
+test('dispatchTask settles an excerpt the cleaner leaves too short as skipped, not success (#496)', async () => {
+  const db = openDb();
+  resetRuntimeTables(db);
+  const now = Date.now();
+  const transcript = path.join(process.env.CCMEM_DATA_ROOT, 'empty-after-clean.jsonl');
+  writeFileSync(
+    transcript,
+    `${JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: 'a short note' }] } })}\n`
+  );
+  db.prepare(
+    `INSERT INTO session_context (
+      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run('s-clean', 'demo/repo', 0, 3, 0, 1, now);
+  db.prepare(
+    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
+     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
+  ).run(JSON.stringify({ session_id: 's-clean', transcript_path: transcript, last_message_seq: 1 }), now - 1000, now - 1000);
+
+  // The excerpt exists but is shorter than the post-clean floor, so the task
+  // stops before any model call. This is the path that used to return 'success'.
+  const restore = setRuntimeConfig('empty-after-clean', {
+    summarize: { min_transcript_after_clean: 200 }
+  });
+  let stop = false;
+  try {
+    await raceLoop(
+      mainLoop(db, () => stop, async (loopDb, task) => {
+        const result = await dispatchTask(loopDb, task);
+        stop = true;
+        return result;
+      })
+    );
+  } finally {
+    restore();
+  }
+
+  const task = db.prepare(
+    `SELECT status, error_excerpt
+     FROM tasks
+     WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = 's-clean'`
+  ).get();
+  const audit = db.prepare(
+    `SELECT action, details FROM audit_log
+     WHERE action = 'summarize_skipped_empty_after_clean' ORDER BY id DESC LIMIT 1`
+  ).get();
+
+  assert.equal(task.status, 'skipped');
+  assert.match(String(task.error_excerpt), /skipped: empty-after-clean/);
+  assert.ok(audit, 'the empty-after-clean audit row is still written');
+  assert.equal(JSON.parse(audit.details).session_id, 's-clean');
   db.close();
 });
 
@@ -5682,8 +5809,11 @@ test('dispatchTask applies parsed llm output into memories', async () => {
 
   await raceLoop(
     mainLoop(db, () => stop, async (loopDb, task) => {
-      await dispatchTask(loopDb, task);
+      // Forward the dispatcher's result, as scripts/daemon/main.mjs does: a skip
+      // sentinel only becomes the terminal 'skipped' status if runTask receives it.
+      const result = await dispatchTask(loopDb, task);
       stop = true;
+      return result;
     })
   );
 

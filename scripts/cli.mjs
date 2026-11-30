@@ -1075,10 +1075,13 @@ try {
         lastSuccess = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
       }
       process.stdout.write(
-        `ccmem: memory extraction last_success=${lastSuccess} failed_24h=${extraction.failed_24h} timeouts_24h=${extraction.timeouts_24h ?? 'unavailable'} last_error=${extraction.last_error ?? 'none'}\n`
+        `ccmem: memory extraction last_success=${lastSuccess} skipped_24h=${extraction.skipped_24h} failed_24h=${extraction.failed_24h} timeouts_24h=${extraction.timeouts_24h ?? 'unavailable'} last_error=${extraction.last_error ?? 'none'}\n`
       );
-      // Tester #496: bad-payload summarize tasks used to be recorded 'success', so
-      // "nothing was extracted" and "extraction worked" read identically. Say it.
+      // Tester #496: a summarize task whose input was unusable (no transcript, an
+      // empty or too-short session, an incomplete snapshot) is 'skipped', never a
+      // success. skipped_24h on the line above is what keeps "nothing was
+      // extracted" from reading like "extraction worked"; the bad-payload audit
+      // is the subset that carried no transcript at all, and it gets its own warn.
       if (extraction.bad_payload_24h > 0) {
         process.stderr.write(
           `ccmem: warn ${extraction.bad_payload_24h} summarize task(s) in the last 24h had no transcript to extract from (skipped_24h=${extraction.skipped_24h}); extraction never ran for them\n`

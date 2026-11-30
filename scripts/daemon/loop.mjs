@@ -461,9 +461,12 @@ export async function runTask(db, task, dispatch, { afterTask } = {}) {
   try {
     const finishedAt = Date.now();
     if (dispatched) {
-      // Tester #496: a summarize task with no transcript settles without extraction.
+      // Tester #496: a summarize task settles 'skipped' whenever its input was
+      // unusable (no transcript, empty/short session, incomplete snapshot) -- the
+      // run never extracted anything, so it must not count as the success the
+      // health read treats as "extraction worked". The reason is kept on the row.
       const skippedReason = dispatchResult?.skipped;
-      if (task.type === 'summarize_pending' && skippedReason === 'no-transcript') {
+      if (task.type === 'summarize_pending' && typeof skippedReason === 'string' && skippedReason) {
         try {
           db.prepare(
             `UPDATE tasks

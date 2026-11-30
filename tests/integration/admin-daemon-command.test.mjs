@@ -754,7 +754,7 @@ test('cli admin daemon status shows when memory extraction last succeeded and re
   assert.ok(line, `no memory extraction line in:\n${output}`);
   assert.equal(
     line,
-    `ccmem: memory extraction last_success=${expectedTime} failed_24h=2 timeouts_24h=0 last_error=${newestError.slice(0, 120)}`
+    `ccmem: memory extraction last_success=${expectedTime} skipped_24h=0 failed_24h=2 timeouts_24h=0 last_error=${newestError.slice(0, 120)}`
   );
 });
 
@@ -767,7 +767,7 @@ test('cli admin daemon status says never when memory extraction has never succee
 
   const output = execFileSync(NODE, [CLI, 'admin', '--', 'daemon', 'status'], { cwd: REPO_ROOT, env, encoding: 'utf8' });
 
-  assert.match(output, /^ccmem: memory extraction last_success=never failed_24h=0 timeouts_24h=0 last_error=none$/m);
+  assert.match(output, /^ccmem: memory extraction last_success=never skipped_24h=0 failed_24h=0 timeouts_24h=0 last_error=none$/m);
 });
 
 // Tester #496: a summarize task with no transcript was recorded 'success', so the
@@ -810,6 +810,28 @@ test('cli admin daemon status stays quiet when every summarize task had a transc
 
   const result = spawnSync(NODE, [CLI, 'admin', '--', 'daemon', 'status'], { cwd: REPO_ROOT, env, encoding: 'utf8' });
 
+  assert.ok(!/had no transcript/.test(result.stderr), `unexpected warn line:\n${result.stderr}`);
+});
+
+// Tester #496 (remaining): a skip that is NOT a bad payload (a short session, an
+// incomplete snapshot, an excerpt the cleaner emptied) writes no bad-payload audit,
+// so the warn line above stays silent. The health read must still distinguish it
+// from a real extraction: skipped_24h counts it, last_success does not.
+test('cli admin daemon status counts a non-payload skip without claiming a success', () => {
+  const now = Date.now();
+  const db = openDb();
+  resetAdminTables(db);
+  seedAliveDaemon(db, now);
+  db.prepare(
+    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt)
+     VALUES ('summarize_pending', '{}', ?, ?, ?, ?, 'skipped', 'skipped: incomplete-snapshot')`
+  ).run(now - 2000, now - 2000, now - 1000, now - 1000);
+  db.close();
+
+  const result = spawnSync(NODE, [CLI, 'admin', '--', 'daemon', 'status'], { cwd: REPO_ROOT, env, encoding: 'utf8' });
+
+  assert.match(result.stdout, /^ccmem: memory extraction last_success=never skipped_24h=1 failed_24h=0 /m);
+  // No bad-payload audit: the no-transcript warn does not fire, and it should not.
   assert.ok(!/had no transcript/.test(result.stderr), `unexpected warn line:\n${result.stderr}`);
 });
 

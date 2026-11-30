@@ -250,7 +250,10 @@ export async function runSummarizePending(db, task) {
       session_id: sessionId,
       reason: 'short_session'
     });
-    return;
+    // Tester #496 (remaining): this used to return normally, so runTask recorded
+    // the row 'success' -- an extraction that never happened. Input this task
+    // could not use is a skip, and the sentinel is what makes the settle say so.
+    return { skipped: 'short_session' };
   }
 
   const window = payload.transcript_window;
@@ -260,7 +263,9 @@ export async function runSummarizePending(db, task) {
       session_id: sessionId,
       reason: 'incomplete-snapshot'
     });
-    return;
+    // Tester #496 (remaining): the Stop hook could not read the whole snapshot it
+    // queued, so this run saw an unusable input. Skipped, never success.
+    return { skipped: 'incomplete-snapshot' };
   }
 
   // Tasks queued before the agent was recorded carry neither field: Claude Code.
@@ -278,7 +283,9 @@ export async function runSummarizePending(db, task) {
       session_id: sessionId,
       reason: 'empty_transcript'
     });
-    return;
+    // Tester #496 (remaining): an empty excerpt is missing input, not an
+    // extraction -- it must settle skipped, not success.
+    return { skipped: 'empty_transcript' };
   }
 
   const cleanerCfg = cfg.summarize?.transcript_cleaner ?? {};
@@ -310,7 +317,9 @@ export async function runSummarizePending(db, task) {
       session_id: sessionId,
       after_chars: cleanedResult.cleaned.length
     });
-    return;
+    // Tester #496 (remaining): the cleaner left too little to extract from; no
+    // model call is made, so this is a skip with a named reason, not a success.
+    return { skipped: 'empty-after-clean' };
   }
 
   let llmOutput = null;

@@ -22,7 +22,12 @@ The snapshot is user data: default to local-only storage with explicit destinati
 
 ## Replay and stages
 
-Drive the same retrieval implementation as the production hook, through a documented test seam. Make the query vector injectable for evaluation so replay can run without network access; require a matching recorded signature and dimension. Report the actual path (`A`, `B-off`, `B-circuit`, or `B-fail`) and never silently substitute lexical retrieval for an unavailable embedding. Arbitrary past prompts cannot currently be replayed from `recent_injections`: it does not store prompt text, and a query vector is not guaranteed to remain in the cache. A new corpus therefore requires explicitly supplied prompts and vectors, or an explicitly authorised local embedding preparation step. Embedding calls are distinct from LLM calls and may have cost or privacy implications depending on provider.
+Drive the same retrieval implementation as the production hook. There is no injection seam today: `retrieveMemories(db, prompt, projectKey, config, options)` accepts no query vector, and it looks its own up in `query_embedding_cache` by `(prompt text, embedding signature)`, computing one from the provider on a miss. Replay therefore has exactly two zero-network routes as the code stands, and the implementation must pick one explicitly rather than assume either:
+
+- **Seed the cache.** Write the frozen query vector into `query_embedding_cache` for the case's prompt text and the frozen signature before calling `retrieveMemories` unchanged. This runs the real function with no code change, but it writes to a table: it must run in an isolated data root on a copy, never the production database, and the write itself is recorded as evaluation state, not memory state.
+- **Add a documented, evaluation-only injection point.** A `options.queryVec` (or equivalent) that bypasses the cache lookup and provider call, accepted only when a recorded signature matches. This is a small, reviewable code change; it is the cleaner seam and the recommended route, and it is itself part of the first implementation, not a later step.
+
+Without one of these, a case can only be replayed if its prompt is already in the cache with its vector, which real data does not guarantee. A query whose embedding is unavailable must run the lexical path and say so by path, never be silently scored as if the semantic channel had run. Embedding calls are distinct from LLM calls and may still carry cost or privacy implications depending on provider; the first implementation makes none.
 
 Expose stage outputs from the actual execution: eligible population; candidate IDs and ranks by source; ordered scored candidates and component scores; each gate and its reason; final top-k; and the IDs actually rendered under byte limits and stable/retrieved deduplication. Instrumentation must observe those stages rather than reimplement the algorithm. Record unavailable and truncated stages explicitly. Compare an identical frozen bundle across configurations with the same vector inputs and fixed code/config identities.
 
@@ -36,7 +41,7 @@ Optional local archive analysis may calculate context volume and cache effects f
 
 ## Acceptance and rollout
 
-1. Deterministic synthetic fixtures exercise production retrieval through the seam for embedding and lexical paths. A known relevant item deliberately removed at each stage must be reported as lost at that stage; a no-relevant case and an unjudged item must not inflate recall or precision.
+1. Deterministic synthetic fixtures exercise production retrieval for embedding and lexical paths, through the injection seam or seeded cache chosen above. A known relevant item deliberately removed at each stage must be reported as lost at that stage; a no-relevant case and an unjudged item must not inflate recall or precision.
 2. Same bundle and configuration produce the same stage identities and metrics. Altered hashes, incompatible dimensions, unavailable required vectors and missing labels are named failures; an explicitly requested lexical comparison identifies itself as such.
 3. A frozen, human-labelled private pilot is reviewed for representation, disagreement and privacy before any score is used to change defaults. Report per-case evidence and denominators, including uncertain/unjudged cases.
 4. Delivery and optional read/reference signals are shown separately. An unobserved read or reference is `unknown`; no source infers actual use from injection, repetition, semantic similarity, or task success alone.

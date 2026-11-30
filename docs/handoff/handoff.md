@@ -67,7 +67,7 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 ### 1.最新 2026-12-01（Orca 会话 `a166a5aa`）—— #496 抽取跳过状态
 
 - 主题 `fix(daemon): unusable summarize input is skipped, not counted a success (tester #496)`。空／不可读 transcript、过短会话、不完整快照、清理后为空都保留原审计原因并返回跳过标记。daemon 将其封存为 `skipped`，旧 CHECK 库将跳过标为 `failed` 并保留原因。模型正常返回零条记忆仍为已执行的成功。状态行增加 `skipped_24h`。
-- 独立干净 worktree 以 `env -u CCMEM_CONFIG_PATH CCMEM_INSTALL_NODE_PATH=/usr/local/bin/node NODE_OPTIONS=--no-warnings sh scripts/run-tests.sh tests/integration/daemon-loop.test.mjs tests/integration/admin-daemon-command.test.mjs` 在上述代码提交通过 129 项，0 跳过。
+- 独立干净 worktree 以 `env -u CCMEM_CONFIG_PATH CCMEM_INSTALL_NODE_PATH=/usr/local/bin/node NODE_OPTIONS=--no-warnings sh scripts/run-tests.sh tests/integration/daemon-loop.test.mjs tests/integration/admin-daemon-command.test.mjs` 在上述代码提交通过 129 项，0 跳过。 合入交接提交 `docs(handoff): record extraction skip outcomes and rollout` 后，同样隔离环境 `npm test` 通过 1209 项，0 失败、0 跳过。
 - 此轮不迁移数据库，不重启生产 daemon。新代码需要在另获授权的生产重启后生效。#593 待迁移库诊断和冻结语料回放仍为后续，检索默认值维持原样。
 
 ### 1.最新 2026-11-29（Orca 会话 `f24a1838`，交接后接手轮）—— #583/#584 读数接线、#581 daemon 代码新鲜度、生产库升到 schema 22

@@ -1315,8 +1315,12 @@ export function describeExtractionHealth(db, now = Date.now(), scanRows = EXTRAC
     `SELECT COUNT(*) AS n FROM audit_log
      WHERE action = 'summarize_pending_bad_payload' AND ts >= ?`
   ).get(since);
+  // Tester #496 follow-up: the incident was months with no new memory while every count above was green. The newest
+  // memory the daemon extracted (source auto_inferred; consolidations are not extraction) is reported on its own.
+  const newest = db.prepare(`SELECT MAX(created_at) AS at FROM memories WHERE source = 'auto_inferred'`).get();
   return {
     last_success_at: lastSuccess?.at ?? null,
+    newest_memory_at: newest?.at == null ? null : Number(newest.at),
     failed_24h: Number(failed24h?.n ?? 0),
     timeouts_24h: countExtractionTimeouts(since, now),
     skipped_24h: Number(skipped24h?.n ?? 0),

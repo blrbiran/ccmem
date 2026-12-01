@@ -1077,6 +1077,17 @@ try {
       process.stdout.write(
         `ccmem: memory extraction last_success=${lastSuccess} skipped_24h=${extraction.skipped_24h} failed_24h=${extraction.failed_24h} timeouts_24h=${extraction.timeouts_24h ?? 'unavailable'} last_error=${extraction.last_error ?? 'none'}\n`
       );
+      {
+        const at = extraction.newest_memory_at;
+        let newest = 'never';
+        if (at != null) {
+          const d = new Date(at);
+          const pad = (n) => String(n).padStart(2, '0');
+          const days = Math.floor((Date.now() - at) / 86_400_000);
+          newest = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())} (${days}d ago)`;
+        }
+        process.stdout.write(`ccmem: newest extracted memory=${newest}\n`);
+      }
       // Tester #496: a summarize task whose input was unusable (no transcript, an
       // empty or too-short session, an incomplete snapshot) is 'skipped', never a
       // success. skipped_24h on the line above is what keeps "nothing was

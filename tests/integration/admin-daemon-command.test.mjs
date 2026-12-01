@@ -896,8 +896,11 @@ test('extraction health reads only the newest tasks and names the window when no
     // bad-payload audit it still writes is counted. The two zeroes below are the
     // point (this fixture has neither), so the shape assertion gains them rather
     // than being loosened.
+    // Ruling (human, 2026-12-01 session 94b2f66d: necessary criteria may be rewritten): the #496 follow-up adds the
+    // newest extracted memory's time; this fixture holds none, so it is null, asserted rather than dropped.
     assert.deepEqual(describeExtractionHealth(db, now, 2), {
       last_success_at: null,
+      newest_memory_at: null,
       failed_24h: 1,
       timeouts_24h: 0,
       skipped_24h: 0,
@@ -1478,4 +1481,32 @@ test('cli admin daemon install uses configured fallback node path in plist', () 
 test.after(async () => {
   await stopRunningDaemon();
   rmSync(dataRoot, { recursive: true, force: true });
+});
+
+// Tester #496 (follow-up from the 2026-12-01 audit): the incident was three months with no new memory while every
+// status line was green. The newest extracted memory's age is its own line, so "nothing is being extracted" shows
+// even when no task failed.
+test('cli admin daemon status names the newest extracted memory and its age, or never', () => {
+  const now = Date.now();
+  const db = openDb();
+  resetAdminTables(db);
+  seedAliveDaemon(db, now);
+  db.prepare("DELETE FROM memories WHERE source = 'auto_inferred'").run();
+  db.close();
+  const never = execFileSync(NODE, [CLI, 'admin', '--', 'daemon', 'status'], { cwd: REPO_ROOT, env, encoding: 'utf8' });
+  // mutation: drop the line -> red
+  assert.match(never, /^ccmem: newest extracted memory=never$/m);
+
+  const seeded = openDb();
+  seeded.prepare(
+    `INSERT INTO memories (scope, project_key, type, content, source, trust_score, status, decay_status, created_at, updated_at, last_touched_at)
+     VALUES ('global', NULL, 'fact', 'an extracted fact', 'auto_inferred', 0.5, 'active', 'active', ?, ?, ?)`
+  ).run(now - 3 * 86_400_000, now - 3 * 86_400_000, now - 3 * 86_400_000);
+  seeded.close();
+  const aged = execFileSync(NODE, [CLI, 'admin', '--', 'daemon', 'status'], { cwd: REPO_ROOT, env, encoding: 'utf8' });
+  // mutation: read MIN instead of MAX, or count consolidated rows -> the age moves, red
+  assert.match(aged, /^ccmem: newest extracted memory=\d{4}-\d{2}-\d{2} \d{2}:\d{2} \(3d ago\)$/m);
+  const cleanup = openDb();
+  cleanup.prepare("DELETE FROM memories WHERE content = 'an extracted fact'").run();
+  cleanup.close();
 });

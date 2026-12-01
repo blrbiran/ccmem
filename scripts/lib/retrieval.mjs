@@ -503,10 +503,24 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
   // null in DEFAULT_CONFIG, not the provider's real 1536) whenever the circuit
   // is open — even on a query-cache hit, where no live provider is needed at all.
   const sig = baseProvider ? currentEmbeddingSig(baseProvider, config) : null;
+  // Design 2026-11-30-retrieval-evaluation-design.md ("Replay and stages", third route): an offline evaluation replays a
+  // frozen query vector through this same function. The two zero-network alternatives both write (seed the cache) or
+  // silently take the lexical path (a prompt with no cached vector), so the seam is explicit: `options.queryVec` plus
+  // the signature it was produced under. A vector without its signature, or under a different one, is a named refusal --
+  // never a vector scored against an assumed model, and never a fallback to lexical that would be read as a semantic run.
+  const evalVec = options?.queryVec ?? null;
+  if (evalVec !== null) {
+    if (typeof options?.queryVecSig !== 'string' || options.queryVecSig.length === 0) {
+      throw Object.assign(new Error('E_EVAL_VECTOR_SIGNATURE: queryVec requires queryVecSig (the signature it was produced under)'), { code: 'E_EVAL_VECTOR_SIGNATURE' });
+    }
+    if (sig !== null && options.queryVecSig !== sig) {
+      throw Object.assign(new Error(`E_EVAL_VECTOR_SIGNATURE: queryVec was produced under ${options.queryVecSig}, the configured provider is ${sig}`), { code: 'E_EVAL_VECTOR_SIGNATURE' });
+    }
+  }
   const cachedQuery = sig ? readQueryEmbeddingCache(db, promptText, sig) : null;
   const { provider, circuit } = getProviderWithCircuit(db, config);
   let useEmbedding = false;
-  let queryVec = cachedQuery?.queryVec ?? null;
+  let queryVec = evalVec !== null ? toFloat32Vec(evalVec) : (cachedQuery?.queryVec ?? null);
 
   if (queryVec) {
     useEmbedding = true;

@@ -111,7 +111,8 @@ export async function insertMemory(db, {
   // this one INSERT, so this is the single place that needs to set it.
   const embeddingSig = embedding != null ? currentEmbeddingSig(getProvider(cfg), cfg) : null;
   const now = Date.now();
-  const touchedAt = Number.isFinite(Number(lastTouchedAt)) ? Number(lastTouchedAt) : now;
+  // #570: `Number(null)` is 0 (finite), so the old isFinite test stored epoch 0 for every caller that omitted it.
+  const touchedAt = lastTouchedAt == null ? now : Number(lastTouchedAt);
   const resolvedDepth = Number.isFinite(Number(consolidationDepth)) ? Number(consolidationDepth) : 0;
   const resolvedParentIds = Array.isArray(parentIds) && parentIds.length ? JSON.stringify(parentIds.map((id) => Number(id))) : null;
   const resolvedSummaryMeta = typeof summaryMeta === 'string' && summaryMeta.trim() ? summaryMeta : null;

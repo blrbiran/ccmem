@@ -4,6 +4,9 @@ import { writeMetricsDailyRollup } from '../../lib/metrics-rollup.mjs';
 import { revalidationAuditCore } from '../../lib/revalidation.mjs';
 import { optimizeFts, pruneMigrationBackups } from '../../lib/db.mjs';
 import { runRetention } from '../../lib/retention.mjs';
+import { runTrustExpiryRepairOnce } from '../../lib/repair-trust-expiry.mjs';
+import { rederiveTrust } from '../../lib/trust.mjs';
+import { rebuildInjectionCache } from '../../lib/injection-cache.mjs';
 import { monthlyMetaLeaseKey } from '../loop.mjs';
 import { RAN_BY, markLeaseComplete, tryClaimLease } from '../../lib/task-runs.mjs';
 import { runVecBackfill } from './vec-backfill.mjs';
@@ -45,6 +48,14 @@ export async function runDailyMaintenance(db, task) {
     : dayKey(new Date(Number.isFinite(scheduledFor) ? scheduledFor : now));
 
   try {
+    // #570: order matters -- the one-time repair reads the stored (pre-derivation) trust, then trust is re-derived.
+    runTrustExpiryRepairOnce(db);
+    const rederived = rederiveTrust(db);
+    if (rederived.changed > 0) {
+      if (rederived.global) rebuildInjectionCache(db, null);
+      for (const projectKey of rederived.projectKeys) rebuildInjectionCache(db, projectKey);
+    }
+
     db.prepare(
       `UPDATE memories
        SET decay_status = 'candidate_expire', updated_at = ?

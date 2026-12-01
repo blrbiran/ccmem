@@ -477,6 +477,67 @@ function lexicalRetrieve(db, promptText, promptTokens, projectKey, config, limit
   };
 }
 
+const round = (value, digits) => Math.round(value * 10 ** digits) / 10 ** digits;
+
+/**
+ * #583 shadow measurement. While the store runs "and" (the default), what would "or" with `lexical_rescue` off have
+ * selected for this prompt? The same cosine scores and floor, the discriminative-word FTS query in place of the
+ * all-words one, and the cosine-only gate. Only ids, counts, cosines and timings come back -- never prompt or memory
+ * text -- and nothing here writes or changes the rows the caller injects. A failure is recorded, never thrown.
+ */
+function shadowOrSelection(db, ctx) {
+  const { promptText, promptTokens, projectKey, config, limit, useFts, disableScopeIsolation, cosineScores, cosineTopIds,
+    andScored, andSelected, floor, weights } = ctx;
+  const started = performance.now();
+  try {
+    const terms = discriminativeTerms(db, promptText, projectKey, config, disableScopeIsolation);
+    const dfMs = performance.now() - started;
+    const ftsRows = useFts && terms.query ? ftsSearch(db, terms.query, projectKey, limit * 3, disableScopeIsolation) : [];
+    let lexicalRows = ftsRows;
+    const likeTrigger = Number(config?.retrieval?.like_fallback?.trigger_when_fts_below ?? 3);
+    if (config?.retrieval?.like_fallback?.enabled !== false && (!useFts || lexicalRows.length < likeTrigger)) {
+      lexicalRows = dedupeMerge(lexicalRows, likeSearch(
+        db,
+        promptText,
+        projectKey,
+        useFts ? Math.max((limit * 3) - lexicalRows.length, limit) : (limit * 3),
+        disableScopeIsolation,
+        config?.retrieval?.like_fallback?.max_terms ?? 10
+      ));
+    }
+    const ids = new Set([...lexicalRows.map((row) => row.id), ...cosineTopIds]);
+    const known = new Map(andScored.map((row) => [row.id, row]));
+    const rows = [...ids].filter((id) => known.has(id)).map((id) => known.get(id))
+      .concat(loadRowsByIds(db, [...ids].filter((id) => !known.has(id))));
+    const scored = rows.map((row) => {
+      const ftsRow = ftsRows.find((candidate) => candidate.id === row.id);
+      const ftsScore = ftsRow ? normalizeRank(ftsRow.rank, ftsRows) : 0;
+      const jaccardScore = jaccardSimilarity(promptTokens, new Set(tokenize(row.content)));
+      const cosineScore = cosineScores.get(row.id) ?? 0;
+      return { ...row, fused: (weights.fts * ftsScore) + (weights.jaccard * jaccardScore) + (weights.semantic * cosineScore), cosineScore };
+    });
+    scored.sort(compareScored(false));
+    const selected = (floor == null ? scored : scored.filter((row) => row.cosineScore >= floor)).slice(0, limit);
+    const andIds = new Set(andScored.map((row) => row.id));
+    const added = scored.filter((row) => !andIds.has(row.id)).map((row) => row.id);
+    return {
+      terms: terms.tokens.length,
+      df_ms: round(dfMs, 2),
+      ms: round(performance.now() - started, 2),
+      and_candidates: andScored.length,
+      or_candidates: scored.length,
+      added: added.length,
+      added_ids: added.slice(0, 10),
+      and_top: andSelected.map((row) => row.id),
+      and_top_cosine: andSelected.map((row) => round(row.cosineScore, 3)),
+      or_top: selected.map((row) => row.id),
+      or_top_cosine: selected.map((row) => round(row.cosineScore, 3))
+    };
+  } catch (error) {
+    return { error: String(error?.message ?? error).slice(0, 120), ms: round(performance.now() - started, 2) };
+  }
+}
+
 export async function retrieveMemories(db, prompt, projectKey, config, options = {}) {
   // Computed once and shared by every query below (including the copy of the
   // lexical block further down and the vector-candidate query) — this is the
@@ -636,7 +697,8 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
   const cosineMs = Date.now() - tCosine;
 
   const candidateIds = new Set(candidateRows.map((row) => row.id));
-  for (const [id] of [...cosineScores.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit * 2)) {
+  const cosineTopIds = [...cosineScores.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit * 2).map(([id]) => id);
+  for (const id of cosineTopIds) {
     candidateIds.add(id);
   }
 
@@ -675,6 +737,13 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
   const cosineContribution = selected.length
     ? selected.reduce((sum, row) => sum + (row.fused > 0 ? ((row.cosineScore * weights.semantic) / row.fused) : 0), 0) / selected.length
     : null;
+  // #583: measured after the selection above is final, from its inputs, so it cannot change what is injected.
+  const shadowOr = options?.shadowOr && !ftsModeOr(config)
+    ? shadowOrSelection(db, {
+        promptText, promptTokens, projectKey, config, limit, useFts, disableScopeIsolation, cosineScores, cosineTopIds,
+        andScored: scored, andSelected: selected, floor, weights
+      })
+    : null;
 
   return {
     rows: selected.map((row) => renderRow(row, {
@@ -695,6 +764,7 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
     // it (see inferPositiveFeedback) — the two are only meaningful as a pair.
     embeddingSig: sig,
     cosineContribution,
+    ...(shadowOr ? { shadowOr } : {}),
     retrievalPath: 'A',
     timing: {
       embedMs,

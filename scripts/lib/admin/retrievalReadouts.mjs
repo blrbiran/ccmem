@@ -88,3 +88,52 @@ export function lexicalLine(readout, weight = 0.4) {
   const verdict = withFts === 0 ? `; the lexical term contributed nothing to any of them` : '';
   return `lexical: ${withFts}/${scored} scored rows had an FTS signal (${(share * 100).toFixed(1)}%); weight ${weight}${verdict}`;
 }
+/**
+ * #583 shadow readout: what "or" (lexical_rescue off) would have changed, from the `shadow_or` field prompt-submit
+ * writes on path-A prompts while the store runs "and". Pure, like the two above.
+ */
+export function summarizeShadowOr(rows) {
+  const lines = rows.map((row) => row.shadow_or).filter((value) => value && typeof value === 'object');
+  const ok = lines.filter((line) => line.error == null && Array.isArray(line.and_top) && Array.isArray(line.or_top));
+  let adds = 0;
+  let changed = 0;
+  let entered = 0;
+  let orEmptied = 0;
+  let orFilled = 0;
+  for (const line of ok) {
+    if (Number(line.added) > 0) adds += 1;
+    const andTop = new Set(line.and_top);
+    const newcomers = line.or_top.filter((id) => !andTop.has(id)).length;
+    if (newcomers > 0 || line.or_top.length !== line.and_top.length) changed += 1;
+    entered += newcomers;
+    if (line.and_top.length > 0 && line.or_top.length === 0) orEmptied += 1;
+    if (line.and_top.length === 0 && line.or_top.length > 0) orFilled += 1;
+  }
+  const share = (n) => (ok.length ? Math.round((n / ok.length) * 10000) / 10000 : null);
+  const dfMs = ok.map((line) => Number(line.df_ms)).filter(Number.isFinite);
+  const totalMs = ok.map((line) => Number(line.ms)).filter(Number.isFinite);
+  return {
+    prompts: ok.length,
+    errors: lines.length - ok.length,
+    or_adds_candidates_share: share(adds),
+    top_changed_share: share(changed),
+    entered_per_prompt: ok.length ? Math.round((entered / ok.length) * 100) / 100 : null,
+    or_emptied: orEmptied,
+    or_filled: orFilled,
+    df_ms_p50: percentile(dfMs, 0.5),
+    df_ms_p95: percentile(dfMs, 0.95),
+    ms_p50: percentile(totalMs, 0.5),
+    ms_p95: percentile(totalMs, 0.95)
+  };
+}
+
+export function shadowOrLine(readout) {
+  if (!readout?.prompts) {
+    return `shadow OR: no shadow lines in the window${readout?.errors ? ` (${readout.errors} failed)` : ''} (retrieval.fts.shadow_or, path-A prompts in "and" mode)`;
+  }
+  const pct = (value) => `${(value * 100).toFixed(1)}%`;
+  return `shadow OR (lexical_rescue off) over ${readout.prompts} prompts: adds candidates ${pct(readout.or_adds_candidates_share)}, `
+    + `changes the top-k ${pct(readout.top_changed_share)} (${readout.entered_per_prompt} new ids/prompt; emptied ${readout.or_emptied}, filled ${readout.or_filled}); `
+    + `df scan p50 ${readout.df_ms_p50}ms p95 ${readout.df_ms_p95}ms, whole shadow p50 ${readout.ms_p50}ms p95 ${readout.ms_p95}ms`
+    + (readout.errors ? `; ${readout.errors} failed` : '');
+}

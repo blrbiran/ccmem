@@ -204,7 +204,7 @@ writes an audit row. The built-in corpus names memories of the store it was writ
 | Background LLM calls fail or wait | `ccmem admin llm status` | `exhausted=…`, a pending `proposal` (`ccmem admin llm approve` / `reject`) |
 | A scheduled job never runs again | `ccmem admin cron list --issues` | a lease left `failed`/`running`; `ccmem admin cron run <task>` queues one now |
 | The database keeps growing | `ccmem admin tasks-prune --failed-days 30 --success-days 90`; `sqlite3 <db> "SELECT action, COUNT(*) FROM audit_log GROUP BY action ORDER BY 2 DESC LIMIT 5"` | the preview's counts (add `--apply`); an `audit_log` action with millions of rows that `retention.audit.actions` does not list. The daemon prunes both nightly, a bounded amount per run |
-| Retrieval quality is in doubt | `ccmem admin diagnose --retrieval` | lexical share and candidate ratio |
+| Retrieval quality is in doubt | `ccmem admin diagnose --retrieval` | lexical share and candidate ratio; the `shadow OR` line: how often FTS "or" mode would add candidates or change the top-k, and what its df scan costs (measured on every prompt while mode is "and"; ids and timings only, `retrieval.fts.shadow_or: false` turns it off) |
 
 ## Codex CLI, OMP and pi
 

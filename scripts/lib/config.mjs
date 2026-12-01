@@ -77,7 +77,11 @@ export const DEFAULT_CONFIG = {
     // than 6) pass the relevance gate below the cosine floor. Human ruling 2026-11-25: default stays "and".
     fts: {
       mode: 'and',
-      max_df_ratio: 0.2
+      max_df_ratio: 0.2,
+      // #583: while mode is "and", prompt-submit also computes what "or" (with lexical_rescue off) would have selected
+      // and writes ids, counts, cosines and timings -- never prompt text -- to metrics.jsonl. It never changes what is
+      // injected; `admin diagnose --retrieval` summarizes it.
+      shadow_or: true
     },
     gate: {
       min_fts_terms: 2,

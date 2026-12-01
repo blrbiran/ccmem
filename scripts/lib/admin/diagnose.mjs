@@ -19,7 +19,7 @@ import { collectInjectionRows, countNeverInjected } from '../recent-injections.m
 import { getMode } from '../mode.mjs';
 import { maybeRunTier15 } from '../tier15.mjs';
 import { describeInstalledPlistHealth } from './daemon.mjs';
-import { summarizeCandidates, summarizeLexical } from './retrievalReadouts.mjs';
+import { summarizeCandidates, summarizeLexical, summarizeShadowOr } from './retrievalReadouts.mjs';
 
 const SESSION_LIMIT = 10;
 const RECENT_INJECTION_LIMIT = 3;
@@ -93,6 +93,8 @@ function getRetrievalDiagnostics(db, cfg = loadConfig(), { days = 14 } = {}) {
     // stay 0 and lexicalLine says the weight cannot be measured.
     lexical: { ...lexicalSummary, weight },
     candidate_ratio: candidateSummary,
+    // #583: what OR mode would have changed, measured alongside the live "and" retrieval.
+    shadow_or: summarizeShadowOr(candidateRows),
     metrics
   };
 }

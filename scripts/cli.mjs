@@ -5,7 +5,7 @@ import { cmdAdminDaemon } from './lib/admin/daemon.mjs';
 import { cmdAdminDiagnose, cmdDiagnoseCost, cmdDiagnoseFeedback } from './lib/admin/diagnose.mjs';
 import { cmdAdminLlm, formatLlmStatus } from './lib/admin/llm.mjs';
 import { cmdRetrievalCheck } from './lib/admin/retrieval-check.mjs';
-import { candidateLine, lexicalLine } from './lib/admin/retrievalReadouts.mjs';
+import { candidateLine, lexicalLine, shadowOrLine } from './lib/admin/retrievalReadouts.mjs';
 import { cmdAdminSemantic } from './lib/admin/semantic.mjs';
 import { getSchemaVersion, MigrationRequiredError, openDb } from './lib/db.mjs';
 import { readFileSync } from 'node:fs';
@@ -602,6 +602,9 @@ function printRetrieval(result) {
   }
   if (retrieval.candidate_ratio) {
     process.stdout.write(`${candidateLine(retrieval.candidate_ratio)}\n`);
+  }
+  if (retrieval.shadow_or) {
+    process.stdout.write(`${shadowOrLine(retrieval.shadow_or)}\n`);
   }
   if (retrieval.benchmark) {
     process.stdout.write(`Benchmark: recall@3=${retrieval.benchmark.recall_at_3 ?? 'n/a'} total=${retrieval.benchmark.total} last run=${formatLocalTimestamp(retrieval.benchmark.run_at ?? retrieval.benchmark.ts)}\n`);

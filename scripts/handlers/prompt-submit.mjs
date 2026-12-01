@@ -61,7 +61,11 @@ export async function handlePromptSubmit(hookData) {
     const agent = storableAgent(attribution);
     upsertSessionContext(db, hookData.session_id, projectKey, attribution);
 
-    const retrieval = await retrieveMemories(db, hookData.prompt ?? '', projectKey, config, { relevanceFloor: true });
+    // #583: shadowOr only measures (ids/counts/cosines/timings into the metrics line); the injected rows are unchanged.
+    const retrieval = await retrieveMemories(db, hookData.prompt ?? '', projectKey, config, {
+      relevanceFloor: true,
+      shadowOr: config?.retrieval?.fts?.shadow_or !== false
+    });
     const disableScopeIsolation = config?.eval?.disable_scope_isolation === true;
 
     if (hookData.session_id) {
@@ -191,7 +195,8 @@ export async function handlePromptSubmit(hookData) {
         retrieval_fallback: fallback,
         context_file_written: useFileBased ? contextFileWritten : false,
         context_file_bytes: useFileBased ? contextFileBytes : null,
-        additional_context_empty: inlineBounded ? additionalContext === '' : useFileBased
+        additional_context_empty: inlineBounded ? additionalContext === '' : useFileBased,
+        ...(retrieval.shadowOr ? { shadow_or: retrieval.shadowOr } : {})
       }
     };
   } finally {

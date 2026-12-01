@@ -177,9 +177,9 @@ ccmem admin tasks-prune --failed-days 30 --success-days 90 --apply
 `retrieval-check` runs lexical retrieval against a corpus and reports recall and precision at the given cutoffs; it
 writes an audit row.
 
-## Codex CLI and OMP
+## Codex CLI, OMP and pi
 
-Claude Code uses the plugin. Codex and OMP are wired in with an explicit install command; the data root stays `~/.claude/ccmem/` (or `CCMEM_DATA_ROOT`).
+Claude Code uses the plugin. Codex, OMP and pi are wired in with an explicit install command; the data root stays `~/.claude/ccmem/` (or `CCMEM_DATA_ROOT`).
 
 The `node` binary recorded in the installed hooks/extension is the one that ran `ccmem install` (`process.execPath`), so run it with the Node you want them to use.
 
@@ -202,6 +202,20 @@ ccmem uninstall omp
 ```
 
 - `install` writes `<agent dir>/extensions/ccmem.ts` and records it in `<dataRoot>/installs/omp.json`. The agent dir is `CCMEM_OMP_AGENT_DIR`, else OMP's own rules (a named `OMP_PROFILE`/`PI_PROFILE`, else `PI_CODING_AGENT_DIR`, else `~/<PI_CONFIG_DIR|.omp>/agent`). Install prints the path it used. A previous `ccmem.ts` is backed up as `ccmem.ts.bak.<ms>` next to it, and uninstall can leave another `.bak` if the loader was hand-edited.
+- Per prompt, the extension returns prompt-submit's context to OMP as a hidden message. That context is non-empty only with `injection.inline_bounded` on or `injection.file_based` off; with the defaults ccmem only rewrites the `.ccmem/` context file, as before.
+
+### pi
+
+```bash
+ccmem install pi
+ccmem uninstall pi
+```
+
+- `install` writes `<agent dir>/extensions/ccmem.ts` and records it in `<dataRoot>/installs/pi.json`. The agent dir is `CCMEM_PI_AGENT_DIR`, else `PI_CODING_AGENT_DIR`, else `~/.pi/agent`. Backups and uninstall work as for OMP. Install refuses when that directory is also OMP's (OMP honours `PI_CODING_AGENT_DIR` too, and both loaders are `extensions/ccmem.ts`).
+- Restart the ccmem daemon (`ccmem admin daemon restart`) before the first `ccmem install pi`: an older daemon does not know pi's transcript format.
+- The read instruction is sent once per session (a marker entry keeps `/reload` from repeating it); a prompt runs prompt-submit; a settled run hands the session file to the learner. Print- and json-mode runs are skipped.
+- Until a schema migration admits `'pi'`, pi sessions are recorded as `pi` in `session_context.agent` and the metrics line, and as NULL in `recent_injections.agent`, `memory_feedback.agent` and `memories.origin_agent`.
+- `ccmem admin diagnose` counts the last 24 h of OMP and pi sessions on disk against the sessions ccmem's hooks saw, and says when an agent is running with zero coverage.
 
 ### Injection
 

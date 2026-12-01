@@ -82,7 +82,8 @@ Default to surfacing uncertainty, not hiding it.
 | `~/.claude/ccmem/*.jsonl` | 指标与探针输出 |
 | `${CODEX_HOME:-~/.codex}/hooks.json` | `ccmem install codex` 写入（原子替换，不会留半写文件）。先备份 `hooks.json.bak.<ms>`、再写清单、最后写本文件。残留：写本文件失败 ⇒ 清单 + `.bak` 留下，报错指路 `ccmem uninstall codex` 还原；`uninstall` 成功后，若文件损坏或被人手改过，还会留一份 `.bak`（损坏／手改前的字节） |
 | `<agent dir>/extensions/ccmem.ts`（默认 `~/.omp/agent/`） | `ccmem install omp` 写入（原子替换）。同序：备份 `ccmem.ts.bak.<ms>`（紧挨加载器，OMP 的 `*.ts` 扫描不会拾取）→ 清单 → 本文件。残留同上：写失败 ⇒ 清单 + `.bak`，指路 `ccmem uninstall omp`；`uninstall` 遇手改过的加载器会另留一份 `.bak` |
-| `<dataRoot>/installs/{codex,omp}.json` | 上两项的安装清单（uninstall 靠它），**先于目标文件写入**。残留：目标写失败时清单仍在（正是为了让 uninstall 能还原）。目标文件已不存在时，uninstall 会**静默**删清单并返回「未改动」（OMP 且有备份则还原备份） |
+| `<agent dir>/extensions/ccmem.ts`（默认 `~/.pi/agent/`，`CCMEM_PI_AGENT_DIR` 改道） | `ccmem install pi` 写入（原子替换），备份／清单／残留规则与 OMP 一行完全相同（同一份 `scripts/lib/install/extension-loader.mjs`）。与 OMP 的 agent 目录相同时（二者都认 `PI_CODING_AGENT_DIR`）拒绝安装、不写任何东西 |
+| `<dataRoot>/installs/{codex,omp,pi}.json` | 上三项的安装清单（uninstall 靠它），**先于目标文件写入**。残留：目标写失败时清单仍在（正是为了让 uninstall 能还原）。目标文件已不存在时，uninstall 会**静默**删清单并返回「未改动」（OMP 且有备份则还原备份） |
 
 ## 铁律
 
@@ -97,8 +98,8 @@ Default to surfacing uncertainty, not hiding it.
 5. **hooks 会在每次会话／每次 prompt 上跑**（`SessionStart` / `UserPromptSubmit` / `Stop`，超时 2–5s）。
    改 `hooks/**` 或 `scripts/handlers/**` 属于**影响每一次交互**的改动：
    **一个未捕获的异常或一次超时，会影响用户的每一个会话，而不只是本仓库。**
-6. **`install`／`uninstall` 只由人显式触发，开发与判据里不许对真实 `~/.codex`、`~/.omp` 跑** ——
-   判据一律设 `CODEX_HOME`／`CCMEM_OMP_AGENT_DIR`／`CCMEM_DATA_ROOT` 到临时目录。新建目录 `0700`、文件 `0600`，已存在文件保留原 mode。
+6. **`install`／`uninstall` 只由人显式触发，开发与判据里不许对真实 `~/.codex`、`~/.omp`、`~/.pi` 跑** ——
+   判据一律设 `CODEX_HOME`／`CCMEM_OMP_AGENT_DIR`／`CCMEM_PI_AGENT_DIR`／`CCMEM_DATA_ROOT` 到临时目录。新建目录 `0700`、文件 `0600`，已存在文件保留原 mode。
 7. **删记忆一律走 `forget` / 隔离流程，不许直接 `DELETE`**。
    记忆有 `trust_score`、`decay_status`、`quarantined_at` 等状态机，绕过它会留下不一致的行。
 

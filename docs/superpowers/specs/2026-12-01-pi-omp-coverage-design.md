@@ -312,3 +312,26 @@ Text above is kept verbatim; where it disagrees with this section, this section 
    PI_CODING_AGENT_DIR when CCMEM_OMP_AGENT_DIR is unset").
 3. A manual `admin cron run summarize_pending --session <id>` payload carries `origin_agent: storableAgent(
    session_context.agent)`, so a NULL-agent or pi session is not attributed to claude-code.
+
+## Implementation — phase 2, migration 024 (2026-12-02; branch `feat/migration-024-pi`)
+
+Text above is kept verbatim. The person approved §6 Q1 (a) and Q2 "widen the CHECK" on 2026-12-01 (Orca session
+`eea3b4cf`'s successor, relayed to the implementing agent).
+
+1. `scripts/migrations/024_pi_agent_attribution.sql` is §2.5's add–copy–drop–rename per column. One addition: DROP/RENAME
+   COLUMN re-checks every trigger in the schema, so a store whose canonical `memories_ai` outlived `memories_fts`
+   (`ftsDiagnostics` "repair-needed") failed with `no such table: main.memories_fts`, and the FTS repair only runs after
+   the migration. 024 therefore drops `memories_ai/ad/au` before the first rebuild and recreates them with `db.mjs`'s
+   canonical SQL after the last; no FTS row is touched. `PRAGMA legacy_alter_table=ON` was tried and does not help
+   (DROP COLUMN fails with "SQL logic error" under it, SQLite 3.50.4 and 3.53.4).
+2. `STORABLE_AGENTS` gains `'pi'` as a constant: the code ships with 024 and `openDb` refuses every write to an older
+   store, so no process running it writes a v23 store.
+3. Rehearsal (§4 step 2) at commit `803c1fb`, on a copy made with `sqlite3 -readonly ~/.claude/ccmem/global.db ".backup
+   <tmp>/global.db"` while the daemon ran (its `daemon_lock` row was deleted in the copy only), then `CCMEM_DATA_ROOT=<tmp>
+   HOME=<tmp> bin/ccmem admin migrate`: rows `memories` 20,406, `recent_injections` 1,132, `memory_feedback` 9,517,
+   `memories_fts` 20,406 — equal before and after, as are sha3 hashes of `(id, column)` per table, `sqlite_sequence`,
+   trigger names `memories_ad,memories_ai,memories_au`, index names and `PRAGMA integrity_check` = `ok`; schema 23 → 24.
+   `admin migrate` took 11.85 s wall (`/usr/bin/time -l`, load average ≈ 30); the copy's directory peaked at 3,417,120 KB
+   against 1,720,356 KB before (`du -sk`, 0.2 s sampling), i.e. ≈ 1.7 GB extra, mostly the 1,582,768,128-byte
+   `global.db.bak.<ms>`. Rollback (2) from the header, run on the migrated copy, took 2.58 s and restored every number
+   above exactly. The copy was deleted afterwards.

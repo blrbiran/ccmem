@@ -2,7 +2,7 @@ import { loadConfig } from '../lib/config.mjs';
 import { isDatabaseBusy } from '../lib/db.mjs';
 import { writeAudit } from '../lib/audit.mjs';
 import { getMode } from '../lib/mode.mjs';
-import { RAN_BY, tryClaimLease } from '../lib/task-runs.mjs';
+import { RAN_BY, failLeaseOfTask, reclaimOrphanedLeases, tryClaimLease } from '../lib/task-runs.mjs';
 import { idleSleep, wakeRecently } from './wake.mjs';
 import { EXHAUSTED_RETRY_MARK } from './backend-state.mjs';
 
@@ -115,7 +115,7 @@ function timeReached(date, hour, minute) {
  * guarantee a probe that is only ever initiated by the daemon, under a lock
  * that admits one daemon process, can never use. That, and only that, is the
  * reason: task_runs growth is NOT an argument here, because task_runs IS
- * pruned (tier15.mjs runs `DELETE FROM task_runs WHERE date_key < 30 days ago`
+ * pruned (tier15.mjs runs pruneTaskRuns: rows started over 30 days ago
  * at two sites), so a 5-minute probe's leases would be bounded at ~8.6k rows.
  * Paying that for an unused guarantee is pointless, not dangerous.
  *
@@ -424,6 +424,8 @@ export function reclaimOrphanedTasks(db) {
          error_excerpt = 'daemon exited while this task was running'
      WHERE status = 'running'`
   ).run(finishedAt, finishedAt, finishedAt);
+  // Tester #613: the leases those tasks held, and any daemon lease left 'running' with no task at all.
+  reclaimOrphanedLeases(db, { now: finishedAt });
 
   return Number(result?.changes ?? 0);
 }
@@ -541,7 +543,11 @@ export async function runTask(db, task, dispatch, { afterTask } = {}) {
        WHERE id = ?`
     ).run(finishedAt, finishedAt, finishedAt, message, task.id);
 
-    scheduleRetry(db, { ...task, status: 'running' }, dispatchError, currentAttempt);
+    // Tester #613: with no retry queued the task is over for this period; its lease must not stay 'running', or the
+    // period would never be claimed again.
+    if (!scheduleRetry(db, { ...task, status: 'running' }, dispatchError, currentAttempt)) {
+      failLeaseOfTask(db, task, { now: finishedAt });
+    }
     return true;
   } catch (error) {
     // A settle that lost the write lock leaves the row 'running'; startup reclaim

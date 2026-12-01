@@ -5,7 +5,7 @@ import { getMode } from './mode.mjs';
 import { writeAudit } from './audit.mjs';
 import { pruneDecisionMetrics } from './metrics.mjs';
 import { revalidationAuditCore } from './revalidation.mjs';
-import { markLeaseComplete, RAN_BY, tryClaimLease } from './task-runs.mjs';
+import { markLeaseComplete, pruneTaskRuns, RAN_BY, tryClaimLease } from './task-runs.mjs';
 
 function dayKey(date) {
   return [
@@ -13,10 +13,6 @@ function dayKey(date) {
     String(date.getMonth() + 1).padStart(2, '0'),
     String(date.getDate()).padStart(2, '0')
   ].join('-');
-}
-
-function dayKeyDaysAgo(days) {
-  return dayKey(new Date(Date.now() - (days * 86400000)));
 }
 
 let inflightLazy = false;
@@ -58,10 +54,8 @@ export function runSessionStartMiniPrelude(db) {
      )`
   ).run(cfg.recent_injections.max_per_session);
 
-  db.prepare(
-    `DELETE FROM task_runs
-     WHERE date_key < ?`
-  ).run(dayKeyDaysAgo(30));
+  const leaseCutoff = Date.now() - 30 * 86400000;
+  pruneTaskRuns(db, leaseCutoff, dayKey(new Date(leaseCutoff)));
 
   markLeaseComplete(db, 'tier1_5_mini_prelude', today);
   return true;
@@ -126,10 +120,7 @@ export function maybeRunTier15(db) {
       }
     }
 
-    db.prepare(
-      `DELETE FROM task_runs
-       WHERE date_key < ?`
-    ).run(dayKeyDaysAgo(30));
+    pruneTaskRuns(db, now - 30 * 86400000, dayKey(new Date(now - 30 * 86400000)));
 
     if (cfg.security.tier1_5_security.enabled) {
       const clusters = db.prepare(

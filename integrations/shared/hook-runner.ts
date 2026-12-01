@@ -46,6 +46,12 @@ export interface SessionContext {
   };
 }
 
+// The UI slice omp and pi both give an extension (`ctx.hasUI`, `ctx.ui.notify`); absent in print/RPC runs.
+export interface NotifyContext {
+  hasUI?: boolean;
+  ui?: { notify?(message: string, type?: 'info' | 'warning' | 'error'): void };
+}
+
 const DEFAULT_TIMEOUT_MS = 5000;
 
 // Modes in which a run is not a person's interactive session: omp's print runs (including ccmem's own `omp -p`
@@ -117,6 +123,25 @@ export function additionalContextOf(stdout: string): string {
     return typeof context === 'string' ? context : '';
   } catch {
     return '';
+  }
+}
+
+// #593: the line a hook wants the person to see (today only "memory is off, a migration is pending" at session start).
+// Claude Code and Codex render the hook's top-level systemMessage themselves; omp and pi pass it to ctx.ui.notify.
+export function systemMessageOf(stdout: string): string {
+  try {
+    const message = JSON.parse(stdout)?.systemMessage;
+    return typeof message === 'string' ? message : '';
+  } catch {
+    return '';
+  }
+}
+
+// Shows `stdout`'s systemMessage, if any, as a warning; a run without a UI (or a UI that throws) shows nothing.
+export function notifySystemMessage(stdout: string, ctx: NotifyContext): void {
+  const message = systemMessageOf(stdout);
+  if (message !== '' && ctx.hasUI !== false && typeof ctx.ui?.notify === 'function') {
+    ctx.ui.notify(message, 'warning');
   }
 }
 

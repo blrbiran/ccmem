@@ -84,7 +84,7 @@ async function runHook() {
   if (mode === 'session-start') {
     const { withHookSafety, HOOK_BUDGET_MS } = await import('./lib/hook-safety.mjs');
     const { handleSessionStart } = await import('./handlers/session-start.mjs');
-    await withHookSafety('session_start', HOOK_BUDGET_MS.session_start, async () => withAgentMetric(await handleSessionStart(hookData)), T_ENTRY, { agent });
+    await withHookSafety('session_start', HOOK_BUDGET_MS.session_start, async () => withAgentMetric(await handleSessionStart(hookData)), T_ENTRY);
   }
 
   if (mode === 'prompt-submit') {
@@ -114,9 +114,9 @@ try {
   const { MigrationRequiredError } = await import('./lib/db.mjs');
   if (!(error instanceof MigrationRequiredError)) throw error;
   process.stderr.write(`ccmem: ${error.message}\n`);
-  // #593: the person sees why memory is off (Claude Code SessionStart only; other agents keep their shape).
+  // #593: the person sees why memory is off (SessionStart, every agent; omp/pi surface it through ctx.ui.notify).
   const { migrationNotice } = await import('./lib/hook-safety.mjs');
-  const notice = migrationNotice(mode === 'session-start' ? 'session_start' : mode, agent, error);
+  const notice = migrationNotice(mode === 'session-start' ? 'session_start' : mode, error);
   if (notice !== null) {
     const payload = JSON.stringify({ systemMessage: notice, ...buildHookOutput(mode, '') });
     await new Promise((resolve) => process.stdout.write(payload, resolve));

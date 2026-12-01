@@ -1,11 +1,13 @@
 import {
   additionalContextOf,
+  notifySystemMessage,
   promptMessage,
   runHook,
   sessionInput,
   skipped,
   type CcmemMessage,
-  type HookRunnerOptions
+  type HookRunnerOptions,
+  type NotifyContext
 } from '../shared/hook-runner.ts';
 
 /**
@@ -34,7 +36,7 @@ interface PiBranchEntry {
   customType?: string;
 }
 
-interface PiContext {
+interface PiContext extends NotifyContext {
   cwd: string;
   mode?: string;
   sessionManager: {
@@ -78,7 +80,10 @@ export function createCcmemPiExtension(opts: CcmemPiExtensionOptions): (pi: PiEx
         }
         pending.add(input.session_id);
         try {
-          const instruction = additionalContextOf(await runHook(opts, 'pi', 'session-start', input));
+          const stdout = await runHook(opts, 'pi', 'session-start', input);
+          // #593: a pending migration turns memory off; say so instead of starting silently empty.
+          notifySystemMessage(stdout, ctx);
+          const instruction = additionalContextOf(stdout);
           if (instruction !== '' && !instructed(ctx)) {
             pi.sendMessage({ customType: 'ccmem', content: instruction, display: false }, { deliverAs: 'nextTurn' });
             pi.appendEntry(INSTRUCTION_MARKER, { session_id: input.session_id });

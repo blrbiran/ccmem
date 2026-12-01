@@ -236,3 +236,17 @@ test('exactly one spawn call site exists under integrations/, in the shared hook
     'integrations/shared/hook-runner.ts: spawnImpl('
   ]);
 });
+
+// #593: the same notice reaches a pi session through ctx.ui.notify; pi renders no hook output of its own.
+test('session_start shows a pending-migration notice through ctx.ui.notify (#593)', async () => {
+  const sess = session();
+  const notice = 'ccmem: memory is off for this session -- schema migration required (24 → 25)';
+  const { spawnImpl } = fakeSpawn({ stdout: JSON.stringify({ systemMessage: notice, ...JSON.parse(hookOutput('SessionStart', '')) }) });
+  const pi = load(sess, spawnImpl);
+  const notified = [];
+  await pi.handlers.session_start({ type: 'session_start', reason: 'startup' }, { ...ctx(sess), hasUI: true, ui: { notify: (message, type) => notified.push([message, type]) } });
+  // mutation: drop the notifySystemMessage call -> red
+  assert.deepEqual(notified, [[notice, 'warning']]);
+  assert.deepEqual(pi.sent, []);
+  assert.deepEqual(sess.branch, [], 'no marker: the instruction can still be sent once the store is migrated');
+});

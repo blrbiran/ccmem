@@ -393,3 +393,22 @@ test('against the real hook with injection.inline_bounded on: the omp message ca
   // mutation: make prompt-submit ignore inline_bounded -> its context is '' and the result undefined, red
   assert.deepEqual(result, { message: { customType: 'ccmem', content: expected, display: false } });
 });
+
+// #593: with a migration pending, the hook injects nothing and says why in a top-level systemMessage. OMP shows a hook's
+// output to nobody, so the extension hands that line to ctx.ui.notify -- otherwise the session starts with memory
+// silently off. A run without a UI notifies nothing (and must not throw).
+test('session_start shows a pending-migration notice through ctx.ui.notify (#593)', async () => {
+  const notice = 'ccmem: memory is off for this session -- schema migration required (24 → 25)';
+  const { spawnImpl } = fakeSpawn({ stdout: JSON.stringify({ systemMessage: notice, ...JSON.parse(hookOutput('SessionStart', '')) }) });
+  const pi = load(spawnImpl);
+  const notified = [];
+  const withUi = { ...ctx(), hasUI: true, ui: { notify: (message, type) => notified.push([message, type]) } };
+  await pi.handlers.session_start({ type: 'session_start' }, withUi);
+  // mutation: drop the notifySystemMessage call -> red
+  assert.deepEqual(notified, [[notice, 'warning']]);
+  assert.deepEqual(pi.sent, []);
+
+  const headless = [];
+  await load(spawnImpl).handlers.session_start({ type: 'session_start' }, { ...ctx(), hasUI: false, ui: { notify: (m) => headless.push(m) } });
+  assert.deepEqual(headless, []);
+});

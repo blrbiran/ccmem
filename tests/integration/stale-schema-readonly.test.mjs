@@ -87,7 +87,9 @@ test('a SessionStart hook on a store one migration behind tells the person, and 
   assert.equal(payload.hookSpecificOutput?.additionalContext ?? '', '');
 });
 
-test('a Codex SessionStart hook on the same store keeps its output shape (no systemMessage) (#593)', (t) => {
+// #593 remainder: Codex renders a hook's top-level systemMessage too (its hook output wire carries the field), so a Codex
+// session is told as well, instead of starting with memory silently off.
+test('a Codex SessionStart hook on the same store tells the person too (#593)', (t) => {
   const { root } = staleStore(t);
   const env = { ...process.env, CCMEM_DATA_ROOT: root, CCMEM_TEST_MODE: '1' };
   delete env.CCMEM_CONFIG_PATH;
@@ -96,6 +98,18 @@ test('a Codex SessionStart hook on the same store keeps its output shape (no sys
     encoding: 'utf8', env, timeout: 20_000, input: JSON.stringify({ session_id: 'stale-2', cwd: root })
   });
   assert.equal(out.status, 0, out.stderr);
-  // mutation: emit systemMessage for every agent -> red
-  assert.equal(JSON.parse(out.stdout).systemMessage, undefined);
+  const payload = JSON.parse(out.stdout);
+  // mutation: restore the claude-code-only condition in migrationNotice -> red
+  assert.match(payload.systemMessage ?? '', /ccmem: memory is off for this session.*schema migration required/);
+  assert.equal(payload.hookSpecificOutput?.additionalContext ?? '', '');
+});
+
+// #593: on an older store the daemon refuses to start, and said so only on one stderr line in daemon.err.log. `daemon
+// status` printed a bare "not running", which reads like a crash; it now names the refusal and the way forward.
+test('daemon status on a store one migration behind says the daemon refuses to start until migrated (#593)', (t) => {
+  const { cli } = staleStore(t);
+  const out = cli('admin', 'daemon', 'status');
+  assert.equal(out.status, 0, out.stderr);
+  // mutation: drop pending_migration from the status result -> red
+  assert.match(out.stdout, /daemon not running -- it refuses to start until the schema is migrated \(\d+ → \d+\); run `ccmem admin daemon stop && ccmem admin migrate`/);
 });

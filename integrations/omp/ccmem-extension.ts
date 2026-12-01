@@ -1,11 +1,13 @@
 import {
   additionalContextOf,
+  notifySystemMessage,
   promptMessage,
   runHook,
   sessionInput,
   skipped,
   type CcmemMessage,
-  type HookRunnerOptions
+  type HookRunnerOptions,
+  type NotifyContext
 } from '../shared/hook-runner.ts';
 
 /**
@@ -37,7 +39,7 @@ import {
 // Structural slices of OMP's extension API, checked against the installed
 // @oh-my-pi/pi-coding-agent 18.10.1 (src/extensibility/extensions/types.ts,
 // shared-events.ts). Only what this file uses is declared.
-interface OmpContext {
+interface OmpContext extends NotifyContext {
   cwd: string;
   mode?: string;
   agent?: { kind?: string };
@@ -84,7 +86,10 @@ export function createCcmemExtension(opts: CcmemExtensionOptions): (pi: OmpExten
         if (instructedSessions.has(input.session_id)) {
           return undefined;
         }
-        const instruction = additionalContextOf(await runHook(opts, 'omp', 'session-start', input));
+        const stdout = await runHook(opts, 'omp', 'session-start', input);
+        // #593: a pending migration turns memory off; say so instead of starting silently empty.
+        notifySystemMessage(stdout, ctx);
+        const instruction = additionalContextOf(stdout);
         if (instruction === '' || instructedSessions.has(input.session_id)) {
           return undefined;
         }

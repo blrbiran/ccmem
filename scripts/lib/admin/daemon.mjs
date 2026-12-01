@@ -1359,6 +1359,9 @@ export async function cmdAdminDaemon(db, { verb, keepBytes } = {}) {
     // the human (spec G5: visible in the existing status output).
     return {
       ...status,
+      // #593: the daemon refuses to start on a pending migration and says so on one stderr line nobody reads; status
+      // carries it so "not running" can name why.
+      ...(db?.pendingMigration === undefined ? {} : { pending_migration: db.pendingMigration }),
       plist_drift: describePlistDrift(),
       llm: describeBackendState(db, loadConfig()),
       extraction: describeExtractionHealth(db),

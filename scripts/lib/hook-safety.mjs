@@ -60,16 +60,17 @@ function buildHookPayload(hookName, result) {
 }
 
 /**
- * #593: with a migration pending, a Claude Code session started with memory silently off (the reason was on stderr,
- * which the person does not see). SessionStart now says so in a systemMessage; other agents keep their output shape.
+ * #593: with a migration pending, a session started with memory silently off (the reason was on stderr, which the
+ * person does not see). SessionStart now says so in a top-level systemMessage for every agent: Claude Code and Codex
+ * both show it (Codex's hook output wire has the same field), and the omp/pi extensions hand it to `ctx.ui.notify`.
  */
-export function migrationNotice(hookName, agent, error) {
-  if (hookName !== 'session_start' || (agent ?? 'claude-code') !== 'claude-code') return null;
+export function migrationNotice(hookName, error) {
+  if (hookName !== 'session_start') return null;
   if (error?.constructor?.name !== 'MigrationRequiredError') return null;
   return `ccmem: memory is off for this session -- ${error.message}`;
 }
 
-export async function withHookSafety(hookName, timeoutMs, fn, tEntry = process.hrtime.bigint(), options = {}) {
+export async function withHookSafety(hookName, timeoutMs, fn, tEntry = process.hrtime.bigint()) {
   const tBusinessStart = process.hrtime.bigint();
   let result;
 
@@ -80,7 +81,7 @@ export async function withHookSafety(hookName, timeoutMs, fn, tEntry = process.h
     ]);
   } catch (error) {
     process.stderr.write(`ccmem: ${hookName} failed (${error.message})\n`);
-    const notice = migrationNotice(hookName, options.agent, error);
+    const notice = migrationNotice(hookName, error);
     result = { additionalContext: '', _error: error.message, ...(notice === null ? {} : { _systemMessage: notice }) };
   }
 

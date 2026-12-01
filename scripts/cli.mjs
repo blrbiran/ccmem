@@ -1080,7 +1080,11 @@ try {
     }
 
     if (daemonVerb === 'status') {
-      if (!result.alive) {
+      if (!result.alive && result.pending_migration) {
+        // #593: a stopped daemon on an older store is not a crash to chase: it refuses to start until the migration runs.
+        const { version, target } = result.pending_migration;
+        process.stdout.write(`ccmem: daemon not running -- it refuses to start until the schema is migrated (${version} → ${target}); run \`ccmem admin daemon stop && ccmem admin migrate\`\n`);
+      } else if (!result.alive) {
         process.stdout.write('ccmem: daemon not running\n');
       } else {
         const running = result.running_task ? `${result.running_task.type}#${result.running_task.id}` : 'none';

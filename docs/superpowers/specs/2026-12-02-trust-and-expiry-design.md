@@ -389,3 +389,39 @@ Independent review findings and resolution (body above updated in place; the spe
 | 14 | `model_max_days` key; TTL 0 semantics | Constant 365; TTL 0 specified as switch-off (§3.3) |
 | 15 | Transaction; superseded rows | Archive step in one transaction; superseded rows stated (§3.3) |
 | 16 | Evidence wording; pin flow | "No resurrect use" rests on the trust reconstruction (§1.1); 0 pinned rows; pin → unpin flow (§3.4) |
+
+## Implementation record (2026-12-02, Orca-dispatched session, Claude Opus 5.5)
+
+Commits `91b39e6`, `7ac43c7`, `1663af6`, `1ecacbe` on `docs/trust-expiry-spec` (based on `main` `dbd7744`). No DDL.
+
+**Full suite** at `1ecacbe`: `env -u CCMEM_CONFIG_PATH CCMEM_INSTALL_NODE_PATH=/usr/local/bin/node
+NODE_OPTIONS=--no-warnings TMPDIR=/tmp npm test` → `tests 1298 / pass 1298 / fail 0 / cancelled 0 / skipped 0 / todo 0`,
+exit 0.
+
+**Mutations** (each in a `git clone --local` copy of `1ecacbe`; worktree `git diff` and `git diff --cached` 0 bytes before
+and after): all 27 rows of §7 went red. 26 failed at the named assertion; A5a (re-scan skipped) is caught by
+`trust-expiry-repair.test.mjs:134` (`kept_quarantined` empty), not `:128` — the hit row ends up quarantined anyway
+because revalidation later in the same maintenance run re-quarantines it, so `:128` alone could not catch it.
+
+**Deviations from the body:** floor restore and cluster release write `updated_at` (they are real status changes; the
+no-`updated_at` rule applies to re-derivation and the dating pass). A sunset-archived cluster row is released only when
+the sunset is its latest audit. `pinned = 0` in the backfill is redundant (the `kept` step runs first in the same
+transaction), so its §7 mutation cannot be red. The B2 "forward regardless of type" guard is enforced in `insertMemory`;
+the callers' own guard is untested. `resurrect` `--bottom`/`--tag` are gone; other modes use `--limit`.
+
+**Rehearsal on a copy of production** (`sqlite3 -readonly ~/.claude/ccmem/global.db ".backup <scratch>/copy/global.db"`,
+copy's `daemon_lock` row deleted; ran `runTrustExpiryRepairOnce` → `rederiveTrust` → `runDatingPass` → the archive step,
+then all three again; copy deleted afterwards). Took 23.7 s including the backup.
+
+| Quantity | Before | After |
+|---|---|---|
+| live trust < 0.3 (status active, decay active/probation) | 168 | 0 |
+| live trust buckets | <0.1: 21, 0.1–0.2: 48, 0.2–0.3: 99, 0.3–0.5: 786, 0.5–0.7: 16,192, ≥0.7: 267 | 0.5–0.7: 16,800, ≥0.7: 316 |
+| floor-archived restored (`trust_floor_archive_reverted`) | — | 468 (13 of them, time-bound, then expired) |
+| cluster quarantines released | — | 27 (0 kept quarantined) |
+| rows re-derived (`trust_rederived`) | — | 1,539 |
+| `last_touched_at = 0` | 19,037 | 0 |
+| undated time-bound (backfill predicate) | 1,199 | 0 (1,199 dated `default_ttl`) |
+| archived by expiry (`memory_expired`) | 0 | 835 (fact 456, episode 300, rule 79; previous state active 798, candidate_expire 37) |
+| status active / decay active | 17,413 | 17,116 |
+| second pass | — | repair skipped (`already_applied`), 0 re-derived, 0 dated |

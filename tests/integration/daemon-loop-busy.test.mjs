@@ -100,7 +100,8 @@ function countingStarts(db) {
     get(target, prop) {
       if (prop === 'prepare') {
         return (sql) => {
-          if (/SET status = 'running'/.test(sql)) counter.starts += 1;
+          // The task start only (#613: a failed lease's re-claim also sets task_runs.status = 'running').
+          if (/UPDATE tasks\s+SET status = 'running'/.test(sql)) counter.starts += 1;
           return target.prepare(sql);
         };
       }

@@ -174,8 +174,25 @@ ccmem admin tasks-prune --failed-days 30 --success-days 90
 ccmem admin tasks-prune --failed-days 30 --success-days 90 --apply
 ```
 
+`tasks-prune` is never run by the daemon (`daily_maintenance` does not call it): task rows accumulate until a person
+runs it. Its exit codes: 0 preview or applied, 1 a database error, 64 any other refusal (bad or missing arguments).
+
 `retrieval-check` runs lexical retrieval against a corpus and reports recall and precision at the given cutoffs; it
-writes an audit row.
+writes an audit row. The built-in corpus names memories of the store it was written for: on another store it stops with
+`E_CORPUS_STALE` (exit 1) and asks for `--corpus <path>` with a corpus written for yours.
+
+### When something looks wrong
+
+| Symptom | Command | What to look for |
+|---|---|---|
+| No memories are injected | `ccmem admin diagnose` | the mode (`off`/`shadow` inject nothing), hook reach per agent, `migration pending` |
+| Hooks print nothing after an update | `ccmem admin daemon status`, then `ccmem admin migrate` | `schema STALE` / a pending migration turns memory off until migrated |
+| New memories stop appearing | `ccmem admin daemon status` | `memory extraction last_success`, `failed_24h`, `last_error`, `newest extracted memory` |
+| The daemon runs old code | `ccmem admin daemon status` | `code/schema STALE: code-changed` → `ccmem admin daemon restart` |
+| Background LLM calls fail or wait | `ccmem admin llm status` | `exhausted=…`, a pending `proposal` (`ccmem admin llm approve` / `reject`) |
+| A scheduled job never runs again | `ccmem admin cron list --issues` | a lease left `failed`/`running`; `ccmem admin cron run <task>` queues one now |
+| The database keeps growing | `ccmem admin tasks-prune --failed-days 30 --success-days 90` | the preview's counts; add `--apply` |
+| Retrieval quality is in doubt | `ccmem admin diagnose --retrieval` | lexical share and candidate ratio |
 
 ## Codex CLI, OMP and pi
 

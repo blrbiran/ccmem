@@ -1380,11 +1380,23 @@ try {
       `ccmem: semantic ${result.status} enabled=${result.enabled} loaded=${result.loaded} provider=${result.provider} embedded=${result.embedded} pending=${result.pending} model=${result.model} dim=${result.dim}${result.reachable === undefined ? '' : ` reachable=${result.reachable}`}${result.health ? ` health=${result.health}` : ''}\n`
     );
   } else if (verb === 'admin' && args[0] === 'retrieval-check') {
-    const result = await cmdRetrievalCheck(getDb(), {
-      cwd: process.cwd(),
-      corpus: getOptionValue('--corpus'),
-      k: getOptionValue('--k')
-    });
+    let result;
+    try {
+      result = await cmdRetrievalCheck(getDb(), {
+        cwd: process.cwd(),
+        corpus: getOptionValue('--corpus'),
+        k: getOptionValue('--k')
+      });
+    } catch (error) {
+      // Tester #525: a corpus that does not fit this store is the person's next step, not a crash.
+      const text = String(error?.message ?? error);
+      if (!/^E_CORPUS_/.test(text)) throw error;
+      process.stderr.write(`ccmem: ${text}\n`);
+      process.stderr.write(text.startsWith('E_CORPUS_STALE')
+        ? 'ccmem: a corpus names memories of the store it was written for; pass --corpus <path> with one written for this store, or ccmem save the memory it names\n'
+        : 'ccmem: fix the corpus file, or pass --corpus <path> with another one\n');
+      process.exit(1);
+    }
     for (const metric of result.metrics) {
       process.stdout.write(`recall@${metric.k}: ${(metric.recall * 100).toFixed(1)}%\n`);
       process.stdout.write(`precision@${metric.k}: ${(metric.precision * 100).toFixed(1)}%\n`);

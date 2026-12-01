@@ -60,6 +60,20 @@ test('a corpus whose expected substring matches no memory fails loudly instead o
   assert.doesNotMatch(result.stdout, /recall@/);
 });
 
+// Tester #525 (follow-up on #492): the default call (no --corpus) on a store that lacks a memory the built-in corpus names
+// printed a Node stack. It is a one-line `ccmem:` message naming --corpus, still exit 1, never a stack.
+test('a stale corpus is a one-line ccmem message naming --corpus, not a Node stack (#525)', () => {
+  const corpusPath = writeCorpus('stale-corpus-2.json', [
+    { prompt: 'auth retry failures', expected_substring: 'auth retry failures' }
+  ]);
+  const result = runCheck(corpusPath);
+  assert.equal(result.status, 1);
+  // mutation: let the error escape to Node -> "    at " frames and no --corpus hint, red
+  assert.doesNotMatch(result.stderr, /^\s+at /m);
+  assert.match(result.stderr, /^ccmem: E_CORPUS_STALE: expected "auth retry failures" matched no memory$/m);
+  assert.match(result.stderr, /--corpus <path>/);
+});
+
 test('an old ID-based positive case is refused instead of being counted as adversarial', () => {
   const corpusPath = writeCorpus('legacy-corpus.json', [
     { prompt: 'auth retry failures', expected_ids: [1] }

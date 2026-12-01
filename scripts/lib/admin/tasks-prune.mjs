@@ -3,6 +3,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { createMigrationBackup, DB_BUSY_TIMEOUT_MS, getDbPath } from '../db.mjs';
 
 const DAY_MS = 86_400_000;
+// #507: shared with daily_maintenance's retention (scripts/lib/retention.mjs), so the CLI and the daemon prune the same rows.
+export const TASKS_PRUNE_ELIGIBLE = `(status = 'failed' AND finished_at < ?) OR (status = 'success' AND finished_at < ?)`;
 export const TASKS_PRUNE_USAGE = 'ccmem admin tasks-prune --failed-days N --success-days N [--dry-run|--apply]';
 
 function parseTasksPruneArgs(args) {
@@ -38,7 +40,7 @@ export function cmdAdminTasksPrune(args) {
   if (!existsSync(file)) throw new Error(`no ccmem database at ${file}`);
   const now = Date.now();
   const cutoffs = [now - failedDays * DAY_MS, now - successDays * DAY_MS];
-  const eligible = `(status = 'failed' AND finished_at < ?) OR (status = 'success' AND finished_at < ?)`;
+  const eligible = TASKS_PRUNE_ELIGIBLE;
   const db = new DatabaseSync(file, { readOnly: !apply });
   try {
     db.exec(`PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS}`);

@@ -292,5 +292,36 @@
   },
   "context_history": {
     "retention_days": 30
+  },
+  "retention": {
+    "_comment": "#507: daily_maintenance deletes task rows (failed older than failed_days, success older than success_days) and audit rows of the listed operational actions older than days, in batches of batch_size, at most max_rows_per_run per table per run. Any action not listed is memory history and is kept forever; the newest row of each listed action is always kept.",
+    "batch_size": 5000,
+    "max_rows_per_run": 500000,
+    "tasks": {
+      "enabled": true,
+      "failed_days": 30,
+      "success_days": 90
+    },
+    "audit": {
+      "enabled": true,
+      "days": 30,
+      "actions": [
+        "vec_backfill_error",
+        "vec_backfill_run",
+        "embedding_api_error",
+        "metrics_rollup_written",
+        "metrics_rollup_error",
+        "fts_optimize_error",
+        "revalidation_daily_error",
+        "revalidation_lazy_error",
+        "revalidation_manual_error",
+        "llm_backend_exhausted",
+        "summarize_pending_skipped",
+        "summarize_skipped_empty_after_clean",
+        "summarize_pending_bad_payload",
+        "cross_project_skipped",
+        "retention_error"
+      ]
+    }
   }
 }

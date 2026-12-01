@@ -302,6 +302,41 @@ export const DEFAULT_CONFIG = {
   },
   context_history: {
     retention_days: 30
+  },
+  // #507: daily_maintenance deletes old task rows and old operational audit rows, in batches of batch_size (one short
+  // write transaction each) and at most max_rows_per_run rows per table per run, so a backlog drains over several days
+  // instead of holding the write lock. audit.actions lists operational noise only; every other action (summaries
+  // applied, merges, contradictions, quarantines, forgets, ...) is memory history and is never deleted. The newest row
+  // of each listed action is always kept, so "last run" readers still answer.
+  retention: {
+    batch_size: 5000,
+    max_rows_per_run: 500000,
+    tasks: {
+      enabled: true,
+      failed_days: 30,
+      success_days: 90
+    },
+    audit: {
+      enabled: true,
+      days: 30,
+      actions: [
+        'vec_backfill_error',
+        'vec_backfill_run',
+        'embedding_api_error',
+        'metrics_rollup_written',
+        'metrics_rollup_error',
+        'fts_optimize_error',
+        'revalidation_daily_error',
+        'revalidation_lazy_error',
+        'revalidation_manual_error',
+        'llm_backend_exhausted',
+        'summarize_pending_skipped',
+        'summarize_skipped_empty_after_clean',
+        'summarize_pending_bad_payload',
+        'cross_project_skipped',
+        'retention_error'
+      ]
+    }
   }
 };
 

@@ -3,6 +3,7 @@ import { writeAudit } from '../../lib/audit.mjs';
 import { writeMetricsDailyRollup } from '../../lib/metrics-rollup.mjs';
 import { revalidationAuditCore } from '../../lib/revalidation.mjs';
 import { optimizeFts, pruneMigrationBackups } from '../../lib/db.mjs';
+import { runRetention } from '../../lib/retention.mjs';
 import { monthlyMetaLeaseKey } from '../loop.mjs';
 import { RAN_BY, markLeaseComplete, tryClaimLease } from '../../lib/task-runs.mjs';
 import { runVecBackfill } from './vec-backfill.mjs';
@@ -228,6 +229,19 @@ export async function runDailyMaintenance(db, task) {
          WHERE content_hash = context_snapshots.content_hash
        )`
     ).run();
+
+    // #507: old finished tasks and old operational audit rows, bounded per run. Before the FTS optimize only by
+    // position; the two touch different tables. Audited only when something was deleted.
+    try {
+      const pruned = await runRetention(db, cfg, now);
+      if (Number(pruned.tasks?.deleted ?? 0) + Number(pruned.audit?.deleted ?? 0) > 0) {
+        writeAudit(db, 'retention_pruned', null, pruned);
+      }
+    } catch (error) {
+      writeAudit(db, 'retention_error', null, {
+        error: String(error?.message ?? error).slice(0, 200)
+      });
+    }
 
     // #415 P3: merge FTS5 segments after the day's deletes/updates. Only a
     // shrink is audited, so a stable index adds no daily row to the trail.

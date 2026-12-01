@@ -750,13 +750,14 @@ function loadRunningTask(db) {
  * #581: the daemon's self-restart watches only the schema version, so a pure code fix with no
  * migration never reaches a long-running process — status still reports plist=in_sync and
  * failed_24h=0 while the running code is old. This decides freshness from the code stamp
- * (scripts/daemon/main.mjs mtime+size recorded at startup) plus the schema pair, so a person
+ * (newest mtime, total size and file count over the files the daemon loads, recorded at startup) plus the schema pair, so a person
  * can see the process is running code that has since changed.
  *
  * Pure so the unit test feeds it stamps without a database.
  */
 export function describeCodeFreshness({ recorded, current, startupSchema, latestMigration }) {
-  const codeStale = recorded == null || current == null || recorded.mtime_ms !== current.mtime_ms || recorded.size !== current.size;
+  const codeStale = recorded == null || current == null || recorded.mtime_ms !== current.mtime_ms || recorded.size !== current.size
+    || (recorded.files ?? null) !== (current.files ?? null);
   const codeReason = recorded == null ? 'unknown-startup-stamp' : (codeStale ? 'code-changed' : null);
 
   // If we cannot read the running schema we must NOT guess stale: an operator would then be

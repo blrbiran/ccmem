@@ -1,22 +1,49 @@
-import { statSync } from 'node:fs';
+import { readdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeAudit } from '../lib/audit.mjs';
 import { loadConfig } from '../lib/config.mjs';
 import { getSchemaVersion } from '../lib/db.mjs';
 
-// #581: the file whose bytes are the running daemon's code. Recorded as a stamp at startup so
+// #581: the files whose bytes are the running daemon's code. Recorded as a stamp at startup so
 // status can tell when the running process predates the code on disk (a pure fix with no
-// migration never trips the schema-only self-restart).
-const DAEMON_ENTRY = join(dirname(fileURLToPath(import.meta.url)), 'main.mjs');
+// migration never trips the schema-only self-restart). The first version stamped main.mjs alone,
+// so a fix in loop.mjs or lib/ (#496) read as fresh; the stamp now covers every file the daemon
+// loads -- scripts/daemon, scripts/lib, scripts/migrations and config.default.json -- and not
+// offline tools such as scripts/analysis.
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const STAMPED_DIRS = ['scripts/daemon', 'scripts/lib', 'scripts/migrations'];
+const STAMPED_FILES = ['config.default.json'];
 
-export function daemonCodeStamp(file = DAEMON_ENTRY) {
-  try {
-    const stat = statSync(file);
-    return { mtime_ms: stat.mtimeMs, size: stat.size };
-  } catch {
-    return null;
+function walk(dir, out) {
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  for (const entry of entries) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) walk(path, out);
+    else if (entry.isFile() && /\.(mjs|sql)$/.test(entry.name)) out.push(path);
   }
+}
+
+/** The daemon's code stamp: newest mtime, total size and file count over the files it loads; null when none is readable. */
+export function daemonCodeStamp(root = REPO_ROOT) {
+  const files = [];
+  for (const dir of STAMPED_DIRS) walk(join(root, dir), files);
+  for (const file of STAMPED_FILES) files.push(join(root, file));
+  let mtimeMs = 0;
+  let size = 0;
+  let count = 0;
+  for (const file of files) {
+    try {
+      const stat = statSync(file);
+      mtimeMs = Math.max(mtimeMs, stat.mtimeMs);
+      size += stat.size;
+      count += 1;
+    } catch {
+      // A file that vanished between the walk and the stat is simply not counted.
+    }
+  }
+  return count === 0 ? null : { mtime_ms: mtimeMs, size, files: count };
 }
 
 let pendingRestart = null;

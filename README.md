@@ -64,7 +64,12 @@ when it exists.
 ```bash
 ccmem save "Prefer concise answers"
 ccmem save "Always verify prod SQL against a real database" --global
+ccmem save "Deploys go out on Thursdays" --replaces 42   # m42 becomes superseded by the new memory
 ```
+
+A save is never refused as a duplicate, but when the new memory nearly repeats an existing one of the same scope, it is
+stored and stderr says `ccmem: near-duplicate of m<id> (<jaccard|cosine> <score>)` (exit 0); `--replaces <id>` is
+how to say the new memory supersedes it.
 
 ### List memories
 
@@ -110,7 +115,7 @@ ccmem revert 42                 # undo a current weekly synthesis merge
 
 ```bash
 ccmem export --json --scope global > memories.json
-ccmem import memories.json          # inserts what it accepts, skips the rest
+ccmem import memories.json          # skips rows already present (same scope, same text up to case/whitespace); counts near-duplicates
 ccmem audit show 42                 # one audit row
 ccmem admin alias old-key new-key   # move every memory between project keys; type ALIAS to confirm
 ccmem list "retrieval" --json       # the rows export writes, with a fused score, for a program

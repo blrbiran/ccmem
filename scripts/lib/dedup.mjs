@@ -3,7 +3,8 @@ import { loadConfig } from './config.mjs';
 import { blobToVec, cosineSimilarity } from './embedding/cosine.mjs';
 import { getProvider } from './embedding/provider.mjs';
 import { currentEmbeddingSig } from './embedding/signature.mjs';
-import { sanitizeFtsQuery } from './retrieval.mjs';
+import { hasUsableFts } from './db.mjs';
+import { ftsTokens } from './retrieval.mjs';
 
 function trigramSet(text, size = 3) {
   const value = String(text ?? '').toLowerCase().trim();
@@ -32,55 +33,74 @@ function jaccard(a, b) {
   return intersection / (a.size + b.size - intersection);
 }
 
-function candidateRows(db, scope, projectKey, limit) {
-  if (scope === 'global') {
-    return db.prepare(
-      `SELECT id, content, embedding, embedding_sig
-       FROM memories
-       WHERE scope = 'global'
-         AND status = 'active'
-         AND decay_status IN ('active', 'probation')
-       ORDER BY last_touched_at DESC, id DESC
-       LIMIT ?`
-    ).all(limit);
-  }
-
-  return db.prepare(
-    `SELECT id, content, embedding, embedding_sig
-     FROM memories
-     WHERE scope = 'project'
-       AND project_key = ?
-       AND status = 'active'
-       AND decay_status IN ('active', 'probation')
-     ORDER BY last_touched_at DESC, id DESC
-     LIMIT ?`
-  ).all(projectKey, limit);
+function scopedWhere(scope, alias = '') {
+  const scopeClause = scope === 'global' ? `${alias}scope = 'global'` : `${alias}scope = 'project' AND ${alias}project_key = ?`;
+  return `${scopeClause} AND ${alias}status = 'active' AND ${alias}decay_status IN ('active', 'probation')`;
 }
 
-export function dedupCheck(db, { content, scope, projectKey, contentVec = null }, cfgOverride = null) {
-  const config = cfgOverride ?? loadConfig();
-  if (config?.dedup?.enabled === false) {
-    return { skipped: true, reason: 'disabled' };
+/**
+ * #567: the candidates a new memory is compared against. It used to be only the 20 most recently touched rows of the
+ * scope, so a duplicate of anything older was never seen. Now the union of
+ *   - the `fts_candidate_limit` most recently touched rows (unchanged),
+ *   - the `fts_candidate_limit` best FTS hits on the content's own words (any of them, ranked by bm25), and
+ *   - the `cosine_candidate_limit` nearest vectors of the scope under the current signature (when a vector exists;
+ *     the same full scan retrieval does per prompt).
+ * Rows in `excludeIds` (the memory being saved, or the one it replaces) are never candidates.
+ */
+function candidateRows(db, { scope, projectKey, ftsQuery, contentVec, sig, limit, cosineLimit, excludeIds }) {
+  const where = scopedWhere(scope);
+  const params = scope === 'global' ? [] : [projectKey];
+  const byId = new Map();
+  const add = (row) => {
+    if (!excludeIds.has(Number(row.id)) && !byId.has(Number(row.id))) byId.set(Number(row.id), row);
+  };
+
+  db.prepare(
+    `SELECT id, content, embedding, embedding_sig FROM memories
+     WHERE ${where}
+     ORDER BY last_touched_at DESC, id DESC
+     LIMIT ?`
+  ).all(...params, limit + excludeIds.size).forEach(add);
+
+  if (ftsQuery && hasUsableFts(db)) {
+    try {
+      db.prepare(
+        `SELECT m.id, m.content, m.embedding, m.embedding_sig
+         FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid
+         WHERE memories_fts MATCH ? AND ${scopedWhere(scope, 'm.')}
+         ORDER BY bm25(memories_fts)
+         LIMIT ?`
+      ).all(ftsQuery, ...params, limit + excludeIds.size).forEach(add);
+    } catch {
+      // A query the FTS parser refuses only loses this lane; recent and cosine candidates still run.
+    }
   }
 
-  const ftsQuery = sanitizeFtsQuery(String(content ?? '').slice(0, 80));
+  if (contentVec && sig && cosineLimit > 0) {
+    const scored = [];
+    for (const row of db.prepare(
+      `SELECT id, content, embedding, embedding_sig FROM memories
+       WHERE ${where} AND embedding IS NOT NULL AND embedding_sig = ?`
+    ).iterate(...params, sig)) {
+      if (excludeIds.has(Number(row.id))) continue;
+      scored.push({ row, cosine: cosineSimilarity(contentVec, blobToVec(row.embedding)) });
+    }
+    scored.sort((a, b) => b.cosine - a.cosine).slice(0, cosineLimit).forEach(({ row }) => add(row));
+  }
+
+  return [...byId.values()];
+}
+
+/**
+ * The closest live memory of the scope by trigram Jaccard or cosine, when either clears its threshold; null otherwise.
+ * Pure: it writes nothing (the daemon's dedupCheck and `ccmem save` decide what a match means).
+ */
+export function findNearDuplicate(db, { content, scope, projectKey, contentVec = null, excludeIds = [] }, config) {
+  const ftsQuery = ftsTokens(String(content ?? '')).map((token) => `"${token}"`).join(' OR ');
   if (!ftsQuery) {
-    return { skipped: false, duplicate: false };
+    return null;
   }
 
-  const candidates = candidateRows(
-    db,
-    scope === 'global' ? 'global' : 'project',
-    projectKey,
-    Number(config?.dedup?.fts_candidate_limit ?? 20)
-  );
-  if (!candidates.length) {
-    return { skipped: false, duplicate: false };
-  }
-
-  const jaccardThreshold = Number(config?.dedup?.jaccard_threshold ?? 0.3);
-  const cosineThreshold = Number(config?.dedup?.cosine_threshold ?? 0.85);
-  const trigrams = trigramSet(content, Number(config?.dedup?.trigram_size ?? 3));
   // Same-dimension, different-model vectors compare as plausible-but-wrong
   // cosine scores, not the safe all-zero of a length mismatch — so a
   // candidate embedded under a stale signature must be skipped from the
@@ -89,6 +109,23 @@ export function dedupCheck(db, { content, scope, projectKey, contentVec = null }
   // genuinely new memory as a false duplicate. The trigram/jaccard lane is
   // unaffected and still runs over every candidate regardless of signature.
   const sig = contentVec ? currentEmbeddingSig(getProvider(config), config) : null;
+  const candidates = candidateRows(db, {
+    scope: scope === 'global' ? 'global' : 'project',
+    projectKey,
+    ftsQuery,
+    contentVec,
+    sig,
+    limit: Number(config?.dedup?.fts_candidate_limit ?? 20),
+    cosineLimit: Number(config?.dedup?.cosine_candidate_limit ?? 20),
+    excludeIds: new Set(excludeIds.map(Number))
+  });
+  if (!candidates.length) {
+    return null;
+  }
+
+  const jaccardThreshold = Number(config?.dedup?.jaccard_threshold ?? 0.3);
+  const cosineThreshold = Number(config?.dedup?.cosine_threshold ?? 0.85);
+  const trigrams = trigramSet(content, Number(config?.dedup?.trigram_size ?? 3));
   let bestCandidate = null;
   let bestJaccard = 0;
   let bestCosine = 0;
@@ -112,10 +149,25 @@ export function dedupCheck(db, { content, scope, projectKey, contentVec = null }
     }
   }
 
-  const duplicate = Boolean(bestCandidate)
-    && (bestJaccard >= jaccardThreshold || bestCosine >= cosineThreshold);
+  if (!bestCandidate || !(bestJaccard >= jaccardThreshold || bestCosine >= cosineThreshold)) {
+    return null;
+  }
+  return {
+    id: Number(bestCandidate.id),
+    jaccard: bestJaccard,
+    cosine: bestCosine,
+    lane: bestCosine >= cosineThreshold ? 'cosine' : 'trigram'
+  };
+}
 
-  if (!duplicate) {
+export function dedupCheck(db, { content, scope, projectKey, contentVec = null }, cfgOverride = null) {
+  const config = cfgOverride ?? loadConfig();
+  if (config?.dedup?.enabled === false) {
+    return { skipped: true, reason: 'disabled' };
+  }
+
+  const match = findNearDuplicate(db, { content, scope, projectKey, contentVec }, config);
+  if (!match) {
     return { skipped: false, duplicate: false };
   }
 
@@ -123,18 +175,18 @@ export function dedupCheck(db, { content, scope, projectKey, contentVec = null }
     `UPDATE memories
      SET updated_at = ?
      WHERE id = ?`
-  ).run(Date.now(), bestCandidate.id);
-  writeAudit(db, 'summarize_skip_duplicate', bestCandidate.id, {
-    jaccard: bestJaccard,
-    cosine: bestCosine || null,
-    lane: bestCosine >= cosineThreshold ? 'cosine' : 'trigram',
+  ).run(Date.now(), match.id);
+  writeAudit(db, 'summarize_skip_duplicate', match.id, {
+    jaccard: match.jaccard,
+    cosine: match.cosine || null,
+    lane: match.lane,
     new_content_excerpt: String(content ?? '').slice(0, 80)
   });
 
   return {
     skipped: false,
     duplicate: true,
-    existingId: bestCandidate.id,
-    lane: bestCosine >= cosineThreshold ? 'cosine' : 'trigram'
+    existingId: match.id,
+    lane: match.lane
   };
 }

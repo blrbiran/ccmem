@@ -45,8 +45,12 @@ export const DEFAULT_CONFIG = {
   },
   dedup: {
     enabled: true,
-    window_days: 30,
+    // #567: the candidates a new memory is compared against are the fts_candidate_limit most recently touched rows of its
+    // scope, plus as many FTS hits on its own words, plus the cosine_candidate_limit nearest vectors of the scope.
+    // `window_days` was deleted: it was read nowhere, and an age window is the opposite of what #567 needed -- a
+    // duplicate of an old memory is still a duplicate.
     fts_candidate_limit: 20,
+    cosine_candidate_limit: 20,
     jaccard_threshold: 0.3,
     trigram_size: 3,
     cosine_threshold: 0.85

@@ -1,5 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { loadConfig } from '../config.mjs';
+import { findNearDuplicate } from '../dedup.mjs';
+import { resolveProjectKey } from '../project-key.mjs';
 import { insertMemory } from './save.mjs';
 
 function runtimeEmbeddingEnabled(db) {
@@ -25,14 +27,50 @@ function parseTags(tags) {
   return [];
 }
 
+/** #567: what "the same memory" means for import: same scope, same text up to case, Unicode form and whitespace. */
+export function normalizeContent(text) {
+  return String(text ?? '').normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+/**
+ * #567: importing the same export twice used to double every memory. A row whose normalized content already exists as
+ * a memory of the same scope with status 'active' (any decay state: an archived or quarantined copy is still the same
+ * memory) -- or earlier in the same file -- is skipped and counted as a duplicate. A near-duplicate (the daemon's dedup thresholds, trigram lane: imports carry no vector) is imported, and
+ * only counted. A row insertMemory refuses (too long, a tier-1 rejection) is counted as failed, not as a duplicate.
+ */
 export async function cmdImport(db, { cwd, filePath }) {
   const data = JSON.parse(readFileSync(filePath, 'utf8'));
+  const cfg = loadConfig();
+  const dedupOn = cfg?.dedup?.enabled !== false;
+  const known = new Map();
+  const knownFor = (scope, projectKey) => {
+    const key = scope === 'global' ? 'global' : `project:${projectKey}`;
+    if (!known.has(key)) {
+      const rows = scope === 'global'
+        ? db.prepare(`SELECT content FROM memories WHERE status = 'active' AND scope = 'global'`).all()
+        : db.prepare(`SELECT content FROM memories WHERE status = 'active' AND scope = 'project' AND project_key = ?`).all(projectKey);
+      known.set(key, new Set(rows.map((row) => normalizeContent(row.content))));
+    }
+    return known.get(key);
+  };
   let imported = 0;
-  let skipped = 0;
+  let duplicates = 0;
+  let nearDuplicates = 0;
+  let failed = 0;
 
   for (const memory of data.memories ?? []) {
     try {
-      await insertMemory(db, {
+      const scope = memory.scope === 'global' ? 'global' : 'project';
+      const projectKey = scope === 'global' ? null : (memory.project_key ?? resolveProjectKey(cwd));
+      const normalized = normalizeContent(memory.content);
+      if (knownFor(scope, projectKey).has(normalized)) {
+        duplicates += 1;
+        continue;
+      }
+      if (dedupOn && findNearDuplicate(db, { content: memory.content, scope, projectKey }, cfg)) {
+        nearDuplicates += 1;
+      }
+      const inserted = await insertMemory(db, {
         cwd,
         content: memory.content,
         type: memory.type,
@@ -43,15 +81,20 @@ export async function cmdImport(db, { cwd, filePath }) {
         source: 'external',
         embedSync: false
       });
+      knownFor(inserted.scope, inserted.project_key).add(normalized);
       imported += 1;
     } catch {
-      skipped += 1;
+      failed += 1;
     }
   }
 
   return {
     imported,
-    skipped,
+    // `skipped` keeps its old meaning for callers that read it: every row not imported.
+    skipped: duplicates + failed,
+    duplicates,
+    near_duplicates: nearDuplicates,
+    failed,
     pending_embeddings: runtimeEmbeddingEnabled(db) ? imported : 0
   };
 }

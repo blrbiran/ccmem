@@ -43,8 +43,8 @@
   },
   "dedup": {
     "enabled": true,
-    "window_days": 30,
     "fts_candidate_limit": 20,
+    "cosine_candidate_limit": 20,
     "jaccard_threshold": 0.3,
     "trigram_size": 3,
     "cosine_threshold": 0.85

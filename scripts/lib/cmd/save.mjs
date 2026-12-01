@@ -1,6 +1,7 @@
-import { writeAudit } from '../audit.mjs';
+import { writeAudit, writeAuditMany } from '../audit.mjs';
 import { loadConfig } from '../config.mjs';
-import { vecToBlob } from '../embedding/cosine.mjs';
+import { findNearDuplicate } from '../dedup.mjs';
+import { blobToVec, vecToBlob } from '../embedding/cosine.mjs';
 import { getProvider } from '../embedding/provider.mjs';
 import { currentEmbeddingSig } from '../embedding/signature.mjs';
 import { rebuildInjectionCache } from '../injection-cache.mjs';
@@ -210,12 +211,26 @@ export async function insertMemory(db, {
   };
 }
 
-export async function cmdSave(db, { cwd, content, scope = 'project', type = null, expiresAt = null }) {
+/**
+ * #567: a person's save is never refused as a duplicate (they asked for it), but it is no longer silent either: the
+ * closest live memory of the same scope that clears a dedup threshold comes back as `near_duplicate`, for the CLI to
+ * name on stderr. `replaces` (a memory id) retires that memory in favour of the new one: status 'superseded' with
+ * superseded_by = the new id, the columns weekly synthesis already uses for the same relation (migration 022).
+ */
+export async function cmdSave(db, { cwd, content, scope = 'project', type = null, expiresAt = null, replaces = null }) {
   try {
     maybeRunTier15(db);
   } catch {}
 
-  return insertMemory(db, {
+  let replaced = null;
+  if (replaces !== null) {
+    replaced = db.prepare('SELECT id, scope, project_key, status FROM memories WHERE id = ?').get(replaces);
+    if (!replaced || replaced.status !== 'active') {
+      throw Object.assign(new Error(`ccmem: refused save (--replaces m${replaces}: ${replaced ? `status is ${replaced.status}` : 'no such memory'})`), { exitCode: 64, code: 'CCMEM_REPLACES_REFUSED' });
+    }
+  }
+
+  const saved = await insertMemory(db, {
     cwd,
     content,
     scope,
@@ -225,4 +240,37 @@ export async function cmdSave(db, { cwd, content, scope = 'project', type = null
     source: 'user_explicit',
     embedSync: true
   });
+
+  if (replaced) {
+    const now = Date.now();
+    const updated = db.prepare(
+      `UPDATE memories SET status = 'superseded', superseded_by = ?, updated_at = ?
+       WHERE id = ? AND status = 'active'`
+    ).run(saved.id, now, replaced.id);
+    if (Number(updated.changes) !== 1) {
+      throw Object.assign(new Error(`ccmem: saved memory #${saved.id}, but m${replaced.id} changed meanwhile and was not replaced`), { exitCode: 1 });
+    }
+    writeAuditMany(db, 'memory_replaced', [replaced.id, saved.id], { replaced_id: Number(replaced.id), replacement_id: saved.id });
+    rebuildInjectionCache(db, replaced.scope === 'global' ? null : replaced.project_key);
+  }
+
+  const cfg = loadConfig();
+  let nearDuplicate = null;
+  if (cfg?.dedup?.enabled !== false && saved.decay_status !== 'quarantine') {
+    const blob = saved.embedded ? db.prepare('SELECT embedding FROM memories WHERE id = ?').get(saved.id)?.embedding : null;
+    const match = findNearDuplicate(db, {
+      content,
+      scope: saved.scope,
+      projectKey: saved.project_key,
+      contentVec: blob ? blobToVec(blob) : null,
+      excludeIds: [saved.id]
+    }, cfg);
+    if (match) {
+      nearDuplicate = match.lane === 'cosine'
+        ? { id: match.id, metric: 'cosine', score: match.cosine }
+        : { id: match.id, metric: 'jaccard', score: match.jaccard };
+    }
+  }
+
+  return { ...saved, near_duplicate: nearDuplicate, replaced_id: replaced ? Number(replaced.id) : null };
 }

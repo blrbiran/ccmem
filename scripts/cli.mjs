@@ -83,7 +83,7 @@ function printHelp() {
   process.stdout.write(
     'Usage: ccmem <command> [options]\n\n' +
     'Commands:\n' +
-    '  save <content> [--global]\n' +
+    '  save <content> [--global] [--expires <date|+Nd>] [--replaces <id>]   a near-duplicate is saved and named on stderr\n' +
     '  list [query] [--limit N] [--offset N] [--json] [--scope project|global|all] [--quarantined] [--never-injected] [--days N] [--score]\n' +
     '  show <id>\n' +
     '  forget <id>             archive a memory: never retrieved or injected again; audited\n' +
@@ -841,16 +841,39 @@ try {
     }
   } else if (verb === 'save') {
     // #568: --expires takes a value, so the content must skip it (positionalArgs), or "+7d fix this" would be the memory.
-    const content = positionalArgs(['--expires']).join(' ');
+    const content = positionalArgs(['--expires', '--replaces']).join(' ');
     const scope = args.includes('--global') ? 'global' : 'project';
     const expiresRaw = getOptionValue('--expires');
     const expiresAt = expiresRaw === null ? null : parseExpiry(expiresRaw, Date.now());
+    // #567: --replaces <id> retires that memory in favour of this one (superseded_by = the new id).
+    const replacesRaw = args.includes('--replaces') ? getOptionValue('--replaces') : null;
+    const replaces = replacesRaw === null ? null : parseMemoryId(replacesRaw);
+    let result = null;
     if (expiresRaw !== null && expiresAt === null) {
       process.stderr.write(`ccmem: --expires could not read ${JSON.stringify(expiresRaw)}; give an ISO 8601 date or +<n>[dhm]\n`);
       process.exitCode = 64;
+    } else if (args.includes('--replaces') && replaces === null) {
+      process.stderr.write(`ccmem: --replaces wants a memory id (123 or m123), got ${JSON.stringify(replacesRaw)}\n`);
+      process.exitCode = 64;
     } else {
-      const result = await cmdSave(getDb(), { cwd: process.cwd(), content, scope, ...(expiresAt === null ? {} : { expiresAt }) });
+      try {
+        result = await cmdSave(getDb(), { cwd: process.cwd(), content, scope, replaces, ...(expiresAt === null ? {} : { expiresAt }) });
+      } catch (error) {
+        if (error?.code !== 'CCMEM_REPLACES_REFUSED') throw error;
+        process.stderr.write(`${error.message}\n`);
+        process.exitCode = 64;
+      }
+    }
+    if (result) {
       process.stdout.write(`ccmem: saved memory #${result.id} (${result.scope} ${result.type})\n`);
+      if (result.replaced_id !== null) {
+        process.stdout.write(`ccmem: m${result.replaced_id} is superseded by m${result.id}\n`);
+      }
+      // #567: stored anyway (the person asked for it); the stderr line says which memory it nearly repeats.
+      if (result.near_duplicate) {
+        const { id, metric, score } = result.near_duplicate;
+        process.stderr.write(`ccmem: near-duplicate of m${id} (${metric} ${score.toFixed(2)})\n`);
+      }
     }
   } else if (verb === 'list') {
     const query = positionalArgs(['--limit', '--days', '--offset', '--scope']).join(' ') || null;
@@ -995,7 +1018,9 @@ try {
   } else if (verb === 'import') {
     const filePath = args.find((arg) => !arg.startsWith('--'));
     const result = await cmdImport(getDb(), { cwd: process.cwd(), filePath });
-    process.stdout.write(`ccmem: imported ${result.imported}, skipped ${result.skipped}\n`);
+    process.stdout.write(
+      `ccmem: imported ${result.imported}, skipped ${result.skipped} (${result.duplicates} already present, ${result.failed} failed); ${result.near_duplicates} imported as near-duplicates\n`
+    );
     if (result.pending_embeddings > 0) {
       process.stderr.write(
         `ccmem: ${result.pending_embeddings} memories imported without embeddings (vec_backfill will process them)\n`

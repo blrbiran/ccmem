@@ -26,6 +26,8 @@ const { collectConfigDeltas } = await import('../../scripts/lib/config-delta.mjs
 const DELETED = [
   'consolidation.minBatchSize',
   'cron.dead_letter_alert',
+  // #567: read nowhere; dedup candidates are not age-windowed (a duplicate of an old memory is still a duplicate).
+  'dedup.window_days',
   'inject.max_chars',
   'llm.claude_p_timeout_per_task.l4_review',
   'security.cross_scope.similarity_min',
@@ -47,6 +49,7 @@ test('a user config still holding the deleted keys loads, and diagnose lists exa
     inject: { max_chars: 4000 },
     llm: { claude_p_timeout_per_task: { l4_review: 90000 } },
     cron: { dead_letter_alert: 5 },
+    dedup: { window_days: 30 },
     security: {
       cross_scope: { similarity_min: 0.6 },
       quarantine: { hard_delete_days: 14 }

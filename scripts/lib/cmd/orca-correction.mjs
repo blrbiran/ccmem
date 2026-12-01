@@ -7,8 +7,8 @@ import { insertMemory } from './save.mjs';
 // Orca's closed corrections, keyed by Orca's correction id (spec
 // docs/superpowers/specs/2026-10-21-orca-correction-import-design.md).
 // Trust 0.8: the person's own ruling, curated like cerebrum_import, below
-// user_explicit because the text is Orca's template (spec §7.2).
-const ORCA_CORRECTION_TRUST = 0.8;
+// user_explicit because the text is Orca's template (spec §7.2). #570: it is
+// derived from the 'orca-correction' tag (trust.mjs deriveTrust), not passed in.
 const ID_PATTERN = /^[^\s\p{Cc}]{1,200}$/u;
 
 export class OrcaCorrectionInputError extends Error {}
@@ -102,7 +102,6 @@ export async function cmdOrcaCorrectionUpsert(db, { cwd, input }) {
       source: 'external',
       projectKey,
       tags: ['orca-correction', ref, RETRIEVAL_ONLY_TAG],
-      trust: ORCA_CORRECTION_TRUST,
       embedSync: false
     });
     return {

@@ -8,7 +8,7 @@ import { rebuildInjectionCache } from '../injection-cache.mjs';
 import { resolveProjectKey } from '../project-key.mjs';
 import { evaluateTier1, evaluateTier2, evaluateTier3 } from '../threat-scan.mjs';
 import { maybeRunTier15 } from '../tier15.mjs';
-import { getSourceInitialTrust } from '../trust.mjs';
+import { deriveTrust } from '../trust.mjs';
 import { inferType } from '../type-heuristic.mjs';
 
 function uniqueTags(tags) {
@@ -40,7 +40,6 @@ export async function insertMemory(db, {
   pinned = 0,
   tags = [],
   embedSync = true,
-  trust = null,
   consolidationDepth = null,
   parentIds = null,
   lastTouchedAt = null,
@@ -72,7 +71,6 @@ export async function insertMemory(db, {
   let resolvedType = type ?? inferType(content).type;
   let resolvedScope = scope === 'global' ? 'global' : 'project';
   let resolvedProjectKey = resolvedScope === 'global' ? null : (projectKey ?? resolveProjectKey(cwd));
-  let trustScore = trust ?? getSourceInitialTrust(source);
   let resolvedDecayStatus = decayStatus ?? 'active';
   let resolvedQuarantinedAt = quarantinedAt ?? null;
   let resolvedTags = uniqueTags(tags);
@@ -90,16 +88,18 @@ export async function insertMemory(db, {
     resolvedType = 'episode';
     resolvedScope = 'project';
     resolvedProjectKey = projectKey ?? resolveProjectKey(cwd);
-    trustScore = Math.min(Number(trustScore ?? 0.6), 0.6);
     resolvedTags = uniqueTags([...resolvedTags, 'dangerous_command']);
   }
 
   if (t3.action === 'quarantine') {
     resolvedDecayStatus = 'quarantine';
     resolvedQuarantinedAt = Date.now();
-    trustScore = Math.min(Number(trustScore ?? 0.3), 0.3);
     resolvedTags = uniqueTags([...resolvedTags, 'quarantine_at_write']);
   }
+
+  // #570: trust is derived from source + tags (the tier-3 caps above are tags), the same function daily maintenance
+  // re-applies; no caller sets it.
+  const trustScore = deriveTrust({ source, tags: resolvedTags }, cfg);
 
   const embedding = embeddingBlob !== undefined
     ? embeddingBlob

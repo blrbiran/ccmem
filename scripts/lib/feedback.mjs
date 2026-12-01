@@ -1,7 +1,7 @@
 import { parseTranscript, extractAssistantText } from './transcript.mjs';
 import { loadConfig } from './config.mjs';
 import { blobToVec, cosineSimilarity } from './embedding/cosine.mjs';
-import { applyOutcomeToSubset, adjustTrust } from './trust.mjs';
+import { applyOutcomeToSubset } from './trust.mjs';
 import { recordDecisionMetric } from './metrics.mjs';
 
 const NEGATIVE_FEEDBACK = /不对|重做|错了|wrong|redo|undo|revert/i;
@@ -78,25 +78,6 @@ function matchesImplicitReference(assistantText, memory) {
   return text.includes(content) || text.includes(`m${memory.id}`);
 }
 
-function markOutcomeForIds(db, ids, outcome) {
-  for (const id of ids) {
-    adjustTrust(db, id, outcome);
-  }
-}
-
-function feedbackIds(feedback) {
-  return parseJsonArray(feedback?.injected_ids).filter((id) => Number.isFinite(Number(id)));
-}
-
-function memoryIds(memories) {
-  return memories.map((memory) => Number(memory.id)).filter(Number.isFinite);
-}
-
-function unknownFeedbackIdsOrFallback(feedback, memories) {
-  const ids = feedbackIds(feedback);
-  return ids.length ? ids : memoryIds(memories);
-}
-
 function isSelfCorrection(text) {
   return SELF_CORRECT.test(text);
 }
@@ -129,18 +110,6 @@ function updateUnknownFeedback(db, feedback, outcome, evidence) {
   if (hasUnknownFeedback(feedback)) {
     noteFeedback(db, feedback.id, outcome, evidence);
   }
-}
-
-function updateTrustForMatchedMemories(db, memories, outcome) {
-  markOutcomeForIds(db, memoryIds(memories), outcome);
-}
-
-function feedbackTargetIds(feedback, memories) {
-  return unknownFeedbackIdsOrFallback(feedback, memories);
-}
-
-function updateTrustForFeedback(db, feedback, memories, outcome) {
-  markOutcomeForIds(db, feedbackTargetIds(feedback, memories), outcome);
 }
 
 function referencedMemories(db, sessionId, assistantText) {
@@ -182,7 +151,7 @@ function updateImplicitHelpful(db, sessionId, assistantText) {
     return;
   }
 
-  updateTrustForMatchedMemories(db, memories, 'helpful_implicit');
+  // #570: the outcome is recorded on the feedback row only; the memories rows (trust, counters) are not touched.
   updateUnknownFeedback(db, feedback, 'helpful_implicit', 'assistant_reference');
 }
 
@@ -192,7 +161,6 @@ function updateSelfCorrection(db, sessionId) {
     return;
   }
 
-  updateTrustForFeedback(db, feedback, [], 'unhelpful');
   updateUnknownFeedback(db, feedback, 'unhelpful', 'assistant_self_correction');
 }
 
@@ -211,7 +179,6 @@ function updateNegativePrompt(db, sessionId) {
     return;
   }
 
-  updateTrustForFeedback(db, feedback, [], 'unhelpful');
   updateUnknownFeedback(db, feedback, 'unhelpful', 'neg_keyword');
 }
 
@@ -1249,9 +1216,9 @@ export function inferL25FromTranscript(db, sessionId, transcriptPath, agent = 'c
 
 /**
  * `embeddingSig` is the signature the caller's queryVec was produced under, and
- * it is REQUIRED whenever queryVec is: this is the only cosine consumer that
- * mutates trust (applyOutcomeToSubset below), so a vector from an incomparable
- * embedding space must not be allowed to win. retrieveMemories() returns the
+ * it is REQUIRED whenever queryVec is: this cosine consumer records an outcome
+ * against a memory (applyOutcomeToSubset below; #570: the feedback row only),
+ * so a vector from an incomparable embedding space must not be allowed to win. retrieveMemories() returns the
  * two together for exactly this reason — deriving the signature here instead
  * would mean a second getProvider() on the hook path, each one reopening the
  * database to read config_kv.
@@ -1290,7 +1257,7 @@ export function inferPositiveFeedback(db, sessionId, prompt, queryVec, embedding
 
   // Same predicate as retrieval.mjs's cosine lane: a vector stored under a
   // different provider/model/dim is not comparable to this queryVec, and
-  // comparing it anyway yields silent garbage — here, garbage that writes trust.
+  // comparing it anyway yields silent garbage — here, a garbage recorded outcome.
   const memories = db.prepare(
     `SELECT id, embedding
      FROM memories

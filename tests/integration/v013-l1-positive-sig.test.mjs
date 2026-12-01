@@ -79,16 +79,13 @@ test('a current-signature vector above the threshold still earns helpful_implici
   seedMemory(db, 911, CURRENT_SIG, MATCHES_QUERY);
   seedFeedback(db, SESSION, [911]);
 
-  const trustBefore = db.prepare(`SELECT trust_score FROM memories WHERE id = 911`).get().trust_score;
   inferPositiveFeedback(db, SESSION, 'yes exactly', QUERY, CURRENT_SIG);
 
-  assert.ok(
-    db.prepare(`SELECT trust_score FROM memories WHERE id = 911`).get().trust_score > trustBefore,
-    'the signature filter must not disable the feature it protects'
-  );
+  // #570: the feature records the outcome on the feedback row; it no longer moves trust.
   assert.match(
     db.prepare(`SELECT outcome FROM memory_feedback WHERE session_id = ?`).get(SESSION).outcome,
-    /helpful_implicit/
+    /helpful_implicit/,
+    'the signature filter must not disable the feature it protects'
   );
 });
 

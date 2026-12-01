@@ -10,7 +10,8 @@ process.env.CCMEM_DATA_ROOT = dataRoot;
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { maybeRunTier15, runSessionStartMiniPrelude } = await import('../../scripts/lib/tier15.mjs');
-const { inferPrevTurnOutcome } = await import('../../scripts/lib/feedback.mjs');
+const { inferFromTranscript, inferL25FromTranscript, inferPositiveFeedback, inferPrevTurnOutcome } = await import('../../scripts/lib/feedback.mjs');
+const { vecToBlob } = await import('../../scripts/lib/embedding/cosine.mjs');
 
 test('maybeRunTier15 archives low-trust memories and records lease', () => {
   const db = openDb();
@@ -130,33 +131,91 @@ test('runSessionStartMiniPrelude records the local calendar day lease at early-m
   }
 });
 
-test('inferPrevTurnOutcome marks unknown feedback as unhelpful on negative prompt', () => {
-  const db = openDb();
-  const now = Date.now();
-
-  const inserted = db.prepare(
+// #570: feedback is recorded, never applied to the memory. Each of the four feedback paths (neg keyword on the next
+// prompt, assistant self-correction, verbatim reference, L1 cosine) must leave every injected memories row
+// byte-identical -- trust, both counters, updated_at, last_touched_at -- and must still record its outcome. The
+// snapshot is taken before the call and compared after it, so a writer that touches any column turns the deepEqual red.
+function seedFeedbackMemory(db, content, extra = {}) {
+  const now = Date.now() - 5000;
+  return Number(db.prepare(
     `INSERT INTO memories (
       scope, project_key, type, content, pinned, source, trust_score,
-      decay_status, helpful_count, unhelpful_count, last_touched_at, created_at, updated_at
-    ) VALUES ('project', 'demo/repo', 'fact', 'bad memory', 0, 'user_explicit', 0.9,
-      'active', 0, 0, ?, ?, ?)`
-  ).run(now, now, now);
+      decay_status, helpful_count, unhelpful_count, last_touched_at, created_at, updated_at, embedding, embedding_sig
+    ) VALUES ('project', 'demo/repo', 'fact', ?, 0, 'auto_inferred', 0.5,
+      'active', 0, 0, ?, ?, ?, ?, ?)`
+  ).run(content, now, now, now, extra.embedding ?? null, extra.embeddingSig ?? null).lastInsertRowid);
+}
 
-  db.prepare(
+function seedUnknownFeedback(db, sessionId, ids) {
+  return Number(db.prepare(
     `INSERT INTO memory_feedback (
       session_id, injection_source, injected_ids, outcome, outcome_locked, evidence, recorded_at
-    ) VALUES (?, ?, ?, 'unknown', 0, NULL, ?)`
-  ).run('s-feedback', 'user_prompt_submit', JSON.stringify([Number(inserted.lastInsertRowid)]), now);
+    ) VALUES (?, 'user_prompt_submit', ?, 'unknown', 0, NULL, ?)`
+  ).run(sessionId, JSON.stringify(ids), Date.now()).lastInsertRowid);
+}
 
-  inferPrevTurnOutcome(db, 's-feedback', '这不对，重做');
+const memoryRows = (db, ids) => ids.map((id) => ({ ...db.prepare('SELECT * FROM memories WHERE id = ?').get(id) }));
+const feedbackRow = (db, id) => ({ ...db.prepare('SELECT outcome, evidence FROM memory_feedback WHERE id = ?').get(id) });
 
-  const feedback = db.prepare(`SELECT outcome, evidence FROM memory_feedback WHERE session_id = 's-feedback'`).get();
-  assert.equal(feedback.outcome, 'unhelpful');
-  assert.equal(feedback.evidence, 'neg_keyword');
+test('neg keyword records unhelpful and leaves the injected memories untouched (#570)', () => {
+  const db = openDb();
+  const ids = [seedFeedbackMemory(db, 'neg path a'), seedFeedbackMemory(db, 'neg path b')];
+  const fb = seedUnknownFeedback(db, 's-neg-570', ids);
+  const before = memoryRows(db, ids);
 
-  const memory = db.prepare(`SELECT unhelpful_count FROM memories WHERE id = ?`).get(Number(inserted.lastInsertRowid));
-  assert.equal(memory.unhelpful_count, 1);
+  inferPrevTurnOutcome(db, 's-neg-570', '这不对，重做');
 
+  assert.deepEqual(feedbackRow(db, fb), { outcome: 'unhelpful', evidence: 'neg_keyword' });
+  assert.deepEqual(memoryRows(db, ids), before, 'a regex on the next prompt must not move trust or counters');
+  db.close();
+});
+
+test('assistant self-correction records unhelpful and leaves the injected memories untouched (#570)', () => {
+  const db = openDb();
+  const ids = [seedFeedbackMemory(db, 'self-correction path')];
+  const fb = seedUnknownFeedback(db, 's-self-570', ids);
+  const before = memoryRows(db, ids);
+
+  inferFromTranscript(db, 's-self-570', null, 'claude-code', [
+    { type: 'assistant', message: { content: 'Actually, on second thought the other file is right.' } }
+  ]);
+
+  assert.deepEqual(feedbackRow(db, fb), { outcome: 'unhelpful', evidence: 'assistant_self_correction' });
+  assert.deepEqual(memoryRows(db, ids), before, 'a self-correction regex must not move trust or counters');
+  db.close();
+});
+
+test('a verbatim reference records helpful_implicit and leaves the memory untouched (#570)', () => {
+  const db = openDb();
+  const content = 'verbatim reference path memory';
+  const ids = [seedFeedbackMemory(db, content)];
+  const fb = seedUnknownFeedback(db, 's-ref-570', ids);
+  db.prepare(
+    `INSERT INTO recent_injections (session_id, prompt_idx, inject_source, mem_ids, created_at)
+     VALUES ('s-ref-570', 0, 'user_prompt_submit', ?, ?)`
+  ).run(JSON.stringify(ids), Date.now());
+  const before = memoryRows(db, ids);
+
+  inferL25FromTranscript(db, 's-ref-570', null, 'claude-code', [
+    { type: 'assistant', message: { content: `As noted: ${content}.` } }
+  ]);
+
+  assert.deepEqual(feedbackRow(db, fb), { outcome: 'helpful_implicit', evidence: 'assistant_reference' });
+  assert.deepEqual(memoryRows(db, ids), before, 'a verbatim match must not move trust, counters or last_touched_at');
+  db.close();
+});
+
+test('the L1 cosine path records helpful_implicit_partial and leaves the memory untouched (#570)', () => {
+  const db = openDb();
+  const sig = 'transformers-local:Xenova/all-MiniLM-L6-v2:4';
+  const ids = [seedFeedbackMemory(db, 'l1 cosine path', { embedding: vecToBlob(new Float32Array([1, 0, 0, 0])), embeddingSig: sig })];
+  const fb = seedUnknownFeedback(db, 's-l1-570', ids);
+  const before = memoryRows(db, ids);
+
+  inferPositiveFeedback(db, 's-l1-570', 'yes exactly', new Float32Array([1, 0, 0, 0]), sig);
+
+  assert.equal(feedbackRow(db, fb).outcome, 'helpful_implicit_partial');
+  assert.deepEqual(memoryRows(db, ids), before, 'applyOutcomeToSubset records the outcome only');
   db.close();
 });
 

@@ -291,8 +291,9 @@ test('hook.mjs stop marks self-corrected feedback as unhelpful', async () => {
     ).get(memoryId);
     assert.equal(feedback.outcome, 'unhelpful');
     assert.equal(feedback.evidence, 'assistant_self_correction');
-    assert.equal(memory.unhelpful_count, 1);
-    assert.equal(memory.trust_score, 0.8);
+    // #570: the outcome is recorded; the memory row is not penalised.
+    assert.equal(memory.unhelpful_count, 0);
+    assert.equal(memory.trust_score, 0.9);
   } finally {
     db.close();
   }
@@ -329,8 +330,9 @@ test('hook.mjs stop marks referenced memory as helpful implicit and wakes daemon
     ).get(sessionId);
     assert.equal(feedback.outcome, 'helpful_implicit');
     assert.equal(feedback.evidence, 'assistant_reference');
-    assert.equal(memory.helpful_count, 1);
-    assert.equal(memory.trust_score, 0.925);
+    // #570: the outcome is recorded; the memory row is not boosted.
+    assert.equal(memory.helpful_count, 0);
+    assert.equal(memory.trust_score, 0.9);
     assert.equal(task.type, 'summarize_pending');
     assert.equal(existsSync(wakePath), true);
   } finally {

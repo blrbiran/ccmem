@@ -18,6 +18,7 @@ import { fallbackProjectKey, resolveProjectKey } from '../project-key.mjs';
 import { collectInjectionRows, countNeverInjected } from '../recent-injections.mjs';
 import { getMode } from '../mode.mjs';
 import { maybeRunTier15 } from '../tier15.mjs';
+import { deriveTrust } from '../trust.mjs';
 import { describeInstalledPlistHealth } from './daemon.mjs';
 import { summarizeCandidates, summarizeLexical, summarizeShadowOr } from './retrievalReadouts.mjs';
 
@@ -825,8 +826,28 @@ export function computeTuningSuggestions(db, cfg = loadConfig()) {
     computeEmbeddingWeightSuggestion(db, cfg, startMs),
     computeL1PositiveThresholdSuggestion(db, cfg, startMs),
     // #568: `time-bound` with no date is a label nothing consumes; name the count so the field stops silently misleading.
-    computeInertTimeBoundSuggestion(db)
+    computeInertTimeBoundSuggestion(db),
+    // #570: trust is derived; a live row that differs from deriveTrust means a new writer appeared.
+    computeTrustDriftSuggestion(db, cfg)
   ];
+}
+
+/**
+ * #570: live rows whose stored trust differs from deriveTrust (0 after any maintenance run; non-zero means something
+ * writes trust again), and live rows below 0.3 (no derived value is below 0.3 under the default sources).
+ */
+function computeTrustDriftSuggestion(db, cfg) {
+  const rows = db.prepare(
+    `SELECT source, tags, trust_score FROM memories
+     WHERE status = 'active' AND decay_status IN ('active', 'probation')`
+  ).all();
+  const drift = rows.filter((row) => Math.abs(Number(row.trust_score) - deriveTrust(row, cfg)) > 1e-9).length;
+  const below = rows.filter((row) => Number(row.trust_score) < 0.3).length;
+  return buildSuggestion(
+    'trust.derived_drift', drift, 0,
+    `${drift} live memory(ies) differ from derived trust; ${below} live memory(ies) below 0.3`,
+    'daily maintenance re-derives trust; non-zero after a run means a writer outside trust.mjs changed it'
+  );
 }
 
 /**

@@ -475,7 +475,8 @@ test('prompt-submit infers previous negative feedback from a correction prompt',
   assert.equal(result.additionalContext, '');
   assert.equal(feedback.outcome, 'unhelpful');
   assert.equal(feedback.evidence, 'neg_keyword');
-  assert.equal(after.trust_score < before.trust_score, true);
+  // #570: a regex on the next prompt records the outcome only; it never lowers trust.
+  assert.equal(after.trust_score, before.trust_score);
   assert.equal(injections.n, 1);
 });
 

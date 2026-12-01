@@ -309,7 +309,6 @@ async function mergeContradictionPair(db, row, merge) {
       scope: memA.scope,
       projectKey: memA.project_key,
       source: 'cron_consolidated',
-      trust: Math.max(Number(memA.trust_score ?? 0), Number(memB.trust_score ?? 0)),
       consolidationDepth: 0,
       parentIds: [memA.id, memB.id],
       lastTouchedAt: Date.now(),

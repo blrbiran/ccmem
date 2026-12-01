@@ -1,6 +1,6 @@
 # Trust that only goes down (#570) and time-bound that never expires (#568) — design
 
-Status: **draft for independent review; no code.** Author: Orca-dispatched subagent (Claude Opus 5.5), 2026-12-02, on
+Status: **revised after review round 1 (see the last section); implemented on branch `docs/trust-expiry-spec`.** Author: Orca-dispatched subagent (Claude Opus 5.5), 2026-12-02, on
 ccmem `main` at `72c051c` (schema 24). Every production number below was read with `sqlite3 -readonly
 ~/.claude/ccmem/global.db` on 2026-12-02; the store is live, so counts drift by a few rows between reads (the
 controller's earlier figures — 896 unhelpful, 8,611 unknown, 1,466 deducted, 656 below 0.3, 1,150 time-bound — are the
@@ -66,7 +66,7 @@ sqlite3 -readonly ~/.claude/ccmem/global.db "WITH inj AS (SELECT CAST(j.value AS
 | 100+ | 70 | 7.44 | 0.086 | 58 |
 
 **What trust is apart from feedback.** Outside the feedback writers, nothing moves `trust_score` after insert except
-`resurrect keep` (sets 0.3 / `resurrect_trust` 0.4; zero uses in production — no `*_resurrect` audit row exists). Every
+`resurrect keep` (sets 0.3 / `resurrect_trust` 0.4; no production row carries either value outside the tag caps — see the reconstruction below — so it has not changed any row). Every
 row never touched by feedback carries exactly its insert-time value, which is a pure function of `source` and two tags:
 
 ```
@@ -130,264 +130,262 @@ the mislabel rate is the cost to bound (§3.5).
 `admin diagnose` (`admin/diagnose.mjs:835-848`) prints all ids on one line and suggests `save --expires`, which cannot
 date an existing row.
 
-### 1.3 Two adjacent defects found while measuring (out of scope, reported)
+### 1.3 Two adjacent defects found while measuring
 
-- **`last_touched_at` is 0 on 16,901 of 17,369 live rows.** `cmd/save.mjs:113` (since `1f0ec69c`, 2026-06-12):
-  `Number.isFinite(Number(lastTouchedAt)) ? Number(lastTouchedAt) : now` — `Number(null)` is `0`, which is finite, so
-  every caller that omits `lastTouchedAt` stores epoch 0. Consequence: `priority.mjs` recency is `0.5^(~20,000/60) ≈ 0`
-  for every non-`permanent` row, so trust has no effect on the stable-section rank of those rows today. **Part B must
-  therefore date from `created_at`, never `last_touched_at`.** Needs its own issue.
-- **`half_life_days` is NULL on every live row**, so the half-life decay (`daily-maintenance.mjs:47-55`) never fires and
-  `temporary` (1,058 live rows) never decays either. If someone sets `half_life_days` before the `last_touched_at` bug is
-  fixed, every such row is old enough to expire at once. Needs its own issue.
+- **`last_touched_at` is 0 on 16,901 of 17,369 live rows** (19,037 rows of any state on the 2026-12-02 copy).
+  `cmd/save.mjs:113` (since `1f0ec69c`, 2026-06-12): `Number.isFinite(Number(lastTouchedAt)) ? Number(lastTouchedAt) :
+  now` — `Number(null)` is `0`, which is finite, so every caller that omits `lastTouchedAt` stores epoch 0. All those
+  rows share the same recency factor (≈1e-103), so the stable-section rank among them is decided by
+  `type × frequencyFactor × trust` — trust **does** rank them, and a new row with a real timestamp outranks all of them.
+  Readers that `ORDER BY last_touched_at` (dedup candidates, weekly-synthesis batches, the LIKE fallback, `list`) see
+  ties. **Fixed in this change** (controller decision 4, §2.7). Part B dates from `created_at`, never `last_touched_at`.
+- **`half_life_days` is NULL on every live row**, so half-life decay (`daily-maintenance.mjs:47-55`) never fires and
+  `temporary` (1,058 live rows) never decays. Out of scope (controller decision 3).
 
 ## 2. Design A — trust is derived, feedback is recorded only
 
 ### 2.1 The rule
 
-`trust_score` is a **derived value**: `base(row)`, recomputed, never accumulated.
+`trust_score` is a **derived value**, recomputed, never accumulated:
 
 ```
-base(row) = min( sourceInitial(row.source, row.tags),       // getSourceInitialTrust; tag 'orca-correction' → 0.8
-                 0.3 if tags ∋ 'quarantine_at_write',
-                 0.6 if tags ∋ 'dangerous_command' )
+deriveTrust({source, tags}) = min( tags ∋ 'orca-correction' ? 0.8 : getSourceInitialTrust(source),
+                                   tags ∋ 'quarantine_at_write' ? 0.3 : 1,
+                                   tags ∋ 'dangerous_command'   ? 0.6 : 1 )
 ```
 
-One function `deriveTrust(row)` in `trust.mjs`, used by `insertMemory` (instead of the inline caps) and by the repair.
-`insertMemory`'s `trust` parameter is removed: its two callers move to `base` — orca-correction's 0.8 is expressed by its
-`orca-correction` tag, and the resurrect contradiction merge (`resurrect.mjs:312`, today `max(a,b)`) inserts a
-`cron_consolidated` row at 0.85 like every other consolidation. Production has no row from either path whose trust
-differs from `base` (§1.1: 18,897 / 18,897), so the change rewrites nothing that exists. Keeping the parameter would let a
-caller store a value the repair then silently overwrites — a contract nobody can see.
+`getSourceInitialTrust` reads `trust.sourceInitial` from config (`trust.mjs:12-16`), and falls back to 0.5 for an
+unknown source (the §1.1 SQL used 0.3 for `external`, which is the table value, not the unknown-source fallback). The
+measured "18,897 / 18,897 rows equal `base`" holds for the **default** config; a person who overrides
+`trust.sourceInitial` gets trust recomputed to their values on the next maintenance run, which is the intended meaning of
+that key.
 
-Explicit / high-precision events — `forget`, supersede/correct, contradiction resolution, synthesis merge, quarantine,
-expiry — already express themselves through `status` / `decay_status` / `superseded_by`, not through trust; that stays.
-So "derived from explicit events" reduces, in this code base, to "trust = base". No new event→trust mapping is
-introduced; that would be a second accumulator (§3.1).
+One function in `trust.mjs`, used by `insertMemory` (which loses its `trust` parameter: orca-correction's 0.8 is now its
+tag; the contradiction merge `resurrect.mjs:312` inserts a `cron_consolidated` row at 0.85 like every consolidation) and
+by the daily re-derivation (§2.4). Explicit events (forget, supersede/replace, contradiction resolution, synthesis merge,
+quarantine, expiry) keep acting through `status` / `decay_status`; no event→trust mapping is added.
 
 ### 2.2 Writers
 
-- `adjustTrust` and the trust/counter half of `applyOutcomeToSubset` are deleted. Every feedback path keeps writing its
-  outcome and evidence to `memory_feedback` exactly as now (`noteFeedback`, `outcome_locked`, `_partial`). That table is
-  the evidence for the recall report (#570 follow-up); it is never pruned (no `DELETE FROM memory_feedback` exists).
-- `helpful_count` / `unhelpful_count` are **frozen**: no writer increments them any more; their values stay as history.
-- `resurrect keep` (grey / quarantine / alert) stops writing `trust_score`; it keeps its status change and audit row.
-  A person saying "keep" means "un-archive / un-quarantine", which is a status; under derived trust the row is already at
-  `base`.
+- `adjustTrust` is deleted. `applyOutcomeToSubset` keeps only its `memory_feedback` write (`outcome = <x>_partial`,
+  `outcome_locked = 1`). Every feedback path still records outcome and evidence in `memory_feedback` (never pruned).
+- `helpful_count` / `unhelpful_count` are **frozen** — no writer increments them; values stay as history.
+- `resurrect` keep paths (quarantine keep, cross-scope `keep_project`) stop writing `trust_score`; they keep their status
+  change and audit row. `security.quarantine.resurrect_trust` becomes dead and is deleted.
 
 ### 2.3 Readers
 
 | Reader | Change |
 |---|---|
-| retrieval tie-breaks, prompts, display | none |
-| `priority.mjs` | drop `frequencyFactor` (it reads the frozen noise counters); priority = `base × recency × max(trust, 0.2)` |
-| trust-floor archive (`daily-maintenance.mjs:70-74`, `tier15.mjs:91-95`) | **deleted** — `base` ≥ 0.3, so it is unreachable, and it was the main destructive path |
-| tier-1.5 low-trust cluster quarantine (`tier15.mjs:126-190`) | **deleted**, with its config block `security.tier1_5_security` retired per `2026-08-19-dead-key-disposition.md` — `base` ≥ 0.3 > `trust_max` 0.2, so it is unreachable; the pattern scanners (tier 1/2/3, revalidation, LLM security audit) remain |
-| security-audit pool C (`unhelpful_count >= 3`), `resurrect --grey` (`0.1–0.2`) | left in place, **flagged for cleanup** (Rule 7): non-destructive selections that now return empty. Removing a CLI mode and a diagnose/CLI field is a separate, user-visible change |
+| retrieval tie-breaks, LLM prompts that show `trust`, display | none |
+| `priority.mjs` | `frequencyFactor` deleted; priority = `type base × recency × max(trust, 0.2)` |
+| trust-floor archive (`daily-maintenance.mjs:70-74`, `tier15.mjs:91-95`) | **deleted** (unreachable: `base` ≥ 0.3; it was the main destructive path) |
+| tier-1.5 low-trust cluster quarantine (`tier15.mjs:126-190`) | **deleted**; config block `security.tier1_5_security` deleted |
+| security-audit pool A (`trust 0.2–0.5` joined to `unhelpful` feedback by `LIKE '%'||id||'%'`, which also matches `12` inside `123`) and pool C (`unhelpful_count >= 3`) | **deleted** with keys `security.audit.pool_a` / `pool_c`; pool B (same-day source cluster) stays. The LLM prompt no longer shows `helpful` / `unhelpful` (the LLM can quarantine, and the counters are frozen regex noise). `diagnose` and `admin` stop printing pool A/C yields |
+| `resurrect --grey` (0.1–0.2) | **deleted**. Bare `ccmem resurrect` (which ran grey mode, `cli.mjs:393`) becomes a usage error listing the remaining modes; `commands/resurrect.md` follows. `stats` drops `grey_zone` (`stats.mjs:125`, `cli.mjs:1760`) |
 | `helpful_count = 0` decay guards | none (frozen; one row differs) |
 
-### 2.4 Repair (daily maintenance, idempotent)
+### 2.4 Daily re-derivation (invariant, every run)
 
-A new step `repairDerivedTrust(db)` at the top of `runDailyMaintenance`, in one `BEGIN IMMEDIATE` transaction:
+In one `BEGIN IMMEDIATE`: for every row with `ABS(trust_score - deriveTrust(row)) > 1e-9`, set `trust_score =
+deriveTrust(row)` **without touching `updated_at`** (it drives `candidate_expire → archived` after 30 d; the audit row
+records when). One `writeAuditMany(db, 'trust_rederived', ids, {count, prev})` per run with changes, `prev` mapping id →
+old value. A second run changes nothing and writes nothing.
 
-1. **Trust.** For every row with `ABS(trust_score - deriveTrust(row)) > 1e-9`: set `trust_score = deriveTrust(row)`.
-   Rows touched are recorded by one `writeAuditMany(db, 'trust_rederived', ids, {count, prev: {id: trust}})` per run
-   (only when count > 0; the `prev` map makes the step exactly reversible). Second run: zero rows differ → no write, no
-   audit. Expected first run: ~1,530 rows (every row with `unhelpful_count>0`, plus the one `helpful_count>0` row).
-2. **Floor-archived rows come back.** A row is restored to `decay_status='active'` iff all hold:
-   `decay_status='archived' AND status='active' AND expire_reason IS NULL AND unhelpful_count > 0` **and** its legacy
-   trust (`MAX(0, base - 0.10 × unhelpful_count + 0.025 × helpful_count)`, the value the old writer would have left, which
-   equals the stored pre-repair value for every measured row) is `< 0.1` **and** no audit row targets it with
-   `forget`, `orca_correction_superseded`, `security_quarantine_sunset`, `revalidation_resurrect`,
-   `security_quarantine_resurrect`, or `memory_expired`. Each restore writes `trust_floor_archive_reverted` with
-   `{previous_decay_status:'archived'}`. Step 2 must evaluate the legacy predicate from the counters, not from the stored
-   trust, so it is order-independent with step 1 and idempotent (a restored row is no longer `archived`). Expected: 468.
-3. **Low-trust-cluster quarantines are released.** For rows `decay_status='quarantine'` whose latest
-   `security_quarantine_in` audit has reason `tier1_5_heuristic_cluster`: re-run the same scans revalidation runs
-   (`tier1Scan`, `secretScan` for global, `evaluateTier2`); a clean row goes to `active`, `quarantined_at = NULL`, audit
-   `security_quarantine_released {reason:'premise_removed'}`; a row with a hit stays quarantined and gets
-   `revalidation_quarantine_in`-style audit with the pattern, so it is now quarantined for a real reason. Expected: ≤ 27.
-4. Rebuild the injection cache for every touched scope (global and each `project_key`).
+### 2.5 One-time repair (runs once, gated)
 
-All three predicates are code (Rule 5); no LLM.
+Runs at the start of daily maintenance only while `config_kv` lacks `repair.trust_expiry_v1`:
 
-### 2.5 Schema
+1. `createMigrationBackup(getDbPath(), db)` (`db.mjs:143`) — a verified `global.db.bak.<epoch>` under the existing
+   naming and pruning. If it throws, the repair is skipped, `repair_trust_expiry_error` is audited, and the next daily run
+   retries. No DDL.
+2. In one `BEGIN IMMEDIATE`, **before** the re-derivation (it reads the stored, pre-repair trust; `0.5 − 0.1 × 4` is stored
+   as `0.10000000000000003`, so the test is the stored `trust_score < 0.1`, not a recomputed formula):
+   - **Floor-archived rows come back**: `status='active' AND decay_status='archived' AND expire_reason IS NULL AND
+     unhelpful_count > 0 AND trust_score < 0.1`, **and** every audit row targeting it has an action in the allow-list
+     {`summarize_pending_applied`, `summarize_skip_duplicate`, `synthesis_dedup_merged`, `contradiction_detected`,
+     `cross_project_detected`, `security_alert_emitted`, `revalidation_flagged`}, **and** no acknowledged
+     `contradiction_alerts` / `cross_scope_alerts` row names it. (An allow-list, because several human and rule archive
+     paths write no audit row or write one this design does not know: contradiction `keep_a`/`keep_b`, cross-scope
+     `forget_both`, stale-check, fast-expire, orca-correction supersede.) Set `decay_status='active'`; audit
+     `trust_floor_archive_reverted {previous_decay_status:'archived'}`. Measured on the 2026-12-02 copy: the audits on
+     the 468 candidates are only `contradiction_detected` (12), `summarize_skip_duplicate` (53),
+     `synthesis_dedup_merged` (59); no acknowledged alert names any of them.
+   - **Low-trust-cluster quarantines are released**: rows whose latest `security_quarantine_in` has reason
+     `tier1_5_heuristic_cluster`, with no `security_quarantine_resurrect` after it, currently either `quarantine`, or
+     `archived` with a later `security_quarantine_sunset` as their latest archiving audit (the sunset fires at 30 d, so
+     rows quarantined 2026-11-20 reach it mid-December). Each is re-scanned with `tier1Scan`, `secretScan` (global
+     scope) and `evaluateTier2` (`force_demote` = hit) as revalidation does. Clean → `decay_status='active'`,
+     `quarantined_at=NULL`, audit `security_quarantine_released {reason:'premise_removed', previous_decay_status}`. Hit →
+     left unchanged; the pattern is listed in the summary audit.
+   - **`last_touched_at` backfill**: `UPDATE memories SET last_touched_at = created_at WHERE last_touched_at = 0`
+     (exactly 0).
+   - Write the marker, commit, audit `repair_trust_expiry_applied {backup, restored, released, kept_quarantined,
+     touched_backfilled}`.
+3. Rebuild every injection cache (global and each project key with a cache row or a memory).
 
-**None.** `base` is a function of `source` and `tags`; counters stay; evidence lives in `memory_feedback` and
-`audit_log`. The dead `trust_summary` column is not repurposed.
+Running once is what makes these steps safe: as a daily rule over frozen counters they would un-archive rows that a
+later stale-check, fast-expire or human verdict archived without an audit row.
 
-### 2.6 What shows it is working
+### 2.6 Schema
 
-`admin diagnose` gains one line, `trust.derived_drift`: the count of live rows with `trust_score != deriveTrust(row)`
-and the count of live rows with `trust_score < 0.3`. Both must be 0 after the first maintenance run and stay 0; a non-zero
-value means a new writer appeared (a regression), not a tuning question. Secondary, one-off: the exposure table in §1.1
-flattens (every bucket's average trust equals its source base), and live row count rises by the restored rows.
-Whether memories are *useful* is not measured by trust any more; that is the recall report (#570 follow-up) reading
-`memory_feedback`, and the frozen-corpus retrieval evaluation (`2026-11-30-retrieval-evaluation-design.md`), which must be
-re-run once on a copy after rollout because the stable section changes membership.
+**None.** `base` is a function of `source`, `tags` and config; counters stay; evidence lives in `memory_feedback` and
+`audit_log`; the marker lives in `config_kv`.
 
-## 3. Design B — every time-bound row gets a date, and the date is a reversible status change
+### 2.7 `last_touched_at` at insert
 
-### 3.1 Rule
+`insertMemory` stores `now` when `lastTouchedAt` is null/undefined, the given value otherwise. With the frozen counters,
+no "touched on use" writer remains (`trust.mjs:37,50` were the only ones), so recency is age since insert. Retrieval
+evaluation baselines (`scripts/analysis/retrieval-eval.mjs:167` inserts without `lastTouchedAt`) shift once.
 
-A row with `temporal_type = 'time-bound'` always has an `expires_at`. Its basis is recorded in `expire_reason` **when the
-date is set**:
+### 2.8 What shows it is working
 
-| `expire_reason` | Who sets the date | Value |
+`admin diagnose` gains `trust.derived_drift`: count of live rows whose `trust_score` differs from `deriveTrust`, and count
+of live rows below 0.3. Both 0 after the first run and stay 0; non-zero means a new writer (regression). Usefulness of
+memories is the recall report's job (#570 follow-up, reading `memory_feedback`), plus a re-run of the frozen-corpus
+retrieval evaluation on a copy.
+
+## 3. Design B — every time-bound row gets a date; expiry is a reversible status change
+
+### 3.1 Rule and basis
+
+A row with `temporal_type = 'time-bound'` has an `expires_at`, unless it is pinned. `expire_reason` records the basis
+**when the date is set**:
+
+| `expire_reason` | Set by | `expires_at` |
 |---|---|---|
-| `explicit` | `ccmem save --expires` (unchanged) | the given date |
-| `model` | extraction emitted `expires_in_days` | `created_at + clamp(expires_in_days, 1, 365) d` |
-| `default_ttl` | neither | `created_at + expiry.time_bound_default_days` (default **30**) |
-| `kept` | maintenance, when a person pinned the row (§3.4) | `expires_at` NULL |
+| `NULL` (explicit) | `ccmem save --expires` (unchanged: it writes no reason) | the given date |
+| `model` | extraction emitted `expires_in_days` | `created_at + clamp(expires_in_days, 1, 365)` days |
+| `default_ttl` | neither | `created_at + expiry.time_bound_default_days` (default 30) |
+| `kept` | maintenance, for a pinned time-bound row | NULL |
 
-This changes the meaning of `expire_reason` from the 2026-11-30 spec's M8 ("archive-time marker only") to "basis of the
-date". The archive step changes from `SET expire_reason = 'explicit'` to `SET expire_reason = COALESCE(expire_reason,
-'explicit')`. No production row has `expire_reason` set (count 0), so nothing written under the old meaning is
-reinterpreted.
+The existing archive step changes `SET expire_reason = 'explicit'` to `SET expire_reason = COALESCE(expire_reason,
+'explicit')` — the 2026-11-30 spec's M8 ("archive-time marker only") is superseded; no production row has a reason (0).
+The `memory_expired` audit gains `previous_decay_status`, and the whole archive step is one transaction.
 
 ### 3.2 Write path
 
-- `insertMemory`: when `temporalType === 'time-bound'` and `expiresAt` is null, set `expiresAt = now + ttl` and
-  `expire_reason = 'default_ttl'`; when the caller passes `expiresInDays`, clamp and set `'model'`. `permanent` + date
-  stays refused (unchanged); `temporary` / NULL get no date.
-- Extraction schemas (`summarize-pending.mjs:41`, `weekly-synthesis-v2.mjs:28`) gain an optional integer
-  `expires_in_days`, and the prompt one line: "for time-bound content, `expires_in_days` = how long the stated state is
-  likely to stay true". The value is only forwarded when `temporal_type === 'time-bound'` (so a model that pairs it with
-  `permanent` cannot make the insert throw).
-- Config: `expiry.time_bound_default_days` (default 30; `0` disables, §3.5) and `expiry.model_max_days` (365).
+- `insertMemory({temporalType:'time-bound'})` with no `expiresAt`: `expiresInDays` given → clamp, `model`; else
+  `default_ttl` when the TTL > 0. Pinned inserts get `kept`. Other temporal types get no date; `permanent` + date stays
+  refused.
+- Schemas `summarize-pending.mjs:41` and `weekly-synthesis-v2.mjs:28` gain optional integer `expires_in_days`; the
+  weekly prompt's temporal line says what it means. Callers forward it only when `temporal_type === 'time-bound'`.
+- Config: `expiry.time_bound_default_days` (30). 365 is a constant, not a key.
 
-### 3.3 Backfill (daily maintenance, idempotent)
+### 3.3 Daily dating pass (invariant)
 
-Before the existing expiry step (`daily-maintenance.mjs:57-68`):
+One transaction, no `updated_at` writes:
 
-```sql
-UPDATE memories SET expires_at = created_at + :ttl_ms, expire_reason = 'default_ttl', updated_at = :now
-WHERE temporal_type = 'time-bound' AND expires_at IS NULL AND expire_reason IS NULL AND pinned = 0
-```
+1. `kept`: `temporal_type='time-bound' AND pinned=1 AND (expire_reason IS NULL AND expires_at IS NULL OR expire_reason IN
+   ('default_ttl','model'))` → `expires_at=NULL, expire_reason='kept'`; if the row's latest audit is `memory_expired`,
+   `decay_status` returns to that audit's `previous_decay_status` (audit `memory_expiry_reverted`).
+2. When TTL = 0 (switch-off): every `default_ttl` row → `expires_at=NULL, expire_reason=NULL`, with the same restore rule.
+   When TTL > 0: backfill `temporal_type='time-bound' AND expires_at IS NULL AND expire_reason IS NULL AND pinned=0` →
+   `expires_at = created_at + TTL, expire_reason='default_ttl'`.
 
-The existing step then archives every dated row whose date has passed, with its `memory_expired` audit — same mechanism
-as `e6f9989`: a status change, never a delete; the read paths (`injectable.mjs:19`, the retrieval statements at
-`retrieval.mjs:91,210,231,254,276,616`) already exclude a passed date even before the archive step runs. A second run
-matches nothing. The backfill also covers rows in `archived` / `candidate_expire` / `quarantine` (the predicate has no
-`decay_status` term) so a later restore cannot bring back an undated time-bound row; the archive step skips rows already
-archived.
+The existing archive step then archives passed dates. The read paths already exclude a passed date
+(`injectable.mjs:19`, `retrieval.mjs`, the stable reader `context-file.mjs:226-233`). The backfill has no status term:
+39 superseded time-bound rows get dated too, and `ccmem revert` (`revert.mjs:83`) of such a row brings it back
+archived — correct, it is past its date.
 
 ### 3.4 Keeping one row
 
-`ccmem pin <id>` is the existing "this matters" verb. Maintenance: rows with `pinned = 1 AND expire_reason IN
-('default_ttl','model')` get `expires_at = NULL, expire_reason = 'kept'`; if their only archive cause was expiry (latest
-archiving audit is `memory_expired`, no later `forget`), `decay_status` goes back to `active`, audit
-`memory_expiry_reverted`. `kept` is excluded from the backfill predicate, so the row stays kept after unpinning.
-Explicit dates (`expire_reason='explicit'`) are never touched — a person set them.
+`ccmem pin <id>` → next maintenance marks it `kept` and restores it if expiry archived it. Unpin later: `kept` is outside
+the backfill predicate, so it stays undated. Pinning also forces the row to the top of the stable section; production has
+0 pinned rows today. Explicit (`--expires`) dates are never touched by pin.
 
-### 3.5 First run: hundreds of rows at once — is that right?
+### 3.5 First run
 
-With 30 days, the first maintenance after rollout archives every live time-bound row older than 30 days: 777 of 977
-(226 + 144 + 407), plus it dates the 200 younger ones. 60 days would archive 551; 90 days, 407.
-
-Yes, with 30. The sample shows these are mostly dated status snapshots, already stale and returned by retrieval as if
-current; the stale ones are the problem the issue names. The cost is the mislabelled durable ones (estimate 10–17 % of
-the sample, i.e. on the order of 80–130 rows, among them some of the 91 time-bound `rule` rows). That cost is bounded:
-expiry archives, every archive has a `memory_expired` audit row, and §3.4 / §3.6 bring rows back without data loss.
-Staggering (e.g. `max(created_at + ttl, rollout + k days)`) was considered and rejected (§4) — it delays the same
-outcome without adding information.
+With 30 days, the first run archives every live time-bound row older than 30 days: 777 of 977 (551 at 60 d, 407 at 90 d),
+and dates the rest. The sample shows mostly stale status snapshots; mislabelled durable rows (estimated 10–17 %) come back
+by pin or switch-off without loss (controller decision 2: 30 days).
 
 ### 3.6 Diagnose
 
-`temporal.time_bound_without_expiry` prints `<count>` and the first 20 ids (`…and N more`). Its suggestion becomes:
-"daily maintenance dates these; a non-zero count after a maintenance run means maintenance is not running — check `ccmem
-admin daemon status`". After rollout the count is 0 and stays 0, which makes the line a canary. A second line
-`temporal.expired_by_basis` reports archived-by-expiry counts per `expire_reason` over the tuning window.
-
-### 3.7 Schema
-
-**None.** `expires_at` and `expire_reason` exist (migration 023).
+`temporal.time_bound_without_expiry` uses the backfill predicate exactly, is suppressed when TTL = 0, and prints
+`<count>` plus the first 20 ids (`… and N more`). Its advice: maintenance dates these; non-zero after a run means
+maintenance is not running (`ccmem admin daemon status`).
 
 ## 4. Alternatives rejected
 
 | Alternative | Why not |
 |---|---|
-| Keep the accumulator, fix the positive matcher (fuzzy/LLM match) so helpful balances unhelpful | Two noisy signals do not cancel into a true one; the unhelpful side is the larger error (842 of 900 are a keyword list on the *next* prompt). Still destroys memories via the floor while it is being tuned. |
-| Keep the accumulator, raise thresholds / shrink the step | Same feedback loop (most-injected → most penalised), slower. Not self-repairing. |
-| Derive trust from events, with forget/contradiction/merge mapped to trust deltas | Those events already act on status; mapping them into trust as well is a second channel for the same fact and a new accumulator. |
-| One-off SQL repair (`trust + 0.1 × unhelpful_count`, zero the counters) | Needs a human to run it (violates the goal), is not idempotent without destroying the counters, and leaves 267 floor-clamped rows unrepairable. Derivation handles both. |
-| Store a per-row `base_trust` (schema 25) | Unnecessary: base is a function of `source` + `tags` for 18,897 / 18,897 measured rows. A schema change right after 24 costs a migration, a rehearsal and a rollback for zero information. Re-open only if a future writer needs a base that is not such a function. |
-| Repurpose the dead `trust_summary` column for the base | Hidden meaning in a misnamed column — debt. |
-| Restore floor-archived rows only when a person asks (`resurrect`) | Violates "no human step"; 468 rows, 372 of them rules. |
-| B: keep the 2026-11-30 decision (explicit dates only; legacy rows stay inert) | That spec rejected defaults because a wrong date would "silently delete". Since `e6f9989`, expiry is an archive with an audit row, and this design adds automatic reversal (§3.4, §6). With the human's goal (no manual step), inert labels on 977 rows are the worse outcome. **This supersedes that spec's alternatives 1 and 2 and its Risk 3** (Rule 7: the newer measured evidence wins; that spec's text stays unedited). |
-| B: let the model emit an absolute date | Hallucinated or mis-anchored dates (transcript time vs now). A clamped relative day count from `created_at` cannot land in the past or decades out. |
-| B: LLM review of every legacy row (reuse weekly stale-check) | ~977 judgments of cost and non-reproducible output for what a deterministic rule decides acceptably; stale-check remains as a complementary, weekly path. |
-| B: stagger the first-run expiry | Same end state later; the rows are already stale today. |
-| B: date from `last_touched_at` | It is 0 on 97 % of live rows (§1.3). |
-| B: also date `temporary` | 1,058 live rows, different label, no issue asks; decide after B has run (open question 3). |
+| Keep the accumulator, fix the positive matcher | Two noisy signals do not cancel into a true one; 842 of 900 penalties come from a keyword list on the next prompt. |
+| Keep the accumulator, shrink the step | Same feedback loop (most injected → most penalised), slower; not self-repairing. |
+| Map forget / contradiction / merge into trust deltas | They already act on status; a second channel is a new accumulator. |
+| One-off manual SQL repair | Needs a human; leaves the 267 floor-clamped rows unrepairable. |
+| Restore / release as a daily rule | Un-archives rows a later unaudited path archived (review #1). |
+| Store `base_trust` (schema 25) / repurpose `trust_summary` | Base is a function of `source` + `tags`; a migration buys nothing; a misnamed column is debt. |
+| Keep pool A without the feedback join | Selects every auto row (all 0.5); meaningless. |
+| B: explicit dates only (2026-11-30 decision) | Leaves 977 inert labels; expiry is now a reversible archive. Supersedes that spec's alternatives 1–2 and Risk 3 (its text stays). |
+| B: model emits an absolute date | Mis-anchored dates; a clamped day count from `created_at` cannot land decades out. |
+| B: LLM review of each legacy row | ~977 non-reproducible judgments for what a rule decides; stale-check stays as a weekly complement. |
+| B: stagger the first run / date from `last_touched_at` | Same end state later / column was 0. |
 
 ## 5. Rollout (no human step)
 
-1. Code merges; the daemon picks it up through its existing self-restart on code change
-   (`2026-11-30-daemon-code-freshness-design.md`; `daemon_self_restart` audit rows exist in production).
-2. The next `daily_maintenance` lease runs `repairDerivedTrust` (§2.4), then the time-bound backfill and expiry (§3.3).
-   Both steps are idempotent; later runs are no-ops unless a regression or a new undated row appears.
-3. Every hook path stops writing trust the moment the new code is loaded (hooks run fresh per invocation).
-4. Order inside maintenance: trust repair → backfill → expiry archive → (existing steps). Restoring a floor-archived row
-   that is also time-bound and past its date is then immediately re-archived as `memory_expired` — the correct outcome
-   with the correct reason.
-
-No migration, no backup step beyond the existing ones: nothing is deleted, the counters and `memory_feedback` are kept,
-and every changed row has an audit row carrying its previous value. (Iron rule 1 governs commands a developer runs; the
-daemon already rewrites `decay_status` daily without a backup.)
+The daemon self-restarts on code change. The next `daily_maintenance` runs, in order: one-time repair (§2.5, once) →
+trust re-derivation (§2.4) → dating pass (§3.3) → expiry archive → existing steps. Hooks stop writing trust at once.
+Nothing is deleted; every changed row has an audit row with its previous value; the one-time step is preceded by a
+verified backup.
 
 ## 6. Reversibility
 
-- **Trust:** `trust_rederived` audit rows carry `prev` per id; restoring them is one loop. The legacy value is also
-  recomputable from the frozen counters. Floor restores and quarantine releases each have their own audit row naming the
-  previous `decay_status`.
-- **Expiry, one row:** `ccmem pin <id>` (§3.4).
-- **Expiry, all defaults:** set `expiry.time_bound_default_days` to `0`. Maintenance then un-dates every
-  `expire_reason='default_ttl'` row (`expires_at = NULL, expire_reason = NULL`) and returns to `active` each one whose
-  latest archiving audit is `memory_expired` with no later `forget`; audit `memory_expiry_reverted`. `model` and
-  `explicit` dates are untouched. This is the same function as §3.4 with a wider predicate.
-- **Code:** `git revert` restores the accumulator; nothing in the data prevents it.
+- Trust: `trust_rederived.prev`; counters frozen, so the legacy value is recomputable. Restores/releases each carry
+  `previous_decay_status`. The one-time backup restores everything before the repair.
+- Expiry, one row: pin. All defaults: `expiry.time_bound_default_days: 0`. Restores go back to the recorded
+  `previous_decay_status` (a quarantined row that expired returns to quarantine).
+- Code: `git revert`.
 
 ## 7. Acceptance criteria
 
-Each criterion is a test in the isolated runner (`npm test` with the named file; the runner gives every test a temp
-HOME/data root). Each names the mutation that must turn it red; the mutation is applied in a `git clone --local` copy and
-the red is observed, not assumed.
+Tests run in the isolated runner. Each mutation is applied in a `git clone --local` copy and seen red.
 
 | # | Criterion | Mutation that must turn it red |
 |---|---|---|
-| A1 | Driving each feedback path (neg keyword, self-correction, verbatim reference, L1 cosine affirmative) leaves every column of the injected `memories` rows byte-identical and records the outcome in `memory_feedback` (`tests/unit/trust.test.mjs`, `tests/integration/tier15-feedback.test.mjs` updated) | restore the `adjustTrust(db, id, outcome)` call in `markOutcomeForIds` |
-| A2 | Repair: fixtures `{auto, trust 0.2, unhelpful 3}` → 0.5; `{auto, trust 0, unhelpful 9}` → 0.5; `{auto, tags quarantine_at_write, trust 0.3}` → 0.3 unchanged; `{external, tag orca-correction, 0.8}` unchanged. Second run writes zero rows and zero audit rows | (a) drop the `quarantine_at_write` cap from `deriveTrust`; (b) make the repair additive (`trust + 0.1 × unhelpful_count`) — the second run then changes rows |
-| A3 | Floor restore: archived `{unhelpful 6, trust 0}` with no audit → `active` + `trust_floor_archive_reverted`; the same row with a `forget` audit stays archived; an archived row with `unhelpful 1` (legacy trust 0.4) stays archived | remove the `forget` exclusion; remove the legacy-trust `< 0.1` term |
-| A4 | Cluster release: a `tier1_5_heuristic_cluster` row with clean content → `active`; one whose content hits a tier-1 pattern stays `quarantine` with an audit naming the pattern | skip the re-scan |
-| A5 | Stable rank ignores the counters: two rows identical except `unhelpful_count` 10 vs 0 get equal `computePriority` (`tests/unit/priority.test.mjs`) | reinstate `frequencyFactor` |
-| A6 | No trust-floor or low-trust-cluster path remains: `node --test` asserting that a row with `trust_score 0.05` (hand-set) survives `runDailyMaintenance` and `maybeRunTier15` with `decay_status` unchanged | re-add the `trust_score < 0.1` UPDATE in either file |
-| A7 | `diagnose` reports `trust.derived_drift` = 0 after repair, and 1 after a test hand-sets one row's trust | compute drift against stored trust instead of `deriveTrust` |
-| B1 | `insertMemory({temporalType:'time-bound'})` stores `expires_at = created_at + 30 d`, `expire_reason='default_ttl'`; `temporary`/`permanent`/NULL store NULL | delete the default branch |
-| B2 | `expires_in_days` 0 → 1 d, 10,000 → 365 d, `'model'`; with `temporal_type='permanent'` it is ignored and the insert succeeds | remove the clamp; forward the value regardless of type (insert then throws) |
-| B3 | Backfill: undated time-bound rows aged 10 d and 40 d → both dated, the 40-d one archived with `memory_expired` in the same run; a pinned one untouched; second run writes nothing (`tests/integration/memory-expiry.test.mjs`) | drop `expires_at IS NULL` from the backfill predicate (second run rewrites); drop `pinned = 0` |
-| B4 | Archive keeps the basis: an expired `default_ttl` row is archived with `expire_reason` still `default_ttl` | restore `SET expire_reason = 'explicit'` |
-| B5 | Reversal: with `time_bound_default_days: 0`, a `default_ttl`-archived row returns to `active` undated; an `explicit`-archived row and a `forget`-after-expiry row stay archived. Pinning one `default_ttl`-archived row restores it with `expire_reason='kept'` and the next backfill leaves it undated | drop `expire_reason='default_ttl'` from the reversal predicate; omit `kept` from the backfill exclusion |
-| B6 | Diagnose with 25 undated time-bound fixtures prints `25`, exactly 20 ids, and `…and 5 more`, and no `save --expires` advice | revert to `rows.join(', ')` |
-| B7 | A backfilled row whose date has passed is absent from `retrieveMemories` and from `injection_cache.member_ids` before the archive step runs (reuses the #568 predicate tests) | remove the expiry term from `injectable.mjs` |
+| A1 | Each feedback path (neg keyword, self-correction, verbatim reference, L1 cosine) leaves the injected `memories` rows byte-identical and records the outcome | (a) re-add a `trust_score - 0.10` UPDATE in the unhelpful path; (b) re-add a trust UPDATE in `applyOutcomeToSubset` |
+| A2 | Re-derivation: `{auto, 0.2}` → 0.5, `{auto, 0}` → 0.5, `quarantine_at_write` row stays 0.3, `orca-correction` row stays 0.8, `updated_at` unchanged; second run writes no row and no audit | drop the `quarantine_at_write` cap; set `updated_at` in the UPDATE; make it additive |
+| A3 | One-time restore: archived `{unhelpful 6, trust 0}` with only harmless audits → active; one with a `forget` audit stays; one named by an acknowledged contradiction stays; one with `unhelpful 4`, stored `0.10000000000000003` stays | remove the allow-list check; remove the acknowledged-alert check; compare a recomputed formula instead of stored trust |
+| A4 | The repair runs once: a row archived after the marker exists (same shape as A3's restorable row) stays archived on the next run, and the next run writes no repair audit | drop the marker check |
+| A5 | Cluster release: clean quarantined row → active; one with a tier-1 hit stays quarantined; a sunset-archived cluster row → active; a cluster row with a later `security_quarantine_resurrect` untouched | skip the re-scan; drop the sunset branch |
+| A6 | Floor and cluster rules are gone: with config `trust.sourceInitial.auto_inferred: 0.05`, a row at 0.05 survives `runDailyMaintenance` and `maybeRunTier15` un-archived and un-quarantined | re-add the `trust_score < 0.1` archive UPDATE |
+| A7 | `computePriority` is equal for two rows that differ only in `unhelpful_count` | reinstate `frequencyFactor` |
+| A8 | `last_touched_at`: insert without it stores ~now; one-time repair sets 0 → `created_at` and leaves non-zero rows alone | revert `save.mjs:113`; drop the backfill |
+| A9 | Security audit candidates are pool B only; the prompt has no `helpful`/`unhelpful` | restore the counters in the prompt |
+| A10 | Bare `ccmem resurrect` exits non-zero with the mode list; `stats` has no `grey_zone`; deleted keys load and are reported unknown (`deleted-config-keys.test.mjs`) | restore the bare-resurrect grey branch |
+| A11 | `diagnose` drift = 0 after re-derivation, 1 after a hand-set trust | compute drift against stored trust |
+| B1 | Insert time-bound → `created_at + 30 d`, `default_ttl`; other types NULL | delete the default branch |
+| B2 | `expires_in_days` 0 → 1 d, 10,000 → 365 d, `model`; with `permanent` it is ignored and the insert succeeds | remove the clamp; forward regardless of type |
+| B3 | Dating pass: undated 10-d and 40-d rows dated, 40-d archived same run; an explicit-dated row (NULL reason) untouched; pinned undated row → `kept`; second run writes nothing | drop `expire_reason IS NULL` from the backfill (explicit row re-dated); drop `pinned = 0` |
+| B4 | Expired `default_ttl` row keeps its reason; `memory_expired` records `previous_decay_status` | restore `SET expire_reason = 'explicit'` |
+| B5 | Pin restores a `default_ttl`-archived row as `kept`; after unpin the next run leaves it undated; TTL 0 restores a `default_ttl` row and leaves an explicit one archived; a quarantined row that expired returns to `quarantine` | omit `kept` from the backfill exclusion; restore to `active` regardless |
+| B6 | Diagnose with 25 fixtures prints 25, exactly 20 ids, `and 5 more`; with TTL 0 it prints nothing | revert to `rows.join(', ')` |
+| B7 | A dated row whose date passed is absent from `retrieveMemories` and `selectStableRows` before the archive step | remove the expiry term from `injectable.mjs` |
 
-Production check after rollout (read-only, recorded with the commit it was observed on):
-`sqlite3 -readonly ~/.claude/ccmem/global.db "SELECT SUM(trust_score<0.3) FROM memories WHERE status='active' AND decay_status IN ('active','probation'); SELECT COUNT(*) FROM memories WHERE temporal_type='time-bound' AND expires_at IS NULL AND expire_reason IS NULL AND pinned=0;"` → `0` and `0`.
+## 8. Open questions — resolved by the controller (2026-12-02)
 
-## 8. Open questions
+1. Empty selectors: deleted (§2.3). 2. TTL 30 d, model clamp 1–365 hard-coded. 3. `temporary` / `half_life_days`: out of
+scope. 4. `last_touched_at`: fixed here with backfill and cache rebuild (§2.5, §2.7).
 
-1. **Delete or keep the now-unreachable non-destructive selectors** (security-audit pool C, `resurrect --grey`)? This
-   design leaves them and flags them; removing them changes CLI/diagnose output.
-2. **Default TTL 30 vs 60 days.** 30 archives 777 on day one, 60 archives 551. 30 matches the content sample; a reviewer
-   who weights mislabelled durable rows more should pick 60 — it is one config value, reversible either way.
-3. **`temporary` (1,058 live rows, never decays).** Same treatment with its own TTL, or a prompt that stops distinguishing
-   `temporary` from `time-bound`? Decide after measuring how B's expiries are received (`temporal.expired_by_basis`,
-   pin-restores).
-4. **Time-bound `rule` rows (91 live).** A rule is usually durable; should `rule` get a longer default, or should the
-   prompt be told rules are not time-bound? Not special-cased here (simplicity); the measured pin-restore rate decides.
-5. **Restoring floor-archived rows that a stale-check also archived.** The weekly stale-check path
-   (`weekly-synthesis.mjs:520-543` → `candidate_expire` → archived after 30 d) writes no audit, so a row archived by both
-   cannot be told apart and will be restored. Accepted: the stale-check can flag it again; adding an audit to that path
-   is a one-line follow-up.
-6. **The two adjacent defects in §1.3** need their own issues; the `last_touched_at = 0` bug in particular makes the
-   stable-section recency factor ≈ 0 for every non-permanent row.
+## Revision 1 — review round 1 (2026-12-02)
+
+Independent review findings and resolution (body above updated in place; the spec was not yet on `main`).
+
+| # | Finding | Resolution |
+|---|---|---|
+| 1 | Restore/release as daily rules would un-archive later legitimate archives | Run once behind `config_kv` marker `repair.trust_expiry_v1` (§2.5); only re-derivation and dating are daily |
+| 2 | Float boundary in legacy-trust formula | Stored `trust_score < 0.1`, evaluated before re-derivation (§2.5 step 2); A3 fixture |
+| 3 | Exclusion list incomplete / excluded human keeps | Allow-list of audit actions + acknowledged-alert check; measured on a copy (§2.5) |
+| 4 | Release not idempotent; missed sunset rows | Once only; sunset-archived cluster rows included; human resurrect excluded (§2.5) |
+| 5 | Backup before bulk rewrite | `createMigrationBackup()` first; failure skips and retries (§2.5) |
+| 6 | Expiry reversal lost prior state | `memory_expired.previous_decay_status`; restore when the latest audit is `memory_expired` (§3.1, §3.3) |
+| 7 | Derived writes touched `updated_at` | Re-derivation and dating never write `updated_at` (§2.4, §3.3) |
+| 8 | Diagnose predicate ≠ backfill; pinned rows | Same predicate; suppressed at TTL 0; pinned → `kept` (§3.3, §3.6) |
+| 9 | Pool A feedback join, counters in prompt, LIKE substring bug | Pools A and C deleted; counters out of the prompt (§2.3) |
+| 10 | Selector deletion scope | Bare resurrect usage error, stats grey_zone, pool displays, dead keys incl. `resurrect_trust` (§2.3, A10) |
+| 11 | `last_touched_at` needs backfill + cache rebuild; §1.3 claim wrong | One-time backfill + rebuild (§2.5, §2.7); §1.3 corrected |
+| 12 | Criteria that could not fail / missing | §7 rewritten: A4, A5, A8–A10, B3 explicit fixture, B5 unpin, B7 `selectStableRows` |
+| 13 | Config dependence; unknown-source fallback | Stated in §2.1 |
+| 14 | `model_max_days` key; TTL 0 semantics | Constant 365; TTL 0 specified as switch-off (§3.3) |
+| 15 | Transaction; superseded rows | Archive step in one transaction; superseded rows stated (§3.3) |
+| 16 | Evidence wording; pin flow | "No resurrect use" rests on the trust reconstruction (§1.1); 0 pinned rows; pin → unpin flow (§3.4) |

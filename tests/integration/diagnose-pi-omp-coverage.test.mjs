@@ -1,0 +1,145 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// #579: an agent can run all day with ccmem never hearing of it, and nothing said so. `admin diagnose` already compares
+// Codex's own session files with the sessions ccmem's hooks recorded (codexSessionReach, tester #452); the same count
+// now covers omp and pi, from their session directories (stat only, no file is read), with the same mode guard. It also
+// counts hook calls from an unrecognised --agent, which are otherwise attributed to no one (#577).
+// Every directory here is a temp dir; the real ~/.pi, ~/.omp, ~/.codex and ~/.claude/ccmem are never read.
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const CLI = path.join(ROOT, 'scripts/cli.mjs');
+const HOOK = path.join(ROOT, 'scripts/hook.mjs');
+const NODE = process.execPath;
+const base = mkdtempSync(path.join(tmpdir(), 'ccmem-diagnose-agents-'));
+const dataRoot = path.join(base, 'data');
+const piDir = path.join(base, 'pi-agent');
+const ompDir = path.join(base, 'omp-agent');
+const home = path.join(base, 'home');
+const cwd = path.join(base, 'cwd');
+for (const dir of [dataRoot, home, cwd]) mkdirSync(dir, { recursive: true });
+
+const env = {
+  ...process.env,
+  CCMEM_TEST_MODE: '1',
+  CCMEM_DATA_ROOT: dataRoot,
+  CCMEM_LAUNCHAGENT_DIR: path.join(base, 'launch-agents'),
+  CODEX_HOME: path.join(base, 'codex'),
+  CCMEM_PI_AGENT_DIR: piDir,
+  CCMEM_OMP_AGENT_DIR: ompDir,
+  HOME: home
+};
+for (const name of ['CCMEM_CONFIG_PATH', 'CCMEM_INTERNAL', 'PI_CODING_AGENT_DIR', 'PI_CODING_AGENT_SESSION_DIR']) delete env[name];
+process.env.CCMEM_TEST_MODE = '1';
+process.env.CCMEM_DATA_ROOT = dataRoot;
+process.env.CCMEM_PI_AGENT_DIR = piDir;
+process.env.CCMEM_OMP_AGENT_DIR = ompDir;
+
+const { openDb } = await import('../../scripts/lib/db.mjs');
+const { setMode } = await import('../../scripts/lib/mode.mjs');
+const { cmdAdminDiagnose } = await import('../../scripts/lib/admin/diagnose.mjs');
+const { installPi } = await import('../../scripts/lib/install/pi.mjs');
+
+test.after(() => rmSync(base, { recursive: true, force: true }));
+
+const diagnose = () => {
+  const result = spawnSync(NODE, ['--no-warnings', '--experimental-sqlite', CLI, 'admin', '--', 'diagnose'], { cwd, env, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout;
+};
+const diagnoseResult = async () => {
+  const db = openDb();
+  try {
+    return await cmdAdminDiagnose(db, { cwd });
+  } finally {
+    db.close();
+  }
+};
+const withDb = (fn) => {
+  const db = openDb();
+  try { return fn(db); } finally { db.close(); }
+};
+
+// pi and omp both keep sessions/<cwd-slug>/<timestamp>_<session id>.jsonl; omp also nests a subagent's sessions in a
+// directory named after the parent file, which is deliberately one level too deep to count.
+function writeSession(agentDir, id, ageMs = 0) {
+  const dir = path.join(agentDir, 'sessions', '--work-demo--');
+  mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `2026-12-01T09-00-00-000Z_${id}.jsonl`);
+  writeFileSync(file, '{"type":"session","version":3}\n');
+  const at = (Date.now() - ageMs) / 1000;
+  utimesSync(file, at, at);
+  return file;
+}
+
+const PI_ID = '01a1ef40-133c-76bc-8110-b425a2740001';
+
+test('pi running with no install and no hook: zero coverage, with the install command (#579)', async () => {
+  writeSession(piDir, PI_ID);
+  writeSession(piDir, '01a1ef40-133c-76bc-8110-b425a2740002', 48 * 3600 * 1000); // outside the 24 h window
+  const subDir = path.join(piDir, 'sessions', '--work-demo--', `2026-12-01T09-00-00-000Z_${PI_ID}`);
+  mkdirSync(subDir, { recursive: true });
+  writeFileSync(path.join(subDir, '2026-12-01T09-01-00-000Z_01a1ef40-133c-76bc-8110-b425a2740003.jsonl'), '{}\n');
+
+  // mutation: remove the zero-coverage branch -> the line is missing, red
+  assert.match(diagnose(), /^pi {7}: running but zero coverage — 1 sessions on disk, 0 seen by ccmem; run `ccmem install pi`$/m);
+  const result = await diagnoseResult();
+  assert.deepEqual(result.pi_sessions_24h, { sessions: 1, missed: 1, installed: false, mode: 'active' });
+  // No omp directory at all: nothing to say about omp.
+  assert.deepEqual(result.omp_sessions_24h, { sessions: 0, missed: 0, installed: false, mode: 'active' });
+  assert.doesNotMatch(diagnose(), /^OMP {6}:/m);
+});
+
+test('pi installed but no hook has run: the line says to restart pi (#579)', async () => {
+  installPi({ agentDir: piDir, dataRoot, repoRoot: ROOT, execPath: NODE });
+  // mutation: ignore the install record -> the zero-coverage line again, red
+  assert.match(diagnose(), /^pi {7}: installed but no hook has run — 1 sessions on disk, 0 seen by ccmem; restart pi$/m);
+  assert.equal((await diagnoseResult()).pi_sessions_24h.installed, true);
+});
+
+test('a pi session the hooks recorded is not counted as missed (#579)', async () => {
+  withDb((db) => db.prepare(`INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at, agent)
+    VALUES (?, 'p', 0, 0, 0, 0, ?, 'pi')`).run(PI_ID, Date.now()));
+  writeSession(piDir, '01a1ef40-133c-76bc-8110-b425a2740004');
+  // mutation: count sessions without the session_context lookup -> 2 never reached, red
+  assert.match(diagnose(), /^pi {7}: extension installed; last 24h 2 sessions, 1 never reached the ccmem hooks$/m);
+});
+
+test('omp gets the same count from its own directory (#579)', async () => {
+  writeSession(ompDir, '01a1ef97-cb7c-7649-b87c-f052ac400001');
+  assert.match(diagnose(), /^OMP {6}: running but zero coverage — 1 sessions on disk, 0 seen by ccmem; run `ccmem install omp`$/m);
+});
+
+test('with ccmem off or in shadow the counts are not checked against the hooks, for pi and omp alike', async () => {
+  try {
+    for (const mode of ['off', 'shadow']) {
+      withDb((db) => setMode(db, mode));
+      const out = diagnose();
+      // mutation: ignore the mode -> a missed count / zero-coverage line again, red
+      assert.doesNotMatch(out, /zero coverage|no hook has run|never reached the ccmem hooks/, mode);
+      assert.match(out, new RegExp(`^pi {7}: last 24h 2 sessions; not checked against the ccmem hooks while ccmem mode is ${mode} \\(hooks record no session then; ccmem mode active\\)$`, 'm'));
+      assert.match(out, new RegExp(`^OMP {6}: last 24h 1 sessions; not checked against the ccmem hooks while ccmem mode is ${mode} `, 'm'));
+      const result = await diagnoseResult();
+      assert.equal(result.pi_sessions_24h.missed, null);
+      assert.equal(result.omp_sessions_24h.missed, null);
+    }
+  } finally {
+    withDb((db) => setMode(db, 'active'));
+  }
+});
+
+test('hook calls from an unrecognised agent are counted per value (#577)', async () => {
+  assert.doesNotMatch(diagnose(), /unrecognised agent/, 'omitted when zero');
+  for (let i = 0; i < 2; i += 1) {
+    const run = spawnSync(NODE, ['--no-warnings', '--experimental-sqlite', HOOK, 'prompt-submit', '--agent', 'bogus'],
+      { cwd, env, encoding: 'utf8', input: JSON.stringify({ session_id: `bogus-${i}`, cwd, prompt: 'hello' }) });
+    assert.equal(run.status, 0, run.stderr);
+  }
+  // mutation: drop the counter -> no line, red
+  assert.match(diagnose(), /^Hooks {4}: 2 hook calls from an unrecognised agent 'bogus'$/m);
+  assert.deepEqual((await diagnoseResult()).unrecognised_agents, [{ value: 'bogus', calls: 2 }]);
+});

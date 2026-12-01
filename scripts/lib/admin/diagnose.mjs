@@ -1,4 +1,4 @@
-import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { isLockRowAlive } from '../../daemon/lock.mjs';
 import { probeFile } from '../../daemon/tasks/embed-latency-probe.mjs';
@@ -9,6 +9,10 @@ import { getDbPath, getSchemaVersion, ftsDiagnostics } from '../db.mjs';
 import { getProvider } from '../embedding/provider.mjs';
 import { currentEmbeddingSig } from '../embedding/signature.mjs';
 import { codexHookTrust, getCodexHome } from '../install/codex.mjs';
+import { readManifest } from '../install/manifest.mjs';
+import { getOmpAgentDir } from '../install/omp.mjs';
+import { getPiAgentDir } from '../install/pi.mjs';
+import { getDataRoot } from '../paths.mjs';
 import { daemonCostFile, decisionDataFile, decisionDataSizeBytes, metricsFile } from '../metrics.mjs';
 import { fallbackProjectKey, resolveProjectKey } from '../project-key.mjs';
 import { collectInjectionRows, countNeverInjected } from '../recent-injections.mjs';
@@ -1335,6 +1339,57 @@ export function codexSessionReach(db, { codexHome = getCodexHome(), now = Date.n
   return { sessions: rollouts.size, subagent_sessions: subagentSessions, hooks_off: hooksOff, missed, mode };
 }
 
+// #579: the same reach count for omp and pi. Both keep `sessions/<cwd-slug>/<timestamp>_<session id>.jsonl`; omp nests a
+// subagent's sessions one level deeper (a directory named after the parent file), which this scan does not descend
+// into, so subagents ccmem skips on purpose are not counted. Names and mtimes only: no session file is read.
+const TREE_SESSION_NAME = /^.+_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
+
+function extensionInstalled(agent) {
+  try {
+    const manifest = readManifest(getDataRoot(), agent);
+    return Boolean(manifest?.target) && existsSync(manifest.target);
+  } catch {
+    return false;
+  }
+}
+
+export function treeSessionReach(db, agent, { sessionsDir, now = Date.now(), windowMs = 24 * 60 * 60 * 1000 } = {}) {
+  const since = now - windowMs;
+  const ids = new Set();
+  let slugs = [];
+  try { slugs = readdirSync(sessionsDir); } catch { /* no session dir: the agent never ran here */ }
+  for (const slug of slugs) {
+    let names = [];
+    try { names = readdirSync(path.join(sessionsDir, slug)); } catch { continue; }
+    for (const name of names) {
+      const match = TREE_SESSION_NAME.exec(name);
+      if (!match) continue;
+      try {
+        const stat = statSync(path.join(sessionsDir, slug, name));
+        if (stat.isFile() && stat.mtimeMs >= since) ids.add(match[1].toLowerCase());
+      } catch { /* vanished between readdir and stat */ }
+    }
+  }
+  const mode = getMode(db);
+  const installed = extensionInstalled(agent);
+  // Same guard as codexSessionReach: off or shadow records no session, so "missed" would only describe the mode.
+  if (mode !== 'active') return { sessions: ids.size, missed: null, installed, mode };
+  const seen = db.prepare('SELECT 1 FROM session_context WHERE session_id = ?');
+  let missed = 0;
+  for (const id of ids) if (!seen.get(id)) missed += 1;
+  return { sessions: ids.size, missed, installed, mode };
+}
+
+// #577: hook calls whose --agent was not recognised are attributed to no one; the metrics line names the value.
+export function unrecognisedAgentCalls(days) {
+  const counts = new Map();
+  for (const line of readMetricsLines(days)) {
+    if (typeof line.agent_unrecognised !== 'string') continue;
+    counts.set(line.agent_unrecognised, (counts.get(line.agent_unrecognised) ?? 0) + 1);
+  }
+  return [...counts].map(([value, calls]) => ({ value, calls }));
+}
+
 export async function cmdAdminDiagnose(
   db,
   {
@@ -1421,6 +1476,9 @@ export async function cmdAdminDiagnose(
     // rather than a guess. Never reads or prints a trusted_hash value.
     codex_hooks: codexHookTrust(),
     codex_sessions_24h: codexSessionReach(db),
+    omp_sessions_24h: treeSessionReach(db, 'omp', { sessionsDir: path.join(getOmpAgentDir(), 'sessions') }),
+    pi_sessions_24h: treeSessionReach(db, 'pi', { sessionsDir: process.env.PI_CODING_AGENT_SESSION_DIR || path.join(getPiAgentDir(), 'sessions') }),
+    unrecognised_agents: unrecognisedAgentCalls(days),
     daemon: {
       alive: daemonAlive,
       pid: lock?.holder_pid ?? null,

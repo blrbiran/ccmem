@@ -19,7 +19,7 @@ import { cmdOrcaCorrectionUpsert, cmdOrcaCorrectionWithdraw, OrcaCorrectionInput
 import { cmdOrcaOutcomeList, cmdOrcaOutcomeUpsert, OrcaOutcomeInputError, parseOrcaOutcomeInput, parseSinceDate } from './lib/cmd/orca-outcome.mjs';
 import { cmdPin } from './lib/cmd/pin.mjs';
 import { cmdPromote } from './lib/cmd/promote.mjs';
-import { cmdResurrect } from './lib/cmd/resurrect.mjs';
+import { cmdResurrect, RESURRECT_MODES, resurrectModeRequired } from './lib/cmd/resurrect.mjs';
 import { cmdRevert } from './lib/cmd/revert.mjs';
 import { cmdSave } from './lib/cmd/save.mjs';
 import { cmdShow } from './lib/cmd/show.mjs';
@@ -390,8 +390,10 @@ if (verb === 'mode' && args[0] == null) {
   // handled below with defaults, keep DB lazy until command path.
 }
 
-if (verb === 'resurrect' && args[0] == null) {
-  // handled below with defaults, keep DB lazy until command path.
+// #570: bare `resurrect` ran the grey-zone mode, which is gone; name the remaining modes and exit 64 before any DB open.
+if (verb === 'resurrect' && !RESURRECT_MODES.some((mode) => args.includes(mode))) {
+  process.stderr.write(`${resurrectModeRequired().message}\n`);
+  process.exit(64);
 }
 
 if (verb === 'save' && args[0] != null) {
@@ -1513,7 +1515,7 @@ try {
           `  last scan stats  : ${security.last_run.candidates_scanned} candidates / ${security.last_run.quarantined} quarantined / ${security.last_run.alerts_emitted} alerts / ${security.last_run.llm_calls} LLM calls / ${security.last_run.duration_ms}ms\n`
         );
         process.stdout.write(
-          `  pool yields      : A=${security.last_run.pool_a} B=${security.last_run.pool_b} C=${security.last_run.pool_c}\n`
+          `  pool yields      : B=${security.last_run.pool_b}\n`
         );
       }
       process.stdout.write(`Quarantine pool   : ${security.quarantine_pool.total} memories\n`);
@@ -1757,7 +1759,7 @@ try {
       process.stdout.write(
         `Memories : ${result.memories.active} active / ${result.memories.probation} probation / ${result.memories.quarantined} quarantine / ${result.memories.archived} archived\n`
       );
-      process.stdout.write(`Trust    : avg ${result.trust.avg.toFixed(2)} | grey-zone ${result.trust.grey_zone}\n`);
+      process.stdout.write(`Trust    : avg ${result.trust.avg.toFixed(2)}\n`);
       if (result.security.quarantined > 0 || result.security.alerts_pending > 0) {
         process.stdout.write(
           `Security : ${result.security.quarantined} quarantined (${result.security.pending_sunset} pending sunset) | ${result.security.alerts_pending} cross-scope alerts pending\n`
@@ -1830,8 +1832,6 @@ try {
     const readLine = createStdinLineReader();
     const result = await cmdResurrect(getDb(), {
       cwd: process.cwd(),
-      bottom: getOptionValue('--bottom') ?? 10,
-      tag: getOptionValue('--tag'),
       limit: getOptionValue('--limit'),
       quarantined: args.includes('--quarantined'),
       alerts: args.includes('--alerts'),
@@ -1946,8 +1946,6 @@ try {
         process.stdout.write('ccmem: no contradictions detected\n');
       } else if (result.mode === 'promote_candidates') {
         process.stdout.write('ccmem: no cross-project patterns detected\n');
-      } else {
-        process.stdout.write('ccmem: no grey-zone memories\n');
       }
     } else if (result.mode === 'alerts') {
       const counts = result.items.reduce((acc, item) => {

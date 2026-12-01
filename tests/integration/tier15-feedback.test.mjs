@@ -10,33 +10,47 @@ process.env.CCMEM_DATA_ROOT = dataRoot;
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { maybeRunTier15, runSessionStartMiniPrelude } = await import('../../scripts/lib/tier15.mjs');
+const { runDailyMaintenance } = await import('../../scripts/daemon/tasks/daily-maintenance.mjs');
 const { inferFromTranscript, inferL25FromTranscript, inferPositiveFeedback, inferPrevTurnOutcome } = await import('../../scripts/lib/feedback.mjs');
 const { vecToBlob } = await import('../../scripts/lib/embedding/cosine.mjs');
 
-test('maybeRunTier15 archives low-trust memories and records lease', () => {
+// #570: the trust floor (archive below 0.1) and the tier-1.5 low-trust cluster quarantine are gone. With a config that
+// makes auto rows derive to 0.05, five same-day auto rows at 0.05 -- the exact shape both rules used to remove -- must
+// survive daily maintenance and tier-1.5 un-archived and un-quarantined.
+test('a row at trust 0.05 survives runDailyMaintenance and maybeRunTier15 (#570)', async () => {
   const db = openDb();
-  const now = Date.now();
+  db.prepare(`DELETE FROM task_runs`).run();
+  const configPath = path.join(dataRoot, 'low-source-trust.json');
+  writeFileSync(configPath, JSON.stringify({ trust: { sourceInitial: { auto_inferred: 0.05 } } }));
+  const previousConfigPath = process.env.CCMEM_CONFIG_PATH;
+  process.env.CCMEM_CONFIG_PATH = configPath;
+  try {
+    const now = Date.now();
+    const ids = [];
+    for (let i = 0; i < 5; i += 1) {
+      ids.push(Number(db.prepare(
+        `INSERT INTO memories (
+          scope, project_key, type, content, pinned, source, trust_score,
+          decay_status, helpful_count, unhelpful_count, last_touched_at, created_at, updated_at
+        ) VALUES ('project', 'demo/repo', 'fact', ?, 0, 'auto_inferred', 0.05, 'active', 0, 6, ?, ?, ?)`
+      ).run(`low trust survivor ${i}`, now, now, now).lastInsertRowid));
+    }
 
-  db.prepare(
-    `INSERT INTO memories (
-      scope, project_key, type, content, pinned, source, trust_score,
-      decay_status, helpful_count, unhelpful_count, last_touched_at, created_at, updated_at
-    ) VALUES ('project', 'demo/repo', 'fact', 'stale memory', 0, 'user_explicit', 0.05,
-      'active', 0, 0, ?, ?, ?)`
-  ).run(now, now, now);
+    await runDailyMaintenance(db, { payload: JSON.stringify({ lease_key: `floor-${now}` }) });
+    const result = maybeRunTier15(db);
+    assert.equal(result.ran, true);
 
-  const result = maybeRunTier15(db);
-  assert.equal(result.ran, true);
-  assert.equal(result.skipped ?? null, null);
+    const states = ids.map((id) => db.prepare('SELECT decay_status, quarantined_at FROM memories WHERE id = ?').get(id));
+    assert.deepEqual(states.map((row) => ({ ...row })), ids.map(() => ({ decay_status: 'active', quarantined_at: null })));
 
-  const row = db.prepare(`SELECT decay_status FROM memories WHERE content = 'stale memory'`).get();
-  assert.equal(row.decay_status, 'archived');
-
-  const lease = db.prepare(`SELECT ran_by, status FROM task_runs WHERE type = 'tier1_5_maintenance'`).get();
-  assert.equal(lease.ran_by, 'opportunistic');
-  assert.equal(lease.status, 'completed');
-
-  db.close();
+    const lease = db.prepare(`SELECT ran_by, status FROM task_runs WHERE type = 'tier1_5_maintenance'`).get();
+    assert.equal(lease.ran_by, 'opportunistic');
+    assert.equal(lease.status, 'completed');
+  } finally {
+    if (previousConfigPath == null) delete process.env.CCMEM_CONFIG_PATH;
+    else process.env.CCMEM_CONFIG_PATH = previousConfigPath;
+    db.close();
+  }
 });
 
 test('maybeRunTier15 records the local calendar day lease at early-morning local times', () => {

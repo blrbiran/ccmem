@@ -450,60 +450,7 @@ function rebuildTouchedCaches(db, touchedScopes) {
   }
 }
 
-function resurrectGreyZone(db, { bottom, tag, decide }) {
-  const params = [];
-  let sql = `SELECT id, type, scope, project_key, content, trust_score, last_touched_at
-    FROM memories
-    WHERE trust_score >= 0.1 AND trust_score < 0.2 AND decay_status = 'active'`;
-
-  if (tag) {
-    sql += ` AND COALESCE(tags, '[]') LIKE ?`;
-    params.push(`%"${tag}"%`);
-  }
-
-  sql += ` ORDER BY trust_score ASC, last_touched_at ASC, id ASC LIMIT ?`;
-  params.push(clampLimit(bottom, 10));
-
-  const rows = db.prepare(sql).all(...params);
-  const touched = [];
-  const items = [];
-
-  for (const row of rows) {
-    const now = Date.now();
-    const action = normalizeGreyDecision(decide(row));
-
-    if (action === 'keep') {
-      db.prepare(
-        `UPDATE memories
-         SET trust_score = 0.3, last_touched_at = ?, updated_at = ?
-         WHERE id = ?`
-      ).run(now, now, row.id);
-      touched.push({ scope: row.scope, project_key: row.project_key ?? null });
-    } else if (action === 'forget') {
-      db.prepare(
-        `UPDATE memories
-         SET decay_status = 'archived', updated_at = ?
-         WHERE id = ?`
-      ).run(now, row.id);
-      touched.push({ scope: row.scope, project_key: row.project_key ?? null });
-    }
-
-    items.push({
-      id: row.id,
-      type: row.type,
-      scope: row.scope,
-      content: row.content,
-      trust_score: row.trust_score,
-      action
-    });
-  }
-
-  rebuildTouchedCaches(db, touched);
-  return { mode: 'grey', items };
-}
-
 function resurrectQuarantined(db, { limit, decide }) {
-  const cfg = loadConfig();
   const rows = db.prepare(
     `SELECT m.id, m.type, m.scope, m.project_key, m.content, m.trust_score, m.quarantined_at,
             (
@@ -530,12 +477,11 @@ function resurrectQuarantined(db, { limit, decide }) {
       db.prepare(
         `UPDATE memories
          SET decay_status = 'active',
-             trust_score = ?,
              quarantined_at = NULL,
              last_touched_at = ?,
              updated_at = ?
          WHERE id = ?`
-      ).run(cfg.security.quarantine.resurrect_trust, now, now, row.id);
+      ).run(now, now, row.id);
       writeAudit(db, 'security_quarantine_resurrect', row.id, { user_action: 'keep' });
       touched.push({ scope: row.scope, project_key: row.project_key ?? null });
     } else if (action === 'forget') {
@@ -605,12 +551,8 @@ function resurrectAlerts(db, { limit, decide }) {
       ).run(now, row.project_mem_id);
       touched.push({ scope: row.project_scope, project_key: row.project_project_key ?? null });
     } else if (action === 'keep_project') {
-      db.prepare(
-        `UPDATE memories
-         SET trust_score = 0.3, updated_at = ?
-         WHERE id = ?`
-      ).run(now, row.global_mem_id);
-      touched.push({ scope: row.global_scope, project_key: row.global_project_key ?? null });
+      // #570: keeping the project row no longer lowers the global row's trust (trust is derived); the alert is
+      // acknowledged below.
     } else if (action === 'forget_both') {
       db.prepare(
         `UPDATE memories
@@ -756,8 +698,6 @@ function resurrectRevalidation(db, { cwd, limit, decide }) {
 
 export async function cmdResurrect(db, {
   cwd = process.cwd(),
-  bottom = 10,
-  tag = null,
   decide = () => 's',
   merge = null,
   quarantined = false,
@@ -768,45 +708,52 @@ export async function cmdResurrect(db, {
   all = false,
   limit = null
 } = {}) {
+  if (![quarantined, alerts, contradictions, revalidation, promoteCandidates].some(Boolean)) {
+    throw resurrectModeRequired();
+  }
   const tier15 = alerts ? { ran: false, skipped: 'alerts_mode' } : maybeRunTier15(db);
 
   if (alerts) {
     return {
       tier15,
-      ...resurrectAlerts(db, { limit: limit ?? bottom, decide })
+      ...resurrectAlerts(db, { limit: limit, decide })
     };
   }
 
   if (revalidation) {
     return {
       tier15,
-      ...resurrectRevalidation(db, { cwd, limit: limit ?? bottom, decide })
+      ...resurrectRevalidation(db, { cwd, limit: limit, decide })
     };
   }
 
   if (contradictions) {
     return {
       tier15,
-      ...await resurrectContradictions(db, { cwd, limit: limit ?? bottom, decide, merge })
+      ...await resurrectContradictions(db, { cwd, limit: limit, decide, merge })
     };
   }
 
   if (quarantined) {
     return {
       tier15,
-      ...resurrectQuarantined(db, { limit: limit ?? bottom, decide })
+      ...resurrectQuarantined(db, { limit: limit, decide })
     };
   }
 
   if (promoteCandidates) {
     return {
       tier15,
-      ...resurrectPromoteCandidates(db, { cwd, limit: limit ?? bottom, decide, all })
+      ...resurrectPromoteCandidates(db, { cwd, limit: limit, decide, all })
     };
   }
 
-  return {
-    tier15,
-    ...resurrectGreyZone(db, { bottom, tag, decide })
-  };
+  throw resurrectModeRequired();
 }
+
+// #570: the grey-zone mode (trust 0.1-0.2) is gone with the accumulator; a mode must be named.
+export function resurrectModeRequired() {
+  return Object.assign(new Error(`ccmem: resurrect needs a mode: ${RESURRECT_MODES.join(' | ')}`), { exitCode: 64 });
+}
+
+export const RESURRECT_MODES = ['--quarantined', '--alerts', '--revalidation', '--contradictions', '--promote-candidates'];

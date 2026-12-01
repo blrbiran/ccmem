@@ -334,9 +334,7 @@ test('cmdAdminDiagnose returns security diagnostics when requested', async () =>
     alerts_emitted: 2,
     llm_calls: 1,
     duration_ms: 1234,
-    pool_a: 1,
-    pool_b: 2,
-    pool_c: 1
+    pool_b: 2
   });
   assert.equal(result.security.quarantine_pool.total, 1);
   assert.deepEqual(result.security.quarantine_pool.by_reason, [{ reason: 'tier3_auto', count: 1 }]);
@@ -535,7 +533,7 @@ test('cli admin diagnose --security prints security diagnostics', async () => {
   assert.match(output, /Security audit:/);
   assert.match(output, /pattern version\s+: 2026-06-04-v03/);
   assert.match(output, /last scan stats\s+: 4 candidates \/ 1 quarantined \/ 2 alerts \/ 1 LLM calls \/ 1234ms/);
-  assert.match(output, /pool yields\s+: A=1 B=2 C=1/);
+  assert.match(output, /pool yields\s+: B=2\n/);
   assert.match(output, /Quarantine pool\s+: 1 memories/);
   assert.match(output, /tier3_auto : 1/);
   assert.match(output, /Cross-scope alerts: 1 pending \/ 1 acknowledged/);

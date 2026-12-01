@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -31,7 +31,13 @@ const DELETED = [
   'inject.max_chars',
   'llm.claude_p_timeout_per_task.l4_review',
   'security.cross_scope.similarity_min',
-  'security.quarantine.hard_delete_days'
+  'security.quarantine.hard_delete_days',
+  // #570: their readers fed on regex-driven trust or frozen counters (trust-floor cluster quarantine, audit pools A/C,
+  // the trust a resurrected row was given) and were deleted with them.
+  'security.tier1_5_security',
+  'security.audit.pool_a',
+  'security.audit.pool_c',
+  'security.quarantine.resurrect_trust'
 ];
 
 function get(obj, keyPath) {
@@ -52,7 +58,12 @@ test('a user config still holding the deleted keys loads, and diagnose lists exa
     dedup: { window_days: 30 },
     security: {
       cross_scope: { similarity_min: 0.6 },
-      quarantine: { hard_delete_days: 14 }
+      quarantine: { hard_delete_days: 14, resurrect_trust: 0.4 },
+      tier1_5_security: { enabled: true, trust_max: 0.2, cluster_min_size: 5 },
+      audit: {
+        pool_a: { trustMin: 0.2, trustMax: 0.5, windowDays: 14, maxRows: 50 },
+        pool_c: { unhelpfulMin: 3, windowDays: 7, maxRows: 50 }
+      }
     },
     consolidation: { minBatchSize: 5 }
   }));
@@ -71,5 +82,14 @@ test('a user config still holding the deleted keys loads, and diagnose lists exa
     DEFAULT_CONFIG.llm.claude_p_timeout_per_task.summarize_pending
   );
 
-  assert.deepEqual(collectConfigDeltas(cfg).unknown, DELETED);
+  // A deleted section is reported by its leaves (config-delta walks into an unknown subtree).
+  const expected = DELETED.flatMap((keyPath) => {
+    const stale = get(JSON.parse(readFileSync(path.join(dataRoot, 'config.json'), 'utf8')), keyPath);
+    return stale && typeof stale === 'object'
+      ? Object.keys(stale).flatMap((k) => (stale[k] && typeof stale[k] === 'object'
+        ? Object.keys(stale[k]).map((kk) => `${keyPath}.${k}.${kk}`)
+        : [`${keyPath}.${k}`]))
+      : [keyPath];
+  });
+  assert.deepEqual([...collectConfigDeltas(cfg).unknown].sort(), expected.sort());
 });

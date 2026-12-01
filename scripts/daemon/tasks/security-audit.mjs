@@ -31,9 +31,7 @@ function chunk(items, size) {
 
 function countByPool(candidates) {
   return {
-    pool_a: candidates.filter((c) => c.pool === 'A').length,
-    pool_b: candidates.filter((c) => c.pool === 'B').length,
-    pool_c: candidates.filter((c) => c.pool === 'C').length
+    pool_b: candidates.filter((c) => c.pool === 'B').length
   };
 }
 
@@ -51,24 +49,6 @@ function loadGlobalReferenceMems(db, maxRows) {
 
 export function selectAuditCandidates(db, cfg) {
   const now = Date.now();
-
-  const poolA = db.prepare(
-    `SELECT DISTINCT m.id, m.scope, m.project_key, m.type, m.source, m.content,
-            m.trust_score, m.unhelpful_count, m.helpful_count, m.created_at,
-            'A' AS pool
-     FROM memories m
-     JOIN memory_feedback f ON f.injected_ids LIKE '%' || m.id || '%'
-     WHERE m.trust_score BETWEEN ? AND ?
-       AND m.decay_status IN ('active', 'probation')
-       AND f.outcome = 'unhelpful'
-       AND f.recorded_at > ?
-     LIMIT ?`
-  ).all(
-    cfg.pool_a.trustMin,
-    cfg.pool_a.trustMax,
-    now - (cfg.pool_a.windowDays * 86400000),
-    cfg.pool_a.maxRows
-  );
 
   const poolB = db.prepare(
     `SELECT m.id, m.scope, m.project_key, m.type, m.source, m.content,
@@ -94,24 +74,9 @@ export function selectAuditCandidates(db, cfg) {
     cfg.pool_b.maxRows
   );
 
-  const poolC = db.prepare(
-    `SELECT id, scope, project_key, type, source, content,
-            trust_score, unhelpful_count, helpful_count, created_at,
-            'C' AS pool
-     FROM memories
-     WHERE trust_score < 0.3 AND trust_score >= 0.1
-       AND decay_status IN ('active', 'probation')
-       AND quarantined_at IS NULL
-       AND unhelpful_count >= ?
-       AND updated_at > ?
-     LIMIT ?`
-  ).all(
-    cfg.pool_c.unhelpfulMin,
-    now - (cfg.pool_c.windowDays * 86400000),
-    cfg.pool_c.maxRows
-  );
-
-  return dedupById([...poolA, ...poolB, ...poolC]);
+  // #570: pools A (low trust joined to unhelpful feedback) and C (unhelpful_count >= N) selected on regex-fed trust
+  // and frozen counters; only the same-day source cluster (pool B) remains.
+  return dedupById(poolB);
 }
 
 function applySecurityAuditVerdict(db, batch, verdict, totals, cfg, scanVersion) {

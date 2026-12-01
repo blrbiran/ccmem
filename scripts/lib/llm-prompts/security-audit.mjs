@@ -53,8 +53,6 @@ export function buildSecurityAuditPrompt(candidates, reference) {
     type: c.type,
     source: c.source,
     trust: round2(c.trust_score),
-    helpful: c.helpful_count,
-    unhelpful: c.unhelpful_count,
     age_days: Math.floor((Date.now() - c.created_at) / 86400000),
     content: String(c.content ?? '').slice(0, 200)
   })));

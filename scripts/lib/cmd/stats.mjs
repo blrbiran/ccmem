@@ -121,8 +121,7 @@ export async function cmdStats(db, { buckets = false } = {}) {
        SUM(CASE WHEN decay_status = 'quarantine' THEN 1 ELSE 0 END) AS quarantined,
        SUM(CASE WHEN decay_status = 'archived' THEN 1 ELSE 0 END) AS archived,
        COUNT(*) AS total,
-       AVG(trust_score) AS avg_trust,
-       SUM(CASE WHEN decay_status = 'active' AND trust_score >= 0.1 AND trust_score < 0.2 THEN 1 ELSE 0 END) AS grey_zone
+       AVG(trust_score) AS avg_trust
      FROM memories`
   ).get();
   const feedbackRows = db.prepare(
@@ -223,8 +222,7 @@ export async function cmdStats(db, { buckets = false } = {}) {
       total: toCount(memoryRow?.total)
     },
     trust: {
-      avg: Number((Number(memoryRow?.avg_trust ?? 0)).toFixed(2)),
-      grey_zone: toCount(memoryRow?.grey_zone)
+      avg: Number((Number(memoryRow?.avg_trust ?? 0)).toFixed(2))
     },
     security: {
       quarantined: toCount(memoryRow?.quarantined),

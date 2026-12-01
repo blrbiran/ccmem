@@ -37,18 +37,6 @@ function resetResurrectTables(db) {
   db.prepare(`DELETE FROM memories`).run();
 }
 
-function seedGreyZoneMemories(db, now = Date.now()) {
-  db.prepare(
-    `INSERT INTO memories (
-      scope, project_key, type, content, pinned, source, trust_score,
-      status, decay_status, helpful_count, unhelpful_count, last_touched_at, created_at, updated_at, tags
-    ) VALUES
-      ('project', 'demo/repo', 'fact', 'grey one', 0, 'user_explicit', 0.11, 'active', 'active', 0, 0, ?, ?, ?, '["ops"]'),
-      ('project', 'demo/repo', 'rule', 'grey two', 0, 'user_explicit', 0.15, 'active', 'active', 0, 0, ?, ?, ?, '["ops","cli"]'),
-      ('project', 'demo/repo', 'fact', 'stable three', 0, 'user_explicit', 0.45, 'active', 'active', 0, 0, ?, ?, ?, '["other"]')`
-  ).run(now - 30, now - 30, now - 30, now - 20, now - 20, now - 20, now - 10, now - 10, now - 10);
-}
-
 async function seedQuarantinedMemory(db, now = Date.now()) {
   const saved = await cmdSave(db, {
     cwd: REPO_ROOT,
@@ -198,49 +186,6 @@ async function seedContradictionAlert(db, now = Date.now()) {
   };
 }
 
-test('cmdResurrect keeps and forgets grey-zone memories', async () => {
-  const db = openDb();
-  resetResurrectTables(db);
-  seedGreyZoneMemories(db);
-
-  const decisions = ['k', 'f'];
-  const result = await cmdResurrect(db, {
-    bottom: 2,
-    decide: () => decisions.shift() ?? 's'
-  });
-
-  const rows = db.prepare(
-    `SELECT content, trust_score, decay_status
-     FROM memories
-     WHERE content IN ('grey one', 'grey two')
-     ORDER BY content ASC`
-  ).all();
-
-  assert.equal(result.tier15.ran, true);
-  assert.equal(result.items.length, 2);
-  assert.deepEqual(result.items.map((item) => item.action), ['keep', 'forget']);
-  assert.equal(rows[0].trust_score, 0.3);
-  assert.equal(rows[0].decay_status, 'active');
-  assert.equal(rows[1].decay_status, 'archived');
-  db.close();
-});
-
-test('cmdResurrect filters grey-zone memories by tag', async () => {
-  const db = openDb();
-  resetResurrectTables(db);
-  seedGreyZoneMemories(db);
-
-  const result = await cmdResurrect(db, {
-    tag: 'cli',
-    decide: () => 's'
-  });
-
-  assert.equal(result.items.length, 1);
-  assert.equal(result.items[0].content, 'grey two');
-  assert.equal(result.items[0].action, 'skip');
-  db.close();
-});
-
 test('cmdResurrect records the local calendar day lease at early-morning local times', async () => {
   const db = openDb();
   resetResurrectTables(db);
@@ -269,10 +214,9 @@ test('cmdResurrect records the local calendar day lease at early-morning local t
   global.Date = FixedDate;
 
   try {
-    seedGreyZoneMemories(db, fixedNowMs);
-
     const result = await cmdResurrect(db, {
-      bottom: 1,
+      quarantined: true,
+      limit: 1,
       decide: () => 's'
     });
     const lease = db.prepare(
@@ -325,7 +269,8 @@ test('cli resurrect --quarantined restores quarantined memories', async () => {
   assert.match(output, /ccmem: resurrected 1, archived 0, skipped 0/);
   assert.equal(row.decay_status, 'active');
   assert.equal(row.quarantined_at, null);
-  assert.ok(row.trust_score > 0.12);
+  // #570: keeping a quarantined row restores its status only; trust is derived, not set by the person's verdict.
+  assert.equal(row.trust_score, 0.12);
   assert.equal(JSON.parse(audit.details).user_action, 'keep');
 });
 
@@ -371,48 +316,18 @@ test('cli resurrect --alerts acknowledges alerts and keeps the global memory', a
   assert.equal(JSON.parse(audit.details).action, 'keep_global');
 });
 
-test('cli resurrect prints prompts and applies typed decisions', () => {
-  const db = openDb();
-  resetResurrectTables(db);
-  seedGreyZoneMemories(db);
-  db.close();
+// #570: bare `resurrect` ran the grey-zone mode (trust 0.1-0.2), which went with the accumulator. It must not silently do
+// nothing or fall into another mode: it exits 64 naming the modes that remain.
+test('cli bare resurrect is a usage error that lists the remaining modes (#570)', () => {
+  let failure = null;
+  try {
+    execFileSync(NODE, [CLI, 'resurrect'], { cwd: REPO_ROOT, env, encoding: 'utf8', input: '', stdio: 'pipe' });
+  } catch (error) {
+    failure = error;
+  }
 
-  const output = execFileSync(NODE, [CLI, 'resurrect', '--bottom', '2'], {
-    cwd: REPO_ROOT,
-    env,
-    encoding: 'utf8',
-    input: 'k\nf\n'
-  });
-
-  const verifyDb = openDb();
-  const rows = verifyDb.prepare(
-    `SELECT content, trust_score, decay_status
-     FROM memories
-     WHERE content IN ('grey one', 'grey two')
-     ORDER BY content ASC`
-  ).all();
-  verifyDb.close();
-
-  assert.match(output, /\[m\d+\] fact\|project trust=0\.11/);
-  assert.match(output, /\[k\]eep \/ \[f\]orget \/ \[s\]kip:/);
-  assert.match(output, /ccmem: resurrected 1, archived 1, skipped 0/);
-  assert.equal(rows[0].trust_score, 0.3);
-  assert.equal(rows[1].decay_status, 'archived');
-});
-
-test('cli resurrect prints no grey-zone memories when none match', () => {
-  const db = openDb();
-  resetResurrectTables(db);
-  db.close();
-
-  const output = execFileSync(NODE, [CLI, 'resurrect'], {
-    cwd: REPO_ROOT,
-    env,
-    encoding: 'utf8',
-    input: ''
-  });
-
-  assert.equal(output, 'ccmem: no grey-zone memories\n');
+  assert.equal(failure?.status, 64);
+  assert.match(String(failure?.stderr), /resurrect needs a mode: --quarantined \| --alerts \| --revalidation \| --contradictions \| --promote-candidates/);
 });
 
 test('cli resurrect --revalidation applies keep and quarantine decisions', async () => {

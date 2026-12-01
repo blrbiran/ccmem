@@ -69,12 +69,6 @@ export async function runDailyMaintenance(db, task) {
     }
 
     db.prepare(
-      `UPDATE memories
-       SET decay_status = 'archived', updated_at = ?
-       WHERE trust_score < 0.1 AND decay_status != 'archived'`
-    ).run(now);
-
-    db.prepare(
       `DELETE FROM recent_injections
        WHERE created_at < ?`
     ).run(now - (cfg.recent_injections.retention_days * 86400000));

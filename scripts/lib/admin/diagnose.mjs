@@ -378,9 +378,7 @@ function loadSecurityDiagnostics(db) {
           alerts_emitted: Number(details.alerts_emitted ?? 0),
           llm_calls: Number(details.llm_calls ?? 0),
           duration_ms: Number(details.duration_ms ?? 0),
-          pool_a: Number(details.pool_a ?? 0),
-          pool_b: Number(details.pool_b ?? 0),
-          pool_c: Number(details.pool_c ?? 0)
+          pool_b: Number(details.pool_b ?? 0)
         }
       : null,
     quarantine_pool: {
@@ -598,55 +596,6 @@ function computeSunsetSuggestion(db, cfg, startMs) {
   );
 }
 
-function computeTier15ClusterSuggestion(db, cfg, startMs) {
-  const current = Number(cfg.security.tier1_5_security.cluster_min_size ?? 5);
-  const clusterSizes = db.prepare(
-    `SELECT CAST(json_extract(details, '$.cluster_size') AS INTEGER) AS cluster_size
-     FROM audit_log
-     WHERE action = 'security_quarantine_in'
-       AND ts >= ?
-       AND json_extract(details, '$.reason') = 'tier1_5_heuristic_cluster'`
-  ).all(startMs)
-    .map((row) => Number(row.cluster_size))
-    .filter(Number.isFinite);
-
-  if (clusterSizes.length < 5) {
-    return buildKeepSuggestion(
-      'security.tier1_5_security.cluster_min_size',
-      current,
-      formatKeepRationale('tier1_5 clusters', clusterSizes.length, 5)
-    );
-  }
-
-  const p50 = percentile(clusterSizes, 0.5);
-
-  if (Number(p50 ?? current) >= current * 1.5) {
-    return buildSuggestion(
-      'security.tier1_5_security.cluster_min_size',
-      current,
-      current + 2,
-      `tier1.5 cluster-size p50 is ${round(p50, 1)} with current threshold ${current}`,
-      'reduce noisy opportunistic quarantine clusters'
-    );
-  }
-
-  if (Number(p50 ?? current) < current) {
-    return buildSuggestion(
-      'security.tier1_5_security.cluster_min_size',
-      current,
-      Math.max(1, current - 1),
-      `tier1.5 cluster-size p50 is ${round(p50, 1)} below current threshold ${current}`,
-      'catch smaller suspicious bursts earlier'
-    );
-  }
-
-  return buildKeepSuggestion(
-    'security.tier1_5_security.cluster_min_size',
-    current,
-    `tier1.5 cluster-size p50 ${round(p50, 1)} is aligned with threshold ${current}`
-  );
-}
-
 function computeRevalidationThresholdSuggestion(db, cfg, startMs) {
   const current = Number(cfg.security.revalidation.flag_trust_threshold ?? 0.6);
   const rows = db.prepare(
@@ -821,7 +770,6 @@ export function computeTuningSuggestions(db, cfg = loadConfig()) {
     computePoolBSuggestion(db, cfg, startMs),
     computeDedupSuggestion(db, cfg, startMs),
     computeSunsetSuggestion(db, cfg, startMs),
-    computeTier15ClusterSuggestion(db, cfg, startMs),
     computeRevalidationThresholdSuggestion(db, cfg, startMs),
     computeEmbeddingWeightSuggestion(db, cfg, startMs),
     computeL1PositiveThresholdSuggestion(db, cfg, startMs),

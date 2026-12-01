@@ -136,6 +136,7 @@ function insertMemory(db, {
 function seedStatsFixture(db, now = Date.now()) {
   insertMemory(db, { content: 'stable', trust: 0.9, now });
   insertMemory(db, { content: 'grey', trust: 0.15, status: 'probation', now });
+  // #570: no trust floor archives this row any more (trust is derived; the floor was the main destructive path).
   insertMemory(db, { content: 'stale', trust: 0.05, now });
   insertMemory(db, { content: 'old', trust: 0.2, decayStatus: 'archived', now });
 
@@ -218,19 +219,20 @@ test('cmdStats aggregates runtime state and opportunistic maintenance', async ()
   assert.equal(result.tier2.pid, 4321);
   assert.equal(result.tier2.pending.summarize_pending, 2);
   assert.equal(result.tier2.pending.weekly_synthesis, 1);
-  assert.equal(result.memories.active, 1);
+  assert.equal(result.memories.active, 2);
   assert.equal(result.memories.probation, 1);
   assert.equal(result.memories.quarantined, 0);
-  assert.equal(result.memories.archived, 2);
+  assert.equal(result.memories.archived, 1);
   assert.equal(result.memories.total, 4);
-  assert.equal(result.trust.grey_zone, 1);
+  // #570: the grey zone (trust 0.1-0.2) is gone with the accumulator.
+  assert.equal('grey_zone' in result.trust, false);
   assert.equal(result.feedback.helpful, 2);
   assert.equal(result.feedback.unhelpful, 1);
   assert.equal(result.feedback.unknown, 1);
   assert.equal(result.security.quarantined, 0);
   assert.equal(result.security.alerts_pending, 0);
-  assert.equal(result.buckets.active, 2);
-  assert.equal(result.buckets.archived, 2);
+  assert.equal(result.buckets.active, 3);
+  assert.equal(result.buckets.archived, 1);
   assert.equal(lease.status, 'completed');
   assert.equal(typeof lease.completed_at, 'number');
   db.close();
@@ -319,8 +321,8 @@ test('cli stats prints human summary', () => {
   assert.match(output, /Tier 1   : ok injecting \/ retrieving/);
   assert.match(output, /Tier 1\.5 : ok opportunistic maintenance/);
   assert.match(output, /Tier 2   : ok daemon alive pid=4321 host=stats-host/);
-  assert.match(output, /Memories : 1 active \/ 1 probation \/ 0 quarantine \/ 2 archived/);
-  assert.match(output, /Trust    : avg 0\.33 \| grey-zone 1/);
+  assert.match(output, /Memories : 2 active \/ 1 probation \/ 0 quarantine \/ 1 archived/);
+  assert.match(output, /Trust    : avg 0\.33\n/);
   assert.match(output, /Feedback : helpful 2 \/ unhelpful 1 \/ unknown 1/);
 });
 
@@ -354,12 +356,12 @@ test('cli stats --json returns structured stats', () => {
   const parsed = JSON.parse(output);
 
   assert.equal(parsed.tier2.alive, true);
-  assert.equal(parsed.memories.archived, 2);
+  assert.equal(parsed.memories.archived, 1);
   assert.equal(parsed.memories.quarantined, 0);
   assert.equal(parsed.feedback.helpful, 2);
   assert.equal(parsed.security.alerts_pending, 0);
   assert.equal(parsed.security.contradictions_pending, 0);
-  assert.equal(parsed.buckets.archived, 2);
+  assert.equal(parsed.buckets.archived, 1);
 });
 
 test('cli stats --buckets preserves the human summary output path', () => {
@@ -374,7 +376,7 @@ test('cli stats --buckets preserves the human summary output path', () => {
     encoding: 'utf8'
   });
 
-  assert.match(output, /Memories : 1 active \/ 1 probation \/ 0 quarantine \/ 2 archived/);
+  assert.match(output, /Memories : 2 active \/ 1 probation \/ 0 quarantine \/ 1 archived/);
   assert.match(output, /Feedback : helpful 2 \/ unhelpful 1 \/ unknown 1/);
 });
 

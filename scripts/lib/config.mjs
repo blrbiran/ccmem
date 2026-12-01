@@ -139,6 +139,11 @@ export const DEFAULT_CONFIG = {
     consolidated_max_depth_for_expire: 1,
     candidate_expire_archive_days: 30
   },
+  // #568: a time-bound memory without an explicit date expires this many days after created_at; 0 switches the default
+  // date off (and undates rows that carry it). The model's own day count is clamped to 1-365, a constant, not a key.
+  expiry: {
+    time_bound_default_days: 30
+  },
   injection_observability: {
     never_injected_alert_ratio: 0.15,
     low_quality_threshold: 0.3
@@ -221,11 +226,6 @@ export const DEFAULT_CONFIG = {
     tier3: {
       enabled: true
     },
-    tier1_5_security: {
-      enabled: true,
-      trust_max: 0.2,
-      cluster_min_size: 5
-    },
     audit: {
       enabled: true,
       schedule_weekday: 0,
@@ -234,20 +234,9 @@ export const DEFAULT_CONFIG = {
       catch_up_days: 7,
       maxPerBatch: 30,
       globalReferenceMaxRows: 50,
-      pool_a: {
-        trustMin: 0.2,
-        trustMax: 0.5,
-        windowDays: 14,
-        maxRows: 50
-      },
       pool_b: {
         windowDays: 7,
         clusterMinSize: 3,
-        maxRows: 50
-      },
-      pool_c: {
-        unhelpfulMin: 3,
-        windowDays: 7,
         maxRows: 50
       }
     },
@@ -256,8 +245,7 @@ export const DEFAULT_CONFIG = {
       alert_retention_days: 60
     },
     quarantine: {
-      sunset_days: 30,
-      resurrect_trust: 0.4
+      sunset_days: 30
     },
     revalidation: {
       lazy_enabled: true,

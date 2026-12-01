@@ -1662,18 +1662,15 @@ try {
         process.stdout.write('Codex    : ccmem hooks are not installed (ccmem install codex)\n');
       }
       // #579: omp and pi, from their own session directories. Nothing is printed for an agent with no session and no
-      // install: it does not run here.
-      for (const [agent, label, reach] of [['omp', 'OMP      ', result.omp_sessions_24h], ['pi', 'pi       ', result.pi_sessions_24h]]) {
+      // install: it does not run here. Review: the session header does not record the mode, so the count includes the
+      // print (and pi's json) runs the adapters skip on purpose; it is labelled so, and no advice is drawn from it.
+      for (const [agent, label, skippedRuns, reach] of [['omp', 'OMP      ', 'print', result.omp_sessions_24h], ['pi', 'pi       ', 'print/json', result.pi_sessions_24h]]) {
         if (reach.sessions === 0 && !reach.installed) continue;
         if (reach.missed === null) {
           process.stdout.write(`${label}: last 24h ${reach.sessions} sessions; not checked against the ccmem hooks while ccmem mode is ${reach.mode} (hooks record no session then; ccmem mode active)\n`);
-        } else if (reach.sessions > 0 && reach.missed === reach.sessions) {
-          process.stdout.write(reach.installed
-            ? `${label}: installed but no hook has run — ${reach.sessions} sessions on disk, 0 seen by ccmem; restart ${agent}\n`
-            : `${label}: running but zero coverage — ${reach.sessions} sessions on disk, 0 seen by ccmem; run \`ccmem install ${agent}\`\n`);
         } else {
           const installed = reach.installed ? 'extension installed' : `extension not installed (ccmem install ${agent})`;
-          process.stdout.write(`${label}: ${installed}; last 24h ${reach.sessions} sessions, ${reach.missed} never reached the ccmem hooks\n`);
+          process.stdout.write(`${label}: ${installed}; last 24h ${reach.sessions} sessions on disk (includes ${skippedRuns} runs, which ccmem skips), ${reach.sessions - reach.missed} seen by ccmem\n`);
         }
       }
       for (const { value, calls } of result.unrecognised_agents) {

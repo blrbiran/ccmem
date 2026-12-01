@@ -78,15 +78,17 @@ function writeSession(agentDir, id, ageMs = 0) {
 
 const PI_ID = '01a1ef40-133c-76bc-8110-b425a2740001';
 
-test('pi running with no install and no hook: zero coverage, with the install command (#579)', async () => {
+test('pi running with no install and no hook: counted, labelled, with the install command (#579)', async () => {
   writeSession(piDir, PI_ID);
   writeSession(piDir, '01a1ef40-133c-76bc-8110-b425a2740002', 48 * 3600 * 1000); // outside the 24 h window
   const subDir = path.join(piDir, 'sessions', '--work-demo--', `2026-12-01T09-00-00-000Z_${PI_ID}`);
   mkdirSync(subDir, { recursive: true });
   writeFileSync(path.join(subDir, '2026-12-01T09-01-00-000Z_01a1ef40-133c-76bc-8110-b425a2740003.jsonl'), '{}\n');
 
-  // mutation: remove the zero-coverage branch -> the line is missing, red
-  assert.match(diagnose(), /^pi {7}: running but zero coverage — 1 sessions on disk, 0 seen by ccmem; run `ccmem install pi`$/m);
+  // Review: the count cannot tell an interactive session from a print/json run (the session header does not record the
+  // mode, and the adapter skips those on purpose), so the line says what it includes and gives no advice it cannot back.
+  // mutation: drop the "includes print/json runs" label -> red
+  assert.match(diagnose(), /^pi {7}: extension not installed \(ccmem install pi\); last 24h 1 sessions on disk \(includes print\/json runs, which ccmem skips\), 0 seen by ccmem$/m);
   const result = await diagnoseResult();
   assert.deepEqual(result.pi_sessions_24h, { sessions: 1, missed: 1, installed: false, mode: 'active' });
   // No omp directory at all: nothing to say about omp.
@@ -94,10 +96,13 @@ test('pi running with no install and no hook: zero coverage, with the install co
   assert.doesNotMatch(diagnose(), /^OMP {6}:/m);
 });
 
-test('pi installed but no hook has run: the line says to restart pi (#579)', async () => {
+test('pi installed but no session seen: the count is reported, with no restart advice it cannot back (#579, review)', async () => {
   installPi({ agentDir: piDir, dataRoot, repoRoot: ROOT, execPath: NODE });
-  // mutation: ignore the install record -> the zero-coverage line again, red
-  assert.match(diagnose(), /^pi {7}: installed but no hook has run — 1 sessions on disk, 0 seen by ccmem; restart pi$/m);
+  const out = diagnose();
+  // mutation: ignore the install record -> "not installed", red
+  assert.match(out, /^pi {7}: extension installed; last 24h 1 sessions on disk \(includes print\/json runs, which ccmem skips\), 0 seen by ccmem$/m);
+  // mutation: restore "installed but no hook has run ... restart pi" -> red
+  assert.doesNotMatch(out, /restart|no hook has run|zero coverage/);
   assert.equal((await diagnoseResult()).pi_sessions_24h.installed, true);
 });
 
@@ -105,13 +110,13 @@ test('a pi session the hooks recorded is not counted as missed (#579)', async ()
   withDb((db) => db.prepare(`INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at, agent)
     VALUES (?, 'p', 0, 0, 0, 0, ?, 'pi')`).run(PI_ID, Date.now()));
   writeSession(piDir, '01a1ef40-133c-76bc-8110-b425a2740004');
-  // mutation: count sessions without the session_context lookup -> 2 never reached, red
-  assert.match(diagnose(), /^pi {7}: extension installed; last 24h 2 sessions, 1 never reached the ccmem hooks$/m);
+  // mutation: count sessions without the session_context lookup -> 0 seen, red
+  assert.match(diagnose(), /^pi {7}: extension installed; last 24h 2 sessions on disk \(includes print\/json runs, which ccmem skips\), 1 seen by ccmem$/m);
 });
 
 test('omp gets the same count from its own directory (#579)', async () => {
   writeSession(ompDir, '01a1ef97-cb7c-7649-b87c-f052ac400001');
-  assert.match(diagnose(), /^OMP {6}: running but zero coverage — 1 sessions on disk, 0 seen by ccmem; run `ccmem install omp`$/m);
+  assert.match(diagnose(), /^OMP {6}: extension not installed \(ccmem install omp\); last 24h 1 sessions on disk \(includes print runs, which ccmem skips\), 0 seen by ccmem$/m);
 });
 
 test('with ccmem off or in shadow the counts are not checked against the hooks, for pi and omp alike', async () => {
@@ -120,7 +125,7 @@ test('with ccmem off or in shadow the counts are not checked against the hooks, 
       withDb((db) => setMode(db, mode));
       const out = diagnose();
       // mutation: ignore the mode -> a missed count / zero-coverage line again, red
-      assert.doesNotMatch(out, /zero coverage|no hook has run|never reached the ccmem hooks/, mode);
+      assert.doesNotMatch(out, /seen by ccmem/, mode);
       assert.match(out, new RegExp(`^pi {7}: last 24h 2 sessions; not checked against the ccmem hooks while ccmem mode is ${mode} \\(hooks record no session then; ccmem mode active\\)$`, 'm'));
       assert.match(out, new RegExp(`^OMP {6}: last 24h 1 sessions; not checked against the ccmem hooks while ccmem mode is ${mode} `, 'm'));
       const result = await diagnoseResult();

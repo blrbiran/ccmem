@@ -1341,7 +1341,8 @@ export function codexSessionReach(db, { codexHome = getCodexHome(), now = Date.n
 
 // #579: the same reach count for omp and pi. Both keep `sessions/<cwd-slug>/<timestamp>_<session id>.jsonl`; omp nests a
 // subagent's sessions one level deeper (a directory named after the parent file), which this scan does not descend
-// into, so subagents ccmem skips on purpose are not counted. Names and mtimes only: no session file is read.
+// into, so subagents ccmem skips on purpose are not counted. Names and mtimes only: no session file is read. The
+// session header records no mode, so omp print runs and pi print/json runs (also skipped on purpose) ARE counted.
 const TREE_SESSION_NAME = /^.+_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
 
 function extensionInstalled(agent) {

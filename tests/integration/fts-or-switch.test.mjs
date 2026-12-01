@@ -181,3 +181,23 @@ test('criterion 4: the embedding-free path applies the lexical half of the gate'
   const ungated = await retrieve('walrus opera tickets', cfg, {});
   assert.ok(ungated.rows.some((row) => row.id === ids[7]));
 });
+
+// #583 (human ruling 2026-12-01, session 94b2f66d): calibration showed the lexical *rescue* (a row below the cosine floor
+// kept for its prompt words) is what let off-topic rows through (>= 3/144), while OR terms in the *score* only reorder
+// rows that already cleared the floor. `retrieval.gate.lexical_rescue: false` keeps OR scoring and the cosine-only gate.
+test('#583: lexical_rescue false keeps OR in the score but drops the below-floor rescue', async () => {
+  const prompt = 'daemon restart plist sqlite';
+  seedQueryCache(prompt);
+  const out = await retrieve(prompt, EMB_OR({ gate: { lexical_rescue: false } }), { relevanceFloor: true });
+  assert.equal(out.retrievalPath, 'A');
+  const got = out.rows.map((row) => row.id);
+  // mutation: ignore lexical_rescue -> row 1 (cosine 0.55, three prompt words) is rescued, red
+  assert.ok(!got.includes(ids[1]), 'no rescue below the floor');
+  assert.ok(got.includes(ids[0]), 'a row above the floor stays');
+  // Rows that clear the floor still carry their FTS signal in the score.
+  const above = await retrieve('prompt cache TTL hook', EMB_OR({ gate: { lexical_rescue: false } }), { relevanceFloor: true });
+  assert.ok(above.rows.some((row) => row.id === ids[0] && row.score.fts > 0), 'OR scoring still reaches the fused score');
+  // Default (key absent) keeps today's OR behaviour: the rescue stands.
+  const rescued = await retrieve(prompt, EMB_OR(), { relevanceFloor: true });
+  assert.ok(rescued.rows.some((row) => row.id === ids[1]));
+});

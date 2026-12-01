@@ -53,6 +53,15 @@ function ftsModeOr(config) {
   return config?.retrieval?.fts?.mode === 'or';
 }
 
+/**
+ * #583: whether "or" mode may keep a row below the cosine floor for its prompt words (the lexical rescue). Calibration
+ * put the off-topic leak in the rescue, not in OR scoring, so it can be switched off on its own; default true keeps the
+ * OR behaviour the switch shipped with. The embedding-free path has no cosine and keeps its lexical gate either way.
+ */
+function lexicalRescue(config) {
+  return config?.retrieval?.gate?.lexical_rescue !== false;
+}
+
 function lexicalTermHits(content, tokens) {
   const text = String(content ?? '').toLowerCase();
   return tokens.reduce((sum, token) => sum + (text.includes(token) ? 1 : 0), 0);
@@ -659,7 +668,7 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
   // every row, as it does without the switch.
   const relevant = floor == null
     ? scored
-    : gate
+    : gate && lexicalRescue(config)
       ? scored.filter((row) => row.cosineScore >= floor || lexicalTermHits(row.content, gate.tokens) >= gate.minTerms)
       : scored.filter((row) => row.cosineScore >= floor);
   const selected = relevant.slice(0, limit);

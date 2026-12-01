@@ -76,7 +76,9 @@ export const DEFAULT_CONFIG = {
       max_df_ratio: 0.2
     },
     gate: {
-      min_fts_terms: 2
+      min_fts_terms: 2,
+      // #583: false keeps OR scoring with the cosine-only gate (no below-floor rescue).
+      lexical_rescue: true
     }
   },
   feedback: {

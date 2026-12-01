@@ -69,7 +69,9 @@
       "max_df_ratio": 0.2
     },
     "gate": {
-      "min_fts_terms": 2
+      "_comment": "lexical_rescue (or mode only): keep a row below the cosine floor when it holds min_fts_terms prompt words. false keeps OR scoring with the cosine-only gate (#583).",
+      "min_fts_terms": 2,
+      "lexical_rescue": true
     }
   },
   "feedback": {

@@ -178,16 +178,17 @@ test('session_start sends nothing when the hook returns no instruction', async (
   assert.deepEqual(pi.sent, []);
 });
 
-test('before_agent_start runs prompt-submit and returns undefined, never touching the system prompt', async () => {
-  // Even a hook that (wrongly) returned context must not reach the conversation:
-  // per turn, ccmem only rewrites the context file.
-  const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('UserPromptSubmit', 'should not be injected') });
+test('before_agent_start returns the prompt-submit context as a hidden ccmem message, never the system prompt (#579)', async () => {
+  // With injection.inline_bounded on (or file_based off) prompt-submit's additionalContext is the injection; omp used to
+  // drop it. It now goes back as the handler's `message`, persisted as a custom_message the transcript reader skips.
+  const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('UserPromptSubmit', 'X') });
   const pi = load(spawnImpl);
   const event = { type: 'before_agent_start', prompt: 'fix the flaky test', images: [], systemPrompt: ['SYSTEM'] };
 
   const result = await pi.handlers.before_agent_start(event, ctx());
 
-  assert.equal(result, undefined);
+  // mutation: restore `return undefined` after the await -> red
+  assert.deepEqual(result, { message: { customType: 'ccmem', content: 'X', display: false } });
   assert.deepEqual(event.systemPrompt, ['SYSTEM']);
   assert.deepEqual(pi.sent, []);
   assert.equal(calls.length, 1);
@@ -198,6 +199,13 @@ test('before_agent_start runs prompt-submit and returns undefined, never touchin
     transcript_path: '/omp/sessions/s1.jsonl',
     prompt: 'fix the flaky test'
   });
+});
+
+test('before_agent_start returns undefined when prompt-submit has no context (the file-based default)', async () => {
+  const { spawnImpl } = fakeSpawn({ stdout: hookOutput('UserPromptSubmit', '') });
+  const pi = load(spawnImpl);
+  // mutation: drop the empty check -> an empty message is returned, red
+  assert.equal(await pi.handlers.before_agent_start({ type: 'before_agent_start', prompt: 'p', systemPrompt: [] }, ctx()), undefined);
 });
 
 test('session_stop runs stop with the session file from the event and returns undefined', async () => {
@@ -351,7 +359,37 @@ test('against the real hook: session_start sends the short omp instruction and p
   assert.ok(Buffer.byteLength(content) <= 1024, `instruction is ${Buffer.byteLength(content)} bytes`);
 
   const result = await pi.handlers.before_agent_start({ type: 'before_agent_start', prompt: 'hello', systemPrompt: [] }, context);
-  assert.equal(result, undefined);
+  assert.equal(result, undefined, 'file-based default: prompt-submit has no context to return');
   assert.match(readFileSync(getContextFilePath(cwd, 'omp-real-1'), 'utf8'), /omp extension seed rule/, 'prompt-submit writes the context file');
   assert.equal(pi.sent.length, 1, 'per turn nothing is sent into the conversation');
+});
+
+test('against the real hook with injection.inline_bounded on: the omp message carries prompt-submit\'s context (#579)', { timeout: 30_000 }, async (t) => {
+  const { writeFileSync } = await import('node:fs');
+  const { spawnSync } = await import('node:child_process');
+  const configPath = path.join(scratch, 'inline-config.json');
+  writeFileSync(configPath, JSON.stringify({ injection: { file_based: true, inline_bounded: true } }));
+  process.env.CCMEM_CONFIG_PATH = configPath;
+  t.after(() => delete process.env.CCMEM_CONFIG_PATH);
+  const cwd = mkdtempSync(path.join(tmpdir(), 'ccmem-omp-inline-cwd-'));
+  const word = `ompinline${Date.now()}`;
+  const { insertMemory } = await import('../../scripts/lib/cmd/save.mjs');
+  const db = openDb();
+  try {
+    await insertMemory(db, { cwd, content: `${word} is the retrieval target`, scope: 'project', type: 'fact', tags: ['retrieval_only'], embedSync: false });
+  } finally {
+    db.close();
+  }
+  const pi = fakePi();
+  createCcmemExtension({ node: process.execPath, hookScript: path.join(ROOT, 'scripts/hook.mjs') })(pi);
+  const input = { session_id: 'omp-inline-1', cwd, transcript_path: path.join(cwd, 'omp-inline-1.jsonl'), prompt: `tell me about ${word}` };
+  const result = await pi.handlers.before_agent_start({ type: 'before_agent_start', prompt: input.prompt, systemPrompt: [] },
+    ctx({ sessionId: input.session_id, cwd, file: input.transcript_path }));
+  // The same hook, called directly: what omp returns is exactly its additionalContext.
+  const direct = spawnSync(process.execPath, ['--no-warnings', '--experimental-sqlite', path.join(ROOT, 'scripts/hook.mjs'), 'prompt-submit', '--agent', 'omp'],
+    { input: JSON.stringify({ ...input, session_id: 'omp-inline-direct' }), encoding: 'utf8', env: { ...process.env } });
+  const expected = JSON.parse(direct.stdout).hookSpecificOutput.additionalContext;
+  assert.ok(expected.includes(word), expected);
+  // mutation: make prompt-submit ignore inline_bounded -> its context is '' and the result undefined, red
+  assert.deepEqual(result, { message: { customType: 'ccmem', content: expected, display: false } });
 });

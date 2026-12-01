@@ -55,8 +55,8 @@ export async function handlePromptSubmit(hookData) {
     const projectKey = resolveProjectKey(hookData.cwd);
     // #576: the agent at this write, for the injection and feedback rows and the metrics line (session_context is
     // last-writer-wins on a reused session, so it cannot answer this later).
-    // #577: session_context takes the attribution as is ('pi' included; NULL for an unrecognised --agent); the two
-    // CHECKed columns below take only a value their CHECK admits.
+    // #577: session_context takes the attribution as is (NULL for an unrecognised --agent); the two CHECKed columns
+    // below take only a value their CHECK admits ('pi' since migration 024).
     const attribution = attributionOf(hookData);
     const agent = storableAgent(attribution);
     upsertSessionContext(db, hookData.session_id, projectKey, attribution);

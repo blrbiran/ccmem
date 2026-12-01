@@ -7,10 +7,11 @@ import assert from 'node:assert/strict';
 const { KNOWN_AGENTS, STORABLE_AGENTS, attributionOf, parseAgentArg, storableAgent } = await import('../../scripts/lib/agents.mjs');
 
 test('storableAgent admits exactly the CHECK set and maps every other value to NULL', () => {
-  assert.deepEqual(STORABLE_AGENTS, ['claude-code', 'codex', 'omp']);
+  // Migration 024 admits 'pi'; tests/integration/migration-024.test.mjs checks this set against the live CHECKs.
+  assert.deepEqual(STORABLE_AGENTS, ['claude-code', 'codex', 'omp', 'pi']);
   for (const agent of STORABLE_AGENTS) assert.equal(storableAgent(agent), agent);
-  // mutation: return the value unchanged -> 'pi' reaches a CHECKed column, red
-  for (const value of ['pi', 'bogus', '', null, undefined]) assert.equal(storableAgent(value), null, String(value));
+  // mutation: return the value unchanged -> 'bogus' reaches a CHECKed column, red
+  for (const value of ['bogus', '', null, undefined]) assert.equal(storableAgent(value), null, String(value));
 });
 
 test('parseAgentArg: absent is claude-code, known ids are themselves, anything else is NULL attribution', () => {

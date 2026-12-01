@@ -6,12 +6,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// #577 phase 1 (spec 2026-12-01-pi-omp-coverage-design.md, review round 1): pi is recognised, but the three CHECKed
-// columns (recent_injections.agent, memory_feedback.agent, memories.origin_agent) admit only claude-code/codex/omp until
-// migration 024 is approved. So pi is 'pi' where nothing constrains it (session_context.agent, the task payload's parser
-// choice, the metrics line) and NULL in the CHECKed columns -- never a CHECK failure that would cost the session its
-// memory, and never 'claude-code'. An unrecognised --agent keeps Claude Code's output byte for byte, but is attributed
-// to no one. Everything here runs on a temp data root; no real ~/.pi or ~/.claude/ccmem is touched.
+// #577 (spec 2026-12-01-pi-omp-coverage-design.md). Phase 1 stored pi as NULL in the three CHECKed columns
+// (recent_injections.agent, memory_feedback.agent, memories.origin_agent); migration 024 (phase 2, criterion 9) widened
+// those CHECKs, so pi is now 'pi' everywhere -- a per-agent GROUP BY no longer lumps pi with "unknown". An unrecognised
+// --agent keeps Claude Code's output byte for byte, but is attributed to no one. Everything here runs on a temp data
+// root; no real ~/.pi or ~/.claude/ccmem is touched.
 const dataRoot = mkdtempSync(path.join(tmpdir(), 'ccmem-pi-attribution-'));
 const configPath = path.join(dataRoot, 'config.json');
 writeFileSync(configPath, JSON.stringify({
@@ -79,7 +78,7 @@ const rowsFor = (sessionId) => withDb((db) => ({
     .map((row) => JSON.parse(row.payload))
 }));
 
-test('--agent pi, phase 1: session_context and metrics say pi, the three CHECKed columns stay NULL, the payload keeps the pi parser (#577)', async () => {
+test('--agent pi after migration 024: session_context, the three CHECKed columns, the payload and metrics all say pi (#577)', async () => {
   const cwd = mkdtempSync(path.join(tmpdir(), 'ccmem-pi-cwd-'));
   const word = `pineedle${Date.now()}`;
   await seed(cwd, word);
@@ -98,14 +97,14 @@ test('--agent pi, phase 1: session_context and metrics say pi, the three CHECKed
   const rows = rowsFor(sessionId);
   // mutation: remove 'pi' from KNOWN_AGENTS -> session_context.agent NULL (and claude wording), red
   assert.deepEqual(rows.context, [{ agent: 'pi' }]);
-  // mutation: write the attribution unmapped (no storableAgent) -> the CHECK rejects 'pi', the rows are missing, red
-  assert.deepEqual(rows.injections, [{ inject_source: 'session_start', agent: null }, { inject_source: 'user_prompt_submit', agent: null }]);
-  assert.deepEqual(rows.feedback, [{ agent: null }]);
+  // mutation: leave 'pi' out of STORABLE_AGENTS (phase-1 mapping) -> NULL here, red
+  assert.deepEqual(rows.injections, [{ inject_source: 'session_start', agent: 'pi' }, { inject_source: 'user_prompt_submit', agent: 'pi' }]);
+  assert.deepEqual(rows.feedback, [{ agent: 'pi' }]);
   assert.equal(rows.tasks.length, 1);
   assert.equal(rows.tasks[0].agent, 'pi');
   // mutation: drop origin_agent from the stop payload -> the key is missing, red
   assert.equal(Object.hasOwn(rows.tasks[0], 'origin_agent'), true);
-  assert.equal(rows.tasks[0].origin_agent, null);
+  assert.equal(rows.tasks[0].origin_agent, 'pi');
   assert.equal(rows.tasks[0].last_message_seq, 5, 'the stop counted the pi transcript through the tree parser');
 
   const metrics = metricLines().slice(metricsBefore);
@@ -187,9 +186,9 @@ test('the daemon honours payload.origin_agent and never writes a value the CHECK
   await summarize('daemon-bogus', { transcript_path: claudeTranscript, agent: 'claude-code', origin_agent: null, llm_output: llm('Run the linter before every commit here.') });
   assert.deepEqual(originOf('Run the linter before every commit here.'), { origin_agent: null });
 
-  // A pi stop: the pi parser reads the excerpt, the memory is stored with origin NULL.
-  await summarize('daemon-pi', { transcript_path: PI_FIXTURE, agent: 'pi', origin_agent: null, llm_output: llm('This repo tests with node --test.') });
-  assert.deepEqual(originOf('This repo tests with node --test.'), { origin_agent: null });
+  // A pi stop: the pi parser reads the excerpt, the memory is stored with origin 'pi' (migration 024).
+  await summarize('daemon-pi', { transcript_path: PI_FIXTURE, agent: 'pi', origin_agent: 'pi', llm_output: llm('This repo tests with node --test.') });
+  assert.deepEqual(originOf('This repo tests with node --test.'), { origin_agent: 'pi' });
   const excerpt = withDb((db) => JSON.parse(db.prepare(
     "SELECT details FROM audit_log WHERE action = 'summarize_pending_applied' AND json_extract(details, '$.session_id') = 'daemon-pi'"
   ).get().details).transcript_excerpt);
@@ -198,10 +197,12 @@ test('the daemon honours payload.origin_agent and never writes a value the CHECK
   assert.equal(excerpt.includes('ABANDONED'), false);
 
   // A payload with no origin_agent key (queued by an older build) keeps today's meaning, mapped through the CHECK set:
-  // codex stays codex; a pi task without the key is stored NULL instead of failing the insert.
+  // codex stays codex, pi stays pi; an id outside the CHECK set is stored NULL instead of failing the insert.
   await summarize('daemon-old-codex', { transcript_path: path.join(ROOT, 'tests/fixtures/transcripts/codex-rollout.jsonl'), agent: 'codex', llm_output: llm('Old build codex memory.') });
   assert.deepEqual(originOf('Old build codex memory.'), { origin_agent: 'codex' });
-  // mutation: drop storableAgent at the daemon write -> the CHECK rejects 'pi', no row, red
   await summarize('daemon-old-pi', { transcript_path: PI_FIXTURE, agent: 'pi', llm_output: llm('Old build pi memory.') });
-  assert.deepEqual(originOf('Old build pi memory.'), { origin_agent: null });
+  assert.deepEqual(originOf('Old build pi memory.'), { origin_agent: 'pi' });
+  // mutation: drop storableAgent at the daemon write -> the CHECK rejects 'gemini', no row, red
+  await summarize('daemon-old-gemini', { transcript_path: claudeTranscript, agent: 'gemini', llm_output: llm('Old build gemini memory.') });
+  assert.deepEqual(originOf('Old build gemini memory.'), { origin_agent: null });
 });

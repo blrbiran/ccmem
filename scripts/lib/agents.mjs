@@ -6,11 +6,13 @@
  * - attribution is what the database and the metrics line record. It never guesses: an unrecognised id is NULL.
  *
  * Only `storableAgent(attribution)` may reach the three CHECKed columns (memories.origin_agent,
- * recent_injections.agent, memory_feedback.agent; migrations 017 and 023). 'pi' is known but not storable until a
- * migration widens those CHECKs (spec 2026-12-01-pi-omp-coverage-design.md, phase 2).
+ * recent_injections.agent, memory_feedback.agent; migrations 017, 023, 024). Migration 024 widened those CHECKs to
+ * admit 'pi' (spec 2026-12-01-pi-omp-coverage-design.md, phase 2). The set is a constant, not a schema probe: this
+ * code ships with 024, and openDb refuses every write to a store older than the newest migration on disk, so no
+ * process running this code writes to a v23 store.
  */
 export const KNOWN_AGENTS = ['claude-code', 'codex', 'omp', 'pi'];
-export const STORABLE_AGENTS = ['claude-code', 'codex', 'omp'];
+export const STORABLE_AGENTS = ['claude-code', 'codex', 'omp', 'pi'];
 
 const UNRECOGNISED_MAX_CHARS = 64;
 

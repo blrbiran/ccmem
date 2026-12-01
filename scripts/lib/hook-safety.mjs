@@ -50,6 +50,8 @@ function buildHookPayload(hookName, result) {
   }
 
   return {
+    // #593: a message the person sees (Claude Code shows a top-level systemMessage; additionalContext goes to the model).
+    ...(typeof result._systemMessage === 'string' ? { systemMessage: result._systemMessage } : {}),
     hookSpecificOutput: {
       hookEventName: HOOK_EVENT_NAMES[hookName],
       additionalContext: result.additionalContext ?? ''
@@ -57,7 +59,17 @@ function buildHookPayload(hookName, result) {
   };
 }
 
-export async function withHookSafety(hookName, timeoutMs, fn, tEntry = process.hrtime.bigint()) {
+/**
+ * #593: with a migration pending, a Claude Code session started with memory silently off (the reason was on stderr,
+ * which the person does not see). SessionStart now says so in a systemMessage; other agents keep their output shape.
+ */
+export function migrationNotice(hookName, agent, error) {
+  if (hookName !== 'session_start' || (agent ?? 'claude-code') !== 'claude-code') return null;
+  if (error?.constructor?.name !== 'MigrationRequiredError') return null;
+  return `ccmem: memory is off for this session -- ${error.message}`;
+}
+
+export async function withHookSafety(hookName, timeoutMs, fn, tEntry = process.hrtime.bigint(), options = {}) {
   const tBusinessStart = process.hrtime.bigint();
   let result;
 
@@ -68,7 +80,8 @@ export async function withHookSafety(hookName, timeoutMs, fn, tEntry = process.h
     ]);
   } catch (error) {
     process.stderr.write(`ccmem: ${hookName} failed (${error.message})\n`);
-    result = { additionalContext: '', _error: error.message };
+    const notice = migrationNotice(hookName, options.agent, error);
+    result = { additionalContext: '', _error: error.message, ...(notice === null ? {} : { _systemMessage: notice }) };
   }
 
   const tBusinessEnd = process.hrtime.bigint();

@@ -63,7 +63,15 @@ for (const [mode, eventName] of [['session-start', 'SessionStart'], ['prompt-sub
       assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'delete');
       db.close();
       assert.equal(out.status, 0, out.stderr);
-      assert.deepEqual(JSON.parse(out.stdout), eventName ? { hookSpecificOutput: { hookEventName: eventName, additionalContext: '' } } : {});
+      // Ruling (human, 2026-12-01 session 94b2f66d: necessary criteria may be rewritten; #593): a Claude Code SessionStart
+      // now also tells the person memory is off (a top-level systemMessage); the injected context stays empty.
+      const expected = eventName ? { hookSpecificOutput: { hookEventName: eventName, additionalContext: '' } } : {};
+      const got = JSON.parse(out.stdout);
+      if (mode === 'session-start') {
+        assert.match(got.systemMessage, /^ccmem: memory is off for this session -- schema migration required/);
+        delete got.systemMessage;
+      }
+      assert.deepEqual(got, expected);
       assert.match(out.stderr, /ccmem admin migrate/);
     });
   }

@@ -68,3 +68,34 @@ test('a read-only view changes nothing it refuses: a DELETE-mode store stays DEL
   assert.equal(cli('stats').status, 0);
   assert.equal(journalMode(), 'delete', 'opening read-only must not switch the journal mode');
 });
+
+// #593 (the remaining half): with a migration pending, the SessionStart hook injected nothing and said so only on
+// stderr, which Claude Code does not show the person -- memory was silently off. The hook output now carries a
+// top-level systemMessage the person sees, naming the two steps; the session still starts (exit 0, empty context).
+test('a SessionStart hook on a store one migration behind tells the person, and the session still starts (#593)', (t) => {
+  const { root } = staleStore(t);
+  const env = { ...process.env, CCMEM_DATA_ROOT: root, CCMEM_TEST_MODE: '1' };
+  delete env.CCMEM_CONFIG_PATH;
+  delete env.CCMEM_INTERNAL;
+  const out = spawnSync(process.execPath, ['--no-warnings', path.join(scripts, 'hook.mjs'), 'session-start'], {
+    encoding: 'utf8', env, timeout: 20_000, input: JSON.stringify({ session_id: 'stale-1', cwd: root, transcript_path: path.join(root, 'none.jsonl') })
+  });
+  assert.equal(out.status, 0, out.stderr);
+  const payload = JSON.parse(out.stdout);
+  // mutation: drop the systemMessage -> red
+  assert.match(payload.systemMessage ?? '', /ccmem: memory is off for this session.*schema migration required.*admin daemon stop && ccmem admin migrate/);
+  assert.equal(payload.hookSpecificOutput?.additionalContext ?? '', '');
+});
+
+test('a Codex SessionStart hook on the same store keeps its output shape (no systemMessage) (#593)', (t) => {
+  const { root } = staleStore(t);
+  const env = { ...process.env, CCMEM_DATA_ROOT: root, CCMEM_TEST_MODE: '1' };
+  delete env.CCMEM_CONFIG_PATH;
+  delete env.CCMEM_INTERNAL;
+  const out = spawnSync(process.execPath, ['--no-warnings', path.join(scripts, 'hook.mjs'), 'session-start', '--agent', 'codex'], {
+    encoding: 'utf8', env, timeout: 20_000, input: JSON.stringify({ session_id: 'stale-2', cwd: root })
+  });
+  assert.equal(out.status, 0, out.stderr);
+  // mutation: emit systemMessage for every agent -> red
+  assert.equal(JSON.parse(out.stdout).systemMessage, undefined);
+});

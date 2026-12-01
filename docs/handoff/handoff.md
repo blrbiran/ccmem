@@ -374,6 +374,9 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
 - 2026-12-01，Orca 会话 `a166a5aa`。#496 见 §1 最新记录，Orca 的 `ccmem export --json` 契约沿用 §6.1。Orca #605 的终态检查命令由 Orca 自己的 collector 提供，见 Orca handoff。
+  **#610（台账条目）的更正**：本节不再把备份文件名、行数、pid 当长期锚点——迁移备份会被 `pruneMigrationBackups` 轮换，pid 每次重启都变。现行的唯一可复核口径是两条命令，不要抄任何数字：
+  `sqlite3 -readonly 'file:~/.claude/ccmem/global.db?mode=ro' 'select max(to_version) from schema_migrations'`（应等于 daemon status 的 `startup_schema`），
+  以及 `ccmem admin daemon status`（`startup_schema`／`code_stale`／`skipped_24h`）。023 的落库只需第一条命令输出 23 即为真。
 - 2026-11-30，Orca 会话 `53437b74`。#568/#576 已合推，生产迁移 023 已完成，schema 23 启动和抽取现场见本文上一版。显式到期、旧 `time-bound` 不推定日期、注入/反馈 agent 归因的行为及判据见 `docs/superpowers/specs/2026-11-30-expiry-and-attribution-design.md`。仍有内联和指标归因边界。人已清理 `.wt-568-base` 和所选旧备份。
 - 冻结语料与阶段证据见 `docs/superpowers/specs/2026-11-30-retrieval-evaluation-design.md`（#570/#571/#572/#573/#587）。#581 扩展 freshness 仍为设计，#585 缓存诊断和 #593 迁移阻塞仍有余项。原过程可从本节更新前的 git 历史取回。
 

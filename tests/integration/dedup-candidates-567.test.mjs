@@ -125,14 +125,14 @@ test('ccmem save --replaces <id> supersedes the old memory with the new one (#56
   const second = cli('save', 'Deploys go out on Thursdays', '--replaces', `m${oldId}`);
   assert.equal(second.status, 0, second.stderr);
   const newId = Number(/#(\d+)/.exec(second.stdout)[1]);
-  assert.match(second.stdout, new RegExp(`m${oldId} is superseded by m${newId}`));
-  // The replaced memory is not "nearly repeated" by its own replacement.
-  assert.doesNotMatch(second.stderr, /near-duplicate/);
   const check = openDb();
   try {
     const old = check.prepare('SELECT status, superseded_by FROM memories WHERE id = ?').get(oldId);
-    // mutation: drop the supersede UPDATE in cmdSave -> red
+    // mutation: drop the supersede UPDATE in cmdSave -> red (measured first: later asserts would also catch it)
     assert.deepEqual({ ...old }, { status: 'superseded', superseded_by: newId });
+    assert.match(second.stdout, new RegExp(`m${oldId} is superseded by m${newId}`));
+    // The replaced memory is no longer live, so its replacement is not reported as nearly repeating it.
+    assert.doesNotMatch(second.stderr, /near-duplicate/);
     assert.equal(check.prepare('SELECT content FROM memories WHERE id = ?').get(newId).content, 'Deploys go out on Thursdays');
     assert.ok(check.prepare("SELECT 1 FROM audit_log WHERE action = 'memory_replaced'").get());
   } finally {

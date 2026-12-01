@@ -373,6 +373,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
+- 2026-12-01 晚，Orca 会话 `68a5e25a`。**检索评测的第一版已落地**：`scripts/analysis/retrieval-eval.mjs`（冻结语料回放、分层打分、隔离 root 拒生产库）+ `retrieveMemories` 的 `queryVec` seam（`E_EVAL_VECTOR_SIGNATURE`，无回退），判据 `tests/integration/retrieval-eval-{seam,runner}.test.mjs`。**冻结语料尚未导出**，所以没有任何真实读数、没有改任何默认值。daemon 已重启到 #496 代码。复核口径见上一节两条命令。
 - 2026-12-01，Orca 会话 `a166a5aa`。#496 见 §1 最新记录，Orca 的 `ccmem export --json` 契约沿用 §6.1。Orca #605 的终态检查命令由 Orca 自己的 collector 提供，见 Orca handoff。
   **#610（台账条目）的更正**：本节不再把备份文件名、行数、pid 当长期锚点——迁移备份会被 `pruneMigrationBackups` 轮换，pid 每次重启都变。现行的唯一可复核口径是两条命令，不要抄任何数字：
   `sqlite3 -readonly 'file:~/.claude/ccmem/global.db?mode=ro' 'select max(to_version) from schema_migrations'`（应等于 daemon status 的 `startup_schema`），

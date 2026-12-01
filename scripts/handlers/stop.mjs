@@ -2,6 +2,7 @@ import { touchWakeFile } from '../daemon/wake.mjs';
 import { inferFromTranscript, inferL25FromTranscript, recordL25Probe } from '../lib/feedback.mjs';
 import { loadConfig } from '../lib/config.mjs';
 import { getMode } from '../lib/mode.mjs';
+import { attributionOf, storableAgent } from '../lib/agents.mjs';
 import { resolveProjectKey } from '../lib/project-key.mjs';
 import { computeSessionStatsOf, parseTranscriptWindow, scanTranscript } from '../lib/transcript.mjs';
 
@@ -19,6 +20,8 @@ export async function handleStop(db, hookData, deps = {}) {
   }
 
   const agent = hookData.ccmem_agent ?? 'claude-code';
+  // #577: the parser choice stays `agent`; what the row and the memory are attributed to is separate.
+  const attribution = attributionOf(hookData);
   // #395: one read of the transcript for the whole Stop hook. The stats, the
   // sequence, both inferences and the L2.5 probe all consume the same entries;
   // before this each consumer opened and parsed the file again.
@@ -67,7 +70,7 @@ export async function handleStop(db, hookData, deps = {}) {
     stats.durationMs,
     seq,
     Date.now(),
-    agent,
+    attribution,
     hookData.transcript_path ?? null
   );
 
@@ -94,6 +97,7 @@ export async function handleStop(db, hookData, deps = {}) {
         last_message_seq: seq,
         snapshot_observed_at: observedAt,
         agent,
+        origin_agent: storableAgent(attribution),
         ...(transcriptWindow.startByte === undefined ? {} : {
           transcript_window: {
             startByte: transcriptWindow.startByte,

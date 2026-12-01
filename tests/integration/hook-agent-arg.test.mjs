@@ -99,17 +99,18 @@ test('no --agent keeps the claude-code instruction byte-identical', async () => 
   assert.equal(withDb((db) => db.prepare('SELECT agent FROM session_context WHERE session_id = ?').get('cc-sess-1').agent), 'claude-code');
 });
 
-test('an unknown --agent value is treated as claude-code with a stderr warning', () => {
+test('an unknown --agent value gets Claude Code\'s output with a stderr warning, and no attribution (#577)', () => {
   seedGlobalRule();
   const result = runHook(['session-start', '--agent', 'bogus'], { session_id: 'bogus-sess-1', cwd: newCwd() });
   const text = additionalContextOf(result);
   assert.ok(text.includes('/compact'));
-  assert.match(result.stderr, /unknown --agent 'bogus'/);
+  assert.match(result.stderr, /unrecognised --agent 'bogus'; using Claude Code's output, not attributed/);
+  assert.equal(withDb((db) => db.prepare('SELECT agent FROM session_context WHERE session_id = ?').get('bogus-sess-1').agent), null);
 });
 
 test('instruction is identical across calls within one session for every agent', async () => {
   const { buildReadInstruction } = await import('../../scripts/handlers/session-start.mjs');
-  for (const agent of ['claude-code', 'codex', 'omp']) {
+  for (const agent of ['claude-code', 'codex', 'omp', 'pi']) {
     assert.equal(buildReadInstruction('same-session', agent), buildReadInstruction('same-session', agent));
     assert.ok(Buffer.byteLength(buildReadInstruction('same-session', agent), 'utf8') <= 1024);
   }

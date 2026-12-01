@@ -1,0 +1,12 @@
+{"type":"session","version":3,"id":"01a1ef40-133c-76bc-8110-b425a27400a1","timestamp":"2026-12-01T09:00:00.000Z","cwd":"/work/demo"}
+{"type":"model_change","id":"p1","parentId":null,"timestamp":"2026-12-01T09:00:00.100Z","provider":"fixture","modelId":"fixture-model"}
+{"type":"message","id":"p2","parentId":"p1","timestamp":"2026-12-01T09:00:01.000Z","message":{"role":"system","content":"PI-SYSTEM: fixture system prompt"}}
+{"type":"message","id":"p3","parentId":"p2","timestamp":"2026-12-01T09:00:02.000Z","message":{"role":"user","content":[{"type":"text","text":"Which test runner does this repo use?"}]}}
+{"type":"message","id":"p4","parentId":"p3","timestamp":"2026-12-01T09:00:03.000Z","message":{"role":"assistant","content":[{"type":"text","text":"ABANDONED: jest."}]}}
+{"type":"message","id":"p5","parentId":"p3","timestamp":"2026-12-01T09:00:04.000Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"tc1","name":"read","arguments":{"path":"package.json"}},{"type":"text","text":"Let me read package.json."}]}}
+{"type":"message","id":"p6","parentId":"p5","timestamp":"2026-12-01T09:00:05.000Z","message":{"role":"toolResult","toolCallId":"tc1","toolName":"read","content":[{"type":"text","text":"{\"scripts\":{\"test\":\"node --test\"}}"}]}}
+{"type":"custom","id":"p7","parentId":"p6","timestamp":"2026-12-01T09:00:06.000Z","customType":"ccmem-instruction","data":{"session":"fixture"}}
+{"type":"custom_message","id":"p8","parentId":"p7","timestamp":"2026-12-01T09:00:07.000Z","customType":"ccmem","content":"INJECTED-PI: remembered fact about node test","display":false}
+{"type":"message","id":"p9","parentId":"p8","timestamp":"2026-12-01T09:00:08.000Z","message":{"role":"user","content":"Use node --test from now on."}}
+{"type":"thinking_level_change","id":"p10","parentId":"p9","timestamp":"2026-12-01T09:00:09.000Z","thinkingLevel":"low"}
+{"type":"message","id":"p11","parentId":"p10","timestamp":"2026-12-01T09:00:10.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Noted: node --test."}]}}

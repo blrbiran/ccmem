@@ -1,25 +1,15 @@
 const T_ENTRY = process.hrtime.bigint();
 const mode = process.argv[2];
 
-const KNOWN_AGENTS = ['claude-code', 'codex', 'omp'];
+const { parseAgentArg } = await import('./lib/agents.mjs');
 
-// `--agent <id>` names the calling agent; absent means claude-code. An unknown
-// id must never break the session the hook runs inside, so it degrades to
-// claude-code with a stderr warning.
-function parseAgentArg(argv) {
-  const idx = argv.indexOf('--agent');
-  if (idx === -1) {
-    return 'claude-code';
-  }
-  const value = argv[idx + 1];
-  if (KNOWN_AGENTS.includes(value)) {
-    return value;
-  }
-  process.stderr.write(`ccmem: unknown --agent '${value ?? ''}', treating as claude-code\n`);
-  return 'claude-code';
+// `--agent <id>` names the calling agent; absent means claude-code. An unrecognised id must never break the session the
+// hook runs inside, so it gets Claude Code's output -- but it is attributed to no one (#577).
+const parsedAgent = parseAgentArg(process.argv.slice(3));
+const agent = parsedAgent.behaviour;
+if (parsedAgent.unrecognised !== null) {
+  process.stderr.write(`ccmem: unrecognised --agent '${parsedAgent.unrecognised}'; using Claude Code's output, not attributed\n`);
 }
-
-const agent = parseAgentArg(process.argv.slice(3));
 
 function buildHookOutput(hookMode, additionalContext = '') {
   if (hookMode === 'stop' || hookMode === 'session-end') {
@@ -49,6 +39,7 @@ const hookData = JSON.parse(
   })
 );
 hookData.ccmem_agent = agent;
+hookData.ccmem_attribution = parsedAgent.attribution;
 
 async function isBlacklistedSession(sessionId) {
   if (!sessionId) {
@@ -76,10 +67,12 @@ async function isBlacklistedSession(sessionId) {
  * #576: every hook's metrics line carries the agent, without each handler's own return value growing a field (the handlers'
  * results are asserted deep-equal by their tests; `_metricFields` is the channel withHookSafety already merges into the line).
  */
-function withAgentMetric(result, agent) {
+function withAgentMetric(result) {
   const answered = result && typeof result === 'object' ? result : {};
   const fields = answered._metricFields && typeof answered._metricFields === 'object' ? answered._metricFields : {};
-  return { ...answered, _metricFields: { ...fields, agent: agent ?? 'claude-code' } };
+  // #577: the attribution, NULL for an unrecognised id (which the line names instead, for diagnose to count).
+  const unrecognised = parsedAgent.unrecognised === null ? {} : { agent_unrecognised: parsedAgent.unrecognised };
+  return { ...answered, _metricFields: { ...fields, agent: parsedAgent.attribution, ...unrecognised } };
 }
 
 async function runHook() {
@@ -91,13 +84,13 @@ async function runHook() {
   if (mode === 'session-start') {
     const { withHookSafety, HOOK_BUDGET_MS } = await import('./lib/hook-safety.mjs');
     const { handleSessionStart } = await import('./handlers/session-start.mjs');
-    await withHookSafety('session_start', HOOK_BUDGET_MS.session_start, async () => withAgentMetric(await handleSessionStart(hookData), hookData.ccmem_agent), T_ENTRY, { agent });
+    await withHookSafety('session_start', HOOK_BUDGET_MS.session_start, async () => withAgentMetric(await handleSessionStart(hookData)), T_ENTRY, { agent });
   }
 
   if (mode === 'prompt-submit') {
     const { withHookSafety, PROMPT_SUBMIT_BUDGET_MS } = await import('./lib/hook-safety.mjs');
     const { handlePromptSubmit } = await import('./handlers/prompt-submit.mjs');
-    await withHookSafety('prompt_submit', PROMPT_SUBMIT_BUDGET_MS, async () => withAgentMetric(await handlePromptSubmit(hookData), hookData.ccmem_agent), T_ENTRY);
+    await withHookSafety('prompt_submit', PROMPT_SUBMIT_BUDGET_MS, async () => withAgentMetric(await handlePromptSubmit(hookData)), T_ENTRY);
   }
 
   if (mode === 'stop') {
@@ -107,7 +100,7 @@ async function runHook() {
     const db = openDb();
     await withHookSafety('stop', HOOK_BUDGET_MS.stop, async () => {
       try {
-        return withAgentMetric(await handleStop(db, hookData), hookData.ccmem_agent);
+        return withAgentMetric(await handleStop(db, hookData));
       } finally {
         db.close();
       }

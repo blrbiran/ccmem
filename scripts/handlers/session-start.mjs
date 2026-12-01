@@ -5,6 +5,7 @@ import { loadConfig } from '../lib/config.mjs';
 import { getMode } from '../lib/mode.mjs';
 import { resolveProjectKey } from '../lib/project-key.mjs';
 import { writeRecentInjection } from '../lib/recent-injections.mjs';
+import { attributionOf, storableAgent } from '../lib/agents.mjs';
 import { runSessionStartMiniPrelude } from '../lib/tier15.mjs';
 import { proposalNotice } from '../daemon/backend-state.mjs';
 import { INJECTABLE_WHERE } from '../lib/injectable.mjs';
@@ -26,7 +27,8 @@ const SCOPE_ISOLATION_NOTICE =
 const COMPACTION_WORDING = {
   'claude-code': { after: 'each /compact', afterCap: 'After /compact' },
   codex: { after: 'context compaction', afterCap: 'After context compaction' },
-  omp: { after: 'compaction', afterCap: 'After compaction' }
+  omp: { after: 'compaction', afterCap: 'After compaction' },
+  pi: { after: 'compaction', afterCap: 'After compaction' }
 };
 
 /**
@@ -93,6 +95,8 @@ function upsertSessionContext(db, sessionId, projectKey, agent) {
 
 export async function handleSessionStart(hookData) {
   const agent = hookData.ccmem_agent ?? 'claude-code';
+  // #577: what the rows record; NULL for an unrecognised --agent, and only a CHECK-admitted value in recent_injections.
+  const attribution = attributionOf(hookData);
   const db = openDb();
 
   try {
@@ -145,7 +149,7 @@ export async function handleSessionStart(hookData) {
       return { additionalContext: '' };
     }
 
-    upsertSessionContext(db, hookData.session_id, projectKey, agent);
+    upsertSessionContext(db, hookData.session_id, projectKey, attribution);
 
     let notice = null;
     let inlineStable = '';
@@ -172,11 +176,11 @@ export async function handleSessionStart(hookData) {
       }
       // Only the rows that landed in the file count as injected.
       if (hookData.session_id && injectedIds.length && !disableScopeIsolation) {
-        writeRecentInjection(db, hookData.session_id, 0, 'session_start', injectedIds, null, agent);
+        writeRecentInjection(db, hookData.session_id, 0, 'session_start', injectedIds, null, storableAgent(attribution));
       }
     } else if (hookData.session_id && stableContext && !disableScopeIsolation) {
       const injectedIds = [...new Set(rows.flatMap((row) => parseMemberIds(row.member_ids)))];
-      writeRecentInjection(db, hookData.session_id, 0, 'session_start', injectedIds, null, agent);
+      writeRecentInjection(db, hookData.session_id, 0, 'session_start', injectedIds, null, storableAgent(attribution));
     }
 
     try {

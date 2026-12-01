@@ -263,6 +263,45 @@ test('omp: a user message carrying ccmem\'s read instruction is dropped', () => 
   assert.equal(joined.includes('=== ccmem:'), false);
 });
 
+// pi (#577) writes the omp tree format minus the leading title slot, plus a `system` role. Its expected entries are
+// written out literally: "pi parses like omp" alone would pass if both were wrong the same way.
+const PI_FIXTURE = path.join(FIXTURES, 'pi-session.jsonl');
+const PI_EXPECTED = [
+  user('Which test runner does this repo use?'),
+  assistant('Let me read package.json.'),
+  tool(),
+  user('Use node --test from now on.'),
+  assistant('Noted: node --test.')
+];
+
+test('pi: follows the active branch, drops the system message, the custom entry and the injected custom_message (#577)', () => {
+  // mutation: leave pi out of isTreeSession -> the raw lines come back, red
+  assert.deepEqual(parseTranscript(PI_FIXTURE, 'pi'), PI_EXPECTED);
+  assert.deepEqual(parseTranscriptWindow(PI_FIXTURE, 'pi').entries, PI_EXPECTED);
+  assert.deepEqual(scanTranscript(PI_FIXTURE, 'pi'), { entryCount: PI_EXPECTED.length, toolCalls: 1, messageCount: PI_EXPECTED.length });
+});
+
+test('omp and pi: a ccmem custom_message is never read back as conversation (#579)', async () => {
+  // The injected text carries no CCMEM_MARKERS string, so only its entry type can keep it out.
+  const { CCMEM_MARKERS } = await import('../../scripts/lib/transcripts/codex.mjs');
+  const injected = 'INJECTED-OMP: remembered fact about JSON configs';
+  assert.equal(CCMEM_MARKERS.some((marker) => injected.includes(marker)), false);
+  const pi = readFileSync(PI_FIXTURE, 'utf8');
+  assert.equal(CCMEM_MARKERS.some((marker) => pi.includes(marker)), false);
+  const omp = writeTemp('omp-injected.jsonl', [
+    { type: 'title', title: 't' },
+    { type: 'session', version: 3, id: 's', timestamp: '2026-12-01T00:00:00.000Z', cwd: '/w' },
+    { type: 'message', id: 'a1', parentId: null, timestamp: 't', message: { role: 'user', content: 'go' } },
+    { type: 'custom_message', id: 'a2', parentId: 'a1', timestamp: 't', customType: 'ccmem', content: injected, display: false },
+    { type: 'message', id: 'a3', parentId: 'a2', timestamp: 't', message: { role: 'assistant', content: [{ type: 'text', text: 'done' }] } }
+  ].map((line) => JSON.stringify(line)).join('\n'));
+  // mutation: map custom_message to a user entry in normalizeOmpEntry -> red
+  assert.deepEqual(parseTranscript(omp, 'omp'), [user('go'), assistant('done')]);
+  const piText = parseTranscript(PI_FIXTURE, 'pi').map((entry) => entry.message.content).join('\n');
+  assert.equal(piText.includes('INJECTED-PI'), false);
+  assert.equal(piText.includes('PI-SYSTEM'), false);
+});
+
 test('claude-code: output is the raw entries, unchanged, with or without the agent argument', () => {
   const file = writeTemp('claude.jsonl', `${CLAUDE_LINES.map((line) => JSON.stringify(line)).join('\n')}\n`);
   assert.deepEqual(parseTranscript(file), CLAUDE_LINES);

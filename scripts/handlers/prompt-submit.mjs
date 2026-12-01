@@ -6,6 +6,7 @@ import { boundedInlineContext, clearContextFile, contextFileName, selectStableRo
 import { getMode } from '../lib/mode.mjs';
 import { resolveProjectKey } from '../lib/project-key.mjs';
 import { getNextPromptIdx, writeRecentInjection } from '../lib/recent-injections.mjs';
+import { attributionOf, storableAgent } from '../lib/agents.mjs';
 import { renderRetrievedBlock } from '../lib/render.mjs';
 import { retrieveMemories, sanitizeFtsQuery as sanitizePromptQuery } from '../lib/retrieval.mjs';
 
@@ -54,8 +55,11 @@ export async function handlePromptSubmit(hookData) {
     const projectKey = resolveProjectKey(hookData.cwd);
     // #576: the agent at this write, for the injection and feedback rows and the metrics line (session_context is
     // last-writer-wins on a reused session, so it cannot answer this later).
-    const agent = hookData.ccmem_agent ?? 'claude-code';
-    upsertSessionContext(db, hookData.session_id, projectKey, agent);
+    // #577: session_context takes the attribution as is ('pi' included; NULL for an unrecognised --agent); the two
+    // CHECKed columns below take only a value their CHECK admits.
+    const attribution = attributionOf(hookData);
+    const agent = storableAgent(attribution);
+    upsertSessionContext(db, hookData.session_id, projectKey, attribution);
 
     const retrieval = await retrieveMemories(db, hookData.prompt ?? '', projectKey, config, { relevanceFloor: true });
     const disableScopeIsolation = config?.eval?.disable_scope_isolation === true;

@@ -3,6 +3,11 @@ import { existsSync, readFileSync } from 'node:fs';
 import { normalizeCodexLine, parseCodexLines } from './transcripts/codex.mjs';
 import { normalizeOmpEntry, parseOmpLines, OMP_HEADER_TYPES } from './transcripts/omp.mjs';
 
+// omp and pi write the same session tree (pi without omp's leading title slot, which the header filter skips anyway).
+export function isTreeSession(agent) {
+  return agent === 'omp' || agent === 'pi';
+}
+
 // A transcript is read while its agent may still be appending, so a line can be
 // half-written. Skip it rather than lose the whole transcript.
 function readJsonLines(transcriptPath) {
@@ -33,7 +38,7 @@ function parseLines(lines, transcriptPath, agent) {
     }
     return parseCodexLines(parsed);
   }
-  if (agent === 'omp') return parseOmpLines(parsed);
+  if (isTreeSession(agent)) return parseOmpLines(parsed);
   return parsed;
 }
 
@@ -137,7 +142,7 @@ export function parseTranscript(transcriptPath, agent = 'claude-code') {
     return parseCodexLines(readJsonLines(transcriptPath));
   }
 
-  if (agent === 'omp') {
+  if (isTreeSession(agent)) {
     return parseOmpLines(readJsonLines(transcriptPath));
   }
 
@@ -204,7 +209,7 @@ export function scanTranscript(transcriptPath, agent = 'claude-code', io = fs) {
     throw error;
   }
 
-  const omp = agent === 'omp' ? { ids: [], parents: [], keep: [] } : null;
+  const omp = isTreeSession(agent) ? { ids: [], parents: [], keep: [] } : null;
   let entryCount = 0;
   let toolCalls = 0;
   const count = (entry) => {
@@ -272,7 +277,7 @@ function handleLine(line, agent, omp, count) {
     count(normalizeCodexLine(parsed));
     return;
   }
-  if (agent === 'omp') {
+  if (isTreeSession(agent)) {
     if (!parsed || typeof parsed !== 'object' || OMP_HEADER_TYPES.has(parsed.type)) return;
     const normalized = normalizeOmpEntry(parsed);
     omp.ids.push(parsed.id);

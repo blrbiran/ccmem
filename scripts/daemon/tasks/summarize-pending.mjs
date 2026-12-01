@@ -1,3 +1,4 @@
+import { storableAgent } from '../../lib/agents.mjs';
 import { callClaudeP } from '../claude-p.mjs';
 import { writeAudit } from '../../lib/audit.mjs';
 import { dedupCheck } from '../../lib/dedup.mjs';
@@ -270,6 +271,9 @@ export async function runSummarizePending(db, task) {
 
   // Tasks queued before the agent was recorded carry neither field: Claude Code.
   const agent = payload.agent ?? ctx?.agent ?? 'claude-code';
+  // #577: the parser is `agent`; the memory's origin is the attribution the hook queued. A task from an older build has
+  // no origin_agent key and keeps today's meaning. Either way only a value the origin_agent CHECK admits is written.
+  const originAgent = storableAgent(Object.hasOwn(payload, 'origin_agent') ? payload.origin_agent : agent);
   const transcript = readTranscriptExcerpt(
     transcriptPath,
     lastMessageSeq,
@@ -437,7 +441,7 @@ export async function runSummarizePending(db, task) {
         embeddingBlob,
         summaryMeta: buildSummaryMeta(item),
         temporalType: item.temporal_type ?? null,
-        originAgent: agent,
+        originAgent,
         // Tester #446: the row names the session and transcript it came from, so a later calibration
         // task can check it against what was actually said (and say so when the transcript is gone).
         provenance: { sessionId, transcriptPath }

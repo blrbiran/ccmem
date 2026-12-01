@@ -11,6 +11,14 @@ import { maybeRunTier15 } from '../tier15.mjs';
 import { deriveTrust } from '../trust.mjs';
 import { inferType } from '../type-heuristic.mjs';
 
+const DAY_MS = 86400000;
+// #568: a constant, not a config key -- the model's day count cannot land a date decades out.
+const MODEL_EXPIRY_MAX_DAYS = 365;
+
+function clampModelDays(days) {
+  return Math.min(MODEL_EXPIRY_MAX_DAYS, Math.max(1, Math.round(Number(days))));
+}
+
 function uniqueTags(tags) {
   return [...new Set((tags ?? []).map((tag) => String(tag)))];
 }
@@ -52,6 +60,8 @@ export async function insertMemory(db, {
   // #568: an explicit expiry (epoch ms). NULL means no explicit expiry; the permanent/expiry refusal lives here, at the
   // single INSERT all callers funnel through. Default behaviour (no flag) is byte-identical to before.
   expiresAt = null,
+  // #568: the extraction model's day count for a time-bound row (clamped to 1-365 from now); ignored for other types.
+  expiresInDays = null,
   originAgent = null,
   // Tester #446: where this memory came from, when the caller knows (a summarize run does; a person's
   // `save` does not, and NULL is the honest answer rather than a guess).
@@ -122,6 +132,23 @@ export async function insertMemory(db, {
   if (resolvedExpiresAt !== null && resolvedTemporalType === 'permanent') {
     throw Object.assign(new Error('ccmem: refused save (permanent memory cannot also expire)'), { exitCode: 64 });
   }
+  // #568: every time-bound row gets a date when it is written, and expire_reason records the basis. An explicit date
+  // (`save --expires`) carries no reason (NULL = explicit); a pinned row is `kept` (never dated); otherwise the model's
+  // clamped day count (`model`) or the configured default (`default_ttl`, when > 0).
+  let expiryAt = resolvedExpiresAt;
+  let expireReason = null;
+  if (resolvedTemporalType === 'time-bound' && expiryAt === null) {
+    const ttlDays = Number(cfg.expiry?.time_bound_default_days ?? 30);
+    if (Number(pinned)) {
+      expireReason = 'kept';
+    } else if (expiresInDays != null && Number.isFinite(Number(expiresInDays))) {
+      expiryAt = now + clampModelDays(expiresInDays) * DAY_MS;
+      expireReason = 'model';
+    } else if (Number.isFinite(ttlDays) && ttlDays > 0) {
+      expiryAt = now + ttlDays * DAY_MS;
+      expireReason = 'default_ttl';
+    }
+  }
   let result;
   try {
     result = db.prepare(
@@ -132,6 +159,7 @@ export async function insertMemory(db, {
         content,
         temporal_type,
         expires_at,
+        expire_reason,
         summary_meta,
         embedding,
         embedding_sig,
@@ -150,14 +178,15 @@ export async function insertMemory(db, {
         transcript_path,
         created_at,
         updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       resolvedScope,
       resolvedProjectKey,
       resolvedType,
       content,
       resolvedTemporalType,
-      resolvedExpiresAt,
+      expiryAt,
+      expireReason,
       resolvedSummaryMeta,
       embedding,
       embeddingSig,

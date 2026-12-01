@@ -120,7 +120,8 @@ function parseSynthesisVerdict(raw) {
         content: String(item?.content ?? ''),
         output_type: item?.output_type === 'rule' ? 'rule' : 'consolidated',
         source_ids: normalizeSourceIds(item?.source_ids),
-        temporal_type: ['permanent', 'temporary', 'time-bound'].includes(item?.temporal_type) ? item.temporal_type : null
+        temporal_type: ['permanent', 'temporary', 'time-bound'].includes(item?.temporal_type) ? item.temporal_type : null,
+        expires_in_days: Number.isInteger(item?.expires_in_days) ? item.expires_in_days : null
       }))
       .filter((item) => item.content.length > 0)
     : [];
@@ -412,7 +413,9 @@ async function applySynthesized(db, scope, cluster, synthesized, existing, provi
       parentIds: sourceIds,
       consolidationDepth: newDepth,
       lastTouchedAt: Date.now(),
-      temporalType: item.temporal_type ?? null
+      temporalType: item.temporal_type ?? null,
+      // #568: the model's day count dates a time-bound row only; for any other type it means nothing.
+      ...(item.temporal_type === 'time-bound' && item.expires_in_days != null ? { expiresInDays: item.expires_in_days } : {})
     });
 
     existing.unshift({

@@ -774,10 +774,10 @@ export function computeTuningSuggestions(db, cfg = loadConfig()) {
     computeEmbeddingWeightSuggestion(db, cfg, startMs),
     computeL1PositiveThresholdSuggestion(db, cfg, startMs),
     // #568: `time-bound` with no date is a label nothing consumes; name the count so the field stops silently misleading.
-    computeInertTimeBoundSuggestion(db),
+    computeInertTimeBoundSuggestion(db, cfg),
     // #570: trust is derived; a live row that differs from deriveTrust means a new writer appeared.
     computeTrustDriftSuggestion(db, cfg)
-  ];
+  ].filter(Boolean);
 }
 
 /**
@@ -799,23 +799,28 @@ function computeTrustDriftSuggestion(db, cfg) {
 }
 
 /**
- * #568: rows labelled `time-bound` but carrying no `expires_at` never expire -- the field reads as a promise the system does
- * not keep. This is information, not a tuning knob (`action: 'keep'`, so it does not raise `suggestion_count`); the ids ride
- * in `rationale` so a person can see or `forget` them.
+ * #568: a time-bound row that daily maintenance would date (the dating pass's backfill predicate exactly, no status
+ * term). Non-zero after a maintenance run means maintenance is not running. Suppressed when the default date is
+ * switched off (TTL 0): then undated time-bound rows are the configured state, not a fault. Information only
+ * (`action: 'keep'`); the first 20 ids ride in `rationale`.
  */
-function computeInertTimeBoundSuggestion(db) {
-  const rows = db.prepare(
+function computeInertTimeBoundSuggestion(db, cfg) {
+  const ttlDays = Number(cfg.expiry?.time_bound_default_days ?? 30);
+  if (!(Number.isFinite(ttlDays) && ttlDays > 0)) {
+    return null;
+  }
+  const ids = db.prepare(
     `SELECT id FROM memories
-     WHERE temporal_type = 'time-bound' AND expires_at IS NULL
-       AND status = 'active' AND decay_status IN ('active', 'probation')
+     WHERE temporal_type = 'time-bound' AND expires_at IS NULL AND expire_reason IS NULL AND pinned = 0
      ORDER BY id`
   ).all().map((row) => row.id);
+  const shown = ids.slice(0, 20).join(', ');
   return buildSuggestion(
     'temporal.time_bound_without_expiry', 0, 0,
-    rows.length === 0
-      ? 'no active memory is labelled time-bound without an explicit expiry'
-      : `${rows.length} active memory(ies) are labelled time-bound but carry no expires_at, so they never expire: ${rows.join(', ')}`,
-    'set an expiry with `ccmem save --expires`, or forget the row'
+    ids.length === 0
+      ? 'every time-bound memory carries a date or is kept'
+      : `${ids.length} time-bound memory(ies) have no date yet: ${shown}${ids.length > 20 ? ` … and ${ids.length - 20} more` : ''}`,
+    'daily maintenance dates these; non-zero after a run means maintenance is not running (`ccmem admin daemon status`)'
   );
 }
 

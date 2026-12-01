@@ -25,7 +25,8 @@ export const SYNTHESIS_V2_SCHEMA = {
           content: { type: 'string', maxLength: 500 },
           output_type: { type: 'string', enum: ['rule', 'consolidated'] },
           source_ids: { type: 'array', items: { type: 'integer' } },
-          temporal_type: { type: ['string', 'null'], enum: ['permanent', 'temporary', 'time-bound', null] }
+          temporal_type: { type: ['string', 'null'], enum: ['permanent', 'temporary', 'time-bound', null] },
+          expires_in_days: { type: ['integer', 'null'] }
         }
       }
     }
@@ -61,6 +62,7 @@ concise synthesis.
 - output_type='rule' for behavioral preferences or conventions
 - output_type='consolidated' otherwise
 - temporal_type='permanent' for evergreen cross-session guidance; otherwise use 'temporary' or 'time-bound' only when the content is explicitly short-lived
+- with temporal_type='time-bound', expires_in_days is how many days from now the content stays true (omit it if unknown)
 - cite all contributing source_ids
 - do not invent unsupported context
 - if no clear pattern exists, return empty arrays

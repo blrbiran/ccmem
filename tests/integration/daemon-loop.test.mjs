@@ -5197,19 +5197,22 @@ test('dispatchTask runs daily_maintenance maintenance SQL', async () => {
      ORDER BY prompt_hash ASC`
   ).all().map((row) => row.prompt_hash);
 
-  assert.equal(memory.decay_status, 'archived');
+  // #570: no trust floor archives a low-trust row any more; it stays active (and its trust is re-derived).
+  assert.equal(memory.decay_status, 'active');
   assert.equal(injectionCount.n, 0);
   assert.deepEqual(blacklistSessions, ['s-active']);
   assert.equal(task.status, 'success');
   assert.equal(lease.status, 'completed');
   assert.equal(typeof lease.completed_at, 'number');
   assert.deepEqual(cacheHashes, ['fresh-cache']);
-  assert.deepEqual(backupTimestamps, [
+  // #570: the first daily run takes the one-time repair's verified backup (newest); pruning still keeps 5.
+  assert.equal(backupTimestamps.length, 5);
+  assert.ok(backupTimestamps[0] >= now, 'the repair backup is the newest');
+  assert.deepEqual(backupTimestamps.slice(1), [
     1700000000007,
     1700000000006,
     1700000000005,
-    1700000000004,
-    1700000000003
+    1700000000004
   ]);
   db.close();
 });

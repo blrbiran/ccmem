@@ -6,6 +6,7 @@ import { optimizeFts, pruneMigrationBackups } from '../../lib/db.mjs';
 import { runRetention } from '../../lib/retention.mjs';
 import { runTrustExpiryRepairOnce } from '../../lib/repair-trust-expiry.mjs';
 import { rederiveTrust } from '../../lib/trust.mjs';
+import { runDatingPass } from '../../lib/expiry.mjs';
 import { rebuildInjectionCache } from '../../lib/injection-cache.mjs';
 import { monthlyMetaLeaseKey } from '../loop.mjs';
 import { RAN_BY, markLeaseComplete, tryClaimLease } from '../../lib/task-runs.mjs';
@@ -55,6 +56,11 @@ export async function runDailyMaintenance(db, task) {
       if (rederived.global) rebuildInjectionCache(db, null);
       for (const projectKey of rederived.projectKeys) rebuildInjectionCache(db, projectKey);
     }
+    // #568: date every time-bound row (or keep / undate it) before the archive step below reads the dates.
+    const dating = runDatingPass(db, cfg);
+    if (dating.restored > 0) {
+      for (const projectKey of dating.touched) rebuildInjectionCache(db, projectKey);
+    }
 
     db.prepare(
       `UPDATE memories
@@ -66,17 +72,32 @@ export async function runDailyMaintenance(db, task) {
          AND ((? - last_touched_at) / 86400000.0) > (half_life_days * 2)`
     ).run(now, now);
 
-    // #568: an explicit expiry archives the row when it passes -- never a hard delete (`forget` is the only destructive
-    // verb, and it archives too). The read paths already drop the row; this records why, once.
-    for (const row of db.prepare(
-      `SELECT id, expires_at FROM memories
-       WHERE expires_at IS NOT NULL AND expires_at <= ? AND decay_status != 'archived'`
-    ).all(now)) {
-      const updated = db.prepare(
-        `UPDATE memories SET decay_status = 'archived', expire_reason = 'explicit', updated_at = ?
+    // #568: a passed date archives the row -- never a hard delete (`forget` is the only destructive verb, and it
+    // archives too). The read paths already drop the row; this records why, once. The reason set when the date was set
+    // (default_ttl / model) is kept; an explicit date (NULL reason) is marked 'explicit' here. previous_decay_status
+    // lets pin / TTL 0 put the row back where it was. One transaction.
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const archiveExpired = db.prepare(
+        `UPDATE memories SET decay_status = 'archived', expire_reason = COALESCE(expire_reason, 'explicit'), updated_at = ?
          WHERE id = ? AND decay_status != 'archived'`
-      ).run(now, row.id);
-      if (updated.changes > 0) writeAudit(db, 'memory_expired', row.id, { expires_at: row.expires_at, expired_at: now });
+      );
+      for (const row of db.prepare(
+        `SELECT id, expires_at, decay_status FROM memories
+         WHERE expires_at IS NOT NULL AND expires_at <= ? AND decay_status != 'archived'`
+      ).all(now)) {
+        if (archiveExpired.run(now, row.id).changes > 0) {
+          writeAudit(db, 'memory_expired', row.id, {
+            expires_at: row.expires_at,
+            expired_at: now,
+            previous_decay_status: row.decay_status
+          });
+        }
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
     }
 
     db.prepare(

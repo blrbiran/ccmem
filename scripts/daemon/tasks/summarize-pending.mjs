@@ -38,7 +38,9 @@ export const SUMMARIZE_PENDING_JSON_SCHEMA = {
           learned: { type: 'string' },
           completed: { type: 'string' },
           next_steps: { type: 'string' },
-          temporal_type: { enum: ['permanent', 'temporary', 'time-bound'] }
+          temporal_type: { enum: ['permanent', 'temporary', 'time-bound'] },
+          // #568: days from now until a time-bound memory stops being true; insertMemory clamps it to 1-365.
+          expires_in_days: { type: 'integer' }
         }
       }
     }
@@ -441,6 +443,8 @@ export async function runSummarizePending(db, task) {
         embeddingBlob,
         summaryMeta: buildSummaryMeta(item),
         temporalType: item.temporal_type ?? null,
+        // #568: the model's day count dates a time-bound row only; for any other type it means nothing.
+        ...(item.temporal_type === 'time-bound' && item.expires_in_days != null ? { expiresInDays: item.expires_in_days } : {}),
         originAgent,
         // Tester #446: the row names the session and transcript it came from, so a later calibration
         // task can check it against what was actually said (and say so when the transcript is gone).

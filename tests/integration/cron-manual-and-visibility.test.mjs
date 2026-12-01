@@ -90,6 +90,27 @@ test('summarize_pending can be run by hand for one session', async () => {
   db.close();
 });
 
+// #577 (review): a session whose agent is NULL (unrecognised --agent, or recorded before agents were) or 'pi' (not yet in the
+// origin_agent CHECK) must not be summarized by hand into a memory attributed to claude-code or rejected by the CHECK.
+test('a manual summarize_pending carries origin_agent from the session, NULL when it is not storable', async () => {
+  const db = openDb();
+  try {
+    for (const [sessionId, agent, expected] of [['s-manual-null', null, null], ['s-manual-pi', 'pi', null], ['s-manual-codex', 'codex', 'codex']]) {
+      db.prepare(
+        `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at, agent, transcript_path)
+         VALUES (?, 'project', 0, 3, 0, 3, ?, ?, '/tmp/does-not-matter.jsonl')`
+      ).run(sessionId, Date.now(), agent);
+      const result = await cmdAdminCron(db, { verb: 'run', taskType: 'summarize_pending', sessionId });
+      const payload = JSON.parse(String(db.prepare('SELECT payload FROM tasks WHERE id=?').get(result.task_id).payload));
+      // mutation: leave origin_agent out of the manual payload -> the key is missing, red
+      assert.equal(Object.hasOwn(payload, 'origin_agent'), true, sessionId);
+      assert.equal(payload.origin_agent, expected, sessionId);
+    }
+  } finally {
+    db.close();
+  }
+});
+
 // A session with nothing recorded cannot be summarized; saying so beats queueing a
 // task that will be skipped as a bad payload.
 test('running summarize_pending for an unknown session is refused by name', async () => {

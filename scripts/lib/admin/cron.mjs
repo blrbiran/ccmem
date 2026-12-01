@@ -1,3 +1,4 @@
+import { storableAgent } from '../agents.mjs';
 import { isDaemonAlive } from '../../daemon/lock.mjs';
 import { contradictionAuditLeaseKey, dayKey, weeklyLeaseKey } from '../../daemon/loop.mjs';
 import { loadConfig } from '../config.mjs';
@@ -340,7 +341,9 @@ function runCronTask(db, taskType, sessionId = null) {
       session_id: context.session_id,
       transcript_path: context.transcript_path,
       last_message_seq: Number(context.last_seq ?? 0),
-      ...(context.agent ? { agent: context.agent } : {})
+      ...(context.agent ? { agent: context.agent } : {}),
+      // #577: the origin is the session's attribution as stored, never a claude-code guess for a NULL one.
+      origin_agent: storableAgent(context.agent)
     };
     const inserted = db.prepare(
       `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)

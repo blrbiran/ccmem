@@ -294,3 +294,21 @@ disagrees with this section, this section wins.
    warning; diagnose under mode off/shadow (coverage null).
 10. **Docs.** README section "Codex CLI and OMP" (`README.md:180-204`) gains pi; CLAUDE.md Rule 13's table gains the pi
     row (`installs/pi.json`, `CCMEM_PI_AGENT_DIR`, `~/.pi/agent/extensions/ccmem.ts`).
+
+## Review round 2 — 2026-12-01 (code review of the phase-1 branch; folded in by session eea3b4cf)
+
+Text above is kept verbatim; where it disagrees with this section, this section wins.
+
+1. **Diagnose wording.** pi and omp session headers carry no mode (`type, version, id, timestamp, cwd`, read from this
+   machine's files), so the 24 h count cannot exclude omp print runs or pi print/json runs, which the adapters skip on
+   purpose. The omp/pi line therefore always reads `<agent>: extension installed | extension not installed (ccmem
+   install <agent>); last 24h N sessions on disk (includes <print | print/json> runs, which ccmem skips), M seen by
+   ccmem`. The "running but zero coverage" and "installed but no hook has run — restart" lines (§2.6, review round 1
+   item 9) are withdrawn: neither can be backed by this count.
+2. **Two-sided shared-directory refusal.** `install pi` and `install omp` both refuse when their loader path equals the
+   other agent's install-record `target`, or the other agent's resolved directory. For `install omp` the resolved pi
+   directory counts only when `CCMEM_PI_AGENT_DIR` is set: with `PI_CODING_AGENT_DIR` alone pi resolves to omp's
+   directory, and refusing then would break the omp-only setup pinned by `install-omp.test.mjs` ("writes into
+   PI_CODING_AGENT_DIR when CCMEM_OMP_AGENT_DIR is unset").
+3. A manual `admin cron run summarize_pending --session <id>` payload carries `origin_agent: storableAgent(
+   session_context.agent)`, so a NULL-agent or pi session is not attributed to claude-code.

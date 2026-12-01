@@ -211,11 +211,11 @@ ccmem install pi
 ccmem uninstall pi
 ```
 
-- `install` writes `<agent dir>/extensions/ccmem.ts` and records it in `<dataRoot>/installs/pi.json`. The agent dir is `CCMEM_PI_AGENT_DIR`, else `PI_CODING_AGENT_DIR`, else `~/.pi/agent`. Backups and uninstall work as for OMP. Install refuses when that directory is also OMP's (OMP honours `PI_CODING_AGENT_DIR` too, and both loaders are `extensions/ccmem.ts`).
+- `install` writes `<agent dir>/extensions/ccmem.ts` and records it in `<dataRoot>/installs/pi.json`. The agent dir is `CCMEM_PI_AGENT_DIR`, else `PI_CODING_AGENT_DIR`, else `~/.pi/agent`. Backups and uninstall work as for OMP. Install refuses when that directory is also OMP's, by OMP's install record or its resolved directory (OMP honours `PI_CODING_AGENT_DIR` too, and both loaders are `extensions/ccmem.ts`); `ccmem install omp` likewise refuses where pi is installed or where `CCMEM_PI_AGENT_DIR` points.
 - Restart the ccmem daemon (`ccmem admin daemon restart`) before the first `ccmem install pi`: an older daemon does not know pi's transcript format.
-- The read instruction is sent once per session (a marker entry keeps `/reload` from repeating it); a prompt runs prompt-submit; a settled run hands the session file to the learner. Print- and json-mode runs are skipped.
+- The read instruction is sent once per session (a marker entry keeps `/reload` from repeating it); a prompt runs prompt-submit; a settled run hands the session file to the learner. Print- and json-mode runs are skipped. pi itself puts no timeout on extension handlers; ccmem kills its own hook after 5 s, which bounds every pi handler, `agent_settled` included.
 - Until a schema migration admits `'pi'`, pi sessions are recorded as `pi` in `session_context.agent` and the metrics line, and as NULL in `recent_injections.agent`, `memory_feedback.agent` and `memories.origin_agent`.
-- `ccmem admin diagnose` counts the last 24 h of OMP and pi sessions on disk against the sessions ccmem's hooks saw, and says when an agent is running with zero coverage.
+- `ccmem admin diagnose` counts the last 24 h of OMP and pi sessions on disk against the sessions ccmem's hooks saw. The count includes print (and pi json) runs, which ccmem skips on purpose and the session file does not mark, so "0 seen" after a day of scripted runs is expected.
 
 ### Injection
 

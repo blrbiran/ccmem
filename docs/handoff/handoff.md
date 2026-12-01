@@ -64,7 +64,18 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-01（Orca 会话 `a166a5aa`）—— #496 抽取跳过状态
+### 1.最新 2026-12-02（Orca 会话 `eea3b4cf`；本节由会话 `69b03fab` 照该会话留下的原文补写）—— pi/omp 第一期、#613 lease、#525，生产 daemon 已重启
+
+- **已合入 main（按主题行取）**：#613 `fix(daemon): a failed job's lease is released and leases are pruned by age`（无重试可排的失败任务把 lease 记 `failed`；`failed` 的 lease 冷却 1 h 后同周期只重领一次，`ran_by` 带 `:retry`；启动回收把没有 queued/running 任务持有的 daemon lease 记 failed，hook/manual 的不动；按 `started_at` 30 天裁，日键旧规则保留）。pi/omp 第一期 10 笔（spec `docs/superpowers/specs/2026-12-01-pi-omp-coverage-design.md`，含 Review round 1/2 两节）：`integrations/shared/hook-runner.ts`；omp 在 `before_agent_start` 返回注入（默认 `file_based=true`/`inline_bounded=false` 时行为不变）；`integrations/pi/` 适配器（`session_start` 每会话一次，用 `appendEntry` 标记 + `getBranch()` 判；`agent_settled`＝stop；跳过 print/json 模式、子 agent、`CCMEM_INTERNAL=1`）；`ccmem install|uninstall pi`（`CCMEM_PI_AGENT_DIR` > `PI_CODING_AGENT_DIR` > `~/.pi/agent`；与 omp 同目录时拒，双向、读对方安装记录）；`scripts/lib/agents.mjs` 把行为与归因分开：未知 `--agent` 行为按 claude-code、归因 NULL＋stderr 警告＋metrics `agent_unrecognised`；`storableAgent` 守住 `memories.origin_agent`、`recent_injections.agent`、`memory_feedback.agent` 三处 CHECK（第一期 pi 在这三列写 NULL，`session_context.agent` 与 metrics 记 `pi`；summarize 载荷带 `origin_agent`）；diagnose 扩展 `codexSessionReach` 到 omp/pi（计数含被跳过的 print/json 运行，不据此给建议）。#525 `fix(cli): a stale retrieval-check corpus is a one-line message, and the README gains a troubleshooting table`。
+- **门（现测）**：最终全套 1263/1263（`env -u CCMEM_CONFIG_PATH CCMEM_INSTALL_NODE_PATH=/usr/local/bin/node NODE_OPTIONS=--no-warnings TMPDIR=/tmp npm test`）。`daemon-loop-busy` 的计数器正则收窄为 `UPDATE tasks … SET status = 'running'`（lease 重领的 UPDATE 含同样文本，曾被误计；其反向变异 BUSY_BACKOFF=0 仍见红）。
+- **生产 daemon 已重启**到上述代码：pid 2242、`startup_schema=23`、plist=in_sync；重启前 `/usr/bin/sqlite3 .backup` 到 `global.db.bak.1796135479000`（quick_check ok）；用 PlistBuddy 读出 plist 的 `PATH`/`CCMEM_DATA_ROOT`/`CCMEM_CLAUDE_P_COMMAND`/`CCMEM_CONFIG_PATH` 作环境再 `admin daemon restart`；`launchctl` pid 一致。刚重启几秒内 status 可能报 `code-changed`（启动代码戳尚未写入），半分钟后复查即无。#613 现场：14 条停在 running 的 contradiction_audit lease 被记 failed。
+- **等人**：①迁移 024（第二期，让三处 CHECK 接受 `pi`；合入 main 即关闭所有 agent 的记忆直到 `admin migrate`，所以合入与迁移须同一时段）——以及加宽 CHECK 还是去掉；②`ccmem install pi`（写 `~/.pi`）；③#583 语料构建脚本（auto 模式拦）；④#567 显式 save 遇近似重复的行为（先答再出 spec）。
+
+### 1.上一轮 2026-12-01 深夜（Orca 会话 `94b2f66d`；本条由会话 `eea3b4cf` 补写，当轮两次编辑被 auto 模式拦下）—— #581 #583 #496 #593 合入、生产 daemon 重启
+
+- 合入（主题行）：#581 `fix(daemon): the code stamp covers every file the daemon loads`；#583 `feat(retrieval): or mode can keep OR scoring without the below-floor lexical rescue`（`retrieval.gate.lexical_rescue` 默认 true；模式默认仍 `and`，未翻默认）；#496 `feat(status): daemon status names the newest extracted memory and its age`；#593 `fix(hook): a Claude Code session started with a migration pending is told memory is off`（改了 `explicit-migration` 判据，理由写在判据里）。门 1226/1226。生产 daemon 当轮重启到 pid 42551（已被会话 `eea3b4cf` 的重启取代）。#583 无标注评测没有读数。
+
+### 1.上一轮 2026-12-01（Orca 会话 `a166a5aa`）—— #496 抽取跳过状态
 
 - 主题 `fix(daemon): unusable summarize input is skipped, not counted a success (tester #496)`。空／不可读 transcript、过短会话、不完整快照、清理后为空都保留原审计原因并返回跳过标记。daemon 将其封存为 `skipped`，旧 CHECK 库将跳过标为 `failed` 并保留原因。模型正常返回零条记忆仍为已执行的成功。状态行增加 `skipped_24h`。
 - 独立干净 worktree 以 `env -u CCMEM_CONFIG_PATH CCMEM_INSTALL_NODE_PATH=/usr/local/bin/node NODE_OPTIONS=--no-warnings sh scripts/run-tests.sh tests/integration/daemon-loop.test.mjs tests/integration/admin-daemon-command.test.mjs` 在上述代码提交通过 129 项，0 跳过。 合入交接提交 `docs(handoff): record extraction skip outcomes and rollout` 后，同样隔离环境 `npm test` 通过 1209 项，0 失败、0 跳过。 合入 `test(daemon): a zero-item summarize run stays a benign success (#496)` 后，同命令通过 1210 项，0 失败、0 跳过。验证使用隔离库，历史行未回算。

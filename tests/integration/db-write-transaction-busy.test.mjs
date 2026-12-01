@@ -191,6 +191,9 @@ test('ordinary open without the FTS5 module removes only built-in canonical trig
       CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN
         INSERT INTO memories_fts(rowid, content) VALUES (new.id, new.content);
       END;
+      -- Migration 024 recreates all three canonical triggers, and the previous test blocks the repair that would drop
+      -- them; this test needs a non-canonical memories_au.
+      DROP TRIGGER IF EXISTS memories_au;
       CREATE TRIGGER memories_au AFTER UPDATE OF content ON memories BEGIN SELECT 1; END;
     `);
     const before = ftsDb.listMigrationBackups();

@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 const scripts = fileURLToPath(new URL('../../scripts/', import.meta.url));
 const MIGRATION = path.join(scripts, 'migrations/024_pi_agent_attribution.sql');
 const { STORABLE_AGENTS } = await import('../../scripts/lib/agents.mjs');
+const { ftsDiagnostics } = await import('../../scripts/lib/db.mjs');
 
 const COLUMNS = [['memories', 'origin_agent'], ['recent_injections', 'agent'], ['memory_feedback', 'agent']];
 const TRIGGERS = ['memories_ad', 'memories_ai', 'memories_au'];
@@ -138,6 +139,11 @@ test('migration 024 admits pi in the three attribution columns and keeps every r
       after.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'memories' ORDER BY name").all().map((row) => row.name),
       TRIGGERS
     );
+    // 024 drops and recreates the three FTS triggers around the rebuild; they must come back as the canonical SQL,
+    // or every later open would report repair-needed. mutation: change a recreated trigger's body -> red
+    const fts = ftsDiagnostics(after);
+    assert.equal(fts.trigger_health, 'ready', JSON.stringify(fts));
+    assert.deepEqual(fts.triggers_present, ['memories_ai', 'memories_ad', 'memories_au']);
     assert.equal(after.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
     assert.equal(after.prepare('PRAGMA foreign_key_check').all().length, 0);
     for (const [table] of COLUMNS) {

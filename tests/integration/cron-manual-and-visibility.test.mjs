@@ -90,12 +90,13 @@ test('summarize_pending can be run by hand for one session', async () => {
   db.close();
 });
 
-// #577 (review): a session whose agent is NULL (unrecognised --agent, or recorded before agents were) or 'pi' (not yet in the
-// origin_agent CHECK) must not be summarized by hand into a memory attributed to claude-code or rejected by the CHECK.
+// #577 (review): a session whose agent is NULL (unrecognised --agent, or recorded before agents were) or a value outside
+// the origin_agent CHECK must not be summarized by hand into a memory attributed to claude-code or rejected by the CHECK.
+// 'pi' is in the CHECK since migration 024, so it is carried as itself.
 test('a manual summarize_pending carries origin_agent from the session, NULL when it is not storable', async () => {
   const db = openDb();
   try {
-    for (const [sessionId, agent, expected] of [['s-manual-null', null, null], ['s-manual-pi', 'pi', null], ['s-manual-codex', 'codex', 'codex']]) {
+    for (const [sessionId, agent, expected] of [['s-manual-null', null, null], ['s-manual-gemini', 'gemini', null], ['s-manual-pi', 'pi', 'pi'], ['s-manual-codex', 'codex', 'codex']]) {
       db.prepare(
         `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at, agent, transcript_path)
          VALUES (?, 'project', 0, 3, 0, 3, ?, ?, '/tmp/does-not-matter.jsonl')`

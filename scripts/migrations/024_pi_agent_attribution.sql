@@ -6,9 +6,17 @@
 -- SQLite cannot alter a CHECK. Each column carries a column-level CHECK, which DROP COLUMN
 -- removes with the column, so each column is rebuilt in place: add a widened copy, copy every
 -- value, drop the old column, rename the copy. Row ids, sqlite_sequence, indexes and the FTS
--- triggers are untouched (none names these columns; memories_au fires only on UPDATE OF
+-- triggers keep their behaviour (none names these columns; memories_au fires only on UPDATE OF
 -- content). Each renamed column moves to the end of its table; no code reads by position.
 -- Needs SQLite >= 3.35 (DROP COLUMN).
+--
+-- DROP/RENAME COLUMN re-checks every trigger in the schema and fails on one whose target is
+-- missing (a canonical FTS trigger left behind on a store whose memories_fts is gone, the
+-- state ftsDiagnostics calls repair-needed). Such a store could then never be migrated, and the
+-- FTS repair runs only after the migration. So the three canonical FTS triggers are dropped
+-- before the first rebuild and recreated after the last one with the same SQL as db.mjs FTS_TRIGGER_SQL; no FTS
+-- row is touched. On a store where FTS is unusable, the reconciliation that `admin migrate`
+-- runs next drops them again, as it does today.
 --
 -- Rollback, either:
 --   (1) stop every database client (daemon, hooks) and restore the pre-migration
@@ -36,6 +44,10 @@
 --   COMMIT;
 -- After (2), code older than this migration must be the code running against the store.
 
+DROP TRIGGER IF EXISTS memories_ai;
+DROP TRIGGER IF EXISTS memories_ad;
+DROP TRIGGER IF EXISTS memories_au;
+
 ALTER TABLE memories ADD COLUMN origin_agent_v24 TEXT CHECK (origin_agent_v24 IS NULL OR origin_agent_v24 IN ('claude-code','codex','omp','pi'));
 UPDATE memories SET origin_agent_v24 = origin_agent;
 ALTER TABLE memories DROP COLUMN origin_agent;
@@ -50,6 +62,11 @@ ALTER TABLE memory_feedback ADD COLUMN agent_v24 TEXT CHECK (agent_v24 IS NULL O
 UPDATE memory_feedback SET agent_v24 = agent;
 ALTER TABLE memory_feedback DROP COLUMN agent;
 ALTER TABLE memory_feedback RENAME COLUMN agent_v24 TO agent;
+
+-- Recreated only after the last DROP/RENAME COLUMN: each of those re-checks every trigger in the schema.
+CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN INSERT INTO memories_fts(rowid, content) VALUES (new.id, new.content); END;
+CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN DELETE FROM memories_fts WHERE rowid = old.id; END;
+CREATE TRIGGER memories_au AFTER UPDATE OF content ON memories BEGIN DELETE FROM memories_fts WHERE rowid = old.id; INSERT INTO memories_fts(rowid, content) VALUES (new.id, new.content); END;
 
 UPDATE schema_meta SET version = 24, applied_at = strftime('%s','now') * 1000;
 INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by)

@@ -253,3 +253,44 @@ that must turn it red, and that red must be seen before the criterion counts.
 3. #579 criterion 5 (non-blocking delivery) is rejected in §2.1 because inline context must precede the turn; and
    #577 criteria 4/6 (`unknown:<v>`) are superseded by your NULL ruling. Confirm both, so the tester's ledger can be
    updated.
+
+## Review round 1 — 2026-12-01 (binding; folded in by session eea3b4cf)
+
+An independent review found this design "phase 1: ready with amendments". The text above is kept verbatim; where it
+disagrees with this section, this section wins.
+
+1. **Two phases.** Phase 1 ships with no schema migration. Phase 2 is migration 024 (§2.5 option (a): widen the three
+   CHECKs to admit `'pi'`), held for the person's approval (§6 Q1/Q2); nothing of phase 2 is implemented now.
+   Criterion 15 and rollout steps 2–3 of §4 belong to phase 2.
+2. **One mapper.** `storableAgent(a)` returns `a` when it is in the CHECK set (`'claude-code'`, `'codex'`, `'omp'`),
+   else NULL. It is used at the three CHECKed write sites: `memories.origin_agent` (via the daemon),
+   `recent_injections.agent`, `memory_feedback.agent`. In phase 1 pi writes `'pi'` to `session_context.agent` (no
+   CHECK) and to metrics, NULL elsewhere. The queued `summarize_pending` payload carries `{agent:'pi',
+   origin_agent:null}`, and the daemon (`scripts/daemon/tasks/summarize-pending.mjs:272,440`) honours
+   `'origin_agent' in payload`, so it never writes `'pi'` into a CHECKed column. Attribution is never read through
+   `?? 'claude-code'` (`stop.mjs:21`, `session-start.mjs:95`, `prompt-submit.mjs:57`, `hook.mjs:82`
+   `withAgentMetric`). A missing `--agent` still means claude-code; an unrecognised one is NULL attribution with a
+   stderr warning and a metrics `agent_unrecognised` field.
+3. **Rollout order.** The daemon restart (new daemon code) must happen before a person runs `ccmem install pi`;
+   otherwise an old daemon takes `payload.agent = 'pi'` as the origin (`summarize-pending.mjs:272`), parses the
+   transcript with a reader that does not know pi, and any insert it attempts fails the `origin_agent` CHECK.
+4. **pi "once per session".** `deliverAs:'nextTurn'` only queues, and `/reload` re-fires `session_start` on the same
+   session, so "a `custom_message` already in `getEntries()`" is not a reliable marker. When the instruction is sent,
+   the adapter writes a non-context marker with `appendEntry` and checks it on the active branch (`getBranch()`). The
+   session-start marker has its own customType (`ccmem-instruction`), distinct from per-prompt injections (`ccmem`).
+5. **Shared agent dir.** `ccmem install pi` refuses when its resolved extensions directory equals omp's (both honour
+   `PI_CODING_AGENT_DIR`; both would write `extensions/ccmem.ts`).
+6. **Diagnose coverage** extends the existing `codexSessionReach` (`scripts/lib/admin/diagnose.mjs:1280-1336`,
+   `codex_sessions_24h`, `cli.mjs:1599`) to pi and omp instead of adding a parallel `agents` mechanism, with the same
+   mode guard (null when the mode is not active). §2.6's separate `agents[]` section is replaced by this.
+7. **Skip rule.** pi sessions in `print` or `json` mode are skipped (as omp skips `print`); `tui` and `rpc` are served.
+   Subagents / `CCMEM_INTERNAL=1` are skipped as omp does.
+8. **omp's change of behaviour** (returning the injection) is real only when `injection.inline_bounded` is on or
+   `file_based=false`; with the defaults the hook's `additionalContext` is empty and omp behaves as before.
+9. **Criteria fixes.** C3's fixture text must not contain a `CCMEM_MARKERS` string (so the drop is the entry type, not
+   the marker filter). C10 asserts a literal expected entry list, not only pi == omp. C9 gets a phase-1 variant:
+   `recent_injections.agent`, `memory_feedback.agent`, `memories.origin_agent` NULL; `session_context.agent` `'pi'`;
+   payload `origin_agent:null`. New criteria: the "installed but no hook has run" line; the unrecognised-agent stderr
+   warning; diagnose under mode off/shadow (coverage null).
+10. **Docs.** README section "Codex CLI and OMP" (`README.md:180-204`) gains pi; CLAUDE.md Rule 13's table gains the pi
+    row (`installs/pi.json`, `CCMEM_PI_AGENT_DIR`, `~/.pi/agent/extensions/ccmem.ts`).

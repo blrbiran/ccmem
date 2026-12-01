@@ -26,7 +26,8 @@ import { cmdShow } from './lib/cmd/show.mjs';
 import { cmdStats } from './lib/cmd/stats.mjs';
 import { getCodexHome, installCodex, REPO_ROOT, uninstallCodex } from './lib/install/codex.mjs';
 import { getOmpAgentDir, installOmp, uninstallOmp } from './lib/install/omp.mjs';
-import { getPiAgentDir, installPi, sharedWithOmp, uninstallPi } from './lib/install/pi.mjs';
+import { getPiAgentDir, installPi, uninstallPi } from './lib/install/pi.mjs';
+import { sharedLoaderConflict, sharedLoaderMessage } from './lib/install/shared-dir.mjs';
 import { parseMemoryId } from './lib/memory-id.mjs';
 import { getDataRoot } from './lib/paths.mjs';
 import { resolveProjectKey } from './lib/project-key.mjs';
@@ -753,6 +754,8 @@ try {
     process.stdout.write(`ccmem: OMP agent directory ${agentDir} (CCMEM_OMP_AGENT_DIR, else OMP's own profile / PI_CODING_AGENT_DIR rules)\n`);
     let result;
     try {
+      const conflict = sharedLoaderConflict('omp', agentDir, getDataRoot());
+      if (conflict) throw new Error(sharedLoaderMessage(agentDir, conflict));
       result = installOmp({ agentDir, dataRoot: getDataRoot(), repoRoot: REPO_ROOT, execPath: process.execPath });
     } catch (error) {
       process.stderr.write(`ccmem: ${error.message}\n`);
@@ -796,10 +799,8 @@ try {
     process.stdout.write(`ccmem: pi agent directory ${agentDir} (CCMEM_PI_AGENT_DIR, else PI_CODING_AGENT_DIR, else ~/.pi/agent)\n`);
     let result;
     try {
-      if (sharedWithOmp(agentDir)) {
-        // #577: omp honours PI_CODING_AGENT_DIR too, and both loaders are extensions/ccmem.ts.
-        throw new Error(`${agentDir} is also omp's agent directory (PI_CODING_AGENT_DIR is read by both); both loaders would be ${agentDir}/extensions/ccmem.ts. Point CCMEM_PI_AGENT_DIR or CCMEM_OMP_AGENT_DIR elsewhere; nothing was written`);
-      }
+      const conflict = sharedLoaderConflict('pi', agentDir, getDataRoot());
+      if (conflict) throw new Error(sharedLoaderMessage(agentDir, conflict));
       result = installPi({ agentDir, dataRoot: getDataRoot(), repoRoot: REPO_ROOT, execPath: process.execPath });
     } catch (error) {
       process.stderr.write(`ccmem: ${error.message}\n`);

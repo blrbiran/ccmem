@@ -1,7 +1,6 @@
 import os from 'node:os';
 import path from 'node:path';
-import { installLoader, loaderPath, uninstallLoader } from './extension-loader.mjs';
-import { getOmpAgentDir } from './omp.mjs';
+import { installLoader, uninstallLoader } from './extension-loader.mjs';
 import { writeOwnedFile } from './manifest.mjs';
 
 /**
@@ -34,14 +33,6 @@ export function piLoaderSource({ repoRoot, execPath }) {
     `export default createCcmemPiExtension({ node: '${execPath}', hookScript: '${repoRoot}/scripts/hook.mjs' });`,
     ''
   ].join('\n');
-}
-
-/**
- * omp also honours PI_CODING_AGENT_DIR, and both agents' loaders are `extensions/ccmem.ts`: in a shared directory one
- * install would overwrite the other's loader and each agent would load the other's extension. Refuse instead.
- */
-export function sharedWithOmp(agentDir, env = process.env) {
-  return path.resolve(loaderPath(agentDir)) === path.resolve(loaderPath(getOmpAgentDir(env)));
 }
 
 // `writeFile` is a seam for failure tests; callers leave it at the default.

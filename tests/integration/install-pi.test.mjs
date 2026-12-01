@@ -121,8 +121,46 @@ test('ccmem install pi refuses when its extensions directory is omp\'s (PI_CODIN
     const result = run('install', 'pi');
     // mutation: drop the shared-directory check -> exit 0 and a loader written, red
     assert.equal(result.status, 1, result.stdout);
-    assert.match(result.stderr, /is also omp's agent directory/);
+    assert.match(result.stderr, /is also omp's extension loader \(its agent directory resolves there\)/);
     assert.equal(existsSync(dirs.target), false);
     assert.equal(existsSync(manifestFile(dirs)), false);
   }
+});
+
+test('ccmem install pi refuses where omp is installed, even when omp\'s current env points elsewhere (review)', () => {
+  const dirs = freshDirs();
+  const omp = cli(dirs, { CCMEM_OMP_AGENT_DIR: dirs.agentDir });
+  assert.equal(omp.run('install', 'omp').status, 0);
+  const ompLoader = readFileSync(dirs.target, 'utf8');
+  const { run } = cli(dirs, { CCMEM_PI_AGENT_DIR: dirs.agentDir, CCMEM_OMP_AGENT_DIR: path.join(dirs.base, 'elsewhere') });
+  const result = run('install', 'pi');
+  // mutation: compare only against omp's env-resolved directory -> pi overwrites omp's loader, red
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /is also omp's extension loader \(installed there\)/);
+  assert.equal(readFileSync(dirs.target, 'utf8'), ompLoader);
+  assert.equal(existsSync(manifestFile(dirs)), false);
+});
+
+test('ccmem install omp refuses where pi is installed or explicitly pointed (review)', () => {
+  const dirs = freshDirs();
+  const pi = cli(dirs, { CCMEM_PI_AGENT_DIR: dirs.agentDir, CCMEM_OMP_AGENT_DIR: path.join(dirs.base, 'omp-elsewhere') });
+  assert.equal(pi.run('install', 'pi').status, 0);
+  const piLoader = readFileSync(dirs.target, 'utf8');
+  const ompManifest = path.join(dirs.dataRoot, 'installs', 'omp.json');
+
+  // pi installed there, its env now elsewhere: refused through pi's install record.
+  const byManifest = cli(dirs, { CCMEM_OMP_AGENT_DIR: dirs.agentDir, CCMEM_PI_AGENT_DIR: path.join(dirs.base, 'pi-elsewhere') }).run('install', 'omp');
+  // mutation: no shared-directory check on install omp -> exit 0 and pi's loader replaced, red
+  assert.equal(byManifest.status, 1, byManifest.stdout);
+  assert.match(byManifest.stderr, /is also pi's extension loader \(installed there\)/);
+
+  // pi explicitly pointed at the same directory.
+  const otherDirs = freshDirs();
+  const byEnv = cli(otherDirs, { CCMEM_OMP_AGENT_DIR: otherDirs.agentDir, CCMEM_PI_AGENT_DIR: otherDirs.agentDir }).run('install', 'omp');
+  assert.equal(byEnv.status, 1, byEnv.stdout);
+  assert.match(byEnv.stderr, /is also pi's extension loader \(its agent directory resolves there\)/);
+  assert.equal(existsSync(otherDirs.target), false);
+
+  assert.equal(readFileSync(dirs.target, 'utf8'), piLoader);
+  assert.equal(existsSync(ompManifest), false);
 });

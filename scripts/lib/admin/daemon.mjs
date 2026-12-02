@@ -1049,8 +1049,9 @@ async function installDaemon(db) {
 
   // #625: install is idempotent. The same plist bytes with launchd already
   // running that program is a no-op: nothing written, nothing reloaded.
+  // (`program` is null when the job is not loaded.)
   const job = readLaunchdJob();
-  if (!isFallbackInstalled() && isLaunchdInstalled() && readPlist() === plan.text && job.loaded && job.program === nodePath) {
+  if (!isFallbackInstalled() && isLaunchdInstalled() && readPlist() === plan.text && job.program === nodePath) {
     return {
       status: 'unchanged',
       plist_path: plistPath,

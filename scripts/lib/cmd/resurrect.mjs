@@ -8,6 +8,8 @@ import { insertMemory } from './save.mjs';
 import { buildMergePrompt, MERGE_SCHEMA } from '../llm-prompts/contradiction-merge.mjs';
 import { parseRawLlmOutput } from '../llm-parse.mjs';
 import { refineContentToLimit } from '../content-refiner.mjs';
+import { acknowledgePair, LIVE_PAIR_ALERT_SQL } from '../contradiction-resolve.mjs';
+import { supersedeInTxn } from '../supersede.mjs';
 
 function clampLimit(value, fallback = 10) {
   const n = Number(value ?? fallback);
@@ -223,18 +225,6 @@ function resurrectPromoteCandidates(db, { cwd, limit, decide, all = false }) {
   return { mode: 'promote_candidates', items };
 }
 
-function acknowledgeContradiction(db, alertId, action, memIdA) {
-  db.prepare(
-    `UPDATE contradiction_alerts
-     SET acknowledged_at = ?, acknowledged_action = ?
-     WHERE id = ?`
-  ).run(Date.now(), action, alertId);
-  writeAudit(db, 'contradiction_acknowledged', memIdA, {
-    alert_id: alertId,
-    action
-  });
-}
-
 async function mergeContradictionPair(db, row, merge) {
   if (typeof merge !== 'function') {
     return { action: 'skip', touched: [] };
@@ -372,6 +362,7 @@ async function resurrectContradictions(db, { cwd, limit, decide, merge }) {
      JOIN memories mb ON mb.id = a.mem_id_b
      WHERE a.acknowledged_at IS NULL
        AND (a.scope = 'global' OR a.scope = ?)
+       AND ${LIVE_PAIR_ALERT_SQL}
      ORDER BY a.detected_at ASC, a.id ASC
      LIMIT ?`
   ).all(projectKey, clampLimit(limit, 10));
@@ -379,27 +370,25 @@ async function resurrectContradictions(db, { cwd, limit, decide, merge }) {
   const items = [];
 
   for (const row of rows) {
-    const now = Date.now();
     let action = normalizeContradictionDecision(decide(row));
 
-    if (action === 'keep_a') {
-      db.prepare(
-        `UPDATE memories
-         SET decay_status = 'archived', updated_at = ?
-         WHERE id = ?`
-      ).run(now, row.mem_id_b);
-      touched.push({ scope: row.mem_b_scope, project_key: row.mem_b_project_key ?? null });
-      acknowledgeContradiction(db, row.id, action, row.mem_id_a);
-    } else if (action === 'keep_b') {
-      db.prepare(
-        `UPDATE memories
-         SET decay_status = 'archived', updated_at = ?
-         WHERE id = ?`
-      ).run(now, row.mem_id_a);
-      touched.push({ scope: row.mem_a_scope, project_key: row.mem_a_project_key ?? null });
-      acknowledgeContradiction(db, row.id, action, row.mem_id_a);
+    if (action === 'keep_a' || action === 'keep_b') {
+      // Fact supersession: the loser is superseded by the winner (revertible with `ccmem revert`), not archived.
+      const [winnerId, loserId] = action === 'keep_a' ? [row.mem_id_a, row.mem_id_b] : [row.mem_id_b, row.mem_id_a];
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        touched.push(supersedeInTxn(db, { oldId: loserId, newId: winnerId, by: 'resurrect', alertId: row.id }));
+        acknowledgePair(db, { alertId: row.id, a: row.mem_id_a, b: row.mem_id_b, winnerId, by: 'person' });
+        db.exec('COMMIT');
+      } catch (error) {
+        try { db.exec('ROLLBACK'); } catch {}
+        if (error?.code !== 'CCMEM_REPLACES_REFUSED') {
+          throw error;
+        }
+        action = 'skip';
+      }
     } else if (action === 'keep_both') {
-      acknowledgeContradiction(db, row.id, action, row.mem_id_a);
+      acknowledgePair(db, { alertId: row.id, a: row.mem_id_a, b: row.mem_id_b, action, by: 'person' });
     } else if (action === 'merged') {
       const outcome = await mergeContradictionPair(db, row, merge);
       action = outcome?.action ?? 'skip';

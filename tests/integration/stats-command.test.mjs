@@ -191,10 +191,14 @@ function seedSecurityStatsFixture(db, now = Date.now()) {
      ) VALUES (1, 2, 'demo/repo', 0.79, 'ack duplicate', ?, ?, 'keep_global')`
   ).run(now - 4000, now - 1000);
 
+  // Fact supersession R1.9 #11: only an alert whose both sides are still injectable is pending, so the pair is live.
+  insertMemory(db, { content: 'tabs for indentation', trust: 0.8, now });
+  insertMemory(db, { content: 'spaces for indentation', trust: 0.8, now });
   db.prepare(
     `INSERT INTO contradiction_alerts (
       mem_id_a, mem_id_b, scope, cosine_similarity, evidence, detected_at
-     ) VALUES (1, 2, 'demo/repo', 0.88, ?, ?)`
+     ) VALUES ((SELECT id FROM memories WHERE content = 'tabs for indentation'),
+               (SELECT id FROM memories WHERE content = 'spaces for indentation'), 'demo/repo', 0.88, ?, ?)`
   ).run(JSON.stringify({ llm_reason: 'style contradiction' }), now - 1500);
 }
 
@@ -247,7 +251,7 @@ test('cmdStats reports security quarantine and cross-scope alert counts', async 
   const result = await cmdStats(db, { buckets: true });
 
   assert.equal(result.memories.quarantined, 1);
-  assert.equal(result.memories.active, 1);
+  assert.equal(result.memories.active, 3); // the stable item and the live contradiction pair
   assert.equal(result.security.quarantined, 1);
   assert.equal(result.security.pending_sunset, 1);
   assert.equal(result.security.alerts_pending, 1);

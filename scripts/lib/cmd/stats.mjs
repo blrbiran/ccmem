@@ -1,5 +1,6 @@
 import { isLockRowAlive } from '../../daemon/lock.mjs';
 import { loadConfig } from '../config.mjs';
+import { LIVE_PAIR_ALERT_SQL } from '../contradiction-resolve.mjs';
 import { getTuningDiagnostics } from '../admin/diagnose.mjs';
 import { getProvider } from '../embedding/provider.mjs';
 import { countNeverInjected } from '../recent-injections.mjs';
@@ -164,8 +165,9 @@ export async function cmdStats(db, { buckets = false } = {}) {
   ).get();
   const contradictionsRow = db.prepare(
     `SELECT COUNT(*) AS n
-     FROM contradiction_alerts
-     WHERE acknowledged_at IS NULL`
+     FROM contradiction_alerts a
+     WHERE a.acknowledged_at IS NULL
+       AND ${LIVE_PAIR_ALERT_SQL}`
   ).get();
   const pendingSunsetCutoff = now - ((cfg.security.quarantine.sunset_days - 5) * 86400000);
   const pendingSunsetRow = db.prepare(

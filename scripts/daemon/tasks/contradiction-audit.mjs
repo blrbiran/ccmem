@@ -2,6 +2,7 @@ import { callClaudeP } from '../claude-p.mjs';
 import { contradictionAuditLeaseKey } from '../loop.mjs';
 import { writeAudit } from '../../lib/audit.mjs';
 import { loadConfig } from '../../lib/config.mjs';
+import { isPairSettledByPerson, resolveContradictions } from '../../lib/contradiction-resolve.mjs';
 import { blobToVec, cosineSimilarity } from '../../lib/embedding/cosine.mjs';
 import {
   buildContradictionPrompt,
@@ -32,7 +33,7 @@ function chunk(items, size) {
 function loadScopeMemories(db, scope) {
   if (scope === 'global') {
     return db.prepare(
-      `SELECT id, content, embedding, type, trust_score
+      `SELECT id, content, embedding, type, trust_score, created_at
        FROM memories
        WHERE embedding IS NOT NULL
          AND status = 'active'
@@ -43,7 +44,7 @@ function loadScopeMemories(db, scope) {
   }
 
   return db.prepare(
-    `SELECT id, content, embedding, type, trust_score
+    `SELECT id, content, embedding, type, trust_score, created_at
      FROM memories
      WHERE embedding IS NOT NULL
        AND status = 'active'
@@ -113,7 +114,7 @@ function applyVerdict(db, scope, batch, verdict, totals, dedupWindowMs) {
       item.id_b,
       scope,
       pair.cosine,
-      JSON.stringify({ llm_reason: item.reason }),
+      JSON.stringify({ llm_reason: item.reason, direction: item.direction }),
       Date.now()
     );
 
@@ -121,7 +122,8 @@ function applyVerdict(db, scope, batch, verdict, totals, dedupWindowMs) {
       alert_id: Number(inserted.lastInsertRowid),
       mem_id_b: item.id_b,
       cosine: pair.cosine,
-      llm_reason: item.reason
+      llm_reason: item.reason,
+      direction: item.direction
     });
     totals.contradictions_found += 1;
   }
@@ -153,7 +155,8 @@ export async function runContradictionAudit(db, task) {
 
       const pairs = candidatePairs(memories, threshold);
       totals.pairs_scanned += pairs.length;
-      const freshPairs = pairs.filter((pair) => isFreshPair(db, pair, dedupWindowMs));
+      // Fact supersession R1.3: a pair a person has settled is never sent to the model again.
+      const freshPairs = pairs.filter((pair) => isFreshPair(db, pair, dedupWindowMs) && !isPairSettledByPerson(db, pair.a.id, pair.b.id));
       if (!freshPairs.length) {
         continue;
       }
@@ -170,11 +173,15 @@ export async function runContradictionAudit(db, task) {
       }
     }
 
+    // R1.1: landing is code, separate from the model's classification, over every open alert that carries a direction.
+    totals.auto_resolve = resolveContradictions(db, loadConfig());
+
     writeAudit(db, 'contradiction_audit_run', null, {
       pairs_scanned: totals.pairs_scanned,
       contradictions_found: totals.contradictions_found,
       llm_calls: totals.llm_calls,
-      duration_ms: Date.now() - startedAt
+      duration_ms: Date.now() - startedAt,
+      auto_resolve: totals.auto_resolve
     });
     markLeaseComplete(db, 'contradiction_audit', leaseKey);
     return totals;

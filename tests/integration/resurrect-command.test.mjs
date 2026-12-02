@@ -384,7 +384,7 @@ test('cli resurrect --revalidation prints no pending flags when empty', () => {
 test('cli resurrect --contradictions acknowledges contradictions and keeps memory A', async () => {
   const db = openDb();
   resetResurrectTables(db);
-  const { alertId, memBId } = await seedContradictionAlert(db);
+  const { alertId, memAId, memBId } = await seedContradictionAlert(db);
   db.close();
 
   const output = execFileSync(NODE, [CLI, 'resurrect', '--contradictions', '--limit', '1'], {
@@ -401,7 +401,7 @@ test('cli resurrect --contradictions acknowledges contradictions and keeps memor
      WHERE id = ?`
   ).get(alertId);
   const memB = verifyDb.prepare(
-    `SELECT decay_status
+    `SELECT status, superseded_by, decay_status
      FROM memories
      WHERE id = ?`
   ).get(memBId);
@@ -418,7 +418,8 @@ test('cli resurrect --contradictions acknowledges contradictions and keeps memor
   assert.match(output, /ccmem: contradictions keep_a=1 keep_b=0 keep_both=0 merged=0 skipped=0/);
   assert.equal(typeof alert.acknowledged_at, 'number');
   assert.equal(alert.acknowledged_action, 'keep_a');
-  assert.equal(memB.decay_status, 'archived');
+  // Fact supersession: keep_a supersedes B by A (revertible), it no longer archives B.
+  assert.deepEqual({ ...memB }, { status: 'superseded', superseded_by: memAId, decay_status: 'active' });
   assert.equal(JSON.parse(audit.details).alert_id, alertId);
   assert.equal(JSON.parse(audit.details).action, 'keep_a');
 });

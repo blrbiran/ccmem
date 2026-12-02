@@ -218,6 +218,12 @@ export const DEFAULT_CONFIG = {
       max_pairs_per_batch: 30,
       dedup_window_days: 30
     },
+    // Fact supersession (spec 2026-12-02, R1.7/R1.8): off | shadow | apply. shadow records what apply would retire and
+    // changes nothing; apply is gated on the shadow verdict (scripts/analysis/supersession-verdict.mjs).
+    auto_resolve: {
+      mode: 'shadow',
+      max_per_run: 100
+    },
     alert_retention_days: 60
   },
   security: {

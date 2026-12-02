@@ -949,3 +949,12 @@ test("a probe that exits non-zero is the backend's fault: the task waits and doe
     assert.match(next.error_excerpt, /^backend_unavailable:1: claude/);
   });
 });
+
+test('Revision 2: short 429s that name their retry-after are rate limits, not a down backend: no streak, no failover', async () => {
+  reset({ claude: 'short' });
+  for (let i = 0; i < 3; i += 1) await assert.rejects(call(), /429/);
+  // mutation: count failures that carry retryAfter -> streak 3, the next call goes to codex, red
+  withDb((db) => assert.equal(db.prepare(`SELECT count(*) AS n FROM config_kv WHERE key = 'llm_backend.claude.failures'`).get().n, 0));
+  process.env.CCMEM_FAKE_CLAUDE = 'ok';
+  assert.equal(await call(), 'claude answer');
+});

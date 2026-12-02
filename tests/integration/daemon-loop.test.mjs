@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -22,6 +22,17 @@ const { callClaudeP } = await import('../../scripts/daemon/claude-p.mjs');
 const { dispatchTask } = await import('../../scripts/daemon/dispatch.mjs');
 const { _resetProbeSchedule, dayKey, mainLoop, runTask, scheduleCronTasks, securityAuditLeaseKey, weekKey, weeklyLeaseKey } = await import('../../scripts/daemon/loop.mjs');
 const { RAN_BY, tryClaimLease } = await import('../../scripts/lib/task-runs.mjs');
+
+// Spec 2026-12-02-unhealthy-backend-failover: a backend's non-quota streak now moves work to another backend; the tests
+// here each exercise one call path, so no streak may carry from one test into the next.
+beforeEach(() => {
+  const db = openDb();
+  try {
+    db.prepare(`DELETE FROM config_kv WHERE key LIKE 'llm_backend.%'`).run();
+  } finally {
+    db.close();
+  }
+});
 
 function resetRuntimeTables(db) {
   db.prepare(`DELETE FROM audit_log_targets`).run();

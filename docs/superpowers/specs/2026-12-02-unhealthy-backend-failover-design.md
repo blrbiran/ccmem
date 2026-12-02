@@ -126,3 +126,10 @@ proposal (mutation: drop the preferred-only guard); **A13** after nine spawn fai
 still retried (mutation: keep incrementing `attempts`); A3's "audited once" is tested with two calls after the third
 failure; A4's switch-back audit has the mutation "drop the audit in `clearBackendFailures`"; A7 also covers the
 prompt-submit rewrite.
+
+## Revision 2 — gate finding (same session)
+
+The ccmem gate showed claude's short 429s (a rate limit with its own `retry-after`, not exhaustion) counted toward the
+non-quota streak (#445 behaviour) and so, three in a row, would now move work to another backend for 30 min. A failure
+that carries a `retryAfter` is quota-like and transient — its task already waits it out — so it no longer advances the
+streak. `tests/integration/daemon-loop.test.mjs` clears streaks before each test (its tests exercise one call path each).

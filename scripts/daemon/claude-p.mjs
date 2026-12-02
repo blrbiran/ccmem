@@ -322,7 +322,9 @@ function runClaudeP(prompt, opts, queuedAt) {
       } else {
         // Tester #445: not a quota limit -- a backend that exits non-zero is counted toward unhealthy, unless the
         // call was already settled ('error' after a failed spawn recorded it; a timeout is load, not the backend).
-        if (!settled) withDb((db) => recordBackendFailure(db, backend.id, { error: excerpt, config: cfg }));
+        // Spec 2026-12-02-unhealthy-backend-failover Revision 2: a rate limit that names its own retry-after is quota-like
+        // and transient -- the task already waits it out -- so it is not a "non-quota" failure and moves nothing.
+        if (!settled && retryAfter == null) withDb((db) => recordBackendFailure(db, backend.id, { error: excerpt, config: cfg }));
         // Revision 1 item 5: the probe of a down backend failing is the backend's fault, not the task's -- it waits and
         // runs on the fallback next instead of spending one of its attempts.
         if (probe) error.backendUnavailable = { backend: backend.id, probe: true };

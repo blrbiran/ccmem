@@ -88,6 +88,26 @@ function resolveCommandFromPath(command, envPath) {
   return null;
 }
 
+// #625: nvm keeps every node version under .nvm/versions/node/<version>, and
+// after `nvm use` the install shell's PATH still lists the previous one.
+const NVM_VERSION_DIR = /^(.*\/\.nvm\/versions\/node\/)(v[^/]+)(?:\/|$)/;
+
+function nvmVersionOf(file) {
+  const match = NVM_VERSION_DIR.exec(String(file ?? ''));
+  return match ? { root: match[1], version: match[2], dir: `${match[1]}${match[2]}` } : null;
+}
+
+// Tells whether a PATH dir belongs to another version under the same nvm root
+// as the node being installed; null when that node is not an nvm one.
+function otherNvmVersionTest(nodePath) {
+  const installing = nvmVersionOf(nodePath);
+  if (!installing) return null;
+  return (dir) => {
+    const version = nvmVersionOf(dir);
+    return version !== null && version.root === installing.root && version.dir !== installing.dir;
+  };
+}
+
 // Backends the daemon may run: the active one plus every failover candidate.
 // Only llm.backend is required at install; the rest are best effort.
 function configuredBackends(cfg) {
@@ -162,22 +182,82 @@ export function buildDaemonEnv(baseEnv = process.env, cfg = loadConfig()) {
 // daemon's claude -p on 2026-10-13. So an installed plist's command is kept
 // unless the caller sets CCMEM_CLAUDE_P_COMMAND on purpose. Human ruling, Orca
 // session 308b874c, 2026-10-20.
-function installedClaudeCommand() {
+function installedClaudeCommand({ nodePath, envPath, probe, warnings }) {
   if (process.env.CCMEM_CLAUDE_P_COMMAND !== undefined || !isLaunchdInstalled()) {
     return {};
   }
 
   const parsed = parseEnvDict(splitPlist(readPlist()).envText);
   const command = parsed.ok ? parsed.env.CCMEM_CLAUDE_P_COMMAND : undefined;
-  return command ? { CCMEM_CLAUDE_P_COMMAND: command } : {};
+  return command ? { CCMEM_CLAUDE_P_COMMAND: refreshStaleClaudeCommand(command, { nodePath, envPath, probe, warnings }) } : {};
 }
 
-function buildLaunchdDaemonEnv(dataRoot) {
-  return buildDaemonEnv({
-    ...process.env,
-    CCMEM_DATA_ROOT: dataRoot,
-    ...installedClaudeCommand()
-  });
+// #625 (human ruling, Orca session 3fed6364, 2026-12-02): kept as above, except
+// that a stale command is replaced when the replacement passes the claude probe:
+// (a) it lies under another nvm version than the node being installed and that
+// version's bin/claude exists, or (b) it no longer exists and claude is found on
+// the PATH. A stale command that cannot be replaced is kept and named in a
+// warning. Without `probe` (status, restart) existence decides; restart's G4
+// probes whatever it would write.
+function refreshStaleClaudeCommand(command, { nodePath, envPath, probe, warnings }) {
+  const accepts = (candidate) => (probe ? probe(candidate) : { ok: true });
+  const installing = nvmVersionOf(nodePath);
+  const installed = nvmVersionOf(command);
+  const why = [];
+
+  if (installing && installed && installed.dir !== installing.dir) {
+    const candidate = path.join(installing.dir, 'bin', 'claude');
+    if (!existsSync(candidate)) {
+      why.push(`${candidate} does not exist`);
+    } else {
+      const probed = accepts(candidate);
+      if (probed.ok) return candidate;
+      why.push(`${candidate} failed the claude probe (${probed.reason})`);
+    }
+  }
+
+  const exists = existsSync(command);
+  if (!exists) {
+    const found = resolveCommandFromPath('claude', envPath);
+    if (!found) {
+      why.push('no claude on the install shell PATH');
+    } else {
+      const probed = accepts(found);
+      if (probed.ok) return found;
+      why.push(`${found} failed the claude probe (${probed.reason})`);
+    }
+  }
+
+  if (why.length) {
+    const stale = exists
+      ? `from node ${installed.version}, not the node ${installing.version} being installed`
+      : 'although it no longer exists';
+    warnings?.push(`keeping CCMEM_CLAUDE_P_COMMAND=${command} ${stale}: ${why.join('; ')}`);
+  }
+  return command;
+}
+
+// #625 (same ruling): dirs of other nvm versions are left off the daemon PATH,
+// unless a configured backend resolves only from one of them; that dir stays and
+// is named in a warning.
+function daemonPathForNode(envPath, nodePath, cfg, claudeCommand, warnings) {
+  const otherVersion = otherNvmVersionTest(nodePath);
+  if (!otherVersion) return envPath;
+
+  const dirs = envPath.split(path.delimiter);
+  const kept = new Set();
+  const current = () => dirs.filter((dir) => !otherVersion(dir) || kept.has(dir)).join(path.delimiter);
+  for (const backend of configuredBackends(cfg)) {
+    if (backend === 'claude' && claudeCommand) continue;
+    const name = backend === 'claude' ? 'claude' : backendCommandName(cfg, backend);
+    if (resolveCommandFromPath(name, current())) continue;
+    const hit = resolveCommandFromPath(name, envPath);
+    const dir = hit ? path.dirname(hit) : null;
+    if (!dir || !otherVersion(dir) || !dirs.includes(dir)) continue;
+    kept.add(dir);
+    warnings?.push(`keeping ${dir} (node ${nvmVersionOf(dir).version}) on the daemon PATH: ${backend} resolves only from there, not from node ${nvmVersionOf(nodePath).version}`);
+  }
+  return current();
 }
 
 function uniq(values) {
@@ -577,12 +657,32 @@ ${renderEnvDict(daemonEnv)}
 `;
 }
 
-export function renderPlist() {
+// The one evaluation of what the plist should be; install, restart and status
+// all go through it. `probe` and `warnings` are install's (see
+// refreshStaleClaudeCommand).
+function planPlist({ probe, warnings } = {}) {
   const dataRoot = getDataRoot();
-  const daemonEnv = buildLaunchdDaemonEnv(dataRoot);
-  const nodePath = resolveInstallNodePath(process.env);
+  const cfg = loadConfig();
+  const nodePath = resolveInstallNodePath(process.env, cfg);
+  const envPath = process.env.PATH ?? DEFAULT_PATH;
+  const otherVersion = otherNvmVersionTest(nodePath);
+  const discoveryPath = otherVersion
+    ? envPath.split(path.delimiter).filter((dir) => !otherVersion(dir)).join(path.delimiter)
+    : envPath;
+  const installed = installedClaudeCommand({ nodePath, envPath: discoveryPath, probe, warnings });
+  const claudeCommand = process.env.CCMEM_CLAUDE_P_COMMAND ?? installed.CCMEM_CLAUDE_P_COMMAND;
+  const daemonEnv = buildDaemonEnv({
+    ...process.env,
+    PATH: daemonPathForNode(envPath, nodePath, cfg, claudeCommand, warnings),
+    CCMEM_DATA_ROOT: dataRoot,
+    ...installed
+  }, cfg);
 
-  return renderDaemonPlist(dataRoot, daemonEnv, nodePath);
+  return { daemonEnv, nodePath, text: renderDaemonPlist(dataRoot, daemonEnv, nodePath) };
+}
+
+export function renderPlist() {
+  return planPlist().text;
 }
 
 export { getLaunchAgentPath };
@@ -627,14 +727,16 @@ function launchctlError(result) {
 function readLaunchdJob() {
   const result = runLaunchctl(['print', `${getLaunchDomain()}/${LAUNCHD_LABEL}`]);
   if (result.status !== 0) {
-    return { loaded: false, pid: null, last_exit_code: null, reason: launchctlError(result) };
+    return { loaded: false, pid: null, program: null, last_exit_code: null, reason: launchctlError(result) };
   }
   const text = result.stdout ?? '';
   const pid = /^\s*pid = (\d+)\s*$/m.exec(text);
+  const program = /^\s*program = (.+?)\s*$/m.exec(text);
   const exitCode = /^\s*last exit code = (-?\d+)\s*$/m.exec(text);
   return {
     loaded: true,
     pid: pid ? Number(pid[1]) : null,
+    program: program ? program[1] : null,
     last_exit_code: exitCode ? Number(exitCode[1]) : null,
     reason: null
   };
@@ -890,20 +992,22 @@ function bootoutDaemon() {
   return null;
 }
 
-function installDaemon() {
+async function installDaemon(db) {
   const plistPath = getLaunchAgentPath();
-  const dataRoot = getDataRoot();
-  const daemonEnv = buildLaunchdDaemonEnv(dataRoot);
+  const warnings = [];
+  const plan = planPlist({ probe: (command) => probeClaudeJsonSchemaSupport(command, {}), warnings });
+  const daemonEnv = plan.daemonEnv;
   const claudeCommand = daemonEnv.CCMEM_CLAUDE_P_COMMAND;
   const cfg = loadConfig();
   const claudeRequired = (cfg.llm?.backend ?? 'claude') === 'claude';
-  const warnings = [];
+  const withWarnings = () => (warnings.length ? { warnings } : {});
 
   if (!claudeCommand && claudeRequired) {
     return {
       status: 'version_check_failed',
       plist_path: plistPath,
-      reason: 'could not resolve `claude` from the install shell PATH; install from a shell where Claude Code is available'
+      reason: 'could not resolve `claude` from the install shell PATH; install from a shell where Claude Code is available',
+      ...withWarnings()
     };
   }
 
@@ -916,7 +1020,8 @@ function installDaemon() {
         return {
           status: 'version_check_failed',
           plist_path: plistPath,
-          reason: capability.reason
+          reason: capability.reason,
+          ...withWarnings()
         };
       }
       warnings.push(capability.reason);
@@ -928,12 +1033,13 @@ function installDaemon() {
     return {
       status: 'version_check_failed',
       plist_path: plistPath,
-      reason: others.error
+      reason: others.error,
+      ...withWarnings()
     };
   }
   warnings.push(...others.warnings);
 
-  const nodePath = resolveInstallNodePath(process.env);
+  const nodePath = plan.nodePath;
   const missing = findMissingProgramFiles(buildLaunchdProgramArguments(nodePath));
   if (missing.length) {
     return { ...programMissingResult(missing), plist_path: plistPath };
@@ -941,11 +1047,49 @@ function installDaemon() {
 
   const stderrLog = oversizedStderrLog();
 
+  // #625: install is idempotent. The same plist bytes with launchd already
+  // running that program is a no-op: nothing written, nothing reloaded.
+  const job = readLaunchdJob();
+  if (!isFallbackInstalled() && isLaunchdInstalled() && readPlist() === plan.text && job.loaded && job.program === nodePath) {
+    return {
+      status: 'unchanged',
+      plist_path: plistPath,
+      pid: job.pid,
+      ...withWarnings(),
+      ...(stderrLog ? { stderr_log: stderrLog } : {})
+    };
+  }
+
   mkdirSync(getLaunchAgentDir(), { recursive: true });
-  writeFileSync(plistPath, renderPlist());
+  writeFileSync(plistPath, plan.text);
   // An explicit install is a fresh operator intent: a start history left by a
   // crash loop must not keep the new job from starting for the rest of the hour.
   clearStartHistory();
+
+  // #625: launchd refuses to bootstrap a loaded job (`Bootstrap failed: 5`), so
+  // the loaded one is booted out first -- the bootout restart uses, which takes
+  // "not loaded" (3) as done -- and the new job is bootstrapped once the old
+  // daemon has let go of the lock.
+  let replaced = false;
+  if (job.loaded) {
+    const bootoutError = bootoutDaemon();
+    if (bootoutError && readLaunchdJob().loaded) {
+      return {
+        status: 'install_failed',
+        plist_path: plistPath,
+        reason: `the plist is written but could not boot out the loaded job (${bootoutError.reason}); launchd still runs the previous one`,
+        ...withWarnings()
+      };
+    }
+    replaced = true;
+    const released = await waitFor(() => {
+      const row = db.prepare(`SELECT holder_pid FROM daemon_lock WHERE id = 1`).get();
+      return !row || !isProcessAlive(row.holder_pid) ? true : null;
+    }, STOP_WAIT_TIMEOUT_MS);
+    if (!released) {
+      warnings.push(`the previous daemon still held the lock ${STOP_WAIT_TIMEOUT_MS} ms after bootout; the new job takes over once it exits`);
+    }
+  }
 
   const bootstrapError = bootstrapDaemon();
   if (bootstrapError) {
@@ -953,7 +1097,10 @@ function installDaemon() {
       return {
         status: 'install_failed',
         plist_path: plistPath,
-        reason: bootstrapError.reason
+        reason: replaced
+          ? `${bootstrapError.reason}; the previous job was booted out, so launchd runs no ccmem daemon until install succeeds`
+          : bootstrapError.reason,
+        ...withWarnings()
       };
     }
 
@@ -976,6 +1123,7 @@ function installDaemon() {
     status: 'installed',
     plist_path: plistPath,
     plist: readPlist(),
+    ...(replaced ? { replaced_loaded_job: true } : {}),
     ...(warnings.length ? { warnings } : {}),
     ...(stderrLog ? { stderr_log: stderrLog } : {})
   };
@@ -1382,7 +1530,7 @@ export async function cmdAdminDaemon(db, { verb, keepBytes } = {}) {
   }
 
   if (verb === 'install') {
-    return installDaemon();
+    return installDaemon(db);
   }
 
   if (verb === 'uninstall') {

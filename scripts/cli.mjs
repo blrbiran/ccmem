@@ -1122,6 +1122,14 @@ try {
       process.stderr.write(`ccmem: plist not rewritten (${result.plist_rewrite.blocked_by}): ${result.plist_rewrite.reason}\n`);
     }
 
+    if (daemonVerb === 'install') {
+      // #625: a stale path install kept (claude command, PATH dir) is named
+      // here, as are failover backends that will not work.
+      for (const warning of result.warnings ?? []) {
+        process.stderr.write(`ccmem: warning — ${warning}\n`);
+      }
+    }
+
     if (daemonVerb === 'status') {
       if (!result.alive && result.pending_migration) {
         // #593: a stopped daemon on an older store is not a crash to chase: it refuses to start until the migration runs.
@@ -1219,6 +1227,16 @@ try {
     } else if (result.status === 'installed') {
       const variant = result.variant ? ` (${result.variant})` : '';
       process.stdout.write(`ccmem: daemon installed${variant} ${result.plist_path}\n`);
+      if (result.replaced_loaded_job) {
+        process.stdout.write('ccmem: booted out the loaded job and bootstrapped the new plist\n');
+      }
+      if (result.stderr_log) {
+        process.stdout.write(
+          `ccmem: ${result.stderr_log.path} is ${result.stderr_log.size_bytes} bytes; run \`ccmem admin daemon rotate-log\` to keep the last ${result.stderr_log.default_keep_bytes / (1024 * 1024)} MiB (not rotated automatically)\n`
+        );
+      }
+    } else if (result.status === 'unchanged') {
+      process.stdout.write(`ccmem: daemon already installed and loaded with this plist; nothing changed (${result.plist_path})\n`);
       if (result.stderr_log) {
         process.stdout.write(
           `ccmem: ${result.stderr_log.path} is ${result.stderr_log.size_bytes} bytes; run \`ccmem admin daemon rotate-log\` to keep the last ${result.stderr_log.default_keep_bytes / (1024 * 1024)} MiB (not rotated automatically)\n`

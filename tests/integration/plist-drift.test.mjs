@@ -1017,7 +1017,10 @@ test('install writes exactly what renderPlist produces', async () => {
   // installDaemon 体内不得再出现第二个 renderDaemonPlist 调用点。
   const callSites = source.match(/(?<!function )renderDaemonPlist\(/g) ?? [];
   assert.equal(callSites.length, 1, 'renderDaemonPlist must have exactly one caller: renderPlist');
-  assert.match(source, /writeFileSync\(plistPath, renderPlist\(\)\)/);
+  // #625: install writes the text planPlist evaluated (renderPlist is planPlist().text), not a second rendering.
+  assert.match(source, /const plan = planPlist\(/);
+  assert.match(source, /writeFileSync\(plistPath, plan\.text\)/);
+  assert.match(source, /export function renderPlist\(\) \{\n  return planPlist\(\)\.text;/);
 });
 
 // 2026-10-13 生产事故的形状：restart 从 cmux 终端里跑，`claude` 在 PATH 上解析到一个

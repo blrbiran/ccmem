@@ -79,7 +79,13 @@ function withDaemonInstallEnv(run) {
   }
 }
 
-function launchdLifecycleScript() {
+// The state file holds the loaded job's program (ProgramArguments[0] of the plist
+// it was bootstrapped from), so `print` can answer what launchd runs. #625: like
+// the real launchctl, bootstrap refuses an already loaded job with error 5, and
+// print fails for a job that is not loaded. `slowBootout` leaves the lock row to
+// a daemon that releases it a second later; `bootoutFails` refuses the bootout
+// and keeps the job loaded.
+function launchdLifecycleScript({ slowBootout = false, bootoutFails = false } = {}) {
   return [
     '#!/bin/sh',
     'printf \'%s\\n\' "$@" >> "$CCMEM_LAUNCHCTL_LOG"',
@@ -90,12 +96,30 @@ function launchdLifecycleScript() {
     '  sqlite3 "$DB" "INSERT OR REPLACE INTO daemon_lock (id, holder_pid, hostname, acquired_at, heartbeat_at, alive) VALUES (1, 9876, \'launchd-test-host\', $NOW, $NOW, 1);" >/dev/null 2>&1',
     '}',
     'case "$1" in',
+    '  print)',
+    '    if [ ! -f "$STATE" ]; then',
+    '      echo "Could not find service com.ccmem.daemon in domain for user gui: 501" >&2',
+    '      exit 113',
+    '    fi',
+    '    printf \'%s\\n\' "gui/501/com.ccmem.daemon = {" "	program = $(cat "$STATE")" "	pid = 9876" "}"',
+    '    ;;',
     '  bootout)',
-    '    rm -f "$STATE"',
-    '    sqlite3 "$DB" "DELETE FROM daemon_lock; DELETE FROM tasks WHERE status = \'running\';" >/dev/null 2>&1',
+    ...(bootoutFails
+      ? ['    echo "Boot-out failed: 1: Operation not permitted" >&2', '    exit 1']
+      : [
+        '    rm -f "$STATE"',
+        slowBootout
+          ? '    ( sleep 1; sqlite3 "$DB" "DELETE FROM daemon_lock;" ) >/dev/null 2>&1 &'
+          : '    sqlite3 "$DB" "DELETE FROM daemon_lock; DELETE FROM tasks WHERE status = \'running\';" >/dev/null 2>&1'
+      ]),
     '    ;;',
     '  bootstrap)',
-    '    : > "$STATE"',
+    '    if [ -f "$STATE" ]; then',
+    '      echo "Bootstrap failed: 5: Input/output error" >&2',
+    '      exit 5',
+    '    fi',
+    '    echo "lock-rows-at-bootstrap=$(sqlite3 "$DB" "SELECT COUNT(*) FROM daemon_lock;" 2>/dev/null)" >> "$CCMEM_LAUNCHCTL_LOG"',
+    '    awk \'/<key>ProgramArguments<\\/key>/ { f = 1; next } f && /<string>/ { sub(/.*<string>/, ""); sub(/<\\/string>.*/, ""); print; exit }\' "$3" > "$STATE"',
     '    set_lock',
     '    ;;',
     '  kickstart)',
@@ -1509,4 +1533,277 @@ test('cli admin daemon status names the newest extracted memory and its age, or 
   const cleanup = openDb();
   cleanup.prepare("DELETE FROM memories WHERE content = 'an extracted fact'").run();
   cleanup.close();
+});
+
+// ---------------------------------------------------------------------------
+// #625: `daemon install` on a machine where the job is already loaded. Before
+// the fix it wrote the plist, then `launchctl bootstrap` hit the loaded job
+// (`Bootstrap failed: 5`) and install exited 1 with launchd still on the old
+// job -- the node 22 -> 24 upgrade on 2026-12-02. Human ruling for #625 (Orca
+// session 3fed6364, 2026-12-02): unchanged plist + loaded job running the same
+// program is a no-op (rc 0, launchd untouched); anything else is written, the
+// loaded job booted out, and the new one bootstrapped.
+
+function runCliInstall(extraEnv = {}) {
+  const cliEnv = {
+    ...env,
+    CCMEM_LAUNCHCTL_BIN: fakeLaunchctlPath,
+    CCMEM_LAUNCHCTL_LOG: fakeLaunchctlLog,
+    ...extraEnv
+  };
+  if (!('CCMEM_CLAUDE_P_COMMAND' in extraEnv)) delete cliEnv.CCMEM_CLAUDE_P_COMMAND;
+  return spawnSync(NODE, [CLI, 'admin', '--', 'daemon', 'install'], { cwd: ROOT, env: cliEnv, encoding: 'utf8' });
+}
+
+function runCliStatus(extraEnv = {}) {
+  const cliEnv = { ...env, CCMEM_LAUNCHCTL_BIN: fakeLaunchctlPath, CCMEM_LAUNCHCTL_LOG: fakeLaunchctlLog, ...extraEnv };
+  if (!('CCMEM_CLAUDE_P_COMMAND' in extraEnv)) delete cliEnv.CCMEM_CLAUDE_P_COMMAND;
+  return spawnSync(NODE, [CLI, 'admin', '--', 'daemon', 'status'], { cwd: ROOT, env: cliEnv, encoding: 'utf8' });
+}
+
+function launchctlVerbs() {
+  return readLaunchctlLog().split('\n').filter((line) => ['print', 'bootout', 'bootstrap', 'kickstart'].includes(line));
+}
+
+function installedEnv() {
+  return parsePlistEnv(readFileSync(getLaunchAgentPath(), 'utf8'));
+}
+
+function parsePlistEnv(plist) {
+  const env = {};
+  for (const [, key, value] of plist.matchAll(/<key>([^<]+)<\/key><string>([^<]*)<\/string>/g)) env[key] = value;
+  return env;
+}
+
+function installedProgram() {
+  return /<key>ProgramArguments<\/key>\s*<array>\s*<string>([^<]*)<\/string>/.exec(readFileSync(getLaunchAgentPath(), 'utf8'))[1];
+}
+
+test('#625 install run twice: the second run changes nothing and exits 0', () => {
+  writeFakeLaunchctlScript(launchdLifecycleScript());
+  const { fakeClaudeDir } = createFakeClaudeBinary('fake-625-twice-claude');
+  const pathValue = `${fakeClaudeDir}:${env.PATH}`;
+
+  const first = runCliInstall({ PATH: pathValue });
+  assert.equal(first.status, 0, first.stderr);
+  const bytes = readFileSync(getLaunchAgentPath(), 'utf8');
+  clearLaunchctlLog();
+
+  const second = runCliInstall({ PATH: pathValue });
+  // Before the fix: bootstrap on the loaded job -> `Bootstrap failed: 5`, exit 1.
+  assert.equal(second.status, 0, second.stderr);
+  assert.match(second.stdout, /nothing changed/);
+  assert.equal(readFileSync(getLaunchAgentPath(), 'utf8'), bytes, 'the plist bytes must not change');
+  // mutation: drop the no-op branch -> bootout + bootstrap appear, red
+  assert.deepEqual(launchctlVerbs(), ['print'], 'a no-op install must not boot out or bootstrap the running job');
+});
+
+test('#625 install with a changed plist boots out the loaded job, then bootstraps the new one, exit 0', () => {
+  writeFakeLaunchctlScript(launchdLifecycleScript());
+  const { fakeClaudeDir } = createFakeClaudeBinary('fake-625-changed-claude');
+  const pathValue = `${fakeClaudeDir}:${env.PATH}`;
+
+  assert.equal(runCliInstall({ PATH: pathValue }).status, 0);
+  clearLaunchctlLog();
+
+  const second = runCliInstall({ PATH: pathValue, ANTHROPIC_SMALL_FAST_MODEL: 'claude-fast-625' });
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(installedEnv().ANTHROPIC_SMALL_FAST_MODEL, 'claude-fast-625');
+  // mutation: drop the bootout -> bootstrap answers 5, exit 1, red
+  assert.deepEqual(launchctlVerbs().filter((verb) => verb !== 'print'), ['bootout', 'bootstrap']);
+  assert.match(second.stdout, /booted out the loaded job/);
+});
+
+test('#625 install with the same plist but a loaded job running another program reloads it', () => {
+  writeFakeLaunchctlScript(launchdLifecycleScript());
+  const { fakeClaudeDir } = createFakeClaudeBinary('fake-625-program-claude');
+  const pathValue = `${fakeClaudeDir}:${env.PATH}`;
+
+  assert.equal(runCliInstall({ PATH: pathValue }).status, 0);
+  // launchd still runs what it loaded before the plist was rewritten (the
+  // shape of #625: the file already named node 24, launchd ran node 22).
+  writeFileSync(fakeLaunchctlStatePath, '/old/nvm/v22/bin/node\n');
+  clearLaunchctlLog();
+
+  const second = runCliInstall({ PATH: pathValue });
+  assert.equal(second.status, 0, second.stderr);
+  // mutation: compare only the plist bytes, not launchd's program -> no-op, red
+  assert.deepEqual(launchctlVerbs().filter((verb) => verb !== 'print'), ['bootout', 'bootstrap']);
+  assert.equal(readFileSync(fakeLaunchctlStatePath, 'utf8').trim(), installedProgram());
+});
+
+test('#625 install with the same plist but no loaded job bootstraps it without a bootout', () => {
+  writeFakeLaunchctlScript(launchdLifecycleScript());
+  const { fakeClaudeDir } = createFakeClaudeBinary('fake-625-unloaded-claude');
+  const pathValue = `${fakeClaudeDir}:${env.PATH}`;
+
+  assert.equal(runCliInstall({ PATH: pathValue }).status, 0);
+  rmSync(fakeLaunchctlStatePath, { force: true });
+  clearLaunchctlLog();
+
+  const second = runCliInstall({ PATH: pathValue });
+  assert.equal(second.status, 0, second.stderr);
+  // mutation: treat "not loaded" as a no-op -> nothing bootstrapped, red
+  assert.deepEqual(launchctlVerbs().filter((verb) => verb !== 'print'), ['bootstrap']);
+});
+
+test('#625 install waits for the old daemon to release the lock before bootstrapping the new job', async () => {
+  writeFakeLaunchctlScript(launchdLifecycleScript());
+  const { fakeClaudeDir } = createFakeClaudeBinary('fake-625-slow-claude');
+  const pathValue = `${fakeClaudeDir}:${env.PATH}`;
+  assert.equal(runCliInstall({ PATH: pathValue }).status, 0);
+
+  // A live holder: bootout returns at once, the daemon lets go a second later.
+  const holder = spawn('sleep', ['30'], { stdio: 'ignore' });
+  try {
+    const db = openDb();
+    db.prepare('UPDATE daemon_lock SET holder_pid = ? WHERE id = 1').run(holder.pid);
+    db.close();
+    writeFakeLaunchctlScript(launchdLifecycleScript({ slowBootout: true }));
+    clearLaunchctlLog();
+
+    const second = runCliInstall({ PATH: pathValue, ANTHROPIC_SMALL_FAST_MODEL: 'claude-fast-625-slow' });
+    assert.equal(second.status, 0, second.stderr);
+    // mutation: drop the wait -> bootstrap runs while the old lock row is still there, red
+    assert.match(readLaunchctlLog(), /^lock-rows-at-bootstrap=0$/m);
+  } finally {
+    holder.kill('SIGKILL');
+    await sleep(1200);
+  }
+});
+
+test('#625 install names the failure when the loaded job cannot be booted out', () => {
+  writeFakeLaunchctlScript(launchdLifecycleScript());
+  const { fakeClaudeDir } = createFakeClaudeBinary('fake-625-bootout-fails-claude');
+  const pathValue = `${fakeClaudeDir}:${env.PATH}`;
+  assert.equal(runCliInstall({ PATH: pathValue }).status, 0);
+
+  writeFakeLaunchctlScript(launchdLifecycleScript({ bootoutFails: true }));
+  clearLaunchctlLog();
+  const second = runCliInstall({ PATH: pathValue, ANTHROPIC_SMALL_FAST_MODEL: 'claude-fast-625-refused' });
+  // mutation: ignore the bootout error -> bootstrap answers 5 and the reason no longer names the bootout, red
+  assert.equal(second.status, 1);
+  assert.match(second.stderr, /could not boot out the loaded job/);
+  assert.match(second.stderr, /Operation not permitted/);
+  assert.deepEqual(launchctlVerbs().filter((verb) => verb !== 'print'), ['bootout']);
+});
+
+// nvm upgrade (#625 rulings 2 and 3). A fake nvm tree; the version being
+// installed is the one CCMEM_INSTALL_NODE_PATH names.
+function createFakeNvm() {
+  const versions = path.join(mkdtempSync(path.join(dataRoot, 'nvm-')), '.nvm', 'versions', 'node');
+  const make = (version, { claudeHelp = null, codexHelp = null } = {}) => {
+    const bin = path.join(versions, version, 'bin');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(path.join(bin, 'node'), '#!/bin/sh\nexit 0\n');
+    chmodSync(path.join(bin, 'node'), 0o755);
+    if (claudeHelp !== null) {
+      writeFileSync(path.join(bin, 'claude'), `#!/bin/sh\nif [ "$1" = "-p" ] && [ "$2" = "--help" ]; then\n  printf %s\\\\n ${JSON.stringify(claudeHelp)}\n  exit 0\nfi\nexit 1\n`);
+      chmodSync(path.join(bin, 'claude'), 0o755);
+    }
+    if (codexHelp !== null) {
+      // Named so no real codex on the developer's PATH can answer for it.
+      writeFileSync(path.join(bin, 'codex-625'), `#!/bin/sh\nfor a in "$@"; do [ "$a" = "--help" ] && { printf %s\\\\n ${JSON.stringify(codexHelp)}; exit 0; }; done\nexit 1\n`);
+      chmodSync(path.join(bin, 'codex-625'), 0o755);
+    }
+    return { bin, node: path.join(bin, 'node'), claude: path.join(bin, 'claude') };
+  };
+  return { versions, make };
+}
+
+// Installs from node 22 (claude under v22), then re-runs install from node 24
+// with both versions on PATH, the way the shell looked after `nvm use 24`.
+function upgradeFrom22To24({ v24ClaudeHelp, v22CodexHelp = null }) {
+  writeFakeLaunchctlScript(launchdLifecycleScript());
+  const nvm = createFakeNvm();
+  const v22 = nvm.make('v22.0.0', { claudeHelp: '--json-schema', codexHelp: v22CodexHelp });
+  const v24 = nvm.make('v24.0.0', { claudeHelp: v24ClaudeHelp });
+  const codexLeftover = path.join(nvm.versions, 'v22.0.0', 'lib', 'node_modules', '@openai', 'codex', 'bin');
+
+  const first = runCliInstall({ CCMEM_INSTALL_NODE_PATH: v22.node, PATH: `${v22.bin}:${env.PATH}` });
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(installedEnv().CCMEM_CLAUDE_P_COMMAND, v22.claude);
+
+  const upgradeEnv = { CCMEM_INSTALL_NODE_PATH: v24.node, PATH: `${v24.bin}:${v22.bin}:${codexLeftover}:${env.PATH}` };
+  const second = runCliInstall(upgradeEnv);
+  return { second, v22, v24, upgradeEnv };
+}
+
+test('#625 nvm upgrade: install moves claude and PATH to the node being installed and status reads in_sync', () => {
+  const { second, v24, upgradeEnv } = upgradeFrom22To24({ v24ClaudeHelp: '--json-schema' });
+  assert.equal(second.status, 0, second.stderr);
+  const env22 = installedEnv();
+  assert.equal(installedProgram(), v24.node);
+  // mutation: always keep the installed command -> stays on v22, red
+  assert.equal(env22.CCMEM_CLAUDE_P_COMMAND, v24.claude);
+  // mutation: copy the caller PATH as is -> the v22 dirs stay, red
+  assert.deepEqual(env22.PATH.split(':').filter((dir) => dir.includes('v22.0.0')), []);
+  assert.doesNotMatch(second.stderr, /ccmem: warning — keeping/);
+
+  const status = runCliStatus(upgradeEnv);
+  assert.match(status.stdout, /plist=in_sync/, status.stdout);
+  assert.doesNotMatch(status.stdout, /differs/);
+});
+
+test('#625 nvm upgrade: no claude under the new node keeps the old command and says why', () => {
+  const { second, v22, v24 } = upgradeFrom22To24({ v24ClaudeHelp: null });
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(installedEnv().CCMEM_CLAUDE_P_COMMAND, v22.claude);
+  assert.equal(installedProgram(), v24.node);
+  // mutation: drop the warning -> red
+  assert.match(second.stderr, new RegExp(`ccmem: warning — .*${escapeRegExp(v22.claude)}.*v22\\.0\\.0`));
+  assert.match(second.stderr, new RegExp(`${escapeRegExp(v24.claude)} does not exist`));
+});
+
+test('#625 nvm upgrade: a claude under the new node that fails the probe keeps the old command and says why', () => {
+  const { second, v22, v24 } = upgradeFrom22To24({ v24ClaudeHelp: 'Usage: claude -p [options]' });
+  assert.equal(second.status, 0, second.stderr);
+  // mutation: accept the new claude without the probe -> install switches, red
+  assert.equal(installedEnv().CCMEM_CLAUDE_P_COMMAND, v22.claude);
+  assert.match(second.stderr, new RegExp(`ccmem: warning — .*${escapeRegExp(v22.claude)}`));
+  assert.match(second.stderr, new RegExp(`${escapeRegExp(v24.claude)} failed the claude probe.*json-schema`));
+});
+
+test('#625 nvm upgrade: a backend found only under the old node keeps that PATH dir and says so', () => {
+  writeBackendConfig({ backend_order: ['claude', 'codex'], commands: { codex: 'codex-625' } });
+  try {
+    const { second, v22 } = upgradeFrom22To24({ v24ClaudeHelp: '--json-schema', v22CodexHelp: '--ephemeral' });
+    assert.equal(second.status, 0, second.stderr);
+    const dirs = installedEnv().PATH.split(':');
+    // mutation: drop the keep -> codex falls off PATH (and install warns codex not found), red
+    assert.ok(dirs.includes(v22.bin), 'the v22 dir codex resolves from must stay');
+    assert.deepEqual(dirs.filter((dir) => dir.includes('v22.0.0') && dir !== v22.bin), [], 'other v22 dirs still go');
+    assert.match(second.stderr, new RegExp(`ccmem: warning — .*${escapeRegExp(v22.bin)}.*codex resolves only from there`));
+  } finally {
+    writeBackendConfig();
+  }
+});
+
+test('#625 install replaces an installed claude command that no longer exists with a discovered one that passes the probe', () => {
+  writeFakeLaunchctlScript(launchdLifecycleScript());
+  const { fakeClaudePath: gone } = createFakeClaudeBinary('fake-625-gone-claude');
+  const { fakeClaudeDir: found, fakeClaudePath: foundClaude } = createFakeClaudeBinary('fake-625-found-claude');
+  assert.equal(runCliInstall({ CCMEM_CLAUDE_P_COMMAND: gone }).status, 0);
+  assert.equal(installedEnv().CCMEM_CLAUDE_P_COMMAND, gone);
+  rmSync(gone);
+
+  const second = runCliInstall({ PATH: `${found}:${env.PATH}` });
+  // Before the fix: the gone path is kept, the probe cannot run it, exit 1.
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(installedEnv().CCMEM_CLAUDE_P_COMMAND, foundClaude);
+});
+
+test('#625 install keeps a gone claude command and says so when the discovered one fails the probe', () => {
+  writeFakeLaunchctlScript(launchdLifecycleScript());
+  const { fakeClaudePath: gone } = createFakeClaudeBinary('fake-625-gone2-claude');
+  const { fakeClaudeDir: old } = createFakeClaudeBinary('fake-625-old-claude', 'Usage: claude -p [options]');
+  assert.equal(runCliInstall({ CCMEM_CLAUDE_P_COMMAND: gone }).status, 0);
+  rmSync(gone);
+
+  const second = runCliInstall({ PATH: `${old}:${env.PATH}` });
+  // The kept command cannot run, so install is still blocked -- but it says which path it kept and why.
+  assert.equal(second.status, 1);
+  // mutation: drop the warning on the version_check_failed result -> red
+  assert.match(second.stderr, new RegExp(`ccmem: warning — .*${escapeRegExp(gone)}.*no longer exists`));
+  assert.match(second.stderr, /failed the claude probe/);
 });

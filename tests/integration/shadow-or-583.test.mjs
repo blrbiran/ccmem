@@ -109,7 +109,8 @@ function metricLines() {
 
 test('prompt-submit writes the shadow to metrics.jsonl without prompt or memory text when shadow_or is on; off by default (#583)', async () => {
   // 2026-12-02 (Orca session b1bc857e, human ruling): the shadow is off unless asked for -- it cost every prompt
-  // p50 132 ms on the hook path. mutation: default it back on (`!== false`) -> the default call carries a shadow, red
+  // p50 132 ms on the hook path. mutation: config.mjs default shadow_or back to true -> the default call carries a
+  // shadow, red (prompt-submit's own test reads the merged config, so flipping only its `=== true` is masked)
   writeConfig(BASE);
   const byDefault = await handlePromptSubmit({ cwd: root, session_id: 'shadow-0', prompt: PROMPT });
   assert.equal(byDefault._metricFields.shadow_or, undefined);

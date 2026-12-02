@@ -1,0 +1,131 @@
+import { loadConfig } from '../config.mjs';
+import { INJECTABLE_WHERE } from '../injectable.mjs';
+
+// #570: "is .ccmem any use?" had no answer -- nothing joined what was injected with what was referenced. This report is
+// that join over the tables that already exist (recent_injections, memory_feedback, orca_run_outcomes). Read-only: only
+// SELECT statements, no LLM, no writes (tests/integration/recall-report.test.mjs pins that).
+
+export const RECALL_REPORT_USAGE = 'ccmem admin recall-report [--days N] [--top N] [--json]';
+
+const DAY_MS = 86400000;
+
+// json_each throws on malformed JSON; one bad row must not hide the whole report.
+const json = (column) => `CASE WHEN json_valid(${column}) THEN ${column} ELSE '[]' END`;
+
+const PER_MEMORY_SQL = `
+WITH win AS (
+  SELECT id, session_id, mem_ids, scores FROM recent_injections WHERE created_at >= :since
+),
+slots AS (
+  SELECT CAST(j.value AS INTEGER) AS mem_id, w.session_id
+  FROM win w, json_each(${json('w.mem_ids')}) j
+),
+fused AS (
+  SELECT CAST(json_extract(s.value, '$.id') AS INTEGER) AS mem_id, avg(json_extract(s.value, '$.f')) AS avg_fused
+  FROM win w, json_each(${json('w.scores')}) s
+  GROUP BY 1
+),
+referenced AS (
+  SELECT CAST(j.value AS INTEGER) AS mem_id, count(*) AS n
+  FROM memory_feedback f, json_each(${json('f.injected_ids')}) j
+  WHERE f.recorded_at >= :since AND f.outcome LIKE 'helpful%'
+  GROUP BY 1
+),
+runs AS (
+  SELECT CAST(j.value AS INTEGER) AS mem_id,
+         sum(o.outcome = 'succeeded') AS succeeded,
+         sum(o.outcome = 'failed') AS failed
+  FROM orca_run_outcomes o, json_each(${json('o.memory_ids')}) j
+  WHERE o.recorded_at >= :since
+  GROUP BY 1
+)
+SELECT s.mem_id AS id,
+       count(*) AS injected_count,
+       count(DISTINCT s.session_id) AS sessions,
+       fused.avg_fused AS avg_fused,
+       COALESCE(referenced.n, 0) AS referenced_count,
+       COALESCE(runs.succeeded, 0) AS run_succeeded,
+       COALESCE(runs.failed, 0) AS run_failed
+FROM slots s
+LEFT JOIN fused ON fused.mem_id = s.mem_id
+LEFT JOIN referenced ON referenced.mem_id = s.mem_id
+LEFT JOIN runs ON runs.mem_id = s.mem_id
+GROUP BY s.mem_id
+ORDER BY s.mem_id`;
+
+const round3 = (value) => (value == null ? null : Math.round(Number(value) * 1000) / 1000);
+
+export function cmdRecallReport(db, { days, top = 10, now = Date.now() } = {}) {
+  const retentionDays = Number(loadConfig().recent_injections?.retention_days ?? 14);
+  const windowDays = days ?? retentionDays;
+  const since = now - windowDays * DAY_MS;
+
+  const totals = db.prepare(
+    `SELECT count(*) AS rows_n,
+            COALESCE(sum((SELECT count(*) FROM json_each(${json('mem_ids')}))), 0) AS slots,
+            min(created_at) AS first_at
+     FROM recent_injections WHERE created_at >= ?`
+  ).get(since);
+  const slots = Number(totals.slots);
+  const memories = db.prepare(PER_MEMORY_SQL).all({ since }).map((row) => ({
+    id: Number(row.id),
+    injected_count: Number(row.injected_count),
+    sessions: Number(row.sessions),
+    slot_share: slots ? round3(Number(row.injected_count) / slots) : 0,
+    avg_fused: round3(row.avg_fused),
+    referenced_count: Number(row.referenced_count),
+    run_succeeded: Number(row.run_succeeded),
+    run_failed: Number(row.run_failed)
+  }));
+
+  const injected = new Set(memories.map((row) => row.id));
+  const injectable = db.prepare(`SELECT id FROM memories WHERE 1 = 1 ${INJECTABLE_WHERE}`).all().map((row) => Number(row.id));
+  const feedback = db.prepare(
+    `SELECT count(*) AS rows_n,
+            COALESCE(sum(outcome = 'unknown'), 0) AS unknown,
+            COALESCE(sum(outcome LIKE 'helpful%'), 0) AS helpful,
+            COALESCE(sum(outcome LIKE 'unhelpful%'), 0) AS unhelpful
+     FROM memory_feedback WHERE recorded_at >= ?`
+  ).get(since);
+
+  return {
+    window: { days: windowDays, since, first_injection_at: totals.first_at ?? null, retention_days: retentionDays },
+    injection_rows: Number(totals.rows_n),
+    slots,
+    distinct_memories: memories.length,
+    active_injectable: injectable.length,
+    never_injected: injectable.filter((id) => !injected.has(id)).length,
+    injected_never_referenced: memories.filter((row) => row.referenced_count === 0).length,
+    feedback: {
+      rows: Number(feedback.rows_n),
+      unknown: Number(feedback.unknown),
+      helpful: Number(feedback.helpful),
+      unhelpful: Number(feedback.unhelpful)
+    },
+    top: [...memories].sort((a, b) => b.injected_count - a.injected_count || a.id - b.id).slice(0, top),
+    memories,
+    notes: {
+      referenced: 'a lower bound: a feedback row counts as helpful only when the reply quotes the whole memory verbatim or names m<id>; most rows stay unknown. A helpful row credits every id it lists.',
+      window: `recent_injections keeps ${retentionDays} days and a capped number of prompts per session, so a longer window or a long session reads short.`
+    }
+  };
+}
+
+export function formatRecallReport(report) {
+  const pct = (n, d) => (d ? `${((n / d) * 100).toFixed(1)}%` : '0%');
+  const lines = [
+    `recall report, last ${report.window.days} days (injections kept ${report.window.retention_days} days)`,
+    `injections: ${report.injection_rows} rows, ${report.slots} slots, ${report.distinct_memories} distinct memories`,
+    `active injectable memories: ${report.active_injectable}; never injected in the window: ${report.never_injected} (${pct(report.never_injected, report.active_injectable)})`,
+    `injected but never referenced: ${report.injected_never_referenced} of ${report.distinct_memories}`,
+    `feedback rows: ${report.feedback.rows} (unknown ${report.feedback.unknown} = ${pct(report.feedback.unknown, report.feedback.rows)}, helpful ${report.feedback.helpful}, unhelpful ${report.feedback.unhelpful})`,
+    '',
+    `top ${report.top.length} by injections:`,
+    '  id        injected  sessions  share   avg_fused  referenced  runs ok/failed'
+  ];
+  for (const row of report.top) {
+    lines.push(`  m${String(row.id).padEnd(8)}${String(row.injected_count).padStart(8)}${String(row.sessions).padStart(10)}  ${pct(row.injected_count, report.slots).padStart(6)}  ${String(row.avg_fused ?? '-').padStart(9)}  ${String(row.referenced_count).padStart(10)}  ${row.run_succeeded}/${row.run_failed}`);
+  }
+  lines.push('', `note: referenced is ${report.notes.referenced}`, `note: ${report.notes.window}`);
+  return `${lines.join('\n')}\n`;
+}

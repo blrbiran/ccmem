@@ -4,6 +4,7 @@ import { cmdAdminCron } from './lib/admin/cron.mjs';
 import { cmdAdminDaemon } from './lib/admin/daemon.mjs';
 import { cmdAdminDiagnose, cmdDiagnoseCost, cmdDiagnoseFeedback } from './lib/admin/diagnose.mjs';
 import { cmdAdminLlm, formatLlmStatus } from './lib/admin/llm.mjs';
+import { cmdRecallReport, formatRecallReport, RECALL_REPORT_USAGE } from './lib/admin/recall-report.mjs';
 import { cmdRetrievalCheck } from './lib/admin/retrieval-check.mjs';
 import { candidateLine, lexicalLine, shadowOrLine } from './lib/admin/retrievalReadouts.mjs';
 import { cmdAdminSemantic } from './lib/admin/semantic.mjs';
@@ -67,7 +68,7 @@ function getDb() {
  */
 function isReadOnlyVerb(currentVerb, currentArgs) {
   if (['stats', 'export', 'list', 'show', 'audit'].includes(currentVerb)) return true;
-  if (currentVerb === 'admin' && currentArgs[0] === 'diagnose') return true;
+  if (currentVerb === 'admin' && ['diagnose', 'recall-report'].includes(currentArgs[0])) return true;
   if (currentVerb === 'admin' && currentArgs[0] === 'daemon' && currentArgs[1] === 'status') return true;
   return false;
 }
@@ -104,6 +105,7 @@ function printHelp() {
     '  admin llm <status|use <claude|codex|omp>|order <a,b,c>|approve [--yes]|reject>\n' +
     '  admin semantic <on|off|status> [--provider <transformers-local|openai|jina|ollama>]\n' +
     '  admin retrieval-check [--corpus <path>] [--k 1,3,5]\n' +
+    `  ${RECALL_REPORT_USAGE.slice('ccmem '.length)}   injected vs referenced per memory (#570; read-only)\n` +
     '  admin diagnose [--json] [--retrieval] [--embedding-circuit <open|close|status>] [--migrations|--key|--sessions|--security|--tuning|--metrics|--synthesis|--restart-history|--injections|--context-history|--feedback|--cost|--config] [--session ID] [--hash HASH] [--days N]\n' +
     '  admin alias <old-project-key> <new-project-key>\n' +
     '  stats [--json|--buckets]\n' +
@@ -278,7 +280,7 @@ if (verb === 'admin' && args[0] == null) {
   process.exit(0);
 }
 
-const ADMIN_VERBS = ['daemon', 'migrate', 'tasks-prune', 'cron', 'llm', 'semantic', 'retrieval-check', 'diagnose', 'alias'];
+const ADMIN_VERBS = ['daemon', 'migrate', 'tasks-prune', 'cron', 'llm', 'semantic', 'retrieval-check', 'recall-report', 'diagnose', 'alias'];
 if (verb === 'admin' && !ADMIN_VERBS.includes(args[0])) {
   process.stderr.write(`ccmem: unknown admin verb: ${args[0]}\n`);
   process.stderr.write(`usage: ccmem admin <${ADMIN_VERBS.join('|')}>\n`);
@@ -1426,6 +1428,23 @@ try {
     process.stdout.write(
       `ccmem: semantic ${result.status} enabled=${result.enabled} loaded=${result.loaded} provider=${result.provider} embedded=${result.embedded} pending=${result.pending} model=${result.model} dim=${result.dim}${result.reachable === undefined ? '' : ` reachable=${result.reachable}`}${result.health ? ` health=${result.health}` : ''}\n`
     );
+  } else if (verb === 'admin' && args[0] === 'recall-report') {
+    const positiveInt = (flag, fallback) => {
+      const raw = getOptionValue(flag);
+      if (raw == null && !args.includes(flag)) return fallback;
+      return /^[1-9]\d*$/.test(String(raw)) ? Number(raw) : NaN;
+    };
+    const days = positiveInt('--days', undefined);
+    const top = positiveInt('--top', 10);
+    const known = new Set(['--days', '--top', '--json']);
+    const unknown = args.slice(1).filter((arg, i, all) => arg.startsWith('--') ? !known.has(arg) : !['--days', '--top'].includes(all[i - 1]));
+    if (Number.isNaN(days) || Number.isNaN(top) || unknown.length) {
+      process.stderr.write(`ccmem: ${unknown.length ? `unknown argument: ${unknown[0]}` : '--days and --top take a positive integer'}\n`);
+      process.stderr.write(`usage: ${RECALL_REPORT_USAGE}\n`);
+      process.exit(64);
+    }
+    const report = cmdRecallReport(getDb(), { days, top });
+    process.stdout.write(args.includes('--json') ? `${JSON.stringify(report, null, 2)}\n` : formatRecallReport(report));
   } else if (verb === 'admin' && args[0] === 'retrieval-check') {
     let result;
     try {

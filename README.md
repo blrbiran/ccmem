@@ -162,6 +162,7 @@ by the `transformers-local` provider when its model lives behind a remote infere
 ccmem admin cron list [--issues] [--history <task>] [--limit N]
 ccmem admin cron run daily_maintenance   # queue one task now
 ccmem admin retrieval-check [--corpus <path>] [--k 1,3,5]
+ccmem admin recall-report [--days N] [--top N] [--json]
 ```
 
 `admin cron run` accepts `daily_maintenance`, `summarize_pending`, `weekly_synthesis`, `security_audit`,
@@ -201,6 +202,13 @@ database error, 64 any other refusal (bad or missing arguments).
 writes an audit row. The built-in corpus names memories of the store it was written for: on another store it stops with
 `E_CORPUS_STALE` (exit 1) and asks for `--corpus <path>` with a corpus written for yours.
 
+`recall-report` joins what was injected (`recent_injections`) with what was referenced (`memory_feedback`) and Orca run
+outcomes over the last `--days` days (default: `recent_injections.retention_days`, 14): per memory the injection count,
+distinct sessions, share of injection slots, mean fused score, referenced count and runs succeeded/failed; the `--top`
+most injected (default 10); how many active injectable memories were never injected; and how many injected ones were
+never referenced. `referenced` is a lower bound: a reply counts only when it quotes the whole memory or names `m<id>`,
+so most feedback rows stay `unknown`. It only reads (no LLM, no writes); `--json` prints the whole result.
+
 ### When something looks wrong
 
 | Symptom | Command | What to look for |
@@ -212,6 +220,7 @@ writes an audit row. The built-in corpus names memories of the store it was writ
 | Background LLM calls fail or wait | `ccmem admin llm status` | `exhausted=…`, a pending `proposal` (`ccmem admin llm approve` / `reject`) |
 | A scheduled job never runs again | `ccmem admin cron list --issues` | a lease left `failed`/`running`; `ccmem admin cron run <task>` queues one now |
 | The database keeps growing | `ccmem admin tasks-prune --failed-days 30 --success-days 90`; `sqlite3 <db> "SELECT action, COUNT(*) FROM audit_log GROUP BY action ORDER BY 2 DESC LIMIT 5"` | the preview's counts (add `--apply`); an `audit_log` action with millions of rows that `retention.audit.actions` does not list. The daemon prunes both nightly, a bounded amount per run |
+| Injected memories look useless | `ccmem admin recall-report` | the top injected ids and their share of slots, never-injected and injected-but-never-referenced counts (referenced is a lower bound) |
 | Retrieval quality is in doubt | `ccmem admin diagnose --retrieval` | lexical share and candidate ratio; the `shadow OR` line: how often FTS "or" mode would add candidates or change the top-k, and what its df scan costs (measured on every prompt while mode is "and"; ids and timings only, `retrieval.fts.shadow_or: false` turns it off) |
 
 ## Codex CLI, OMP and pi

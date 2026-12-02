@@ -5,7 +5,7 @@ import { INJECTABLE_WHERE } from '../injectable.mjs';
 // that join over the tables that already exist (recent_injections, memory_feedback, orca_run_outcomes). Read-only: only
 // SELECT statements, no LLM, no writes (tests/integration/recall-report.test.mjs pins that).
 
-export const RECALL_REPORT_USAGE = 'ccmem admin recall-report [--days N] [--top N] [--json]';
+export const RECALL_REPORT_USAGE = 'ccmem admin recall-report [--days N] [--top N] [--by-agent] [--json]';
 
 const DAY_MS = 86400000;
 
@@ -55,7 +55,45 @@ ORDER BY s.mem_id`;
 
 const round3 = (value) => (value == null ? null : Math.round(Number(value) * 1000) / 1000);
 
-export function cmdRecallReport(db, { days, top = 10, now = Date.now() } = {}) {
+const UNATTRIBUTED = 'unattributed';
+
+/**
+ * #576: the same window split by the agent that received the injection (recent_injections.agent) and by the agent the
+ * feedback row was recorded for (memory_feedback.agent). NULL means a row from before attribution: 'unattributed'.
+ */
+function byAgent(db, since) {
+  const rows = new Map();
+  const row = (agent) => {
+    const key = agent ?? UNATTRIBUTED;
+    if (!rows.has(key)) {
+      rows.set(key, { agent: key, injection_rows: 0, slots: 0, sessions: 0, distinct_memories: 0, feedback_rows: 0, helpful: 0, unknown: 0 });
+    }
+    return rows.get(key);
+  };
+  for (const r of db.prepare(
+    `SELECT agent, count(*) AS rows_n, count(DISTINCT session_id) AS sessions,
+            COALESCE(sum((SELECT count(*) FROM json_each(${json('mem_ids')}))), 0) AS slots
+     FROM recent_injections WHERE created_at >= ? GROUP BY agent`
+  ).all(since)) {
+    Object.assign(row(r.agent), { injection_rows: Number(r.rows_n), sessions: Number(r.sessions), slots: Number(r.slots) });
+  }
+  for (const r of db.prepare(
+    `SELECT w.agent, count(DISTINCT CAST(j.value AS INTEGER)) AS n
+     FROM recent_injections w, json_each(${json('w.mem_ids')}) j WHERE w.created_at >= ? GROUP BY w.agent`
+  ).all(since)) {
+    row(r.agent).distinct_memories = Number(r.n);
+  }
+  for (const r of db.prepare(
+    `SELECT agent, count(*) AS rows_n, COALESCE(sum(outcome LIKE 'helpful%'), 0) AS helpful,
+            COALESCE(sum(outcome = 'unknown'), 0) AS unknown
+     FROM memory_feedback WHERE recorded_at >= ? GROUP BY agent`
+  ).all(since)) {
+    Object.assign(row(r.agent), { feedback_rows: Number(r.rows_n), helpful: Number(r.helpful), unknown: Number(r.unknown) });
+  }
+  return [...rows.values()].sort((a, b) => (a.agent < b.agent ? -1 : a.agent > b.agent ? 1 : 0));
+}
+
+export function cmdRecallReport(db, { days, top = 10, byAgent: splitByAgent = false, now = Date.now() } = {}) {
   const retentionDays = Number(loadConfig().recent_injections?.retention_days ?? 14);
   const windowDays = days ?? retentionDays;
   const since = now - windowDays * DAY_MS;
@@ -104,6 +142,7 @@ export function cmdRecallReport(db, { days, top = 10, now = Date.now() } = {}) {
     },
     top: [...memories].sort((a, b) => b.injected_count - a.injected_count || a.id - b.id).slice(0, top),
     memories,
+    ...(splitByAgent ? { by_agent: byAgent(db, since) } : {}),
     notes: {
       referenced: 'a lower bound: a feedback row counts as helpful only when the reply quotes the whole memory verbatim or names m<id>; most rows stay unknown. A helpful row credits every id it lists.',
       window: `recent_injections keeps ${retentionDays} days and a capped number of prompts per session, so a longer window or a long session reads short.`
@@ -125,6 +164,12 @@ export function formatRecallReport(report) {
   ];
   for (const row of report.top) {
     lines.push(`  m${String(row.id).padEnd(8)}${String(row.injected_count).padStart(8)}${String(row.sessions).padStart(10)}  ${pct(row.injected_count, report.slots).padStart(6)}  ${String(row.avg_fused ?? '-').padStart(9)}  ${String(row.referenced_count).padStart(10)}  ${row.run_succeeded}/${row.run_failed}`);
+  }
+  if (report.by_agent) {
+    lines.push('', 'by agent:', '  agent          injections  slots  sessions  memories  feedback  helpful  unknown');
+    for (const row of report.by_agent) {
+      lines.push(`  ${row.agent.padEnd(13)}${String(row.injection_rows).padStart(11)}${String(row.slots).padStart(7)}${String(row.sessions).padStart(10)}${String(row.distinct_memories).padStart(10)}${String(row.feedback_rows).padStart(10)}${String(row.helpful).padStart(9)}${String(row.unknown).padStart(9)}`);
+    }
   }
   lines.push('', `note: referenced is ${report.notes.referenced}`, `note: ${report.notes.window}`);
   return `${lines.join('\n')}\n`;

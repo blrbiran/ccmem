@@ -1855,3 +1855,29 @@ test('#625 install keeps a gone claude command and says so when the discovered o
   assert.match(second.stderr, new RegExp(`ccmem: warning — .*${escapeRegExp(gone)}.*no longer exists`));
   assert.match(second.stderr, /failed the claude probe/);
 });
+
+// #525: `ccmem admin daemon bogus` reached cmdAdminDaemon's `throw new Error('unsupported admin daemon verb')` and the
+// CLI's try (which has only a finally) let Node print a stack trace. A mistyped verb is an input error: usage, exit 64.
+test('#525 an unknown admin daemon verb prints the usage and exits 64, not a stack trace', () => {
+  const result = spawnSync(NODE, [CLI, 'admin', 'daemon', 'bogus'], { cwd: ROOT, env, encoding: 'utf8' });
+  // mutation: drop the verb check in cli.mjs -> exit 1 with "at cmdAdminDaemon" in stderr, red
+  assert.equal(result.status, 64, result.stderr);
+  assert.match(result.stderr, /ccmem: unknown admin daemon verb: bogus/);
+  assert.match(result.stderr, /usage: ccmem admin daemon <status\|start\|stop\|restart\|install\|uninstall\|rotate-log>/);
+  assert.doesNotMatch(result.stderr, /\n\s+at /);
+});
+
+// #581: `admin daemon status --json` ignored the flag and printed the text lines, so a script could not read the status.
+test('#581 admin daemon status --json prints the status fields as one JSON object', () => {
+  const cliEnv = { ...env, CCMEM_LAUNCHCTL_BIN: fakeLaunchctlPath, CCMEM_LAUNCHCTL_LOG: fakeLaunchctlLog };
+  delete cliEnv.CCMEM_CLAUDE_P_COMMAND;
+  const result = spawnSync(NODE, [CLI, 'admin', 'daemon', 'status', '--json'], { cwd: ROOT, env: cliEnv, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  // mutation: ignore --json for status -> stdout is "ccmem: daemon ..." text, JSON.parse throws, red
+  const status = JSON.parse(result.stdout);
+  for (const field of ['alive', 'pid', 'plist_drift', 'llm', 'extraction', 'queue']) {
+    assert.ok(field in status, `field ${field}`);
+  }
+  assert.equal(typeof status.extraction.failed_24h, 'number');
+  assert.equal(typeof status.queue.due, 'number');
+});

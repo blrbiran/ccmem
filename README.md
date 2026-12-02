@@ -93,7 +93,7 @@ ccmem mode active
 
 ```bash
 ccmem stats
-ccmem admin daemon status
+ccmem admin daemon status [--json]
 ccmem admin diagnose
 ```
 
@@ -162,7 +162,7 @@ by the `transformers-local` provider when its model lives behind a remote infere
 ccmem admin cron list [--issues] [--history <task>] [--limit N]
 ccmem admin cron run daily_maintenance   # queue one task now
 ccmem admin retrieval-check [--corpus <path>] [--k 1,3,5]
-ccmem admin recall-report [--days N] [--top N] [--json]
+ccmem admin recall-report [--days N] [--top N] [--by-agent] [--json]
 ```
 
 `admin cron run` accepts `daily_maintenance`, `summarize_pending`, `weekly_synthesis`, `security_audit`,

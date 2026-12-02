@@ -146,7 +146,7 @@ test('#570 #615 the CLI answers --help without running, and refuses a bad --days
   const run = (...args) => spawnSync(process.execPath, ['--no-warnings', '--experimental-sqlite', CLI, ...args], { env, encoding: 'utf8' });
   const help = run('admin', 'recall-report', '--json', '--help');
   assert.equal(help.status, 0, help.stderr);
-  assert.match(help.stdout, /admin recall-report \[--days N\] \[--top N\] \[--json\]/);
+  assert.match(help.stdout, /admin recall-report \[--days N\] \[--top N\] \[--by-agent\] \[--json\]/);
   const bad = run('admin', 'recall-report', '--days', 'abc');
   assert.equal(bad.status, 64);
   const text = run('admin', 'recall-report', '--days', '30');

@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { writeAudit } from '../audit.mjs';
 import { loadConfig } from '../config.mjs';
 import { findNearDuplicate } from '../dedup.mjs';
 import { resolveProjectKey } from '../project-key.mjs';
@@ -47,9 +48,14 @@ export async function cmdImport(db, { cwd, filePath }) {
     const key = scope === 'global' ? 'global' : `project:${projectKey}`;
     if (!known.has(key)) {
       const rows = scope === 'global'
-        ? db.prepare(`SELECT content FROM memories WHERE status = 'active' AND scope = 'global'`).all()
-        : db.prepare(`SELECT content FROM memories WHERE status = 'active' AND scope = 'project' AND project_key = ?`).all(projectKey);
-      known.set(key, new Set(rows.map((row) => normalizeContent(row.content))));
+        ? db.prepare(`SELECT id, content FROM memories WHERE status = 'active' AND scope = 'global' ORDER BY id`).all()
+        : db.prepare(`SELECT id, content FROM memories WHERE status = 'active' AND scope = 'project' AND project_key = ? ORDER BY id`).all(projectKey);
+      const byContent = new Map();
+      for (const row of rows) {
+        const normalized = normalizeContent(row.content);
+        if (!byContent.has(normalized)) byContent.set(normalized, Number(row.id));
+      }
+      known.set(key, byContent);
     }
     return known.get(key);
   };
@@ -58,13 +64,17 @@ export async function cmdImport(db, { cwd, filePath }) {
   let nearDuplicates = 0;
   let failed = 0;
 
-  for (const memory of data.memories ?? []) {
+  for (const [row, memory] of (data.memories ?? []).entries()) {
     try {
       const scope = memory.scope === 'global' ? 'global' : 'project';
       const projectKey = scope === 'global' ? null : (memory.project_key ?? resolveProjectKey(cwd));
       const normalized = normalizeContent(memory.content);
       if (knownFor(scope, projectKey).has(normalized)) {
         duplicates += 1;
+        // #567 remainder: the skip is recorded against the memory it duplicates, not only counted in the output.
+        writeAudit(db, 'import_skip_duplicate', knownFor(scope, projectKey).get(normalized), {
+          scope, project_key: projectKey, row
+        });
         continue;
       }
       if (dedupOn && findNearDuplicate(db, { content: memory.content, scope, projectKey }, cfg)) {
@@ -81,7 +91,7 @@ export async function cmdImport(db, { cwd, filePath }) {
         source: 'external',
         embedSync: false
       });
-      knownFor(inserted.scope, inserted.project_key).add(normalized);
+      knownFor(inserted.scope, inserted.project_key).set(normalized, Number(inserted.id));
       imported += 1;
     } catch {
       failed += 1;

@@ -1470,6 +1470,7 @@ export async function cmdAdminDiagnose(
     // #577 criterion 1: injections per agent in the last 24 h (recent_injections.agent; NULL = rows from before
     // attribution, or an agent recorded as unknown), so "is ccmem reaching omp/pi/codex" is a count, not a guess.
     injections_by_agent_24h: injectionsByAgent(db, Date.now()),
+    extraction_timeouts_24h: countExtractionTimeoutTasks(db, Date.now()),
     daemon: {
       alive: daemonAlive,
       pid: lock?.holder_pid ?? null,
@@ -1515,6 +1516,20 @@ export async function cmdAdminDiagnose(
         }))
       : null
   };
+}
+
+/**
+ * Tester #496 criterion 7: summarize_pending tasks that ended failed on a timeout (`<backend> timeout after <n>ms`,
+ * claude-p.mjs) in the last 24 h. A task that timed out and then succeeded on retry finished, so it is not counted.
+ * Bounded to the newest 200k task rows like describeExtractionHealth: `tasks` has no index serving this.
+ */
+function countExtractionTimeoutTasks(db, now) {
+  const floor = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS n FROM tasks').get().n) - 200000;
+  return Number(db.prepare(
+    `SELECT COUNT(*) AS n FROM tasks
+     WHERE id > ? AND type = 'summarize_pending' AND status = 'failed' AND finished_at >= ?
+       AND error_excerpt LIKE '% timeout after %ms%'`
+  ).get(floor, now - 24 * 60 * 60 * 1000).n);
 }
 
 function quantile(sorted, p) {

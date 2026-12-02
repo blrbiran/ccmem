@@ -96,7 +96,7 @@ function printHelp() {
     '  orca-outcome <upsert|list>   (upsert: JSON on stdin, cwd = the target repository; list [--project KEY] [--since DATE] [--json])\n' +
     '  mode [active|shadow|off]\n' +
     '  audit show <id>\n' +
-    '  admin daemon <status|start|stop|restart|install|uninstall|rotate-log [--keep-bytes N]>\n' +
+    '  admin daemon <status [--json]|start|stop|restart|install|uninstall|rotate-log [--keep-bytes N]>\n' +
     '  admin migrate           back up and upgrade an existing database\n' +
     `  ${TASKS_PRUNE_USAGE.slice('ccmem '.length)}   (default: dry-run)\n` +
     '  admin cron <list|run>\n' +
@@ -295,6 +295,14 @@ if (verb === 'audit' && args[0] == null) {
 if (verb === 'admin' && args[0] === 'daemon' && args[1] == null) {
   printHelp();
   process.exit(0);
+}
+
+// #525: an unknown verb reached cmdAdminDaemon's throw and printed a Node stack trace; it is an input error.
+const DAEMON_VERBS = ['status', 'start', 'stop', 'restart', 'install', 'uninstall', 'rotate-log'];
+if (verb === 'admin' && args[0] === 'daemon' && args[1] != null && args[1] !== '--help' && args[1] !== '-h' && !DAEMON_VERBS.includes(args[1])) {
+  process.stderr.write(`ccmem: unknown admin daemon verb: ${args[1]}\n`);
+  process.stderr.write(`usage: ccmem admin daemon <${DAEMON_VERBS.join('|')}>\n`);
+  process.exit(64);
 }
 
 if (verb === 'admin' && args[0] === 'cron' && args[1] == null) {
@@ -1130,7 +1138,10 @@ try {
       }
     }
 
-    if (daemonVerb === 'status') {
+    if (daemonVerb === 'status' && args.includes('--json')) {
+      // #581: the same fields the text lines are made of, for scripts. plist_drift carries key names only, never values.
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else if (daemonVerb === 'status') {
       if (!result.alive && result.pending_migration) {
         // #593: a stopped daemon on an older store is not a crash to chase: it refuses to start until the migration runs.
         const { version, target } = result.pending_migration;
@@ -1454,14 +1465,14 @@ try {
     };
     const days = positiveInt('--days', undefined);
     const top = positiveInt('--top', 10);
-    const known = new Set(['--days', '--top', '--json']);
+    const known = new Set(['--days', '--top', '--json', '--by-agent']);
     const unknown = args.slice(1).filter((arg, i, all) => arg.startsWith('--') ? !known.has(arg) : !['--days', '--top'].includes(all[i - 1]));
     if (Number.isNaN(days) || Number.isNaN(top) || unknown.length) {
       process.stderr.write(`ccmem: ${unknown.length ? `unknown argument: ${unknown[0]}` : '--days and --top take a positive integer'}\n`);
       process.stderr.write(`usage: ${RECALL_REPORT_USAGE}\n`);
       process.exit(64);
     }
-    const report = cmdRecallReport(getDb(), { days, top });
+    const report = cmdRecallReport(getDb(), { days, top, byAgent: args.includes('--by-agent') });
     process.stdout.write(args.includes('--json') ? `${JSON.stringify(report, null, 2)}\n` : formatRecallReport(report));
   } else if (verb === 'admin' && args[0] === 'retrieval-check') {
     let result;
@@ -1712,6 +1723,10 @@ try {
         );
       } else {
         process.stdout.write('ccmem: daemon unavailable\n');
+      }
+      // Tester #496 criterion 7: extraction lost to timeouts is memory lost; say so when it happened.
+      if (result.extraction_timeouts_24h > 0) {
+        process.stdout.write(`ccmem: ${result.extraction_timeouts_24h} summarize_pending tasks did not finish because of timeouts in the last 24 h\n`);
       }
 
       // A launchd job that execs a path that no longer exists is a KeepAlive

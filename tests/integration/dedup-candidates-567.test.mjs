@@ -147,8 +147,8 @@ test('importing the same export twice adds nothing the second time; near-duplica
   const db = openDb();
   try {
     reset(db);
-    await seed(db, 'Exported global memory about caching', { scope: 'global' });
-    await seed(db, 'Exported project memory about retries');
+    const globalId = await seed(db, 'Exported global memory about caching', { scope: 'global' });
+    const projectId = await seed(db, 'Exported project memory about retries');
     const file = path.join(dataRoot, 'export.json');
     writeFileSync(file, JSON.stringify(cmdExport(db, {})));
 
@@ -159,6 +159,15 @@ test('importing the same export twice adds nothing the second time; near-duplica
       { imported: 0, duplicates: 2, failed: 0, skipped: 2 }
     );
     assert.equal(Number(db.prepare('SELECT COUNT(*) AS n FROM memories').get().n), 2);
+    // #567 remainder: a skip was only a count in the command's output, gone once the terminal closed; the audit log now
+    // says which existing memory each skipped row duplicated.
+    // mutation: drop the writeAudit in cmdImport's duplicate branch -> no rows, red
+    const skips = db.prepare(
+      `SELECT t.mem_id, a.details FROM audit_log a JOIN audit_log_targets t ON t.audit_id = a.id
+       WHERE a.action = 'import_skip_duplicate' ORDER BY t.mem_id`
+    ).all();
+    assert.deepEqual(skips.map((row) => Number(row.mem_id)), [globalId, projectId].sort((x, y) => x - y));
+    assert.equal(JSON.parse(skips.find((row) => Number(row.mem_id) === globalId).details).scope, 'global');
 
     const variants = path.join(dataRoot, 'variants.json');
     writeFileSync(variants, JSON.stringify({ memories: [

@@ -97,10 +97,23 @@ function nvmVersionOf(file) {
   return match ? { root: match[1], version: match[2], dir: `${match[1]}${match[2]}` } : null;
 }
 
+// The nvm version this install belongs to: the daemon node's own, or -- when
+// that node is not an nvm one (/usr/local/bin/node on the human's machine,
+// 2026-12-02) -- the first nvm version dir on the installing shell's PATH,
+// which is what `nvm use` or the nvm default puts first. Null when neither.
+function installingNvmVersion(nodePath, envPath) {
+  const own = nvmVersionOf(nodePath);
+  if (own) return own;
+  for (const dir of String(envPath ?? '').split(path.delimiter)) {
+    const version = nvmVersionOf(dir);
+    if (version) return version;
+  }
+  return null;
+}
+
 // Tells whether a PATH dir belongs to another version under the same nvm root
-// as the node being installed; null when that node is not an nvm one.
-function otherNvmVersionTest(nodePath) {
-  const installing = nvmVersionOf(nodePath);
+// as the version being installed; null when there is none.
+function otherNvmVersionTest(installing) {
   if (!installing) return null;
   return (dir) => {
     const version = nvmVersionOf(dir);
@@ -182,14 +195,14 @@ export function buildDaemonEnv(baseEnv = process.env, cfg = loadConfig()) {
 // daemon's claude -p on 2026-10-13. So an installed plist's command is kept
 // unless the caller sets CCMEM_CLAUDE_P_COMMAND on purpose. Human ruling, Orca
 // session 308b874c, 2026-10-20.
-function installedClaudeCommand({ nodePath, envPath, probe, warnings }) {
+function installedClaudeCommand({ installing, envPath, probe, warnings }) {
   if (process.env.CCMEM_CLAUDE_P_COMMAND !== undefined || !isLaunchdInstalled()) {
     return {};
   }
 
   const parsed = parseEnvDict(splitPlist(readPlist()).envText);
   const command = parsed.ok ? parsed.env.CCMEM_CLAUDE_P_COMMAND : undefined;
-  return command ? { CCMEM_CLAUDE_P_COMMAND: refreshStaleClaudeCommand(command, { nodePath, envPath, probe, warnings }) } : {};
+  return command ? { CCMEM_CLAUDE_P_COMMAND: refreshStaleClaudeCommand(command, { installing, envPath, probe, warnings }) } : {};
 }
 
 // #625 (human ruling, Orca session 3fed6364, 2026-12-02): kept as above, except
@@ -199,9 +212,8 @@ function installedClaudeCommand({ nodePath, envPath, probe, warnings }) {
 // the PATH. A stale command that cannot be replaced is kept and named in a
 // warning. Without `probe` (status, restart) existence decides; restart's G4
 // probes whatever it would write.
-function refreshStaleClaudeCommand(command, { nodePath, envPath, probe, warnings }) {
+function refreshStaleClaudeCommand(command, { installing, envPath, probe, warnings }) {
   const accepts = (candidate) => (probe ? probe(candidate) : { ok: true });
-  const installing = nvmVersionOf(nodePath);
   const installed = nvmVersionOf(command);
   const why = [];
 
@@ -240,8 +252,8 @@ function refreshStaleClaudeCommand(command, { nodePath, envPath, probe, warnings
 // #625 (same ruling): dirs of other nvm versions are left off the daemon PATH,
 // unless a configured backend resolves only from one of them; that dir stays and
 // is named in a warning.
-function daemonPathForNode(envPath, nodePath, cfg, claudeCommand, warnings) {
-  const otherVersion = otherNvmVersionTest(nodePath);
+function daemonPathForNode(envPath, installing, cfg, claudeCommand, warnings) {
+  const otherVersion = otherNvmVersionTest(installing);
   if (!otherVersion) return envPath;
 
   const dirs = envPath.split(path.delimiter);
@@ -255,7 +267,7 @@ function daemonPathForNode(envPath, nodePath, cfg, claudeCommand, warnings) {
     const dir = hit ? path.dirname(hit) : null;
     if (!dir || !otherVersion(dir) || !dirs.includes(dir)) continue;
     kept.add(dir);
-    warnings?.push(`keeping ${dir} (node ${nvmVersionOf(dir).version}) on the daemon PATH: ${backend} resolves only from there, not from node ${nvmVersionOf(nodePath).version}`);
+    warnings?.push(`keeping ${dir} (node ${nvmVersionOf(dir).version}) on the daemon PATH: ${backend} resolves only from there, not from node ${installing.version}`);
   }
   return current();
 }
@@ -665,15 +677,16 @@ function planPlist({ probe, warnings } = {}) {
   const cfg = loadConfig();
   const nodePath = resolveInstallNodePath(process.env, cfg);
   const envPath = process.env.PATH ?? DEFAULT_PATH;
-  const otherVersion = otherNvmVersionTest(nodePath);
+  const installing = installingNvmVersion(nodePath, envPath);
+  const otherVersion = otherNvmVersionTest(installing);
   const discoveryPath = otherVersion
     ? envPath.split(path.delimiter).filter((dir) => !otherVersion(dir)).join(path.delimiter)
     : envPath;
-  const installed = installedClaudeCommand({ nodePath, envPath: discoveryPath, probe, warnings });
+  const installed = installedClaudeCommand({ installing, envPath: discoveryPath, probe, warnings });
   const claudeCommand = process.env.CCMEM_CLAUDE_P_COMMAND ?? installed.CCMEM_CLAUDE_P_COMMAND;
   const daemonEnv = buildDaemonEnv({
     ...process.env,
-    PATH: daemonPathForNode(envPath, nodePath, cfg, claudeCommand, warnings),
+    PATH: daemonPathForNode(envPath, installing, cfg, claudeCommand, warnings),
     CCMEM_DATA_ROOT: dataRoot,
     ...installed
   }, cfg);

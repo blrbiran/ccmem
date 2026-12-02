@@ -1764,6 +1764,54 @@ test('#625 nvm upgrade: a claude under the new node that fails the probe keeps t
   assert.match(second.stderr, new RegExp(`${escapeRegExp(v24.claude)} failed the claude probe.*json-schema`));
 });
 
+// #625 residual (2026-12-02 night, the human's machine): the daemon's node was /usr/local/bin/node, not an nvm one, so
+// the nvm handling above was off entirely; after `nvm alias default` moved v22.23.4 -> v24.22.3 an install kept
+// CCMEM_CLAUDE_P_COMMAND under v22 and put the v22 bin dir first on the daemon PATH. The version the installing shell
+// uses is the first nvm version dir on its PATH (what `nvm use` / the default puts first); it anchors the same rules.
+function upgradeWithPlainNode({ v24ClaudeHelp }) {
+  writeFakeLaunchctlScript(launchdLifecycleScript());
+  const nvm = createFakeNvm();
+  const v22 = nvm.make('v22.0.0', { claudeHelp: '--json-schema' });
+  const v24 = nvm.make('v24.0.0', { claudeHelp: v24ClaudeHelp });
+  const plainBin = path.join(mkdtempSync(path.join(dataRoot, 'plain-node-')), 'bin');
+  mkdirSync(plainBin, { recursive: true });
+  const plainNode = path.join(plainBin, 'node');
+  writeFileSync(plainNode, '#!/bin/sh\nexit 0\n');
+  chmodSync(plainNode, 0o755);
+  const codexLeftover = path.join(nvm.versions, 'v22.0.0', 'lib', 'node_modules', '@openai', 'codex', 'bin');
+
+  const first = runCliInstall({ CCMEM_INSTALL_NODE_PATH: plainNode, PATH: `${v22.bin}:${env.PATH}` });
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(installedEnv().CCMEM_CLAUDE_P_COMMAND, v22.claude);
+
+  const upgradeEnv = { CCMEM_INSTALL_NODE_PATH: plainNode, PATH: `${v24.bin}:${v22.bin}:${codexLeftover}:${env.PATH}` };
+  return { second: runCliInstall(upgradeEnv), v22, v24, plainNode, upgradeEnv };
+}
+
+test('#625 nvm default switched, daemon node outside nvm: install follows the shell\'s first nvm version', () => {
+  const { second, v24, plainNode, upgradeEnv } = upgradeWithPlainNode({ v24ClaudeHelp: '--json-schema' });
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(installedProgram(), plainNode, 'precondition: the daemon node is not an nvm one');
+  const installed = installedEnv();
+  // mutation: anchor only on the daemon node (the pre-fix nvmVersionOf(nodePath)) -> stays on v22, red
+  assert.equal(installed.CCMEM_CLAUDE_P_COMMAND, v24.claude);
+  // mutation: same -> the v22 dirs are copied onto the daemon PATH (and v22/bin was prepended), red
+  assert.deepEqual(installed.PATH.split(':').filter((dir) => dir.includes('v22.0.0')), []);
+  assert.doesNotMatch(second.stderr, /ccmem: warning — keeping/);
+
+  const status = runCliStatus(upgradeEnv);
+  assert.match(status.stdout, /plist=in_sync/, status.stdout);
+});
+
+test('#625 nvm default switched, daemon node outside nvm: no claude under the new version keeps the old one and says why', () => {
+  const { second, v22, v24 } = upgradeWithPlainNode({ v24ClaudeHelp: null });
+  // mutation: name the version from the daemon node in the warning -> it is not an nvm one, install throws, red
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(installedEnv().CCMEM_CLAUDE_P_COMMAND, v22.claude);
+  assert.match(second.stderr, new RegExp(`ccmem: warning — .*${escapeRegExp(v22.claude)}.*v22\\.0\\.0.*v24\\.0\\.0`));
+  assert.match(second.stderr, new RegExp(`${escapeRegExp(v24.claude)} does not exist`));
+});
+
 test('#625 nvm upgrade: a backend found only under the old node keeps that PATH dir and says so', () => {
   writeBackendConfig({ backend_order: ['claude', 'codex'], commands: { codex: 'codex-625' } });
   try {

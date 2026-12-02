@@ -126,7 +126,7 @@ test('while the hot set changes week to week, every pair is still sent exactly o
   const all = [];
   for (let i = 0; i < m.length; i += 1) for (let j = i + 1; j < m.length; j += 1) all.push(p(m[i], m[j]));
   // mutation: mark an owner only when it finishes (no partial mark) -> m2's turn re-sends m2_m4, a duplicate, red
-  // mutation: a finished owner's mark = its last partner, not the scope's max id -> later owners re-send, red
+
   assert.deepEqual([...llm.calls].sort(), [...all].sort());
   assert.equal(lastRunAudit(db).pairs_pending, 0);
   const before = llm.calls.length;

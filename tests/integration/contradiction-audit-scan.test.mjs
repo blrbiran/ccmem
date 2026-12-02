@@ -150,3 +150,37 @@ test('the settled-pair set read once per run answers exactly what the per-pair q
   assert.equal(positives, 4);
   db.close();
 });
+
+test('a pair alerted within the dedup window is not sent again; one alerted before the window is', async () => {
+  writeFileSync(configPath, JSON.stringify({
+    embedding: { enabled: false },
+    contradiction: { audit: { cosine_threshold: 0.7, max_pairs_per_batch: 1, dedup_window_days: 30 }, auto_resolve: { mode: 'off' } }
+  }));
+  const db = openDb();
+  reset(db);
+  try {
+    const same = new Float32Array([1, 0, 0]);
+    const [m1, m2, m3] = [0, 1, 2].map((i) => insertMemory(db, same, i));
+    const alertAt = (a, b, at) => db.prepare(
+      `INSERT INTO contradiction_alerts (mem_id_a, mem_id_b, scope, cosine_similarity, evidence, detected_at)
+       VALUES (?, ?, 'global', 1, '{}', ?)`
+    ).run(a, b, at);
+    alertAt(m2, m1, Date.now() - 86400000); // reversed orientation, 1 day ago: inside the window
+    alertAt(m1, m3, Date.now() - 40 * 86400000); // 40 days ago: outside
+    const calls = [];
+    await runContradictionAudit(db, { payload: JSON.stringify({ lease_key: 'scan-dedup' }) }, {
+      callLlm: async (prompt) => {
+        calls.push(`${/"id_a":(\d+)/.exec(prompt)[1]}_${/"id_b":(\d+)/.exec(prompt)[1]}`);
+        return JSON.stringify({ contradictions: [], compatible: [] });
+      }
+    });
+    // mutation: drop the recently-alerted filter (read once per run) -> m1_m2 is paid for again, red
+    assert.deepEqual(calls, [`${m1}_${m3}`, `${m2}_${m3}`]);
+  } finally {
+    writeFileSync(configPath, JSON.stringify({
+      embedding: { enabled: false },
+      contradiction: { audit: { cosine_threshold: 0.999 }, auto_resolve: { mode: 'off' } }
+    }));
+    db.close();
+  }
+});

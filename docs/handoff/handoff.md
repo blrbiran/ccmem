@@ -64,7 +64,25 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-02（Orca 会话 `69b03fab`）—— 迁移 024、生产库清理、#507/#593/#567/#583、派生信任与 time-bound 到期（#570/#568）
+### 1.最新 2026-12-02 上午（Orca 会话 `b1bc857e`）—— 失败自动切后端、#581 代码变更自重启、#615/#583/#496/#577/#576、GAP 4 离线评测（结论：保持 AND）、GAP 1 事实替代（shadow）
+
+- **人的授权（原话要点）**：开头 `allow-push`；「尽量将这些要做的 task 都完整做完」「批准改写所有必要的判据」「允许必要的付费真跑」「有 spec 先派独立 subagent review，再写 plan 并实现」「卡住先按你的建议执行，最后报审」。本轮人裁：claude 起不来时「连续 N 次非额度失败就切到下一个健康后端并能看到提示 => 按你的建议改」（推翻 #445「只报不切」）；#581「同意」（推翻「只报 STALE」）；#583 影子 OR「按你的建议走」（关掉，由离线评测定）；CCMEM-GAP「先评测拿基线，再做 1，然后 2、3」「同意做」；其余「原则是整体最优、技术债最小、尽量不要人干预。按你的建议走」。
+- **起因（现测）**：12-02 00:57→08:07 claude CLI 重装期间，daemon 54 次 `spawn … claude EACCES/ENOENT`，任务被判不可重试直接 failed，5 个会话里 4 个之后再无成功抽取（记忆丢失）；只在 `daemon status` 里报 unhealthy，没切 codex。四个会话已 `admin cron run summarize_pending --session <id>` 补抽，全部 success（task `3360603`–`3360606` 起）。
+- **已合入 main（主题行）**：
+  - 失败切后端（spec `docs/superpowers/specs/2026-12-02-unhealthy-backend-failover-design.md` 含 Revision 1/2，经独立评审）：`feat(daemon): a down backend hands work to the next usable one, says so, and loses no task`；`fix(daemon): a rate limit with its own retry-after does not count toward a down backend`。要点：spawn 失败标 `backendUnavailable`，重试不计 attempts、`error_excerpt` 记 `backend_unavailable:<n>:`、1 min 起翻倍封顶 1 h；首选后端「down」＝非额度连续失败 ≥3 且最近一次 <30 min，down 时转给 `backend_order` 里下一个已知、未耗尽、未 down 的后端；每 30 min 放一次探测（选中即刷新时钟，超时也不会钉死）；切换状态从 streak 推导、不新增状态行，进入/退出各审计一次（`llm_backend_failover`／`llm_backend_switch`）；`daemon status`／`admin llm status` 有 `llm failover` 行，会话 context 文件首行提示；只有首选后端的额度耗尽才开提议（§5.5 不变）；带 retry-after 的短 429 不计入 streak；`llm.failover_on_unhealthy: false` 关。
+  - #615 `fix(cli): a help flag anywhere prints the usage and runs nothing`（`admin daemon stop/restart --help` 读码同样会真执行；15 个写动词零写入测试）。
+  - #583 `fix(retrieval): the shadow OR measurement is off by default`（hook 路径每 prompt 多 p50 132 ms／p95 357 ms）。
+  - #496 判据 6 `fix(cron): cron list --issues names the failed tasks of the last 24 hours`。
+  - #577/#525 `feat(diagnose): injections per agent in the last 24 h, and --json prints the result`（本机现测 24 h：claude-code 328、pi 14、codex 4、未归因 2）。
+  - #576 `fix(hook): every hook metrics line carries its session_id`。
+  - #581 `feat(daemon): a daemon restarts onto changed code once it has settled and needs no migration`（代码戳连续 2 min 不变才重启；新代码有待执行迁移时只报不重启——否则新 daemon 拒启；`daemon.self_restart_on_code_change: false` 关）。**生产实测**：12-02 09:50:58 审计 `daemon_self_restart {"reason":"code-changed"}`，launchd pid 一致。
+  - GAP 4 离线评测（spec `2026-12-02-eval-corpus-pooled-model-labels-design.md` 含 Revision 1，plan 同名）：`scripts/analysis/` 下建语料（只收 `entrypoint=="cli"` 的人工提问、排除 worktree/tmp cwd 与疑似密钥）、只读快照（冻结 owner config 去凭据、去掉已过期行、记 asOf）、AND/OR 两臂 k=6 回放、只判两臂 top-6 的对称差（sonnet，双 seed，标签按 (case, memory, rubricSha, seed) 缓存）、代码给结论；附带修了 `retrieval-eval.mjs` 的 `require` 与 config 未冻结。数据在 `~/.claude/ccmem-eval/and-vs-or-2026-12-02/`（0700/0600，含原始提问，是用户数据）。
+  - GAP 1 事实替代（spec `2026-12-02-fact-supersession-design.md` 含 Revision 1，plan 同名；**无迁移**，迁移目录与 `db.mjs` 零改动已核）：唯一写入方 `supersede.mjs`（事务内带条件 UPDATE，范围规则：同 scope 同项目或 global 替代 project），`save --replaces` 插入前预检、`revert m<id>` 可撤销替代；周审计只给 `direction`，独立代码 resolver 每次运行处理所有未确认且带方向的告警（同类型且非 episode、可注入、未 pin、人未裁过——「人已裁」从 `audit_log` 读，告警删后仍有效），**默认 `contradiction.auto_resolve.mode: "shadow"`**、每次上限 100；`export`／`list` 不再列已替代行；`scripts/analysis/supersession-verdict.mjs` 判能否切 apply。
+- **评测结论（真跑，2026-12-02，工具报数）**：真实 case 100 + 合成 10；54 个两臂不同、判 275 行（108 次调用，sonnet，judge `total_cost_usd` 1.120584）；自一致率 244/275＝0.8873；真实 case 平均 gain 0.1、95% CI [-0.13, 0.33]；丢失比例 0.33（三分之一的 case 里 OR 丢掉 AND 找到的相关行）；合成离题 case 上 OR 平均多 1.9 行噪声 ⇒ **规则判 keep：`retrieval.fts.mode` 保持 `and`**，#583 结案方向。canary 冒烟证实 `--safe-mode` 下 hook 不跑（不带它的那一臂单次 1.190832 USD）。
+- **门（现测，各分支最终树，`TMPDIR=/tmp npm test`）**：failover 1311/1311；小修批（rebase 后）1333/1333；eval 1357/1357；GAP 1（rebase 后）1385/1385。变异全部在 `git clone --local` 副本：failover 17、小修批 12（其中 #496 一条是在 worktree 里用 `git stash` 撤回修复做的——违反「只在副本里做」，已如实记）、eval 22、GAP 1 31，全部见红；shadow 默认那条第一版变异写错位置（被合并配置掩盖），改到 `config.mjs` 默认值后见红。
+- **生产**：daemon 先手动重启一次（plist 环境，pid 29832），之后 #581 自动重启（pid 79832，审计 09:50:58 `code-changed`）——GAP 1 于 09:48:40 合入，正好在这次 2 min 去抖之内被带上；现测磁盘代码戳＝daemon 启动时记录的戳（`daemonCodeStamp()` 与 `config_kv.daemon_startup_code_stamp` 逐字段相等），即生产跑的是本轮全部代码。
+
+### 1.上一轮 2026-12-02（Orca 会话 `69b03fab`）—— 迁移 024、生产库清理、#507/#593/#567/#583、派生信任与 time-bound 到期（#570/#568）
 
 - **人的授权**：迁移 024「按建议（加宽 CHECK）批准」、`ccmem install pi`「帮我装」、库清理「帮我清理」并同意放进 024 的停机窗口、#570/#568「目标整体最优、技术债最小、不需要人刻意干预」由 agent 定方案；本轮允许 push。
 - **已合入 main（主题行）**：
@@ -292,12 +310,14 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ## 5. 待办 / 等人
 
-### 5.0 本轮（2026-12-02，Orca 会话 `69b03fab`）留给人的
+### 5.0 本轮（2026-12-02 上午，Orca 会话 `b1bc857e`）留给人的／下一位接手的
 
-1. 两份 1.58 GB 回滚备份 `~/.claude/ccmem/global.db.bak.1796141089516`（v23）与 `.1796141105412`（清理前 v24）：观察一两天无异常后可移走；`~/.Trash/ccmem-backups-20261202/`（7.9 GB 旧备份）删不删归人。
-2. 一周后看 `ccmem admin diagnose --retrieval --days 7` 的「shadow OR」行，决定是否把 `retrieval.fts.mode` 翻成 `or`（配 `lexical_rescue=false`）。
-3. 835 条 time-bound 已按 30 天默认到期归档：觉得过激可把 `expiry.time_bound_default_days` 设 0 全部撤回，或单条 `ccmem pin <id>`。
-4. 新开一个 pi 会话后 `ccmem admin diagnose` 的 pi 行应出现「seen by ccmem」>0（本轮装好后尚无 pi 会话）。
+（上一轮 §5.0 四条：① 两份 1.58 GB 回滚备份与废纸篓旧备份——人本会话已删；② 一周后读 shadow OR——被本轮离线评测取代（结论 keep AND，影子已默认关）；③ time-bound 30 天到期可撤回——仍有效，并入下面第 3 条；④ pi 覆盖——已见 pi 注入 14 次，了结。）
+
+1. **GAP 1 切 apply**：等周日 04:17 的 contradiction_audit 积累 shadow 判定后，`node --experimental-sqlite scripts/analysis/supersession-verdict.mjs --db <只读库> --dump > decisions.jsonl`，由非作者的独立判官抽样打 `{alert_id, label: correct|wrong|lost}`，`--labels labels.jsonl` 退出 0（≥40 条、lost 为 0、正确率 ≥0.95）才可先按 Rule 13 备份 `config.json` 再设 `contradiction.auto_resolve.mode: "apply"`。人裁：评测达标即可由 agent 切（可逆）。现有 1,198 条告警没有方向，最长约 5 周才会被重新检测。
+2. **GAP 2（查询扩展，入库存别名）与 GAP 3（无 LLM 合成落库）未做**；GAP 2 按 CCMEM-IMPL 需迁移——**迁移合入 main 前必须有人点头**：hook 每次跑仓库代码，main 一旦带未执行迁移，本机所有会话都读到「记忆已关」直到人 `admin migrate`（#581 也不会重启到它）。评测框架（`scripts/analysis/eval-corpus*`）可直接加新臂。
+3. time-bound 到期归档已达 974 条（每天在涨）：觉得过激可设 `expiry.time_bound_default_days: 0` 全撤或单条 `ccmem pin`；评审抽样 12 条大多是「截至某日」的状态快照。
+4. 本轮可逆决定待审：切后端不问人（花费可能落到 codex/omp）；短 429 不计入 streak；#581 2 min 去抖、待迁移不重启；GAP 4 用模型标签作临时 ground truth、判分 sonnet、离题 case 合成；GAP 1 resurrect 的 keep_a/keep_b 改为替代（可 revert）而非归档、删掉原 spec 里的新命令 `ccmem supersede`（`save --replaces` 已覆盖）、merge 分支不写 `superseded_by`。
 
 ### 5.1 ccmem 自己的
 

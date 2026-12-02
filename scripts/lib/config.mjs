@@ -80,8 +80,10 @@ export const DEFAULT_CONFIG = {
       max_df_ratio: 0.2,
       // #583: while mode is "and", prompt-submit also computes what "or" (with lexical_rescue off) would have selected
       // and writes ids, counts, cosines and timings -- never prompt text -- to metrics.jsonl. It never changes what is
-      // injected; `admin diagnose --retrieval` summarizes it.
-      shadow_or: true
+      // injected; `admin diagnose --retrieval` summarizes it. Off by default since 2026-12-02 (Orca session b1bc857e,
+      // human ruling): it cost every prompt p50 132 ms / p95 357 ms on the hook path, and "how much OR changes" cannot say
+      // whether OR is better -- the offline labelled evaluation (scripts/analysis/retrieval-eval.mjs) decides that.
+      shadow_or: false
     },
     gate: {
       min_fts_terms: 2,

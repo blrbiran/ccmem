@@ -107,8 +107,14 @@ function metricLines() {
   }
 }
 
-test('prompt-submit writes the shadow to metrics.jsonl without prompt or memory text; shadow_or=false turns it off (#583)', async () => {
+test('prompt-submit writes the shadow to metrics.jsonl without prompt or memory text when shadow_or is on; off by default (#583)', async () => {
+  // 2026-12-02 (Orca session b1bc857e, human ruling): the shadow is off unless asked for -- it cost every prompt
+  // p50 132 ms on the hook path. mutation: default it back on (`!== false`) -> the default call carries a shadow, red
   writeConfig(BASE);
+  const byDefault = await handlePromptSubmit({ cwd: root, session_id: 'shadow-0', prompt: PROMPT });
+  assert.equal(byDefault._metricFields.shadow_or, undefined);
+
+  writeConfig({ ...BASE, retrieval: { ...BASE.retrieval, fts: { ...(BASE.retrieval?.fts ?? {}), shadow_or: true } } });
   const before = metricLines().length;
   const result = await handlePromptSubmit({ cwd: root, session_id: 'shadow-1', prompt: PROMPT });
   const shadow = result._metricFields.shadow_or;

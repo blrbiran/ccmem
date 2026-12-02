@@ -64,7 +64,7 @@ export async function handlePromptSubmit(hookData) {
     // #583: shadowOr only measures (ids/counts/cosines/timings into the metrics line); the injected rows are unchanged.
     const retrieval = await retrieveMemories(db, hookData.prompt ?? '', projectKey, config, {
       relevanceFloor: true,
-      shadowOr: config?.retrieval?.fts?.shadow_or !== false
+      shadowOr: config?.retrieval?.fts?.shadow_or === true
     });
     const disableScopeIsolation = config?.eval?.disable_scope_isolation === true;
 

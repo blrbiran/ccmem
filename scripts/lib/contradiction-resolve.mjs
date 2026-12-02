@@ -46,17 +46,43 @@ export function isPairSettledByPerson(db, a, b) {
      JOIN audit_log_targets t ON t.audit_id = a.id
      WHERE t.mem_id = ? AND a.action IN ('memory_replacement_reverted', 'contradiction_acknowledged')`
   ).all(Number(a));
-  return rows.some((row) => {
-    const ids = parseJson(row.affected_ids, []);
-    if (!Array.isArray(ids) || !ids.map(Number).includes(Number(b))) {
-      return false;
+  return rows.some((row) => isPersonRuling(row) && settledIds(row).includes(Number(b)));
+}
+
+function isPersonRuling(row) {
+  if (row.action === 'memory_replacement_reverted') {
+    return true;
+  }
+  const details = parseJson(row.details, {});
+  return details.action === 'keep_both' && details.by !== 'contradiction_audit';
+}
+
+function settledIds(row) {
+  const ids = parseJson(row.affected_ids, []);
+  return Array.isArray(ids) ? ids.map(Number) : [];
+}
+
+/**
+ * Every pair isPairSettledByPerson would answer true for, read in one query. The audit asks about every candidate pair
+ * (~740k in prod); one query per pair scanned audit_log_targets each time (its key leads with audit_id, not mem_id).
+ * `has(a, b)` answers exactly as isPairSettledByPerson(db, a, b).
+ */
+export function personSettledPairs(db) {
+  const keys = new Set();
+  const rows = db.prepare(
+    `SELECT a.action, a.affected_ids, a.details, t.mem_id FROM audit_log a
+     JOIN audit_log_targets t ON t.audit_id = a.id
+     WHERE a.action IN ('memory_replacement_reverted', 'contradiction_acknowledged')`
+  ).all();
+  for (const row of rows) {
+    if (!isPersonRuling(row)) {
+      continue;
     }
-    if (row.action === 'memory_replacement_reverted') {
-      return true;
+    for (const id of settledIds(row)) {
+      keys.add(`${Number(row.mem_id)}:${id}`);
     }
-    const details = parseJson(row.details, {});
-    return details.action === 'keep_both' && details.by !== 'contradiction_audit';
-  });
+  }
+  return { has: (a, b) => keys.has(`${Number(a)}:${Number(b)}`) };
 }
 
 /**

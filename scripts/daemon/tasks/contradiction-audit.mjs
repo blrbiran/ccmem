@@ -2,8 +2,8 @@ import { callClaudeP } from '../claude-p.mjs';
 import { contradictionAuditLeaseKey } from '../loop.mjs';
 import { writeAudit } from '../../lib/audit.mjs';
 import { loadConfig } from '../../lib/config.mjs';
-import { isPairSettledByPerson, resolveContradictions } from '../../lib/contradiction-resolve.mjs';
-import { blobToVec, cosineSimilarity } from '../../lib/embedding/cosine.mjs';
+import { personSettledPairs, resolveContradictions } from '../../lib/contradiction-resolve.mjs';
+import { blobToVec, cosineWithNorms, squaredNorm } from '../../lib/embedding/cosine.mjs';
 import {
   buildContradictionPrompt,
   CONTRADICTION_SCHEMA,
@@ -54,20 +54,51 @@ function loadScopeMemories(db, scope) {
   ).all(scope);
 }
 
-function candidatePairs(memories, threshold) {
+// The daemon is one process: a scan that never awaits starves every timer (LLM timeouts, the lock heartbeat) and every
+// other task. ~20k comparisons of 1024-dim vectors is a few tens of ms between turns.
+const YIELD_EVERY_COMPARISONS = 20000;
+
+/**
+ * Pairs at or above the threshold, ordered by (a.id, b.id) as `memories` is ordered by id. Each embedding is converted
+ * and its norm computed once (2026-11-29 prod: copying both 4 KB blobs per pair over ~12.1M global pairs took 48-61
+ * min), and the loop yields to the event loop every YIELD_EVERY_COMPARISONS. Cosines equal cosineSimilarity's.
+ */
+export async function candidatePairs(memories, threshold) {
+  const vecs = memories.map((memory) => blobToVec(memory.embedding));
+  const norms = vecs.map(squaredNorm);
   const pairs = [];
+  let sinceYield = 0;
 
   for (let i = 0; i < memories.length; i += 1) {
-    const leftVec = blobToVec(memories[i].embedding);
+    const leftVec = vecs[i];
+    const leftNorm = norms[i];
     for (let j = i + 1; j < memories.length; j += 1) {
-      const sim = cosineSimilarity(leftVec, blobToVec(memories[j].embedding));
+      const sim = cosineWithNorms(leftVec, leftNorm, vecs[j], norms[j]);
       if (sim >= threshold) {
         pairs.push({ a: memories[i], b: memories[j], cosine: sim });
       }
     }
+    sinceYield += memories.length - i - 1;
+    if (sinceYield >= YIELD_EVERY_COMPARISONS) {
+      sinceYield = 0;
+      await new Promise(setImmediate);
+    }
   }
 
   return pairs;
+}
+
+const pairKey = (a, b) => (a < b ? `${a}:${b}` : `${b}:${a}`);
+
+/** isFreshPair's negation for every pair at once: the unordered pairs alerted within the dedup window. */
+function recentlyAlertedPairs(db, dedupWindowMs) {
+  const keys = new Set();
+  const rows = db.prepare('SELECT mem_id_a, mem_id_b FROM contradiction_alerts WHERE detected_at > ?')
+    .all(Date.now() - dedupWindowMs);
+  for (const row of rows) {
+    keys.add(pairKey(Number(row.mem_id_a), Number(row.mem_id_b)));
+  }
+  return keys;
 }
 
 function isFreshPair(db, pair, dedupWindowMs) {
@@ -207,6 +238,9 @@ export async function runContradictionAudit(db, task, deps = {}) {
   let scanError = null;
   try {
     let consecutiveFailures = 0;
+    // Read once per run, not once per candidate pair (~740k in prod).
+    const settled = personSettledPairs(db);
+    const alerted = recentlyAlertedPairs(db, dedupWindowMs);
     const scopes = ['global', ...projectScopes(db).sort(compareScopes)];
     scan: for (const scope of scopes) {
       if (cursor && compareScopes(scope, cursor.scope) < 0) {
@@ -217,13 +251,13 @@ export async function runContradictionAudit(db, task, deps = {}) {
         continue;
       }
 
-      const pairs = candidatePairs(memories, threshold);
+      const pairs = await candidatePairs(memories, threshold);
       totals.pairs_scanned += pairs.length;
       const resumeAt = cursor && cursor.scope === scope ? cursor : null;
       // Fact supersession R1.3: a pair a person has settled is never sent to the model again.
       const freshPairs = pairs.filter((pair) => (!resumeAt || isPastCursor(pair, resumeAt))
-        && isFreshPair(db, pair, dedupWindowMs)
-        && !isPairSettledByPerson(db, pair.a.id, pair.b.id));
+        && !alerted.has(pairKey(pair.a.id, pair.b.id))
+        && !settled.has(pair.a.id, pair.b.id));
 
       for (const batch of chunk(freshPairs, maxPairsPerBatch)) {
         if (callsThisLease >= maxCallsPerWeek) {

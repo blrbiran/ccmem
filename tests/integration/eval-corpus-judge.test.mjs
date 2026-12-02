@@ -47,7 +47,7 @@ test('every row is judged under both seeds by an isolated, hook-free judge whose
     for (const flag of ['--safe-mode', '--no-session-persistence', '--json-schema']) assert.ok(call.argv.includes(flag), `${flag} missing`);
     assert.equal(call.argv[call.argv.indexOf('--tools') + 1], '', 'no tools');
     assert.equal(call.internal, '1', 'ccmem hooks exit on CCMEM_INTERNAL=1');
-    assert.ok(call.root && !call.root.endsWith('/.claude/ccmem'), 'a throwaway data root');
+    assert.match(path.basename(String(call.root)), /^ccmem-judge-root-/, 'the judge\'s own throwaway data root, not one inherited from the caller');
     assert.doesNotMatch(call.stdin, /\b(11|12|21)\b/, 'the judge never sees memory ids');
   }
   const labels = readLabels(labelsFile);

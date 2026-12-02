@@ -23,7 +23,7 @@
  * fails by name before it scores anything; the run takes a before/after snapshot of its own data root and writes only
  * there (CCMEM_DATA_ROOT); a changed body or vector is a new bundle, never a silent update.
  */
-import { readFileSync, mkdtempSync } from 'node:fs';
+import { readFileSync, mkdtempSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -85,10 +85,10 @@ export function validateBundle(bundle) {
 function snapshotTree(root) {
   const entries = [];
   const walk = (dir) => {
-    for (const entry of require('node:fs').readdirSync(dir, { withFileTypes: true })) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(full);
-      else entries.push(`${path.relative(root, full)}:${require('node:fs').statSync(full).size}`);
+      else entries.push(`${path.relative(root, full)}:${statSync(full).size}`);
     }
   };
   try { walk(root); } catch { /* an empty or missing root is a valid "nothing written" state */ }
@@ -159,8 +159,12 @@ async function main() {
   const { loadConfig } = await import('../lib/config.mjs');
   const { retrieveMemories } = await import('../lib/retrieval.mjs');
 
-  const config = { ...loadConfig(), retrieval: { ...loadConfig().retrieval, ...(bundle.config?.retrieval ?? {}) } };
+  // The configuration is the bundle's, frozen: DEFAULT_CONFIG plus bundle.config.retrieval, written as this root's own
+  // config.json. An inherited CCMEM_CONFIG_PATH (or a stray file in the root) must not decide what the run scores under.
   const before = snapshotTree(root);
+  delete process.env.CCMEM_CONFIG_PATH;
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({ retrieval: bundle.config?.retrieval ?? {} }), { mode: 0o600 });
+  const config = loadConfig();
   const db = openDb();
   const localIds = new Map();
   for (const memory of bundle.memories) {

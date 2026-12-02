@@ -85,3 +85,29 @@ test('the same bundle and configuration produce the same scores (determinism)', 
   assert.deepEqual(first.aggregate, second.aggregate);
   assert.deepEqual(first.cases.map((row) => [row.id, row.hits, row.recall]), second.cases.map((row) => [row.id, row.hits, row.recall]));
 });
+// Spec 2026-12-02-eval-corpus-pooled-model-labels-design.md, Revision 1, criterion 2. The run's before/after listing of
+// its own root is the only evidence that it wrote there and nowhere else; a listing that is always empty (the old
+// `require` in an ESM file, swallowed by its try) proves nothing.
+test('the run lists what it wrote into its own data root', () => {
+  const root = mkdtempSync(path.join(dir, 'root-tree-'));
+  const { code, out, err } = run(bundle(), { dataRoot: root });
+  assert.equal(code, 0, err);
+  const report = JSON.parse(out);
+  assert.ok(report.dataRootAfter > report.dataRootBefore, `expected the store files to be listed, got ${report.dataRootBefore} -> ${report.dataRootAfter}`);
+});
+
+// Revision 1, MUST 1: the configuration a run scores under is the bundle's, frozen; whatever config file the caller's
+// environment points at must not leak in (an owner's shell exporting CCMEM_CONFIG_PATH would otherwise silently change
+// the provider, the floor or the mode the bundle is being judged on).
+test('an inherited CCMEM_CONFIG_PATH is never read', () => {
+  const root = mkdtempSync(path.join(dir, 'root-cfg-'));
+  const broken = path.join(dir, 'broken-config.json');
+  writeFileSync(broken, '{ not json');
+  const file = path.join(dir, 'bundle-cfg.json');
+  writeFileSync(file, JSON.stringify(bundle()));
+  const env = { ...process.env, NODE_OPTIONS: '--no-warnings', CCMEM_DATA_ROOT: root, CCMEM_CONFIG_PATH: broken };
+  const result = spawnSync(process.execPath, ['--experimental-sqlite', script, '--bundle', file, '--json'], { encoding: 'utf8', env });
+  assert.equal(result.status, 0, result.stderr);
+  const baseline = JSON.parse(run(bundle(), { dataRoot: mkdtempSync(path.join(dir, 'root-cfg-b-')) }).out);
+  assert.deepEqual(JSON.parse(result.stdout).aggregate, baseline.aggregate);
+});

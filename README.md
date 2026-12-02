@@ -309,6 +309,20 @@ ccmem admin daemon uninstall
 ccmem admin daemon rotate-log [--keep-bytes N]
 ```
 
+`install` can be re-run at any time, for example after switching node with
+`nvm use`. If the plist it would write is byte-identical and launchd already runs
+that node, it changes nothing and says so. Otherwise it writes the plist, boots
+out the loaded job, waits for the old daemon to release its lock, and bootstraps
+the new one, so no separate `restart` is needed. Under nvm it also:
+
+- drops other node versions' directories from the daemon `PATH`, except one that a
+  configured backend (claude, codex, omp) can only be found in; that one is kept
+  and named in a `ccmem: warning` line;
+- keeps the installed `CCMEM_CLAUDE_P_COMMAND` (a session-scoped `claude` on your
+  shell's PATH never replaces it), unless that path belongs to another node version
+  or no longer exists and a replacement passes the `claude -p --help` check. A
+  stale path that cannot be replaced is kept and named in a warning.
+
 `rotate-log` copies the last 5 MiB (default) of `daemon.err.log` to
 `<path>.<epoch-ms>.tail` and then truncates the live file in place, so launchd's
 open descriptor keeps writing to the same file. Install prints a one-line

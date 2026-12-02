@@ -350,3 +350,16 @@ plist_rewrite: {
 **"daemon 自重启会走这条路径，于是每次自重启都尝试改写 plist"** —— **不成立，已核**。
 `restartDaemon` 的唯一调用点是 verb 分发（`:722-723`）；
 `scripts/daemon/self-restart.mjs` 不经过它。记在这里，免得下一轮有人重新怀疑一遍。
+
+## 十二、2026-12-02 补记：#625 改了 install（原文以上各节不动）
+
+> 记录者：Orca 会话 `3fed6364` 派出的 agent，分支 `fix/625-install-idempotent`。
+
+§九「不改 `installDaemon()` 的行为」是本设计那一轮的范围，**#625 按人裁改了它**：
+
+- install 幂等：渲染结果与磁盘 plist 字节相等、且 `launchctl print` 报的 `program` 就是要装的 node ⇒ 不写、不重载、rc=0；
+  否则写 plist → 若 job 已加载则 `bootout`（同 restart 的 bootout，3 视为已卸）→ 等旧 daemon 放锁 → `bootstrap`。
+- `renderPlist()` 现在是 `planPlist().text`；install 写的就是 `planPlist` 求出的那份文本（§九「一处求值」不变）。
+- nvm：`PATH` 去掉同一 nvm 根下其它版本的目录（某个已配置后端只能从那里解析时保留并告警）；
+  `CCMEM_CLAUDE_P_COMMAND` 仍默认沿用已装值，**只在**它属于别的 nvm 版本或已不存在、且替代者过 claude 探针时替换，否则保留并告警。
+  install 用探针判；status／restart 求值不 spawn（§五「检测不 spawn」不变），只按文件存在判，restart 的 G4 仍探针。

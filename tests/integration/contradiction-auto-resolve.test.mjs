@@ -165,16 +165,19 @@ test('#8 a pair a person reverted is never sent to the model again nor re-supers
   db.exec('DELETE FROM contradiction_alerts'); // the 60-day retention removes every alert of the pair
 
   writeFileSync(configPath, JSON.stringify({ embedding: { enabled: false }, ...APPLY }));
-  const llm = JSON.stringify({ contradictions: [{ id_a: newer, id_b: older, reason: 'again', direction: 'a_replaces_b' }], compatible: [] });
-  // mutation: make isPairSettledByPerson return false -> one LLM call, a new alert, and the row superseded again
-  const totals = await runContradictionAudit(db, { payload: JSON.stringify({ llm_output: llm, lease_key: 'k8' }) });
-  assert.equal(totals.pairs_scanned, 1);
-  assert.equal(totals.llm_calls, 0);
-  alert(db, newer, older, 'a_replaces_b'); // re-detected some other way: the resolver still leaves it
-  assert.deepEqual(resolveContradictions(db, APPLY).skipped, { settled_by_person: 1 });
-  assert.equal(status(db, older), 'active');
-  writeFileSync(configPath, JSON.stringify({ embedding: { enabled: false } }));
-  db.close();
+  try {
+    const llm = JSON.stringify({ contradictions: [{ id_a: newer, id_b: older, reason: 'again', direction: 'a_replaces_b' }], compatible: [] });
+    // mutation: make isPairSettledByPerson return false -> one LLM call, a new alert, and the row superseded again
+    const totals = await runContradictionAudit(db, { payload: JSON.stringify({ llm_output: llm, lease_key: 'k8' }) });
+    assert.equal(totals.pairs_scanned, 1);
+    assert.equal(totals.llm_calls, 0);
+    alert(db, newer, older, 'a_replaces_b'); // re-detected some other way: the resolver still leaves it
+    assert.deepEqual(resolveContradictions(db, APPLY).skipped, { settled_by_person: 1 });
+    assert.equal(status(db, older), 'active');
+  } finally {
+    writeFileSync(configPath, JSON.stringify({ embedding: { enabled: false } }));
+    db.close();
+  }
 });
 
 test('#8 a person\'s keep_both survives alert deletion; the resolver\'s own acknowledgement is not a person\'s ruling', () => {

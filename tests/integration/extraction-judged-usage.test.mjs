@@ -162,8 +162,13 @@ test('#570 at most 50 candidates, and an id deleted from memories is not offered
 test('#570 with nothing injected the call is exactly today\'s: same prompt bytes, same schema', async (t) => {
   session('s-none');
   const seen = await extract('s-none', { output: { synthesized: [] }, snapshotAt: T0 + 5000 });
-  // mutation: always emit the candidate section / the judged schema -> red
   assert.equal(seen.stdin, buildSummarizePrompt(EXCERPT));
+  // Pinned apart from the builder (comparing it with itself could not fail): today's wording, transcript right after
+  // the last instruction. mutation: always emit the candidate section -> red
+  assert.match(seen.stdin, /^Return an array or an object with a synthesized array\.$/m);
+  assert.doesNotMatch(seen.stdin, /used_memory_ids|shown to the agent/);
+  assert.ok(seen.stdin.endsWith(`they are not the memory text.\n\n${EXCERPT}`));
+  // mutation: always pass the judged schema -> red
   assert.deepEqual(seen.schema, SUMMARIZE_PENDING_JSON_SCHEMA);
   assert.deepEqual(rows('s-none'), []);
 

@@ -1805,7 +1805,7 @@ test('#625 nvm default switched, daemon node outside nvm: install follows the sh
 
 test('#625 nvm default switched, daemon node outside nvm: no claude under the new version keeps the old one and says why', () => {
   const { second, v22, v24 } = upgradeWithPlainNode({ v24ClaudeHelp: null });
-  // mutation: name the version from the daemon node in the warning -> it is not an nvm one, install throws, red
+  // mutation: anchor only on the daemon node -> v22 kept with no warning, red
   assert.equal(second.status, 0, second.stderr);
   assert.equal(installedEnv().CCMEM_CLAUDE_P_COMMAND, v22.claude);
   assert.match(second.stderr, new RegExp(`ccmem: warning — .*${escapeRegExp(v22.claude)}.*v22\\.0\\.0.*v24\\.0\\.0`));

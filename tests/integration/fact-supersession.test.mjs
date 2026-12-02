@@ -173,3 +173,17 @@ test('#14 save --replaces across projects is refused before anything is written'
   assert.equal(check.prepare('SELECT status FROM memories WHERE id = ?').get(other).status, 'active');
   check.close();
 });
+
+test('#16 export and list leave a superseded row out, so an export -> import round trip cannot revive it', async () => {
+  const { cmdExport } = await import('../../scripts/lib/cmd/export.mjs');
+  const { cmdList } = await import('../../scripts/lib/cmd/list.mjs');
+  const db = openDb();
+  reset(db);
+  const a = insert(db, { content: 'CI runs on Jenkins' });
+  const b = insert(db, { content: 'CI runs on GitHub Actions' });
+  supersedeMemory(db, { oldId: a, newId: b, by: 'user' });
+  // mutation: remove the `status = 'active'` filter from export / from list -> A is exported / listed
+  assert.deepEqual(cmdExport(db).memories.map((row) => Number(row.id)), [b]);
+  assert.deepEqual((await cmdList(db, { cwd: ROOT })).map((row) => Number(row.id)), [b]);
+  db.close();
+});

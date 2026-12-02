@@ -125,6 +125,7 @@ export async function cmdList(db, { limit = 20, quarantined = false, neverInject
     `SELECT id, scope, project_key, type, content, pinned, decay_status, origin_agent
      FROM memories
      WHERE decay_status != 'quarantine'
+       AND status = 'active'
      ORDER BY pinned DESC, last_touched_at DESC
      LIMIT ?`
   ).all(limit);

@@ -2,7 +2,8 @@ export function cmdExport(db, { scope = null, projectKey = null } = {}) {
   let sql = `SELECT id, scope, project_key, type, content, pinned, source,
                     trust_score, tags, created_at, updated_at
              FROM memories
-             WHERE decay_status IN ('active', 'probation')`;
+             WHERE decay_status IN ('active', 'probation')
+               AND status = 'active'`;
   const params = [];
 
   if (scope === 'global') {

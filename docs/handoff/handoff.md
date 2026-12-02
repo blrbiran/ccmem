@@ -45,7 +45,7 @@ embedding 回填、revalidation、每日维护。存储是 SQLite（`node:sqlite
 | daemon 进程数 | `pgrep -f 'scripts/daemon/main.mjs'` | 🔴 **Claude Code 沙箱里 `ps -e` 是残的，会把泄漏数成 0**；`pgrep -f ccmem` 会把带 `--plugin-dir …/ccmem` 的会话数进来 |
 | 机器忙不忙 | `uptime` **加** `top -l 1 \| grep "CPU usage"` | load average 残留极久，单看 load 会误判 |
 | 套件 | `npm test`（= `scripts/run-tests.sh`：`/usr/local/bin/node --test`、隔离 data root、`-u CCMEM_CONFIG_PATH`、收尾删目录） | 最近记录 **1147/1147**（2026-11-26，tester batch 70 之上；**PATH 最前必须是一个能用的 nvm node**——当时是 22.13.1，2026-11-07 起 nvm default 是 22.23.4——否则 `bin ccmem` 的 `exec node` 撞坏的 homebrew node）。**不是稳定绿**，见 §4 |
-| 单文件隔离跑 | `env -u CCMEM_CONFIG_PATH CCMEM_DATA_ROOT="$(mktemp -d)" /usr/local/bin/node --test <文件>` | 两个变量缺一不可；**必须显式 `/usr/local/bin/node`** |
+| 单文件隔离跑 | `TMPDIR=/tmp sh scripts/run-tests.sh <文件>` | 2026-12-02 改（Orca 会话 `9dc99821`）：旧配方 `env -u CCMEM_CONFIG_PATH CCMEM_DATA_ROOT=… node --test` **不挡真 claude**，子 agent 用它真调了 `claude -p` 15 次；`run-tests.sh` 自带隔离 data root／HOME、claude 桩、`-u CCMEM_CONFIG_PATH` 与收尾删目录 |
 | 插件链接 | `ls -la ~/.claude/plugins/ \| grep ccmem` | 应指向 `/Users/biran/code/skills/orca/ccmem` |
 | LLM 任务有没有在成功 | 只读 `~/.claude/ccmem/daemon-cost.jsonl`（`timed_out`、`exit_code`、`timeout_ms`、`monotonic_ms`） | **别直接数 `timed_out`**：机器睡眠会饿死定时器，产生 `1974s` 这种"超时" |
 | `$TMPDIR` 泄漏 | 跑批前后各 `ls -A "$TMPDIR"` 一次，`comm -13` 取新增 | 套件本身看不见这类泄漏；`run-tests.sh` 已把 `TMPDIR` 放进自己的 data root（收尾即删），应为 0 |
@@ -64,7 +64,15 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-02 上午（Orca 会话 `b1bc857e`）—— 失败自动切后端、#581 代码变更自重启、#615/#583/#496/#577/#576、GAP 4 离线评测（结论：保持 AND）、GAP 1 事实替代（shadow）
+### 1.最新 2026-12-02 晚（Orca 会话 `3fed6364`；本节由会话 `9dc99821` 补写——当轮两次编辑被 auto 模式「无判定」拦下）—— 矛盾审计不再整批作废、`recall-report`（#570 骨架）、#625 install 幂等；审计规模更正
+
+- **已合入 main（主题行）**：`fix(cron): a failed contradiction-audit batch is skipped and counted, the resolver still runs, and a week resumes where the last stopped`（单批失败跳过并计数、resolver 每次都跑、游标跨周续跑、每周上限 `contradiction.audit.max_llm_calls_per_week`＝700；有批失败时任务记 `failed`，失败批游标照样越过、下一轮再判）；`feat(admin): recall-report joins injections with references and run outcomes per memory, read-only (#570)`（默认 14 天＝表只留 14 天）；`fix(daemon): install is idempotent and survives an nvm node upgrade (#625)` 及其 refactor/docs（显式 install 视为接管 job、等锁超时仍 bootstrap 只告警、status/restart 走同一 PATH 过滤并按存在刷新 claude 命令）。GAP 1 的 shadow 判定此前一直 0，原因即审计整批作废。
+- **规模更正（只读副本实测）**：先前「W46→W48 候选对涨约 10 倍、一轮约 7,000 次调用」是误读（W47/W48 的 `pairs_scanned` 只含死在 global 之前的对数）。整轮真实对数 W46 458,223 → **739,608**（约 **24,654 次调用**，按 700/周约 35 周一轮）。两因各约 6 倍：embedding 换 bge-m3（同一批 10,528 行在 0.7 下 20,919 → 124,684 对）＋ openai 无额度期间约 16k 行无向量、11-20 回填后一次性进审计。命中率在余弦 0.70–0.90 基本持平（每千对 15.7–21.6 条告警）⇒ 提阈值按比例丢矛盾；人裁（会话 `9dc99821`）：不提阈值，改「热的先审＋水位增量」。`pairs_scanned` 只计本次扫到的作用域。
+- **付费如实记**：子 agent 误用 §0.3 旧单文件配方真调 `claude -p` 15 次（opus，cache_creation 1,420,996 tokens；工具未报花费）⇒ §0.3 已改。
+- **门**：最终树 1405/1405；变异（`git clone --local` 副本）审计 11、recall 8、#625 13，全部见红。
+- **人已同意的可逆决定**（会话 `9dc99821`）：有批失败记 `failed`；失败批游标越过；`recall-report` 默认 14 天；#625 的接管/告警/PATH 处理；后端 not found 告警每次 install 都打。
+
+### 1.上一轮 2026-12-02 上午（Orca 会话 `b1bc857e`）—— 失败自动切后端、#581 代码变更自重启、#615/#583/#496/#577/#576、GAP 4 离线评测（结论：保持 AND）、GAP 1 事实替代（shadow）
 
 - **人的授权（原话要点）**：开头 `allow-push`；「尽量将这些要做的 task 都完整做完」「批准改写所有必要的判据」「允许必要的付费真跑」「有 spec 先派独立 subagent review，再写 plan 并实现」「卡住先按你的建议执行，最后报审」。本轮人裁：claude 起不来时「连续 N 次非额度失败就切到下一个健康后端并能看到提示 => 按你的建议改」（推翻 #445「只报不切」）；#581「同意」（推翻「只报 STALE」）；#583 影子 OR「按你的建议走」（关掉，由离线评测定）；CCMEM-GAP「先评测拿基线，再做 1，然后 2、3」「同意做」；其余「原则是整体最优、技术债最小、尽量不要人干预。按你的建议走」。
 - **起因（现测）**：12-02 00:57→08:07 claude CLI 重装期间，daemon 54 次 `spawn … claude EACCES/ENOENT`，任务被判不可重试直接 failed，5 个会话里 4 个之后再无成功抽取（记忆丢失）；只在 `daemon status` 里报 unhealthy，没切 codex。四个会话已 `admin cron run summarize_pending --session <id>` 补抽，全部 success（task `3360603`–`3360606` 起）。

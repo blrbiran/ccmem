@@ -112,7 +112,9 @@ test('--agent pi after migration 024: session_context, the three CHECKed columns
     ['session_start', 'pi', undefined],
     ['prompt_submit', 'pi', undefined],
     ['stop', 'pi', undefined]
-  ]);
+  ]);  // #576 remainder: the line carries the session, so it joins to recent_injections by session.
+  // mutation: drop session_id from withAgentMetric in scripts/hook.mjs -> undefined, red
+  assert.deepEqual(metrics.map((line) => line.session_id), [sessionId, sessionId, sessionId]);
 });
 
 test('an unrecognised --agent: Claude Code output byte for byte, a stderr warning, NULL attribution everywhere (#577)', async () => {

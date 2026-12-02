@@ -72,7 +72,9 @@ function withAgentMetric(result) {
   const fields = answered._metricFields && typeof answered._metricFields === 'object' ? answered._metricFields : {};
   // #577: the attribution, NULL for an unrecognised id (which the line names instead, for diagnose to count).
   const unrecognised = parsedAgent.unrecognised === null ? {} : { agent_unrecognised: parsedAgent.unrecognised };
-  return { ...answered, _metricFields: { ...fields, agent: parsedAgent.attribution, ...unrecognised } };
+  // #576 remainder: the session too, so a metrics line joins to recent_injections / session_context by session.
+  const session = typeof hookData?.session_id === 'string' && hookData.session_id ? { session_id: hookData.session_id } : {};
+  return { ...answered, _metricFields: { ...fields, agent: parsedAgent.attribution, ...session, ...unrecognised } };
 }
 
 async function runHook() {

@@ -64,7 +64,19 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-02 晚（Orca 会话 `3fed6364`；本节由会话 `9dc99821` 补写——当轮两次编辑被 auto 模式「无判定」拦下）—— 矛盾审计不再整批作废、`recall-report`（#570 骨架）、#625 install 幂等；审计规模更正
+### 1.最新 2026-12-03（Orca 会话 `9dc99821`）—— 审计不再卡住 daemon、「近期被注入的先审＋每条记忆一个水位」、#625 残余、诊断小修批、#570 抽取顺带判「用上了没」；node 24 重装
+
+- **人的授权（原话要点）**：开头 `allow-push`（全部完成后四仓可推）；「批准改写所有必要的判据」「允许必要的付费真跑」「有 spec 先派独立 subagent review」「卡住先按你的建议执行，最后报审」；审计「按你的建议走」（不提阈值、热的先审＋增量、先修卡顿；每周上限按建议）；node 24 重装「同意」。
+- **已合入 main（主题行）**：
+  - `fix(daemon): the contradiction audit's candidate scan no longer starves the daemon`：向量每作用域只转换一次、范数只算一次；「人已裁过的对」与「近期已告警的对」每次运行一次读入；扫描每 2 万次比较让出一次事件循环。产出与旧扫描逐对相同（测试对比旧实现）。**只读实测生产 global**（4,930 条向量、0.7 下 239,412 对）：14.7 s（原 48–61 min），定时器最长间隔 53 ms。起因：W48 的同步配对阶段把 daemon 卡住约 1 h，180 s 超时晚 53–61 min 才触发，同夜 summarize_pending 拖到 17–24 min（`isPairSettledByPerson` 缺索引的怀疑对 W48 不成立——那段代码 12-02 才加；现行代码一整轮多约 68 s）。
+  - `feat(daemon): the contradiction audit sends recently injected memories' pairs first and never re-pays a sent pair`（spec `docs/superpowers/specs/2026-12-02-contradiction-audit-order-design.md` 含 Revision 1＋R1.6，plan 同名；独立评审 3 个阻断全采纳）：14 天内注入过的记忆先审；位置游标换成「每作用域每条记忆一个高水位」，存在 `config_kv` 原有进度行，**无迁移**；审过的对永不重审，新记忆的对只审一次，promote／alias／resurrect 进新作用域的旧 id 会与新伙伴重比；失败批下次先重试一次、再失败丢弃计数（`retry_dropped`）；阈值一变标记作废重来。阈值 0.7、上限 700 未改。水位按 **id** 不按 `updated_at`（30 天内 17,464 条活跃行的 `updated_at` 全被 revalidation 改过）；缺口：`vec-backfill` 重 embed 的行不重比——要全量重审就删 `contradiction_audit_progress` 那一行。**预算（估计）**：稳态约 1,130 次调用/周（新增 400–1,600 条/周 ⇒ 约 420–1,690）；**上限 700 时新增超过约 660 条/周就跟不上**，冷对积压增长、热对先审。控制器建议：先保持 700（约 64 美元/周，handoff 既有数），GAP 1 切 apply 后按告警质量再定。
+  - `fix(daemon): install follows the shell's nvm version when the daemon node is not an nvm one (#625)`：本机 daemon 用 `/usr/local/bin/node`（非 nvm），#625 原逻辑整段不生效——12-02 深夜人把 nvm default 换到 v24.22.3 后，install 仍把 `CCMEM_CLAUDE_P_COMMAND` 留在 v22 并把 v22 bin 插回 PATH 最前（现场）。现在以安装 shell PATH 上第一个 nvm 版本目录为准。
+  - `fix(cli): diagnostics batch -- unknown daemon verb, status --json, recall-report --by-agent, extraction timeouts, import skips (#525 #581 #576 #496 #567)`。
+  - `feat(daemon): extraction judges which injected memories were used, recall-report counts it (#570)`（spec `docs/superpowers/specs/2026-12-02-extraction-judged-usage-design.md` 含 Revision 1，plan `docs/superpowers/plans/2026-12-03-extraction-judged-usage.md`）：summarize_pending 把会话里上次判断之后注入过的记忆（去重、仍存在、≤50 条、每条前 200 字）列进 prompt，模型返回 `used_memory_ids`；**不加调用、无迁移**；没有候选时 prompt 与 schema 逐字节不变。每会话合并成 `memory_feedback` 两行 `judged_by_extraction`／`used_by_extraction`（`outcome_locked=1`、`evidence='extraction'`），缺失/null/裸数组＝没判过；`recall-report` 多 `used_count` 与 `extraction` 汇总，feedback 总数排除这两类。「used」＝**在抽取模型看到的那几轮里用上**，不是整个会话（覆盖整会话要多一次判定调用，spec 已排除）。prompt 增量（测试实测）：1 条 +510 字符，50 条 +10,751 字符；中文字节更多（未测）。OMP/pi 摘录里是否带注入块未核实。
+- **门（各分支最终树，`TMPDIR=/tmp npm test`）**：审计＋小修批 1423/1423（负载 11–33）；#570 1432/1432（负载 30）。变异全在 `git clone --local` 副本：审计批 22 条 21 红（存活的那条只在「告警去重窗口过期后的对」上有差别，已如实记）；#570 25 条全红（其中 M7 首跑假绿——原测试拿 prompt 跟构造函数自己的输出比——已改判据后见红）。
+- **生产**：两次合入后 daemon 都由 #581 自动重启到新代码（无迁移）。node 24 重装：等 `running=none`、备份到 `~/.claude/ccmem-backup-1796226062160`（库用 sqlite `.backup`，quick_check ok；含 plist），`CCMEM_CLAUDE_P_COMMAND=<v24 claude> ccmem admin daemon install` 两次：第一次重写，第二次 `nothing changed`；plist 现只含 v24 目录。⚠️ `daemon status` 的 `plist=differs: PATH` 取决于**调用者 shell 的 PATH**（§5.2），在非 nvm shell 里看到它不是漂移。
+
+### 1.上一轮 2026-12-02 晚（Orca 会话 `3fed6364`；本节由会话 `9dc99821` 补写——当轮两次编辑被 auto 模式「无判定」拦下）—— 矛盾审计不再整批作废、`recall-report`（#570 骨架）、#625 install 幂等；审计规模更正
 
 - **已合入 main（主题行）**：`fix(cron): a failed contradiction-audit batch is skipped and counted, the resolver still runs, and a week resumes where the last stopped`（单批失败跳过并计数、resolver 每次都跑、游标跨周续跑、每周上限 `contradiction.audit.max_llm_calls_per_week`＝700；有批失败时任务记 `failed`，失败批游标照样越过、下一轮再判）；`feat(admin): recall-report joins injections with references and run outcomes per memory, read-only (#570)`（默认 14 天＝表只留 14 天）；`fix(daemon): install is idempotent and survives an nvm node upgrade (#625)` 及其 refactor/docs（显式 install 视为接管 job、等锁超时仍 bootstrap 只告警、status/restart 走同一 PATH 过滤并按存在刷新 claude 命令）。GAP 1 的 shadow 判定此前一直 0，原因即审计整批作废。
 - **规模更正（只读副本实测）**：先前「W46→W48 候选对涨约 10 倍、一轮约 7,000 次调用」是误读（W47/W48 的 `pairs_scanned` 只含死在 global 之前的对数）。整轮真实对数 W46 458,223 → **739,608**（约 **24,654 次调用**，按 700/周约 35 周一轮）。两因各约 6 倍：embedding 换 bge-m3（同一批 10,528 行在 0.7 下 20,919 → 124,684 对）＋ openai 无额度期间约 16k 行无向量、11-20 回填后一次性进审计。命中率在余弦 0.70–0.90 基本持平（每千对 15.7–21.6 条告警）⇒ 提阈值按比例丢矛盾；人裁（会话 `9dc99821`）：不提阈值，改「热的先审＋水位增量」。`pairs_scanned` 只计本次扫到的作用域。
@@ -322,6 +334,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 （上一轮 §5.0 四条：① 两份 1.58 GB 回滚备份与废纸篓旧备份——人本会话已删；② 一周后读 shadow OR——被本轮离线评测取代（结论 keep AND，影子已默认关）；③ time-bound 30 天到期可撤回——仍有效，并入下面第 3 条；④ pi 覆盖——已见 pi 注入 14 次，了结。）
 
+0. **会话 `9dc99821`（2026-12-03）留下的**：①每周上限 700 跟不上稳态（见 §1.最新），GAP 1 切 apply 后由人或 agent 按告警质量再定；②#570 的「used」信号攒一两周后用 `ccmem admin recall-report` 读一次，看 `used_count` 有没有区分力；③审计 spec 的可逆决定待人审：水位按 id、失败批重试一次后丢弃、旧格式进度行直接忽略；#570 的可逆决定：`judged_through` 存在 judged 行的 `recorded_at`、没用上不写 used 行、候选换行压成空格。
 1. **GAP 1 切 apply**：等周日 04:17 的 contradiction_audit 积累 shadow 判定后，`node --experimental-sqlite scripts/analysis/supersession-verdict.mjs --db <只读库> --dump > decisions.jsonl`，由非作者的独立判官抽样打 `{alert_id, label: correct|wrong|lost}`，`--labels labels.jsonl` 退出 0（≥40 条、lost 为 0、正确率 ≥0.95）才可先按 Rule 13 备份 `config.json` 再设 `contradiction.auto_resolve.mode: "apply"`。人裁：评测达标即可由 agent 切（可逆）。现有 1,198 条告警没有方向，最长约 5 周才会被重新检测。
 2. **GAP 2（查询扩展，入库存别名）与 GAP 3（无 LLM 合成落库）未做**；GAP 2 按 CCMEM-IMPL 需迁移——**迁移合入 main 前必须有人点头**：hook 每次跑仓库代码，main 一旦带未执行迁移，本机所有会话都读到「记忆已关」直到人 `admin migrate`（#581 也不会重启到它）。评测框架（`scripts/analysis/eval-corpus*`）可直接加新臂。
 3. time-bound 到期归档已达 974 条（每天在涨）：觉得过激可设 `expiry.time_bound_default_days: 0` 全撤或单条 `ccmem pin`；评审抽样 12 条大多是「截至某日」的状态快照。
@@ -367,7 +380,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-02，Orca 会话 `69b03fab`（本段整体替换了 `68a5e25a`／`a166a5aa`／`53437b74` 三条）。本轮 ccmem 的事实在 §1.最新；Orca 的 `ccmem export --json` 契约仍按 §6.1，本轮未变（trust_score 现在是派生值，列与枚举不变）。
+- 2026-12-03，Orca 会话 `9dc99821`（本段整体替换了 `69b03fab` 那条；`3fed6364` 当轮未能写入）。本轮 ccmem 的事实在 §1.最新；Orca 的 `ccmem export --json` 契约仍按 §6.1，本轮未变。
 - **复核口径（#610 更正仍有效）**：不抄备份名、行数、pid。用 `sqlite3 -readonly 'file:~/.claude/ccmem/global.db?mode=ro' 'select max(to_version) from schema_migrations'`（现应为 24，且等于 `ccmem admin daemon status` 的 `startup_schema`）。
 - **设计指针**：到期与信任 `docs/superpowers/specs/2026-12-02-trust-and-expiry-design.md`（取代 `2026-11-30-expiry-and-attribution-design.md` 里「旧 time-bound 不推定日期」那一条，旧文不改）；检索评测 `2026-11-30-retrieval-evaluation-design.md`（冻结语料仍未建）；pi/omp `2026-12-01-pi-omp-coverage-design.md`。
 

@@ -31,6 +31,12 @@ referenced AS (
   WHERE f.recorded_at >= :since AND f.outcome LIKE 'helpful%'
   GROUP BY 1
 ),
+used AS (
+  SELECT CAST(j.value AS INTEGER) AS mem_id, count(DISTINCT f.session_id) AS n
+  FROM memory_feedback f, json_each(${json('f.injected_ids')}) j
+  WHERE f.recorded_at >= :since AND f.injection_source = 'summarize_pending' AND f.outcome = 'used_by_extraction'
+  GROUP BY 1
+),
 runs AS (
   SELECT CAST(j.value AS INTEGER) AS mem_id,
          sum(o.outcome = 'succeeded') AS succeeded,
@@ -44,11 +50,13 @@ SELECT s.mem_id AS id,
        count(DISTINCT s.session_id) AS sessions,
        fused.avg_fused AS avg_fused,
        COALESCE(referenced.n, 0) AS referenced_count,
+       COALESCE(used.n, 0) AS used_count,
        COALESCE(runs.succeeded, 0) AS run_succeeded,
        COALESCE(runs.failed, 0) AS run_failed
 FROM slots s
 LEFT JOIN fused ON fused.mem_id = s.mem_id
 LEFT JOIN referenced ON referenced.mem_id = s.mem_id
+LEFT JOIN used ON used.mem_id = s.mem_id
 LEFT JOIN runs ON runs.mem_id = s.mem_id
 GROUP BY s.mem_id
 ORDER BY s.mem_id`;
@@ -56,6 +64,10 @@ ORDER BY s.mem_id`;
 const round3 = (value) => (value == null ? null : Math.round(Number(value) * 1000) / 1000);
 
 const UNATTRIBUTED = 'unattributed';
+
+// #570 R1.4: the extraction's judgment rows (injection_source 'summarize_pending') are their own bucket; counting them
+// as feedback rows would lower the unknown share without any reply having been judged.
+const NOT_EXTRACTION = "injection_source <> 'summarize_pending'";
 
 /**
  * #576: the same window split by the agent that received the injection (recent_injections.agent) and by the agent the
@@ -86,7 +98,7 @@ function byAgent(db, since) {
   for (const r of db.prepare(
     `SELECT agent, count(*) AS rows_n, COALESCE(sum(outcome LIKE 'helpful%'), 0) AS helpful,
             COALESCE(sum(outcome = 'unknown'), 0) AS unknown
-     FROM memory_feedback WHERE recorded_at >= ? GROUP BY agent`
+     FROM memory_feedback WHERE recorded_at >= ? AND ${NOT_EXTRACTION} GROUP BY agent`
   ).all(since)) {
     Object.assign(row(r.agent), { feedback_rows: Number(r.rows_n), helpful: Number(r.helpful), unknown: Number(r.unknown) });
   }
@@ -112,6 +124,7 @@ export function cmdRecallReport(db, { days, top = 10, byAgent: splitByAgent = fa
     slot_share: slots ? round3(Number(row.injected_count) / slots) : 0,
     avg_fused: round3(row.avg_fused),
     referenced_count: Number(row.referenced_count),
+    used_count: Number(row.used_count),
     run_succeeded: Number(row.run_succeeded),
     run_failed: Number(row.run_failed)
   }));
@@ -123,8 +136,19 @@ export function cmdRecallReport(db, { days, top = 10, byAgent: splitByAgent = fa
             COALESCE(sum(outcome = 'unknown'), 0) AS unknown,
             COALESCE(sum(outcome LIKE 'helpful%'), 0) AS helpful,
             COALESCE(sum(outcome LIKE 'unhelpful%'), 0) AS unhelpful
-     FROM memory_feedback WHERE recorded_at >= ?`
+     FROM memory_feedback WHERE recorded_at >= ? AND ${NOT_EXTRACTION}`
   ).get(since);
+  const judgedIds = (outcome) => `SELECT count(DISTINCT CAST(j.value AS INTEGER)) AS n
+     FROM memory_feedback f, json_each(${json('f.injected_ids')}) j
+     WHERE f.recorded_at >= ? AND f.injection_source = 'summarize_pending' AND f.outcome = '${outcome}'`;
+  const extraction = {
+    judged_sessions: Number(db.prepare(
+      `SELECT count(DISTINCT session_id) AS n FROM memory_feedback
+       WHERE recorded_at >= ? AND injection_source = 'summarize_pending' AND outcome = 'judged_by_extraction'`
+    ).get(since).n),
+    judged_memories: Number(db.prepare(judgedIds('judged_by_extraction')).get(since).n),
+    used_memories: Number(db.prepare(judgedIds('used_by_extraction')).get(since).n)
+  };
 
   return {
     window: { days: windowDays, since, first_injection_at: totals.first_at ?? null, retention_days: retentionDays },
@@ -140,11 +164,13 @@ export function cmdRecallReport(db, { days, top = 10, byAgent: splitByAgent = fa
       helpful: Number(feedback.helpful),
       unhelpful: Number(feedback.unhelpful)
     },
+    extraction,
     top: [...memories].sort((a, b) => b.injected_count - a.injected_count || a.id - b.id).slice(0, top),
     memories,
     ...(splitByAgent ? { by_agent: byAgent(db, since) } : {}),
     notes: {
       referenced: 'a lower bound: a feedback row counts as helpful only when the reply quotes the whole memory verbatim or names m<id>; most rows stay unknown. A helpful row credits every id it lists.',
+      used: "the extraction model's judgement over the transcript excerpt it saw (the last ~4,000 chars): a memory applied earlier in a long session is missed, so it is a lower bound too, but a different one from referenced.",
       window: `recent_injections keeps ${retentionDays} days and a capped number of prompts per session, so a longer window or a long session reads short.`
     }
   };
@@ -158,12 +184,13 @@ export function formatRecallReport(report) {
     `active injectable memories: ${report.active_injectable}; never injected in the window: ${report.never_injected} (${pct(report.never_injected, report.active_injectable)})`,
     `injected but never referenced: ${report.injected_never_referenced} of ${report.distinct_memories}`,
     `feedback rows: ${report.feedback.rows} (unknown ${report.feedback.unknown} = ${pct(report.feedback.unknown, report.feedback.rows)}, helpful ${report.feedback.helpful}, unhelpful ${report.feedback.unhelpful})`,
+    `judged by extraction: ${report.extraction.judged_sessions} sessions, ${report.extraction.used_memories} of ${report.extraction.judged_memories} judged memories used`,
     '',
     `top ${report.top.length} by injections:`,
-    '  id        injected  sessions  share   avg_fused  referenced  runs ok/failed'
+    '  id        injected  sessions  share   avg_fused  referenced  used  runs ok/failed'
   ];
   for (const row of report.top) {
-    lines.push(`  m${String(row.id).padEnd(8)}${String(row.injected_count).padStart(8)}${String(row.sessions).padStart(10)}  ${pct(row.injected_count, report.slots).padStart(6)}  ${String(row.avg_fused ?? '-').padStart(9)}  ${String(row.referenced_count).padStart(10)}  ${row.run_succeeded}/${row.run_failed}`);
+    lines.push(`  m${String(row.id).padEnd(8)}${String(row.injected_count).padStart(8)}${String(row.sessions).padStart(10)}  ${pct(row.injected_count, report.slots).padStart(6)}  ${String(row.avg_fused ?? '-').padStart(9)}  ${String(row.referenced_count).padStart(10)}${String(row.used_count).padStart(6)}  ${row.run_succeeded}/${row.run_failed}`);
   }
   if (report.by_agent) {
     lines.push('', 'by agent:', '  agent          injections  slots  sessions  memories  feedback  helpful  unknown');
@@ -171,6 +198,6 @@ export function formatRecallReport(report) {
       lines.push(`  ${row.agent.padEnd(13)}${String(row.injection_rows).padStart(11)}${String(row.slots).padStart(7)}${String(row.sessions).padStart(10)}${String(row.distinct_memories).padStart(10)}${String(row.feedback_rows).padStart(10)}${String(row.helpful).padStart(9)}${String(row.unknown).padStart(9)}`);
     }
   }
-  lines.push('', `note: referenced is ${report.notes.referenced}`, `note: ${report.notes.window}`);
+  lines.push('', `note: referenced is ${report.notes.referenced}`, `note: used is ${report.notes.used}`, `note: ${report.notes.window}`);
   return `${lines.join('\n')}\n`;
 }

@@ -6,7 +6,7 @@ import { vecToBlob } from '../../lib/embedding/cosine.mjs';
 import { getProvider } from '../../lib/embedding/provider.mjs';
 import { cleanTranscript } from '../../lib/transcript-cleaner.mjs';
 import { checkQuality } from '../../lib/quality-gate.mjs';
-import { parseLlmJson } from '../../lib/llm-parse.mjs';
+import { parseLlmJson, parseRawLlmOutput } from '../../lib/llm-parse.mjs';
 import { insertMemory } from '../../lib/cmd/save.mjs';
 import { extractEntryText, parseTranscript, parseTranscriptByteRange } from '../../lib/transcript.mjs';
 import { loadConfig } from '../../lib/config.mjs';
@@ -47,6 +47,114 @@ export const SUMMARIZE_PENDING_JSON_SCHEMA = {
   }
 };
 
+// #570 (spec 2026-12-02-extraction-judged-usage-design.md, Revision 1): the same extraction call also says which
+// injected memories the agent applied. Only passed when there are candidates (R1.2: codex's strict schema makes every
+// optional field required, so a call without candidates keeps today's schema byte for byte).
+export const SUMMARIZE_PENDING_JUDGED_JSON_SCHEMA = {
+  ...SUMMARIZE_PENDING_JSON_SCHEMA,
+  properties: {
+    ...SUMMARIZE_PENDING_JSON_SCHEMA.properties,
+    used_memory_ids: { type: 'array', items: { type: 'integer' } }
+  }
+};
+export const SUMMARIZE_USED_CANDIDATES_MAX = 50;
+const USED_CANDIDATE_TEXT_MAX = 200;
+const JUDGED = 'judged_by_extraction';
+const USED = 'used_by_extraction';
+
+function parseIdList(value) {
+  try {
+    const parsed = JSON.parse(value ?? '[]');
+    return Array.isArray(parsed) ? parsed.map(Number).filter(Number.isInteger) : [];
+  } catch {
+    return [];
+  }
+}
+
+function extractionRow(db, sessionId, outcome) {
+  return db.prepare(
+    `SELECT id, injected_ids, recorded_at
+     FROM memory_feedback
+     WHERE session_id = ? AND injection_source = 'summarize_pending' AND outcome = ?
+     ORDER BY id ASC
+     LIMIT 1`
+  ).get(sessionId, outcome);
+}
+
+/**
+ * R1.1: the excerpt is the last ~4,000 chars, so only injections made since this session's previous judgment (the
+ * judged row's recorded_at) and at or before this task's snapshot are judged -- "used" means applied in the turns the
+ * extractor saw. Newest injection first, distinct ids that still exist in memories, capped.
+ */
+function readUsedCandidates(db, sessionId, snapshotAt) {
+  const judgedThrough = Number(extractionRow(db, sessionId, JUDGED)?.recorded_at ?? -Infinity);
+  const injections = db.prepare(
+    `SELECT mem_ids
+     FROM recent_injections
+     WHERE session_id = ? AND created_at > ? AND created_at <= ?
+     ORDER BY created_at DESC, id DESC`
+  ).all(sessionId, judgedThrough, snapshotAt);
+  const exists = db.prepare('SELECT content FROM memories WHERE id = ?');
+  const candidates = [];
+  const seen = new Set();
+  for (const injection of injections) {
+    for (const id of parseIdList(injection.mem_ids)) {
+      if (candidates.length >= SUMMARIZE_USED_CANDIDATES_MAX) {
+        return candidates;
+      }
+      if (seen.has(id)) {
+        continue;
+      }
+      seen.add(id);
+      const memory = exists.get(id);
+      if (memory) {
+        candidates.push({ id, content: String(memory.content ?? '').slice(0, USED_CANDIDATE_TEXT_MAX) });
+      }
+    }
+  }
+  return candidates;
+}
+
+// The judged ids the model returned, kept only when the answer is an object carrying the field as an array (R1.2:
+// null is absent; R1.3: a bare array carries no field). null = no judgment, never "judged unused".
+function readUsedIds(llmOutput, candidates) {
+  const parsed = parseRawLlmOutput(llmOutput);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.used_memory_ids)) {
+    return null;
+  }
+  const allowed = new Set(candidates.map((candidate) => candidate.id));
+  return [...new Set(parsed.used_memory_ids.filter((id) => Number.isInteger(id) && allowed.has(id)))];
+}
+
+// R1.5/R1.6: one judged row (the ids asked about) and one used row per session, merged by union in one transaction;
+// recorded_at moves to the snapshot the judgment covered, which is also where the next judgment starts.
+function recordJudgment(db, { sessionId, agent, snapshotAt, judgedIds, usedIds }) {
+  const merge = (outcome, ids) => {
+    const existing = extractionRow(db, sessionId, outcome);
+    if (existing) {
+      const union = [...new Set([...parseIdList(existing.injected_ids), ...ids])];
+      db.prepare('UPDATE memory_feedback SET injected_ids = ?, recorded_at = ? WHERE id = ?')
+        .run(JSON.stringify(union), Math.max(Number(existing.recorded_at), snapshotAt), existing.id);
+      return;
+    }
+    db.prepare(
+      `INSERT INTO memory_feedback (session_id, injection_source, injected_ids, outcome, outcome_locked, evidence, agent, recorded_at)
+       VALUES (?, 'summarize_pending', ?, ?, 1, 'extraction', ?, ?)`
+    ).run(sessionId, JSON.stringify(ids), outcome, agent, snapshotAt);
+  };
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    merge(JUDGED, judgedIds);
+    if (usedIds.length) {
+      merge(USED, usedIds);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 function readTranscriptExcerpt(transcriptPath, lastMessageSeq, maxChars, agent, transcriptWindow) {
   const limit = Number.isFinite(maxChars) && maxChars > 0 ? maxChars : TRANSCRIPT_EXCERPT_MAX_FALLBACK;
   // lastMessageSeq counts entries of this same parser's output (see
@@ -78,11 +186,14 @@ function readTranscriptExcerpt(transcriptPath, lastMessageSeq, maxChars, agent, 
   };
 }
 
-export function buildSummarizePrompt(transcript) {
+export function buildSummarizePrompt(transcript, usedCandidates = []) {
+  const judging = usedCandidates.length > 0;
   return [
     'You are a memory extraction assistant.',
     'Extract durable cross-session memories as JSON.',
-    'Return an array or an object with a synthesized array.',
+    judging
+      ? 'Return an object with a synthesized array and a used_memory_ids array.'
+      : 'Return an array or an object with a synthesized array.',
     'Before extracting each candidate, apply this cross-session test:',
     '  "Would a FRESH coding-agent session (no prior context) benefit from knowing this?"',
     '  - YES -> extract: user preferences, project conventions, recurring patterns, architectural decisions, tool chain choices, workflow rules',
@@ -103,6 +214,15 @@ export function buildSummarizePrompt(transcript) {
     '  - "learned": what this session established that a fresh session should know (the durable claim).',
     '  - "investigated": what was looked at to establish it (files, commands, sources).',
     '    Both are stored beside the memory and are what lets it be checked later; they are not the memory text.',
+    ...(judging
+      ? [
+          '',
+          'Memories that were shown to the agent earlier in this session (id: text). In "used_memory_ids" list the ids',
+          'whose content the transcript shows the agent actually applied -- followed, relied on, or cited. Not ones that',
+          'were merely shown or are on the same topic. [] if none or unsure.',
+          ...usedCandidates.map((candidate) => `m${candidate.id}: ${candidate.content.replace(/\s+/g, ' ')}`)
+        ]
+      : []),
     '',
     transcript
   ].join('\n');
@@ -328,11 +448,14 @@ export async function runSummarizePending(db, task) {
     return { skipped: 'empty-after-clean' };
   }
 
+  const observedAt = Number(payload.snapshot_observed_at);
+  const snapshotAt = Number.isFinite(observedAt) ? observedAt : now;
+  const usedCandidates = readUsedCandidates(db, sessionId, snapshotAt);
   let llmOutput = null;
   if (shouldUseClaudeBridge(payload)) {
-    llmOutput = await callClaudeP(buildSummarizePrompt(cleanedResult.cleaned), {
+    llmOutput = await callClaudeP(buildSummarizePrompt(cleanedResult.cleaned, usedCandidates), {
       taskType: 'summarize_pending',
-      jsonSchema: SUMMARIZE_PENDING_JSON_SCHEMA,
+      jsonSchema: usedCandidates.length ? SUMMARIZE_PENDING_JUDGED_JSON_SCHEMA : SUMMARIZE_PENDING_JSON_SCHEMA,
       mockOutput: payload.llm_output
     });
   }
@@ -476,6 +599,17 @@ export async function runSummarizePending(db, task) {
       }
       skippedCount += 1;
     }
+  }
+
+  const usedIds = usedCandidates.length ? readUsedIds(llmOutput, usedCandidates) : null;
+  if (usedIds) {
+    recordJudgment(db, {
+      sessionId,
+      agent: originAgent,
+      snapshotAt,
+      judgedIds: usedCandidates.map((candidate) => candidate.id),
+      usedIds
+    });
   }
 
   writeAudit(db, 'summarize_pending_applied', null, {

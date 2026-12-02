@@ -84,6 +84,7 @@ Default to surfacing uncertainty, not hiding it.
 | `<agent dir>/extensions/ccmem.ts`（默认 `~/.omp/agent/`） | `ccmem install omp` 写入（原子替换）。同序：备份 `ccmem.ts.bak.<ms>`（紧挨加载器，OMP 的 `*.ts` 扫描不会拾取）→ 清单 → 本文件。残留同上：写失败 ⇒ 清单 + `.bak`，指路 `ccmem uninstall omp`；`uninstall` 遇手改过的加载器会另留一份 `.bak` |
 | `<agent dir>/extensions/ccmem.ts`（默认 `~/.pi/agent/`，`CCMEM_PI_AGENT_DIR` 改道） | `ccmem install pi` 写入（原子替换），备份／清单／残留规则与 OMP 一行完全相同（同一份 `scripts/lib/install/extension-loader.mjs`）。与 OMP 撞同一个 `extensions/ccmem.ts` 时（对方的安装清单 `target`，或对方解析出的目录；二者都认 `PI_CODING_AGENT_DIR`）拒绝安装、不写任何东西；`install omp` 反向同样拒绝（pi 一侧只认清单与显式 `CCMEM_PI_AGENT_DIR`） |
 | `<dataRoot>/installs/{codex,omp,pi}.json` | 上三项的安装清单（uninstall 靠它），**先于目标文件写入**。残留：目标写失败时清单仍在（正是为了让 uninstall 能还原）。目标文件已不存在时，uninstall 会**静默**删清单并返回「未改动」（OMP 且有备份则还原备份） |
+| `~/.claude/ccmem-eval/<bundle>/`（`CCMEM_EVAL_DIR` 改道） | `scripts/analysis/eval-corpus.mjs` 写入，只由人显式运行：生产库的只读 `VACUUM INTO` 副本 `snapshot.db`、去掉凭据键的 `config.json`、真实 prompt 的 `cases.jsonl`，以及 `replay.jsonl`／`labels.jsonl`／`report.json`。目录 `0700`、新文件 `0600`；**从不写 `~/.claude/ccmem/**`**。残留：build 中途失败留下半个 bundle 目录（同名再 build 因 `snapshot.db` 已存在而拒绝；换名或人手删） |
 
 ## 铁律
 

@@ -196,7 +196,8 @@
       "schedule_minute": 17,
       "cosine_threshold": 0.7,
       "max_pairs_per_batch": 30,
-      "dedup_window_days": 30
+      "dedup_window_days": 30,
+      "max_llm_calls_per_week": 700
     },
     "auto_resolve": {
       "mode": "shadow",

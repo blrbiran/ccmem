@@ -172,6 +172,14 @@ ccmem admin retrieval-check [--corpus <path>] [--k 1,3,5]
 (`summarize_pending`) reports its last run from the task rows themselves, not from an empty lease table. An unknown
 subcommand is refused with exit 64 and a usage line rather than exiting 0 in silence.
 
+`contradiction_audit` sends candidate pairs to the model in batches and spends at most
+`contradiction.audit.max_llm_calls_per_week` calls (default 700) per week, retries and manual runs included; the next
+run continues from where the last one stopped (a cursor in `config_kv`), so a large store is covered over several weeks
+instead of re-paying the same first batches. A batch that fails is skipped and counted; three failures in a row, or a
+backend that cannot run, stop the pass. The fact-supersession resolver runs over the stored alerts either way. A run
+with any failed batch ends `failed` (`cron list --issues` names it) and its `contradiction_audit_run` audit carries
+`failed_batches` and `stopped`.
+
 Prune old task rows with explicit age limits. The command previews by default; `--apply` makes a database backup before deleting eligible rows:
 
 ```bash

@@ -129,7 +129,52 @@ function applyVerdict(db, scope, batch, verdict, totals, dedupWindowMs) {
   }
 }
 
-export async function runContradictionAudit(db, task) {
+// W48 (2026-11-29/30, ~209k candidate pairs): one batch timed out after 953 good ones and the whole task failed, so the
+// resolver below never ran and each retry re-paid every batch from the start. A batch that fails is now skipped and
+// counted; the pass stops early only when going on would be wasted or wrong (see stopsPass, MAX_CONSECUTIVE_FAILURES).
+const MAX_CONSECUTIVE_FAILURES = 3;
+const PROGRESS_KEY = 'contradiction_audit_progress';
+const SCOPE_DONE = Number.MAX_SAFE_INTEGER;
+
+/** Not the batch's fault and not worth the next batch: the loop retries these itself (failover, quota, retry-after). */
+function stopsPass(error) {
+  return error?.backendUnavailable != null
+    || error?.exhaustion != null
+    || (Number.isFinite(Number(error?.retryAfter)) && Number(error.retryAfter) > 0);
+}
+
+/** 'global' first, then projects by key: a fixed order, so a cursor names a place in it. */
+function compareScopes(left, right) {
+  if (left === right) return 0;
+  if (left === 'global') return -1;
+  if (right === 'global') return 1;
+  return left < right ? -1 : 1;
+}
+
+function readProgress(db) {
+  try {
+    const row = db.prepare('SELECT value FROM config_kv WHERE key = ?').get(PROGRESS_KEY);
+    const value = JSON.parse(row?.value ?? 'null');
+    return value && typeof value === 'object' ? value : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeProgress(db, value) {
+  db.prepare(
+    `INSERT INTO config_kv (key, value, set_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, set_at = excluded.set_at`
+  ).run(PROGRESS_KEY, JSON.stringify(value), Date.now());
+}
+
+/** Pairs come out of candidatePairs ordered by (a.id, b.id); the cursor is the last pair whose batch was sent. */
+function isPastCursor(pair, cursor) {
+  return pair.a.id > cursor.a || (pair.a.id === cursor.a && pair.b.id > cursor.b);
+}
+
+export async function runContradictionAudit(db, task, deps = {}) {
+  const callLlm = deps.callLlm ?? callClaudeP;
   const startedAt = Date.now();
   const payload = JSON.parse(task?.payload ?? '{}');
   const scheduledFor = Number(task?.scheduled_for);
@@ -137,17 +182,36 @@ export async function runContradictionAudit(db, task) {
   const threshold = Number(cfg.cosine_threshold ?? 0.7);
   const maxPairsPerBatch = Number(cfg.max_pairs_per_batch ?? 30);
   const dedupWindowMs = Number(cfg.dedup_window_days ?? 30) * 86400000;
+  const maxCallsPerWeek = Math.max(0, Math.trunc(Number(cfg.max_llm_calls_per_week ?? 700)));
   const leaseKey = typeof payload.lease_key === 'string' && payload.lease_key
     ? payload.lease_key
     : contradictionAuditLeaseKey(new Date(Number.isFinite(scheduledFor) ? scheduledFor : startedAt));
   const totals = {
     pairs_scanned: 0,
     contradictions_found: 0,
-    llm_calls: 0
+    llm_calls: 0,
+    failed_batches: 0,
+    stopped: null,
+    cycle_complete: false
   };
 
+  // The budget is per lease (one week): a retry, a lease re-claim or a manual run in the same week shares it. The
+  // cursor outlives the week, so the next run continues the cycle instead of re-paying the batches already sent.
+  const progress = readProgress(db);
+  let cursor = progress.cursor ?? null;
+  let callsThisLease = progress.lease_key === leaseKey ? Number(progress.calls ?? 0) : 0;
+  const save = () => writeProgress(db, { lease_key: leaseKey, calls: callsThisLease, cursor });
+
+  let firstFailure = null;
+  let abortError = null;
+  let scanError = null;
   try {
-    for (const scope of ['global', ...projectScopes(db)]) {
+    let consecutiveFailures = 0;
+    const scopes = ['global', ...projectScopes(db).sort(compareScopes)];
+    scan: for (const scope of scopes) {
+      if (cursor && compareScopes(scope, cursor.scope) < 0) {
+        continue;
+      }
       const memories = loadScopeMemories(db, scope);
       if (memories.length < 2) {
         continue;
@@ -155,44 +219,99 @@ export async function runContradictionAudit(db, task) {
 
       const pairs = candidatePairs(memories, threshold);
       totals.pairs_scanned += pairs.length;
+      const resumeAt = cursor && cursor.scope === scope ? cursor : null;
       // Fact supersession R1.3: a pair a person has settled is never sent to the model again.
-      const freshPairs = pairs.filter((pair) => isFreshPair(db, pair, dedupWindowMs) && !isPairSettledByPerson(db, pair.a.id, pair.b.id));
-      if (!freshPairs.length) {
-        continue;
-      }
+      const freshPairs = pairs.filter((pair) => (!resumeAt || isPastCursor(pair, resumeAt))
+        && isFreshPair(db, pair, dedupWindowMs)
+        && !isPairSettledByPerson(db, pair.a.id, pair.b.id));
 
       for (const batch of chunk(freshPairs, maxPairsPerBatch)) {
-        const raw = await callClaudeP(buildContradictionPrompt(batch), {
-          taskType: 'contradiction_audit',
-          jsonSchema: CONTRADICTION_SCHEMA,
-          mockOutput: payload.llm_output
-        });
-        const verdict = parseContradictionAuditJson(raw);
-        totals.llm_calls += 1;
-        applyVerdict(db, scope, batch, verdict, totals, dedupWindowMs);
+        if (callsThisLease >= maxCallsPerWeek) {
+          totals.stopped = 'budget';
+          break scan;
+        }
+        callsThisLease += 1;
+        try {
+          const raw = await callLlm(buildContradictionPrompt(batch), {
+            taskType: 'contradiction_audit',
+            jsonSchema: CONTRADICTION_SCHEMA,
+            mockOutput: payload.llm_output
+          });
+          const verdict = parseContradictionAuditJson(raw);
+          totals.llm_calls += 1;
+          applyVerdict(db, scope, batch, verdict, totals, dedupWindowMs);
+          consecutiveFailures = 0;
+        } catch (error) {
+          if (stopsPass(error)) {
+            // Not sent: the cursor stays before this batch, so the retry starts with it.
+            callsThisLease -= 1;
+            abortError = error;
+            totals.stopped = 'backend';
+            break scan;
+          }
+          totals.failed_batches += 1;
+          firstFailure ??= error;
+          consecutiveFailures += 1;
+          if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+            abortError = error;
+            totals.stopped = 'consecutive_failures';
+          }
+        }
+        const last = batch[batch.length - 1];
+        cursor = { scope, a: last.a.id, b: last.b.id };
+        save();
+        if (abortError) {
+          break scan;
+        }
+      }
+      if (!totals.stopped) {
+        cursor = { scope, a: SCOPE_DONE, b: SCOPE_DONE };
+        save();
       }
     }
-
-    // R1.1: landing is code, separate from the model's classification, over every open alert that carries a direction.
-    totals.auto_resolve = resolveContradictions(db, loadConfig());
-
-    writeAudit(db, 'contradiction_audit_run', null, {
-      pairs_scanned: totals.pairs_scanned,
-      contradictions_found: totals.contradictions_found,
-      llm_calls: totals.llm_calls,
-      duration_ms: Date.now() - startedAt,
-      auto_resolve: totals.auto_resolve
-    });
-    markLeaseComplete(db, 'contradiction_audit', leaseKey);
-    return totals;
+    if (!totals.stopped) {
+      // Every scope is done: the next run starts a new cycle from the first pair.
+      cursor = null;
+      totals.cycle_complete = true;
+      save();
+    }
   } catch (error) {
-    writeAudit(db, 'contradiction_audit_run', null, {
-      pairs_scanned: totals.pairs_scanned,
-      contradictions_found: totals.contradictions_found,
-      llm_calls: totals.llm_calls,
-      duration_ms: Date.now() - startedAt,
-      error: String(error?.message ?? error).slice(0, 200)
-    });
+    scanError = error;
+  }
+
+  // R1.1: landing is code, separate from the model's classification, over every open alert that carries a direction.
+  // It reads only stored alerts and re-checks every gate per pair, so it is as safe after a partial pass as after a full
+  // one -- and it is the only way a week whose pass fails still lands anything.
+  let resolveError = null;
+  try {
+    totals.auto_resolve = resolveContradictions(db, loadConfig());
+  } catch (error) {
+    resolveError = error;
+  }
+
+  const attempted = totals.llm_calls + totals.failed_batches;
+  const error = scanError
+    ?? abortError
+    ?? resolveError
+    ?? (firstFailure
+      ? new Error(`contradiction audit: ${totals.failed_batches} of ${attempted} batches failed, alerts from the rest kept; first: ${String(firstFailure?.message ?? firstFailure)}`)
+      : null);
+  writeAudit(db, 'contradiction_audit_run', null, {
+    pairs_scanned: totals.pairs_scanned,
+    contradictions_found: totals.contradictions_found,
+    llm_calls: totals.llm_calls,
+    failed_batches: totals.failed_batches,
+    calls_this_week: callsThisLease,
+    max_llm_calls_per_week: maxCallsPerWeek,
+    stopped: totals.stopped,
+    cycle_complete: totals.cycle_complete,
+    duration_ms: Date.now() - startedAt,
+    auto_resolve: totals.auto_resolve,
+    ...(error ? { error: String(error?.message ?? error).slice(0, 200) } : {})
+  });
+  if (error) {
     throw error;
   }
+  markLeaseComplete(db, 'contradiction_audit', leaseKey);
+  return totals;
 }

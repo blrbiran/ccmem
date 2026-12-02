@@ -107,7 +107,8 @@ function summarizeAudit(taskType, details) {
     case 'security_audit':
       return `scanned=${Number(details.candidates_scanned ?? 0)} quarantined=${Number(details.quarantined ?? 0)} alerts=${Number(details.alerts_emitted ?? 0)} llm_calls=${Number(details.llm_calls ?? 0)}`;
     case 'contradiction_audit':
-      return `pairs=${Number(details.pairs_scanned ?? 0)} found=${Number(details.contradictions_found ?? 0)} llm_calls=${Number(details.llm_calls ?? 0)}`;
+      return `pairs=${Number(details.pairs_scanned ?? 0)} found=${Number(details.contradictions_found ?? 0)} llm_calls=${Number(details.llm_calls ?? 0)}`
+        + ` failed_batches=${Number(details.failed_batches ?? 0)}${details.stopped ? ` stopped=${details.stopped}` : ''}`;
     case 'cross_project_patterns':
       return `projects=${Number(details.projects_scanned ?? 0)} pairs=${Number(details.pairs_checked ?? 0)} candidates=${Number(details.candidates_found ?? 0)} clusters=${Number(details.clusters_formed ?? 0)}`;
     case 'monthly_meta_synthesis':

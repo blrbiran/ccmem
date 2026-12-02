@@ -16,7 +16,7 @@ import {
   hasFailureStreak,
   recordBackendFailure,
   recordExhaustion,
-  resolveActiveBackend
+  resolveActiveBackendWithProbe
 } from './backend-state.mjs';
 import { claudeBackend, parseRetryAfterMs, resolveCommand } from './backends/claude.mjs';
 import { codexBackend } from './backends/codex.mjs';
@@ -46,7 +46,7 @@ function resolveBackend(cfg) {
   const db = openDb();
   try {
     const now = Date.now();
-    const id = resolveActiveBackend(db, cfg, now);
+    const { id, probe } = resolveActiveBackendWithProbe(db, cfg, now);
     const backend = BACKENDS[id];
     if (!backend) {
       throw new Error(`llm.backend '${id}' is not one of ${Object.keys(BACKENDS).join(', ')}`);
@@ -55,7 +55,7 @@ function resolveBackend(cfg) {
     if (until != null && id !== 'claude') {
       throw exhaustedError(id, until, now);
     }
-    return { backend, recordedExhausted: until != null, recordedFailures: hasFailureStreak(db, id) };
+    return { backend, recordedExhausted: until != null, recordedFailures: hasFailureStreak(db, id), probe };
   } finally {
     db.close();
   }
@@ -154,7 +154,7 @@ function registerBlacklistedSession(sessionId) {
 
 function runClaudeP(prompt, opts, queuedAt) {
   const cfg = loadConfig();
-  const { backend, recordedExhausted, recordedFailures } = resolveBackend(cfg);
+  const { backend, recordedExhausted, recordedFailures, probe } = resolveBackend(cfg);
   const workDir = backend.isolatedCwd ? makeWorkDir(backend.id) : null;
   let invocation;
   try {
@@ -270,7 +270,11 @@ function runClaudeP(prompt, opts, queuedAt) {
 
     child.on('error', (error) => {
       // Tester #445: a command that cannot be spawned is a backend that cannot start.
-      if (!settled) withDb((db) => recordBackendFailure(db, backend.id, { error: error?.message ?? error }));
+      if (!settled) withDb((db) => recordBackendFailure(db, backend.id, { error: error?.message ?? error, config: cfg }));
+      // Spec 2026-12-02-unhealthy-backend-failover §2.1: the backend never ran, so the task is not at fault -- loop.mjs
+      // keeps it queued (exponential delay, no attempt cap) instead of failing it. A reinstall of the claude CLI cost
+      // five sessions their extraction this way (EACCES/ENOENT, 2026-12-02).
+      if (error && typeof error === 'object') error.backendUnavailable = { backend: backend.id };
       finish(reject, error, { exitCode: null, timedOut: false });
     });
     child.on('close', (code) => {
@@ -288,7 +292,7 @@ function runClaudeP(prompt, opts, queuedAt) {
           // and with it the question put to the human.
           withDb((db) => clearExhaustion(db, backend.id));
         }
-        if (recordedFailures) withDb((db) => clearBackendFailures(db, backend.id));
+        if (recordedFailures) withDb((db) => clearBackendFailures(db, backend.id, { config: cfg }));
         finish(resolve, result, { exitCode: 0, timedOut: false });
         return;
       }
@@ -318,7 +322,10 @@ function runClaudeP(prompt, opts, queuedAt) {
       } else {
         // Tester #445: not a quota limit -- a backend that exits non-zero is counted toward unhealthy, unless the
         // call was already settled ('error' after a failed spawn recorded it; a timeout is load, not the backend).
-        if (!settled) withDb((db) => recordBackendFailure(db, backend.id, { error: excerpt }));
+        if (!settled) withDb((db) => recordBackendFailure(db, backend.id, { error: excerpt, config: cfg }));
+        // Revision 1 item 5: the probe of a down backend failing is the backend's fault, not the task's -- it waits and
+        // runs on the fallback next instead of spending one of its attempts.
+        if (probe) error.backendUnavailable = { backend: backend.id, probe: true };
       }
       if (retryAfter != null) {
         error.retryAfter = retryAfter;

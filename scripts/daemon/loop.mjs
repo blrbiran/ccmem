@@ -4,7 +4,7 @@ import { writeAudit } from '../lib/audit.mjs';
 import { getMode } from '../lib/mode.mjs';
 import { RAN_BY, failLeaseOfTask, reclaimOrphanedLeases, tryClaimLease } from '../lib/task-runs.mjs';
 import { idleSleep, wakeRecently } from './wake.mjs';
-import { EXHAUSTED_RETRY_MARK } from './backend-state.mjs';
+import { EXHAUSTED_RETRY_MARK, UNAVAILABLE_RETRY_MARK } from './backend-state.mjs';
 
 const ERROR_EXCERPT_MAX = 200;
 const RETRY_DELAY_BASE_MS = 60_000;
@@ -288,7 +288,28 @@ function errorMessage(error) {
   return String(error?.message ?? error);
 }
 
+// Spec 2026-12-02-unhealthy-backend-failover §2.1 + Revision 1 item 5: a backend that could not run the task (spawn
+// failed, or a probe of a down backend failed) is not the task's fault. Its retry keeps `attempts` unchanged and counts
+// its own waits in error_excerpt (`backend_unavailable:<n>: ...`); the wait is 1 min doubling on <n> up to 1 h -- never a
+// busy loop, and at most one retry row per task per hour while the backend stays missing.
+const UNAVAILABLE_RETRY_BASE_MS = 60_000;
+const UNAVAILABLE_RETRY_MAX_MS = 3_600_000;
+
+export function unavailableRetryDelayMs(waits) {
+  return Math.min(UNAVAILABLE_RETRY_BASE_MS * 2 ** Math.max(0, waits - 1), UNAVAILABLE_RETRY_MAX_MS);
+}
+
+function unavailableWaitsSoFar(task) {
+  const excerpt = String(task?.error_excerpt ?? '');
+  if (!excerpt.startsWith(UNAVAILABLE_RETRY_MARK)) return 0;
+  const n = Number.parseInt(excerpt.slice(UNAVAILABLE_RETRY_MARK.length), 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 function isRetryableTaskError(error) {
+  if (error?.backendUnavailable != null) {
+    return true;
+  }
   const retryAfter = Number(error?.retryAfter);
   if (Number.isFinite(retryAfter) && retryAfter > 0) {
     return true;
@@ -380,11 +401,19 @@ function scheduleRetry(db, task, error, currentAttempt) {
   // task's fault: it waits for the reset or the human's approval however many
   // times that takes (spec G5: no queued work lost), spaced by retryAfter.
   const exhausted = error?.exhaustion != null;
-  if (!isRetryableTaskError(error) || (currentAttempt > RETRY_ATTEMPTS_MAX && !exhausted)) {
+  // Nor is a backend that could not be spawned (spec 2026-12-02-unhealthy-backend-failover §2.1).
+  const notTheTasksFault = exhausted || error?.backendUnavailable != null;
+  if (!isRetryableTaskError(error) || (currentAttempt > RETRY_ATTEMPTS_MAX && !notTheTasksFault)) {
     return false;
   }
 
   const enqueuedAt = Date.now();
+  if (error?.backendUnavailable != null) {
+    const waits = unavailableWaitsSoFar(task) + 1;
+    const mark = `${UNAVAILABLE_RETRY_MARK}${waits}: ${errorMessage(error)}`.slice(0, ERROR_EXCERPT_MAX);
+    insertRetryTask(db, task, enqueuedAt, unavailableRetryDelayMs(waits), currentAttempt - 1, mark);
+    return true;
+  }
   const delayMs = resolveRetryDelayMs(task, error, currentAttempt);
   // A retry waiting on an exhausted backend is marked with it, so approving
   // a switch away from that backend can run it at once (approveProposal).

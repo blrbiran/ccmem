@@ -169,6 +169,9 @@ export const DEFAULT_CONFIG = {
     // Failover order once a backend reports its quota exhausted (switching
     // needs the human's approval).
     backend_order: ['claude', 'codex', 'omp'],
+    // Spec 2026-12-02-unhealthy-backend-failover: a preferred backend failing 3+ calls in a row without a quota limit hands
+    // work to the next usable one in backend_order (told in every session) until it answers again; false = report only.
+    failover_on_unhealthy: true,
     // null = no --model flag: the CLI's own default (OMP: its default role).
     models: {
       claude: null,

@@ -1,4 +1,5 @@
 import { writeAudit } from '../lib/audit.mjs';
+import { loadConfig } from '../lib/config.mjs';
 
 // Which backend runs the daemon's LLM work, given the human's preference, the
 // persisted "exhausted until" state and the switch proposals (spec §5.5).
@@ -15,6 +16,9 @@ const MIN_RETRY_AFTER_MS = 60_000;
 // exhaustion (loop.mjs scheduleRetry), followed by `<backend>: `. Approving a
 // switch away from that backend runs those tasks now instead of at the reset.
 export const EXHAUSTED_RETRY_MARK = 'backend_exhausted:';
+// error_excerpt prefix on a retry whose backend could not run it (loop.mjs scheduleRetry), followed by the count of such
+// waits: `backend_unavailable:<n>: <message>` (spec 2026-12-02-unhealthy-backend-failover Revision 1 item 5).
+export const UNAVAILABLE_RETRY_MARK = 'backend_unavailable:';
 
 export function preferredBackend(config) {
   return config?.llm?.backend ?? 'claude';
@@ -55,6 +59,11 @@ function approvedProposals(db) {
 function pickActiveBackend(db, config, now) {
   const preferred = preferredBackend(config);
   if (exhaustedUntil(db, preferred, now) == null) {
+    // Spec 2026-12-02-unhealthy-backend-failover (human ruling: switch, and say so): a preferred backend that is down
+    // hands work to the next usable one in backend_order; none usable ⇒ it stays, as before.
+    if (failoverEnabled(config) && isDown(db, preferred, now)) {
+      return failoverCandidate(db, config, preferred, now) ?? preferred;
+    }
     return preferred;
   }
   for (const proposal of approvedProposals(db)) {
@@ -65,6 +74,19 @@ function pickActiveBackend(db, config, now) {
   // Nothing approved is available: claude-p.mjs fails a codex/omp call fast
   // as exhausted, and lets claude answer with its own retry-after.
   return preferred;
+}
+
+// The writer's pick, and whether this call is the probe of a down preferred backend (Revision 1 item 2): a streak at or
+// past UNHEALTHY_AFTER that has gone PROBE_AFTER_MS without a failure lets one call through and restarts its clock now,
+// whatever that call's outcome -- so at most one probe per window, and a probe that times out (timeouts never touch the
+// streak) does not pin every later call to a hung backend.
+export function resolveActiveBackendWithProbe(db, config, now = Date.now()) {
+  const id = resolveActiveBackend(db, config, now);
+  if (id !== preferredBackend(config) || !failoverEnabled(config)) return { id, probe: false };
+  const streak = readStreak(db, id);
+  if (streak == null || streak.failures < UNHEALTHY_AFTER) return { id, probe: false };
+  db.prepare(`UPDATE config_kv SET set_at = ? WHERE key = ?`).run(now, failureKey(id));
+  return { id, probe: true };
 }
 
 export function resolveActiveBackend(db, config, now = Date.now()) {
@@ -98,12 +120,49 @@ const UNHEALTHY_AFTER = 3;
 const FAILURE_KEY_PREFIX = 'llm_backend.';
 const FAILURE_KEY_SUFFIX = '.failures';
 const failureKey = (backend) => `${FAILURE_KEY_PREFIX}${backend}${FAILURE_KEY_SUFFIX}`;
+// Revision 1 item 1: one definition of "down" for every backend -- a non-quota streak of UNHEALTHY_AFTER or more whose
+// latest failure (or probe) is younger than PROBE_AFTER_MS. An old streak no longer bars a backend forever.
+const PROBE_AFTER_MS = 30 * 60_000;
+
+function readStreak(db, backend) {
+  const row = db.prepare(`SELECT value, set_at FROM config_kv WHERE key = ?`).get(failureKey(backend));
+  if (row == null) return null;
+  try {
+    const value = JSON.parse(row.value);
+    return { failures: Number(value?.failures ?? 0), since: Number(value?.since ?? row.set_at), last_error: value?.last_error ?? null, set_at: Number(row.set_at) };
+  } catch {
+    return null;
+  }
+}
+
+function isDown(db, backend, now) {
+  const streak = readStreak(db, backend);
+  return streak != null && streak.failures >= UNHEALTHY_AFTER && now - streak.set_at < PROBE_AFTER_MS;
+}
+
+export function failoverEnabled(config) {
+  return config?.llm?.failover_on_unhealthy !== false;
+}
+
+// The next backend after `from` in backend_order (wrapping, as nextAvailableBackend does) that is known, not exhausted
+// and not down; null when none is.
+function failoverCandidate(db, config, from, now) {
+  const order = backendOrder(config);
+  const start = order.indexOf(from);
+  for (let step = 1; step <= order.length; step += 1) {
+    const candidate = order[(start + step + order.length) % order.length];
+    if (candidate !== from && BACKEND_IDS.includes(candidate) && exhaustedUntil(db, candidate, now) == null && !isDown(db, candidate, now)) {
+      return candidate;
+    }
+  }
+  return null;
+}
 
 export function hasFailureStreak(db, backend) {
   return db.prepare(`SELECT 1 FROM config_kv WHERE key = ?`).get(failureKey(backend)) != null;
 }
 
-export function recordBackendFailure(db, backend, { error = null, now = Date.now() } = {}) {
+export function recordBackendFailure(db, backend, { error = null, now = Date.now(), config = null } = {}) {
   let previous = null;
   try {
     previous = JSON.parse(db.prepare(`SELECT value FROM config_kv WHERE key = ?`).get(failureKey(backend))?.value ?? 'null');
@@ -119,11 +178,30 @@ export function recordBackendFailure(db, backend, { error = null, now = Date.now
     `INSERT INTO config_kv (key, value, set_at) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, set_at = excluded.set_at`
   ).run(failureKey(backend), JSON.stringify(streak), now);
+  // Revision 1 item 3: entering failover is the streak reaching UNHEALTHY_AFTER (one writer increments it there), on the
+  // preferred backend, with a usable fallback. Retries waiting on the backend that could not start run now, on it.
+  if (config != null && streak.failures === UNHEALTHY_AFTER && backend === preferredBackend(config) && failoverEnabled(config)) {
+    const to = failoverCandidate(db, config, backend, now);
+    if (to != null) {
+      const rescheduled = Number(db.prepare(
+        `UPDATE tasks SET scheduled_for = ?
+         WHERE status = 'queued' AND scheduled_for > ? AND substr(error_excerpt, 1, ?) = ?`
+      ).run(now, now, UNAVAILABLE_RETRY_MARK.length, UNAVAILABLE_RETRY_MARK).changes ?? 0);
+      writeAudit(db, 'llm_backend_failover', null, { from: backend, to, failures: streak.failures, last_error: streak.last_error, rescheduled_tasks: rescheduled });
+    }
+  }
   return streak;
 }
 
-export function clearBackendFailures(db, backend) {
-  db.prepare(`DELETE FROM config_kv WHERE key = ?`).run(failureKey(backend));
+export function clearBackendFailures(db, backend, { config = null, now = Date.now() } = {}) {
+  // Revision 1 item 3: leaving failover is the preferred backend's streak (at or past UNHEALTHY_AFTER) clearing because
+  // a call answered; the audit names where work had gone.
+  const streak = config != null && backend === preferredBackend(config) && failoverEnabled(config) ? readStreak(db, backend) : null;
+  const from = streak != null && streak.failures >= UNHEALTHY_AFTER ? failoverCandidate(db, config, backend, now) : null;
+  const deleted = Number(db.prepare(`DELETE FROM config_kv WHERE key = ?`).run(failureKey(backend)).changes ?? 0);
+  if (deleted === 1 && from != null) {
+    writeAudit(db, 'llm_backend_switch', null, { from, to: backend, reason: `${backend} answered again` });
+  }
 }
 
 function unhealthyBackends(db) {
@@ -136,6 +214,16 @@ function unhealthyBackends(db) {
       }
     })
     .filter((row) => row && Number(row.failures) >= UNHEALTHY_AFTER);
+}
+
+// Read-only: the failover in effect, derived from the streak (no state of its own), or null.
+function describeFailover(db, config, now) {
+  const preferred = preferredBackend(config);
+  if (!failoverEnabled(config) || exhaustedUntil(db, preferred, now) != null || !isDown(db, preferred, now)) return null;
+  const to = failoverCandidate(db, config, preferred, now);
+  if (to == null) return null;
+  const streak = readStreak(db, preferred);
+  return { from: preferred, to, since: streak.since, failures: streak.failures, last_error: streak.last_error, retry_at: streak.set_at + PROBE_AFTER_MS };
 }
 
 // For status output; writes nothing.
@@ -152,7 +240,8 @@ export function describeBackendState(db, config, now = Date.now()) {
     order: backendOrder(config),
     exhausted,
     proposal: openProposal(db),
-    unhealthy: unhealthyBackends(db)
+    unhealthy: unhealthyBackends(db),
+    failover: describeFailover(db, config, now)
   };
 }
 
@@ -190,7 +279,9 @@ export function recordExhaustion(db, backend, { resetAt = null, error = null, co
   ).run(backend, until, lastError, now);
 
   let proposal = openProposal(db);
-  if (!proposal) {
+  // Revision 1 item 4: only the preferred backend's exhaustion asks the human (spec §5.5); an exhausted fallback is just
+  // not a failover candidate, and a proposal from it could never take effect.
+  if (!proposal && backend === preferredBackend(config)) {
     const target = nextAvailableBackend(db, config, backend, now);
     if (target) {
       const reason = `${backend} quota exhausted until ${new Date(until).toISOString()}`;
@@ -280,10 +371,13 @@ export function rejectProposal(db, now = Date.now()) {
 
 // The line that leads the context file (and session start's read
 // instruction) while a proposal waits for the human; null when none does.
-export function proposalNotice(db) {
+export function proposalNotice(db, config = loadConfig(), now = Date.now()) {
   const proposal = openProposal(db);
   if (!proposal) {
-    return null;
+    // Spec 2026-12-02-unhealthy-backend-failover §2.3: a failover in effect is told to the user in every session.
+    const failover = describeFailover(db, config, now);
+    if (failover == null) return null;
+    return `ccmem: background memory work moved from ${failover.from} to ${failover.to} at ${new Date(failover.since).toISOString()} because ${failover.from} kept failing (last: ${failover.last_error ?? 'unknown'}). Tell the user; it moves back once ${failover.from} answers again. If ${failover.from} was reinstalled, restarting the daemon or setting llm.commands.${failover.from} fixes its path.`;
   }
   const until = db.prepare(
     `SELECT exhausted_until FROM llm_backend_state WHERE backend = ?`

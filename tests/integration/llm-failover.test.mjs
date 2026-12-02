@@ -92,6 +92,14 @@ if (mode === 'usage') {
   process.stdout.write(JSON.stringify({ type: 'result', is_error: true, result: 'Claude AI usage limit reached|' + process.env.CCMEM_FAKE_RESET }));
   process.exit(1);
 }
+if (mode === 'broken') {
+  process.stderr.write('claude: cannot start: corrupt install');
+  process.exit(1);
+}
+if (mode === 'hang') {
+  setTimeout(() => {}, 60_000);
+  return;
+}
 process.stdout.write('claude answer');
 `);
 
@@ -133,6 +141,8 @@ function reset({ claude = 'ok', codex = 'ok' } = {}) {
   db.exec('DELETE FROM llm_switch_proposals');
   db.exec("DELETE FROM audit_log WHERE action LIKE 'llm_%'");
   db.exec('DELETE FROM tasks');
+  // A streak left by an earlier test would now move work to a fallback (spec 2026-12-02-unhealthy-backend-failover).
+  db.exec("DELETE FROM config_kv WHERE key LIKE 'llm_backend.%'");
   db.close();
   writeConfig();
   rmSync(CALLS, { force: true });
@@ -426,7 +436,7 @@ test('status output shows the backend, the exhaustion and the open proposal', as
 test('a backend whose calls keep failing without a quota limit reads as unhealthy, until one answers (#445)', async () => {
   reset({ codex: 'broken' });
   withDb((db) => db.exec("DELETE FROM config_kv WHERE key LIKE 'llm_backend.%'"));
-  writeConfig({ backend: 'codex' });
+  writeConfig({ failover_on_unhealthy: false, backend: 'codex' });
   const fail = () => assert.rejects(callClaudeP('audit this', { taskType: 'security_audit' }), /os error 17/);
   await fail();
   await fail();
@@ -454,7 +464,7 @@ const clearFailureStreaks = () => withDb((db) => db.exec("DELETE FROM config_kv 
 test('a backend command that cannot be spawned counts toward unhealthy (#445)', async () => {
   reset();
   clearFailureStreaks();
-  writeConfig({ backend: 'codex', commands: { ...COMMANDS, codex: path.join(fakeDir, 'no-such-codex') } });
+  writeConfig({ failover_on_unhealthy: false, backend: 'codex', commands: { ...COMMANDS, codex: path.join(fakeDir, 'no-such-codex') } });
   try {
     for (let i = 0; i < 3; i += 1) {
       await assert.rejects(callClaudeP('audit this', { taskType: 'security_audit' }), /ENOENT/);
@@ -469,7 +479,7 @@ test('a backend command that cannot be spawned counts toward unhealthy (#445)', 
 test('an extraction timeout has its own metric and does not advance the non-quota streak (#445)', async () => {
   reset({ codex: 'broken' });
   clearFailureStreaks();
-  writeConfig({ backend: 'codex' });
+  writeConfig({ failover_on_unhealthy: false, backend: 'codex' });
   const fail = () => assert.rejects(callClaudeP('extract this', { taskType: 'summarize_pending' }), /os error 17/);
   try {
     await fail();
@@ -535,6 +545,33 @@ test('exhaustion never uses up a task: after more than three exhausted attempts 
     assert.ok(last, 'six exhausted attempts, still queued (RETRY_ATTEMPTS_MAX is 3)');
     assert.equal(last.attempts, 6);
   });
+});
+
+test('a backend that cannot be spawned never uses up a task: queued past three attempts, 1 min doubling to 1 h (spec 2026-12-02 A1/A2)', async () => {
+  reset();
+  clearFailureStreaks();
+  // failover off: this test pins the wait itself, not which backend runs next.
+  writeConfig({ commands: { ...COMMANDS, claude: path.join(fakeDir, 'no-such-claude') }, failover_on_unhealthy: false });
+  try {
+    await withDbAsync(async (db) => {
+      const delays = [];
+      let task = enqueue(db);
+      for (let attempt = 1; attempt <= 9; attempt += 1) {
+        const before = Date.now();
+        await runTask(db, task, dispatchLlm);
+        // mutation: drop backendUnavailable from isRetryableTaskError, or count it against RETRY_ATTEMPTS_MAX -> no row, red
+        const [next] = queuedTasks(db);
+        assert.ok(next, `attempt ${attempt}: a spawn failure must leave the task queued`);
+        delays.push(next.scheduled_for - before);
+        task = next;
+      }
+      const minutes = delays.map((ms) => Math.round(ms / 60_000));
+      // mutation: drop the 1 h cap -> 128, 256 at the end, red
+      assert.deepEqual(minutes, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+    });
+  } finally {
+    clearFailureStreaks();
+  }
 });
 
 test('a usage limit resetting in seconds still waits a minute while unapproved', async () => {
@@ -716,5 +753,199 @@ test('reject is audited, and an unknown reset reads as unknown', async () => {
   assert.equal(cli('admin', 'llm', 'reject').status, 0);
   withDb((db) => {
     assert.deepEqual(auditRows(db, 'llm_backend_switch_rejected'), [{ from: 'claude', to: 'codex' }]);
+  });
+});
+
+
+// ---- Spec 2026-12-02-unhealthy-backend-failover (+ Revision 1): a down preferred backend hands work over, and says so.
+
+const MISSING_CLAUDE = path.join(fakeDir, 'no-such-claude');
+const call = () => callClaudeP('audit this', { taskType: 'security_audit' });
+const ageStreak = (backend, ms) => withDb((db) => db.prepare(`UPDATE config_kv SET set_at = set_at - ? WHERE key = ?`).run(ms, `llm_backend.${backend}.failures`));
+const HALF_HOUR = 30 * 60_000;
+
+async function takeClaudeDown() {
+  writeConfig({ commands: { ...COMMANDS, claude: MISSING_CLAUDE } });
+  for (let i = 0; i < 3; i += 1) await assert.rejects(call(), /ENOENT/);
+}
+
+test('A3: three spawn failures of claude move the next calls to codex, audited once, shown in status', async () => {
+  reset();
+  await takeClaudeDown();
+  rmSync(CALLS, { force: true });
+  // mutation: drop the failover rule in pickActiveBackend -> claude is spawned again (ENOENT), red
+  assert.equal(await call(), 'codex answer');
+  assert.equal(await call(), 'codex answer');
+  assert.deepEqual(calls(), ['codex', 'codex']);
+  // mutation: audit on every failure past 3 instead of at exactly 3 -> 2+ rows (calls above add none, the 4th failure would), red
+  withDb((db) => {
+    const rows = auditRows(db, 'llm_backend_failover');
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].from, 'claude');
+    assert.equal(rows[0].to, 'codex');
+  });
+  // mutation: drop the failover line in formatLlmStatus -> red
+  assert.match(cli('admin', 'llm', 'status').stdout, /^ccmem: llm failover claude -> codex since \S+: claude failed 3 calls in a row without a quota limit; next try of claude after \S+$/m);
+});
+
+test('A9: a probe that fails sends the next 30 min back to the fallback; A4: a probe that answers ends the failover', async () => {
+  reset();
+  await takeClaudeDown();
+  ageStreak('claude', HALF_HOUR + 1000);
+  rmSync(CALLS, { force: true });
+  await assert.rejects(call(), /ENOENT/, 'stale streak: this call probes claude');
+  assert.equal(await call(), 'codex answer', 'a failed probe: the next 30 min are codex again');
+  // A3's "audited once": the probe was the 4th failure. mutation: audit at failures >= 3 instead of === 3 -> 2 rows, red
+  withDb((db) => assert.equal(auditRows(db, 'llm_backend_failover').length, 1));
+  ageStreak('claude', HALF_HOUR + 1000);
+  writeConfig({ commands: COMMANDS });
+  rmSync(CALLS, { force: true });
+  assert.equal(await call(), 'claude answer', 'the probe answers');
+  assert.equal(await call(), 'claude answer', 'and work stays on claude');
+  assert.deepEqual(calls(), ['claude', 'claude']);
+  withDb((db) => {
+    // mutation: drop the audit in clearBackendFailures -> no row, red
+    const back = auditRows(db, 'llm_backend_switch');
+    assert.deepEqual(back.map((row) => [row.from, row.to, row.reason]), [['codex', 'claude', 'claude answered again']]);
+  });
+  assert.doesNotMatch(cli('admin', 'llm', 'status').stdout, /failover/, 'derived state: gone the moment the streak clears');
+});
+
+test('A10: a probe that times out does not pin later calls to the hung backend', async () => {
+  reset();
+  await takeClaudeDown();
+  ageStreak('claude', HALF_HOUR + 1000);
+  writeConfig({ commands: COMMANDS });
+  process.env.CCMEM_FAKE_CLAUDE = 'hang';
+  rmSync(CALLS, { force: true });
+  await assert.rejects(callClaudeP('audit this', { taskType: 'security_audit', timeoutMs: 300 }), /timeout/);
+  // mutation: drop the set_at refresh in resolveActiveBackendWithProbe -> the timeout leaves the streak stale, the next
+  // call probes the hung claude again (timeout), red
+  assert.equal(await callClaudeP('audit this', { taskType: 'security_audit', timeoutMs: 5000 }), 'codex answer');
+  assert.deepEqual(calls(), ['claude', 'codex']);
+});
+
+test('A5/A5b: the fallback is the next usable backend; an old streak does not bar it; a down or exhausted one is skipped', async () => {
+  reset();
+  // codex failed for days long ago (#445) and was fixed since: its streak is old.
+  withDb((db) => db.prepare(`INSERT INTO config_kv (key, value, set_at) VALUES (?, ?, ?)`).run(
+    'llm_backend.codex.failures', JSON.stringify({ failures: 54, since: 1, last_error: 'os error 17' }), Date.now() - 2 * HALF_HOUR));
+  await takeClaudeDown();
+  rmSync(CALLS, { force: true });
+  // mutation: candidate filter ignores time (any streak >= 3 is down) -> omp, red
+  assert.equal(await call(), 'codex answer');
+  // codex answering cleared its old streak; now it is down (a fresh streak) -> omp
+  withDb((db) => db.prepare(`INSERT INTO config_kv (key, value, set_at) VALUES (?, ?, ?)`).run(
+    'llm_backend.codex.failures', JSON.stringify({ failures: 3, since: Date.now(), last_error: 'boom' }), Date.now()));
+  // mutation: drop the down filter for candidates -> codex, red
+  assert.equal(await call(), 'omp answer');
+  // omp exhausted too -> nobody usable -> claude (preferred) is tried, as before
+  withDb((db) => db.prepare(`INSERT INTO llm_backend_state (backend, exhausted_until, last_error, updated_at) VALUES ('omp', ?, 'x', ?)`).run(Date.now() + HALF_HOUR, Date.now()));
+  await assert.rejects(call(), /ENOENT/);
+});
+
+test('A6: failover_on_unhealthy false keeps work on the preferred backend', async () => {
+  reset();
+  await takeClaudeDown();
+  writeConfig({ commands: { ...COMMANDS, claude: MISSING_CLAUDE }, failover_on_unhealthy: false });
+  // mutation: ignore the setting -> codex answers, red
+  await assert.rejects(call(), /ENOENT/);
+  assert.doesNotMatch(cli('admin', 'llm', 'status').stdout, /llm failover/);
+});
+
+test('A7: the session context file leads with the failover notice, kept on prompt-submit rewrites', async () => {
+  reset();
+  await takeClaudeDown();
+  const cwd = mkdtempSync(path.join(tmpdir(), 'ccmem-llm-failover-fo-'));
+  const sessionId = 'failover-session-fo';
+  try {
+    const notice = withDb((db) => proposalNotice(db));
+    // mutation: drop the failover branch in proposalNotice -> null, red
+    assert.match(notice, /^ccmem: background memory work moved from claude to codex at \S+ because claude kept failing \(last: .*ENOENT.*\)\. Tell the user; it moves back once claude answers again\./);
+    await handleSessionStart({ cwd, session_id: sessionId });
+    assert.equal(readFileSync(getContextFilePath(cwd, sessionId), 'utf8').split('\n')[1], notice);
+    await handlePromptSubmit({ cwd, session_id: sessionId, prompt: 'qqqq wwww unmatched' });
+    assert.equal(readFileSync(getContextFilePath(cwd, sessionId), 'utf8').split('\n')[1], notice, 'prompt-submit keeps it');
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('A11: admin llm status writes nothing, even when a probe is due', async () => {
+  reset();
+  await takeClaudeDown();
+  ageStreak('claude', HALF_HOUR + 1000);
+  const snapshot = () => withDb((db) => JSON.stringify([
+    db.prepare(`SELECT key, value, set_at FROM config_kv WHERE key LIKE 'llm_backend.%' ORDER BY key`).all(),
+    db.prepare(`SELECT count(*) AS n FROM audit_log`).get().n,
+    db.prepare(`SELECT count(*) AS n FROM llm_switch_proposals`).get().n
+  ]));
+  const before = snapshot();
+  // mutation: describeBackendState via resolveActiveBackendWithProbe -> set_at refreshed, red
+  assert.equal(cli('admin', 'llm', 'status').status, 0);
+  assert.equal(cli('admin', 'daemon', 'status').status, 0);
+  assert.equal(snapshot(), before);
+});
+
+test('A12: an exhausted fallback opens no proposal (only the preferred backend asks, spec §5.5)', async () => {
+  reset({ codex: 'limit' });
+  await takeClaudeDown();
+  await assert.rejects(call(), /usage limit/i, 'codex runs as the fallback and reports exhaustion');
+  // mutation: drop the preferred-only guard in recordExhaustion -> a codex->omp proposal, red
+  withDb((db) => assert.equal(openProposals(db).length, 0));
+  assert.equal(await call(), 'omp answer', 'the exhausted fallback is skipped');
+});
+
+test('A13: spawn failures leave attempts unchanged, so the first retryable failure afterwards (a timeout) is still retried', async () => {
+  reset();
+  writeConfig({ commands: { ...COMMANDS, claude: MISSING_CLAUDE }, failover_on_unhealthy: false });
+  await withDbAsync(async (db) => {
+    let task = enqueue(db);
+    for (let i = 0; i < 6; i += 1) {
+      await runTask(db, task, dispatchLlm);
+      [task] = queuedTasks(db);
+      // mutation: insert the retry with currentAttempt (attempts grows) -> 6 here, and the exit below is dropped, red
+      assert.equal(task.attempts, 0);
+      assert.match(task.error_excerpt, new RegExp(`^backend_unavailable:${i + 1}: `));
+    }
+    writeConfig({ commands: COMMANDS, failover_on_unhealthy: false });
+    process.env.CCMEM_FAKE_CLAUDE = 'hang';
+    await runTask(db, task, async () => { await callClaudeP('audit this', { taskType: 'security_audit', timeoutMs: 300 }); });
+    const [next] = queuedTasks(db);
+    assert.ok(next, 'a timeout after six spawn failures is attempt 1 of 3, retried');
+    assert.equal(next.attempts, 1);
+  });
+});
+
+test('entering failover runs the tasks waiting on the backend that could not start now, on the fallback', async () => {
+  reset();
+  writeConfig({ commands: { ...COMMANDS, claude: MISSING_CLAUDE } });
+  await withDbAsync(async (db) => {
+    const waiting = enqueue(db);
+    await runTask(db, waiting, dispatchLlm);
+    const [queued] = queuedTasks(db);
+    assert.ok(queued.scheduled_for > Date.now() + 30_000, 'it waits a minute');
+    await assert.rejects(call(), /ENOENT/);
+    await assert.rejects(call(), /ENOENT/);
+    // mutation: drop the reschedule in recordBackendFailure -> still a minute out, red
+    const [after] = queuedTasks(db);
+    assert.ok(after.scheduled_for <= Date.now(), 'pulled forward when the third failure enters failover');
+    assert.equal(auditRows(db, 'llm_backend_failover')[0].rescheduled_tasks, 1);
+  });
+});
+
+test("a probe that exits non-zero is the backend's fault: the task waits and does not spend an attempt", async () => {
+  reset();
+  await takeClaudeDown();
+  ageStreak('claude', HALF_HOUR + 1000);
+  writeConfig({ commands: COMMANDS });
+  process.env.CCMEM_FAKE_CLAUDE = 'broken';
+  await withDbAsync(async (db) => {
+    await runTask(db, enqueue(db), dispatchLlm);
+    // mutation: drop the probe tag in claude-p.mjs -> a plain non-zero exit, not retryable, nothing queued, red
+    const [next] = queuedTasks(db);
+    assert.ok(next, 'queued again');
+    assert.equal(next.attempts, 0);
+    assert.match(next.error_excerpt, /^backend_unavailable:1: claude/);
   });
 });

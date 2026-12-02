@@ -147,6 +147,7 @@
   "llm": {
     "backend": "claude",
     "backend_order": ["claude", "codex", "omp"],
+    "failover_on_unhealthy": true,
     "models": {
       "claude": null,
       "codex": null,

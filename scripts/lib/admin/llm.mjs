@@ -54,7 +54,11 @@ export function formatLlmStatus(state) {
   const unhealthy = (state.unhealthy ?? []).map((row) =>
     `\nccmem: llm unhealthy ${row.backend} — ${row.failures} calls in a row failed without a quota limit since ${new Date(row.since).toISOString()}; last: ${row.last_error ?? 'unknown'}`
   );
-  return line + unhealthy.join('');
+  // Spec 2026-12-02-unhealthy-backend-failover §2.3: a failover in effect gets its own line.
+  const failover = state.failover
+    ? `\nccmem: llm failover ${state.failover.from} -> ${state.failover.to} since ${new Date(state.failover.since).toISOString()}: ${state.failover.from} failed ${state.failover.failures} calls in a row without a quota limit; next try of ${state.failover.from} after ${new Date(state.failover.retry_at).toISOString()}`
+    : '';
+  return line + unhealthy.join('') + failover;
 }
 
 export function cmdAdminLlm(db, { verb, value = null } = {}) {

@@ -150,7 +150,7 @@ test('a backend that cannot run stops the pass with its own error, and the retry
   db.close();
 });
 
-test('a week spends at most its call budget; the next week continues where it stopped, then a new cycle starts over', async () => {
+test('a week spends at most its call budget; the next week continues where it stopped; then only new pairs are sent', async () => {
   writeConfig({ max_llm_calls_per_week: 2 });
   const db = openDb();
   reset(db);
@@ -178,8 +178,13 @@ test('a week spends at most its call budget; the next week continues where it st
   assert.deepEqual(calls.splice(0), [`${m2}_${m3}`]);
   assert.equal(lastRunAudit(db).cycle_complete, true);
 
-  // mutation: never reset the cursor after the last scope -> week 3 sends nothing, ever again
+  // Spec 2026-12-02 contradiction-audit-order R1.1: a full pass is ~24.7k calls (~35 weeks at 700/week); once every pair
+  // was sent, re-paying them gains nothing. Only a memory that did not exist yet brings new pairs.
+  // mutation: ignore the per-memory marks -> week 3 re-sends m1_m2 and m1_m3
   await runContradictionAudit(db, task('W3'), { callLlm });
-  assert.deepEqual(calls.splice(0), [`${m1}_${m2}`, `${m1}_${m3}`]);
+  assert.deepEqual(calls.splice(0), []);
+  const [m4] = seed(db, 1);
+  await runContradictionAudit(db, task('W4'), { callLlm });
+  assert.deepEqual(calls.splice(0), [`${m1}_${m4}`, `${m2}_${m4}`]);
   db.close();
 });

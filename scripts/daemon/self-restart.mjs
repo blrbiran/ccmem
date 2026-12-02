@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeAudit } from '../lib/audit.mjs';
 import { loadConfig } from '../lib/config.mjs';
-import { getSchemaVersion } from '../lib/db.mjs';
+import { getSchemaVersion, latestMigrationVersion } from '../lib/db.mjs';
 
 // #581: the files whose bytes are the running daemon's code. Recorded as a stamp at startup so
 // status can tell when the running process predates the code on disk (a pure fix with no
@@ -44,6 +44,39 @@ export function daemonCodeStamp(root = REPO_ROOT) {
     }
   }
   return count === 0 ? null : { mtime_ms: mtimeMs, size, files: count };
+}
+
+// #581 (human ruling 2026-12-02, Orca session b1bc857e: restart on its own, not only report STALE): a daemon whose code on
+// disk changed restarts itself once the change has settled -- the same stamp seen for CODE_SETTLE_MS, so a checkout still
+// being written is not loaded half-way -- and only when the new code needs no migration the database has not had (a
+// daemon started on such code refuses to run; the stale one at least keeps working, and status names the migration).
+export const CODE_SETTLE_MS = 120_000;
+
+const sameStamp = (a, b) => a != null && b != null && a.mtime_ms === b.mtime_ms && a.size === b.size && a.files === b.files;
+
+/**
+ * Pure: given the stamp the daemon started with, the stamp now, the last stamp seen changing (and when), decide.
+ * Returns { restart, reason, seen } -- `seen` is the {stamp, at} to carry into the next call.
+ */
+export function codeRestartDecision({ startup, current, seen = null, now, schemaVersion, latestMigration, enabled = true, settleMs = CODE_SETTLE_MS }) {
+  if (!enabled || startup == null || current == null || sameStamp(startup, current)) return { restart: false, reason: null, seen: null };
+  const next = seen != null && sameStamp(seen.stamp, current) ? seen : { stamp: current, at: now };
+  if (now - next.at < settleMs) return { restart: false, reason: 'settling', seen: next };
+  if (latestMigration != null && schemaVersion != null && latestMigration > schemaVersion) return { restart: false, reason: 'migration-pending', seen: next };
+  return { restart: true, reason: 'code-changed', seen: next };
+}
+
+/** The production wiring of codeRestartDecision for main.mjs's heartbeat. */
+export function checkCodeStaleness(db, startupStamp, seen, now = Date.now()) {
+  return codeRestartDecision({
+    startup: startupStamp,
+    current: daemonCodeStamp(),
+    seen,
+    now,
+    schemaVersion: Number(getSchemaVersion(db) ?? 0),
+    latestMigration: latestMigrationVersion(),
+    enabled: loadConfig().daemon?.self_restart_on_code_change !== false
+  });
 }
 
 let pendingRestart = null;
@@ -100,6 +133,7 @@ export function scheduleGracefulRestart(db, schemaResult, daemonInfo, { now = Da
   }
 
   pendingRestart = {
+    reason: schemaResult.reason ?? null,
     scheduled_at: now(),
     startup_version: schemaResult.startup_version,
     current_version: schemaResult.current_version,
@@ -109,6 +143,7 @@ export function scheduleGracefulRestart(db, schemaResult, daemonInfo, { now = Da
 
   if (daemonInfo.currentTaskId == null) {
     writeAudit(db, 'daemon_self_restart', null, {
+      ...(schemaResult.reason ? { reason: schemaResult.reason } : {}),
       from_version: schemaResult.startup_version,
       to_version: schemaResult.current_version,
       daemon_pid: daemonInfo.pid,
@@ -135,6 +170,7 @@ export function checkPendingRestart(db, startupCtx, justFinishedTask, { now = Da
   }
 
   writeAudit(db, 'daemon_self_restart', null, {
+    ...(pendingRestart.reason ? { reason: pendingRestart.reason } : {}),
     from_version: pendingRestart.startup_version,
     to_version: Number(getSchemaVersion(db) ?? pendingRestart.current_version),
     daemon_pid: startupCtx.pid,

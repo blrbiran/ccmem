@@ -296,6 +296,8 @@ export const DEFAULT_CONFIG = {
       '/usr/bin/node'
     ],
     self_restart_on_schema_mismatch: true,
+    // #581: restart onto changed code once it has settled for 2 min and needs no pending migration; false = report only.
+    self_restart_on_code_change: true,
     self_restart_check_interval_ms: 20000
   },
   migration_backup: {

@@ -273,6 +273,7 @@
       "/usr/bin/node"
     ],
     "self_restart_on_schema_mismatch": true,
+    "self_restart_on_code_change": true,
     "self_restart_check_interval_ms": 20000
   },
   "migration_backup": {

@@ -7,8 +7,10 @@ import { acquireDaemonLock, refreshHeartbeat, releaseDaemonLock } from './lock.m
 import { dispatchTask } from './dispatch.mjs';
 import { enqueueVecBackfill, pendingEmbeddings } from './tasks/vec-backfill.mjs';
 import {
+  checkCodeStaleness,
   checkPendingRestart,
   checkSchemaStaleness,
+  daemonCodeStamp,
   getStartupSchemaVersion,
   scheduleGracefulRestart,
   writeDaemonStartupState
@@ -114,6 +116,9 @@ if (reclaimed > 0) {
 const startedAt = Date.now();
 const startupVersion = getStartupSchemaVersion(db);
 writeDaemonStartupState(db, startupVersion, process.pid);
+// #581: the code this process loaded, compared on every heartbeat (checkCodeStaleness).
+const startupCodeStamp = daemonCodeStamp();
+let codeSeen = null;
 await warmSemanticProvider(db);
 
 const heartbeatIntervalMs = Number(loadConfig().daemon?.self_restart_check_interval_ms ?? 20000);
@@ -121,6 +126,21 @@ timer = setInterval(() => {
   refreshHeartbeat(db);
   const stale = checkSchemaStaleness(db, startupVersion);
   if (!stale.stale) {
+    // #581: no schema change, but the code on disk may have moved on; restart onto it once settled and migration-free.
+    try {
+      const code = checkCodeStaleness(db, startupCodeStamp, codeSeen);
+      codeSeen = code.seen;
+      if (code.restart) {
+        scheduleGracefulRestart(db, { startup_version: startupVersion, current_version: startupVersion, reason: 'code-changed' }, {
+          pid: process.pid,
+          uptimeSec: Math.max(0, Math.floor((Date.now() - startedAt) / 1000)),
+          currentTaskId: currentTask?.id ?? null,
+          currentTaskType: currentTask?.type ?? null
+        });
+      }
+    } catch (error) {
+      process.stderr.write(`ccmem: code freshness check failed (${error?.message ?? error})\n`);
+    }
     return;
   }
 

@@ -2064,3 +2064,22 @@ test('daily maintenance on day one enqueues monthly_meta_synthesis when threshol
 });
 
 test.after(() => rmSync(dataRoot, { recursive: true, force: true }));
+
+test('#496 criterion 6: failed tasks of the last 24 h are an issue even when a later run succeeded', () => {
+  const db = openDb();
+  resetCronTables(db);
+  const now = Date.now();
+  const insert = db.prepare(
+    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, error_excerpt)
+     VALUES ('summarize_pending', '{}', ?, ?, ?, ?, ?, 1, ?)`
+  );
+  for (let i = 0; i < 3; i += 1) insert.run(now - 3_600_000, now - 3_600_000, now - 3_600_000 + i, now - 3_600_000 + i, 'failed', `spawn /x/claude EACCES ${i}`);
+  insert.run(now - 60_000, now - 60_000, now - 60_000, now - 60_000, 'success', null);
+  // Older than 24 h: not counted.
+  insert.run(now - 30 * 3_600_000, now - 30 * 3_600_000, now - 30 * 3_600_000, now - 30 * 3_600_000, 'failed', 'old');
+  db.close();
+
+  const output = execFileSync(NODE, [CLI, 'admin', 'cron', 'list', '--issues'], { cwd: REPO_ROOT, env, encoding: 'utf8' });
+  // mutation: drop the failed_24h issue in listCronIssues -> no line (the latest task succeeded), red
+  assert.match(output, /^failed_24h summarize_pending count=3 last=\S+ error=spawn \/x\/claude EACCES 2$/m);
+});

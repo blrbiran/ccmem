@@ -203,11 +203,34 @@ function listCronState(db) {
   };
 }
 
+// Tester #496 criterion 6: `--issues` read only each type's latest lease, so 56 failed extractions in a day were
+// invisible once one later run succeeded (2026-12-02, a claude reinstall). Failed task rows of the last 24 h are an
+// issue of their own, with the newest error.
+const FAILED_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+function loadRecentFailures(db, now) {
+  const rows = db.prepare(
+    `SELECT type, count(*) AS failed, max(finished_at) AS last_at
+     FROM tasks
+     WHERE status = 'failed' AND finished_at >= ?
+     GROUP BY type`
+  ).all(now - FAILED_WINDOW_MS);
+  const byType = new Map();
+  for (const row of rows) {
+    const last = db.prepare(
+      `SELECT error_excerpt FROM tasks WHERE type = ? AND status = 'failed' AND finished_at = ? ORDER BY id DESC LIMIT 1`
+    ).get(row.type, row.last_at);
+    byType.set(row.type, { failed: Number(row.failed), last_at: Number(row.last_at), last_error: last?.error_excerpt ?? null });
+  }
+  return byType;
+}
+
 function listCronIssues(db) {
   const daemonAlive = isDaemonAlive(db);
   const queuedByType = loadQueuedStats(db);
   const latestByType = loadLatestRuns(db);
   const now = Date.now();
+  const recentFailures = loadRecentFailures(db, now);
   const issues = [];
 
   for (const type of TRACKED_TYPES) {
@@ -230,6 +253,11 @@ function listCronIssues(db) {
         date_key: latest.date_key,
         age_ms: Math.max(0, now - latest.started_at)
       });
+    }
+
+    const recent = recentFailures.get(type);
+    if (recent && recent.failed > 0) {
+      issues.push({ type, kind: 'failed_24h', failed: recent.failed, last_at: recent.last_at, last_error: recent.last_error });
     }
 
     if (queued.queued > 0 && queued.oldest_scheduled_for !== null && now - queued.oldest_scheduled_for >= QUEUE_OVERDUE_MS) {

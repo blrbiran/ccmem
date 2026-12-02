@@ -1350,6 +1350,8 @@ try {
             process.stdout.write(`failed ${issue.type} last=${issue.date_key} by=${issue.ran_by}\n`);
           } else if (issue.kind === 'zombie') {
             process.stdout.write(`zombie ${issue.type} last=${issue.date_key} age_ms=${issue.age_ms}\n`);
+          } else if (issue.kind === 'failed_24h') {
+            process.stdout.write(`failed_24h ${issue.type} count=${issue.failed} last=${new Date(issue.last_at).toISOString()} error=${String(issue.last_error ?? 'unknown').replace(/\s+/g, ' ').slice(0, 160)}\n`);
           } else if (issue.kind === 'overdue') {
             process.stdout.write(`overdue ${issue.type} queued=${issue.queued} oldest_ms=${issue.oldest_age_ms}\n`);
           }

@@ -361,6 +361,14 @@ if (verb === 'import' && args.filter((arg) => !arg.startsWith('--')).length === 
   process.exit(0);
 }
 
+// Tester #615: `ccmem install pi --help` installed the extension, and `admin daemon stop --help` ran the stop -- only
+// some verbs had a help special case, and the rest ran with the flag ignored. Reading help must never write: a help flag
+// anywhere after the verb prints the usage and runs nothing. Verbs with their own help text answered above.
+if (args.includes('--help') || args.includes('-h')) {
+  printHelp();
+  process.exit(0);
+}
+
 // Agents the install/uninstall verbs know; each has its own installer module.
 const INSTALL_TARGETS = ['codex', 'omp', 'pi'];
 

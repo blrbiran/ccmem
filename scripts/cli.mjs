@@ -104,7 +104,7 @@ function printHelp() {
     '  admin llm <status|use <claude|codex|omp>|order <a,b,c>|approve [--yes]|reject>\n' +
     '  admin semantic <on|off|status> [--provider <transformers-local|openai|jina|ollama>]\n' +
     '  admin retrieval-check [--corpus <path>] [--k 1,3,5]\n' +
-    '  admin diagnose [--retrieval] [--embedding-circuit <open|close|status>] [--migrations|--key|--sessions|--security|--tuning|--metrics|--synthesis|--restart-history|--injections|--context-history|--feedback|--cost|--config] [--session ID] [--hash HASH] [--days N]\n' +
+    '  admin diagnose [--json] [--retrieval] [--embedding-circuit <open|close|status>] [--migrations|--key|--sessions|--security|--tuning|--metrics|--synthesis|--restart-history|--injections|--context-history|--feedback|--cost|--config] [--session ID] [--hash HASH] [--days N]\n' +
     '  admin alias <old-project-key> <new-project-key>\n' +
     '  stats [--json|--buckets]\n' +
     '  promote <id> [--global]\n' +
@@ -1497,7 +1497,10 @@ try {
       days: Number(getOptionValue('--days') ?? (args.includes('--context-history') ? 7 : 14))
     });
 
-    if (args.includes('--key')) {
+    // #525 criterion 4 / #577 criterion 2: `--json` prints the whole result object instead of the text report.
+    if (args.includes('--json')) {
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+    } else if (args.includes('--key')) {
       process.stdout.write(`ccmem: project_key ${result.project_key.value} source=${result.project_key.source}\n`);
       process.stdout.write(`ccmem: cwd ${result.project_key.cwd}\n`);
       process.stdout.write(`ccmem: fallback ${result.project_key.fallback_value}\n`);
@@ -1732,6 +1735,10 @@ try {
       }
       for (const { value, calls } of result.unrecognised_agents) {
         process.stdout.write(`Hooks    : ${calls} hook calls from an unrecognised agent '${value}'\n`);
+      }
+      if (result.injections_by_agent_24h?.length) {
+        const parts = result.injections_by_agent_24h.map((row) => `${row.agent ?? 'unattributed'} ${row.injections} (${row.sessions} sessions)`);
+        process.stdout.write(`Injected : last 24h by agent: ${parts.join(', ')}\n`);
       }
 
       if (result.migrations) {

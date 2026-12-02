@@ -1367,6 +1367,17 @@ export function unrecognisedAgentCalls(days) {
   return [...counts].map(([value, calls]) => ({ value, calls }));
 }
 
+function injectionsByAgent(db, now) {
+  try {
+    return db.prepare(
+      `SELECT agent, count(*) AS injections, count(DISTINCT session_id) AS sessions
+       FROM recent_injections WHERE created_at >= ? GROUP BY agent ORDER BY injections DESC`
+    ).all(now - 24 * 60 * 60 * 1000).map((row) => ({ agent: row.agent ?? null, injections: Number(row.injections), sessions: Number(row.sessions) }));
+  } catch {
+    return null;
+  }
+}
+
 export async function cmdAdminDiagnose(
   db,
   {
@@ -1456,6 +1467,9 @@ export async function cmdAdminDiagnose(
     omp_sessions_24h: treeSessionReach(db, 'omp', { sessionsDir: path.join(getOmpAgentDir(), 'sessions') }),
     pi_sessions_24h: treeSessionReach(db, 'pi', { sessionsDir: process.env.PI_CODING_AGENT_SESSION_DIR || path.join(getPiAgentDir(), 'sessions') }),
     unrecognised_agents: unrecognisedAgentCalls(days),
+    // #577 criterion 1: injections per agent in the last 24 h (recent_injections.agent; NULL = rows from before
+    // attribution, or an agent recorded as unknown), so "is ccmem reaching omp/pi/codex" is a count, not a guess.
+    injections_by_agent_24h: injectionsByAgent(db, Date.now()),
     daemon: {
       alive: daemonAlive,
       pid: lock?.holder_pid ?? null,

@@ -148,3 +148,23 @@ test('hook calls from an unrecognised agent are counted per value (#577)', async
   assert.match(diagnose(), /^Hooks {4}: 2 hook calls from an unrecognised agent 'bogus'$/m);
   assert.deepEqual((await diagnoseResult()).unrecognised_agents, [{ value: 'bogus', calls: 2 }]);
 });
+
+test('#577/#525: diagnose counts injections per agent in the last 24 h, and --json prints the result object', () => {
+  const now = Date.now();
+  withDb((db) => {
+    const insert = db.prepare(`INSERT INTO recent_injections (session_id, prompt_idx, inject_source, mem_ids, created_at, agent) VALUES (?, ?, 'prompt_submit', '[]', ?, ?)`);
+    insert.run('s-pi-1', 1, now - 1000, 'pi');
+    insert.run('s-pi-1', 2, now - 900, 'pi');
+    insert.run('s-codex-1', 1, now - 800, 'codex');
+    insert.run('s-old', 1, now - 2 * 24 * 3_600_000, 'omp');
+  });
+  // mutation: drop injectionsByAgent from the result -> no line and no key, red
+  assert.match(diagnose(), /^Injected : last 24h by agent: .*pi 2 \(1 sessions\)/m);
+  assert.doesNotMatch(diagnose(), /^Injected : .*omp/m, 'older than 24 h is not counted');
+  const json = spawnSync(NODE, ['--no-warnings', '--experimental-sqlite', CLI, 'admin', '--', 'diagnose', '--json'], { cwd, env, encoding: 'utf8' });
+  assert.equal(json.status, 0, json.stderr);
+  // mutation: drop the --json branch -> the text report is not JSON, red
+  const parsed = JSON.parse(json.stdout);
+  assert.deepEqual(parsed.injections_by_agent_24h.find((row) => row.agent === 'codex'), { agent: 'codex', injections: 1, sessions: 1 });
+  assert.equal(typeof parsed.db.schema_version, 'number');
+});

@@ -1,9 +1,46 @@
-import { writeAudit } from '../audit.mjs';
+import { writeAudit, writeAuditMany } from '../audit.mjs';
 import { rebuildInjectionCache } from '../injection-cache.mjs';
 import { parseMemoryId } from '../memory-id.mjs';
 
 function refuse(reason) {
   return { status: 'unsupported', reason };
+}
+
+// Fact supersession (spec 2026-12-02 §2): the undo of supersedeMemory. Taken only when the newest `memory_replaced`
+// audit naming the target names exactly (target, its superseded_by) -- a merge source is also superseded with a
+// pointer, but has no such audit, and is left to the merge branch's own rules. Runs inside cmdRevert's transaction.
+function revertReplacement(db, target) {
+  const replacementId = Number(target.superseded_by);
+  const audit = db.prepare(
+    `SELECT a.details FROM audit_log a
+     JOIN audit_log_targets t ON t.audit_id = a.id
+     WHERE t.mem_id = ? AND a.action = 'memory_replaced'
+     ORDER BY a.id DESC
+     LIMIT 1`
+  ).get(target.id);
+  let details = null;
+  try {
+    details = JSON.parse(audit?.details ?? 'null');
+  } catch {}
+  if (Number(details?.replaced_id) !== Number(target.id) || Number(details?.replacement_id) !== replacementId) {
+    db.exec('ROLLBACK');
+    return refuse('replacement audit is missing or does not match');
+  }
+
+  if (Number(db.prepare(
+    `UPDATE memories SET status = 'active', superseded_by = NULL, updated_at = ?
+     WHERE id = ? AND status = 'superseded' AND superseded_by = ?`
+  ).run(Date.now(), target.id, replacementId).changes) !== 1) {
+    throw new Error(`memory changed during revert: ${target.id}`);
+  }
+  writeAuditMany(db, 'memory_replacement_reverted', [target.id, replacementId], {
+    replaced_id: Number(target.id),
+    replacement_id: replacementId
+  });
+  db.exec('COMMIT');
+  rebuildInjectionCache(db, target.scope === 'global' ? null : (target.project_key ?? null));
+  // Expiry archives by decay_status regardless of status, so a restored row may still not be injected: say so.
+  return { status: 'restored', id: Number(target.id), replacementId, decayStatus: target.decay_status };
 }
 
 export function cmdRevert(db, { id }) {
@@ -18,6 +55,9 @@ export function cmdRevert(db, { id }) {
     if (!target) {
       db.exec('ROLLBACK');
       return { status: 'not_found' };
+    }
+    if (target.status === 'superseded' && target.superseded_by != null) {
+      return revertReplacement(db, target);
     }
     if (target.status !== 'active' || !['active', 'probation'].includes(target.decay_status)
       || target.superseded_by != null || target.parent_id == null || Number(target.version) < 2) {

@@ -1010,6 +1010,9 @@ try {
     } else if (result.status === 'unsupported') {
       process.stderr.write(`ccmem: cannot revert memory #m${parseMemoryId(id)}: ${result.reason}\n`);
       process.exitCode = 64;
+    } else if (result.status === 'restored') {
+      const live = ['active', 'probation'].includes(result.decayStatus);
+      process.stdout.write(`ccmem: restored #m${result.id} (it had been replaced by m${result.replacementId}, which stays)${live ? '' : `, but it is not injectable (decay_status=${result.decayStatus})`}\n`);
     } else {
       process.stdout.write(`ccmem: reverted merge #m${result.id}; restored ${result.restoredIds.length} source memories\n`);
     }

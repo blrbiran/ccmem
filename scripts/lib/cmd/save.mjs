@@ -1,4 +1,4 @@
-import { writeAudit, writeAuditMany } from '../audit.mjs';
+import { writeAudit } from '../audit.mjs';
 import { loadConfig } from '../config.mjs';
 import { findNearDuplicate } from '../dedup.mjs';
 import { blobToVec, vecToBlob } from '../embedding/cosine.mjs';
@@ -7,6 +7,7 @@ import { currentEmbeddingSig } from '../embedding/signature.mjs';
 import { rebuildInjectionCache } from '../injection-cache.mjs';
 import { resolveProjectKey } from '../project-key.mjs';
 import { evaluateTier1, evaluateTier2, evaluateTier3 } from '../threat-scan.mjs';
+import { scopeAllows, supersedeMemory } from '../supersede.mjs';
 import { maybeRunTier15 } from '../tier15.mjs';
 import { deriveTrust } from '../trust.mjs';
 import { inferType } from '../type-heuristic.mjs';
@@ -258,6 +259,11 @@ export async function cmdSave(db, { cwd, content, scope = 'project', type = null
     if (!replaced || replaced.status !== 'active') {
       throw Object.assign(new Error(`ccmem: refused save (--replaces m${replaces}: ${replaced ? `status is ${replaced.status}` : 'no such memory'})`), { exitCode: 64, code: 'CCMEM_REPLACES_REFUSED' });
     }
+    // Fact supersession R1.4: the scope rule is checked before the insert, so a refused replace leaves no orphan row.
+    const newScope = scope === 'global' ? 'global' : 'project';
+    if (!scopeAllows(replaced, { scope: newScope, project_key: newScope === 'global' ? null : resolveProjectKey(cwd) })) {
+      throw Object.assign(new Error(`ccmem: refused save (--replaces m${replaces}: a ${newScope} memory here may not replace a ${replaced.scope} memory${replaced.project_key ? ` of ${replaced.project_key}` : ''})`), { exitCode: 64, code: 'CCMEM_REPLACES_REFUSED' });
+    }
   }
 
   const saved = await insertMemory(db, {
@@ -272,16 +278,14 @@ export async function cmdSave(db, { cwd, content, scope = 'project', type = null
   });
 
   if (replaced) {
-    const now = Date.now();
-    const updated = db.prepare(
-      `UPDATE memories SET status = 'superseded', superseded_by = ?, updated_at = ?
-       WHERE id = ? AND status = 'active'`
-    ).run(saved.id, now, replaced.id);
-    if (Number(updated.changes) !== 1) {
-      throw Object.assign(new Error(`ccmem: saved memory #${saved.id}, but m${replaced.id} changed meanwhile and was not replaced`), { exitCode: 1 });
+    try {
+      supersedeMemory(db, { oldId: replaced.id, newId: saved.id, by: 'user' });
+    } catch (error) {
+      if (error?.code !== 'CCMEM_REPLACES_REFUSED') {
+        throw error;
+      }
+      throw Object.assign(new Error(`ccmem: saved memory #${saved.id}, but m${replaced.id} was not replaced: ${error.message.replace(/^ccmem: /, '')}`), { exitCode: 1 });
     }
-    writeAuditMany(db, 'memory_replaced', [replaced.id, saved.id], { replaced_id: Number(replaced.id), replacement_id: saved.id });
-    rebuildInjectionCache(db, replaced.scope === 'global' ? null : replaced.project_key);
   }
 
   const cfg = loadConfig();

@@ -27,6 +27,9 @@ const digest = (file) => createHash('sha256').update(readFileSync(file)).digest(
 const db = openDb();
 const insertAudit = db.prepare("INSERT INTO audit_log (action, details, ts) VALUES (?, ?, ?)");
 for (let i = 0; i < 300; i += 1) insertAudit.run(i < 200 ? 'noisy_action' : 'quiet_action', 'x'.repeat(400), Date.now());
+// tasks, named after audit_log, holds about twice the bytes: "biggest first" must put it ahead of audit_log.
+const insertTask = db.prepare("INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status) VALUES ('noop', ?, ?, ?, 'done')");
+for (let i = 0; i < 600; i += 1) insertTask.run('y'.repeat(400), Date.now(), Date.now());
 db.close();
 
 test('db-stats reports rows and bytes per table, biggest first, the WAL, and the top audit actions (#507)', () => {
@@ -38,10 +41,10 @@ test('db-stats reports rows and bytes per table, biggest first, the WAL, and the
   const audit = stats.tables.find((row) => row.name === 'audit_log');
   // mutation: count rows from sqlite_master instead of the table -> 0, red
   assert.equal(audit.rows, 300);
-  // 300 rows of 400+ bytes cannot fit under 100 KB; and it is the biggest table in this store.
-  // mutation: drop the sort -> audit_log is not first (tables come back by name), red
+  // 300 rows of 400+ bytes cannot fit under 100 KB.
   assert.ok(audit.bytes > 100_000, String(audit.bytes));
-  assert.equal(stats.tables[0].name, 'audit_log');
+  // mutation: drop the sort -> tables come back by name, audit_log ahead of the bigger tasks, red
+  assert.deepEqual(stats.tables.slice(0, 2).map((row) => row.name), ['tasks', 'audit_log']);
   assert.equal(stats.file_bytes, statSync(getDbPath()).size);
   assert.equal(typeof stats.wal_bytes === 'number' || stats.wal_bytes === null, true);
   assert.deepEqual(stats.audit_top_actions, [{ action: 'noisy_action', rows: 200 }, { action: 'quiet_action', rows: 100 }]);

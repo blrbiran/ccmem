@@ -637,8 +637,8 @@ test('T11: an unparsable plist blocks the rewrite', () => withFakeLaunchctl(asyn
   const db = openDb();
   const result = await cmdAdminDaemon(db, { verb: 'restart' });
 
-  assert.equal(result.plist_rewrite.blocked_by, 'unparsable');
-  assert.equal(result.plist_rewrite.written, false);
+  assert.equal(result.status, 'refused');
+  assert.match(result.reason, /cannot read.*environment/);
   assert.equal(readFileSync(plistPath, 'utf8'), before);
 }));
 
@@ -1061,7 +1061,7 @@ test('install writes exactly what renderPlist produces', async () => {
   assert.equal(callSites.length, 1, 'renderDaemonPlist must have one shared caller for both render plans');
   // #625: install writes the text planPlist evaluated (renderPlist is planPlist().text), not a second rendering.
   assert.match(source, /const plan = planPlist\(/);
-  assert.match(source, /writeFileSync\(plistPath, plan\.text, \{ mode: 0o600 \}\)/);
+  assert.match(source, /replacePlist\(plistPath, plan\.text, baseline\)/);
   assert.match(source, /export function renderPlist\(\) \{\n  return planPlist\(\)\.text;/);
 });
 
@@ -1185,6 +1185,7 @@ test('status names missing installed programs even when the daemon is stopped', 
 });
 
 
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 test('a plist without ProgramArguments never renders with the caller node', () => withFakeLaunchctl(async () => {
   const dir = trackedMkdtemp('ccmem-la-');
   const path = join(dir, 'com.ccmem.daemon.plist');
@@ -1194,7 +1195,9 @@ test('a plist without ProgramArguments never renders with the caller node', () =
   try {
     await withCaller({ CCMEM_LAUNCHAGENT_DIR: dir }, async () => {
       assert.equal((await cmdAdminDaemon(db, { verb: 'status' })).plist_drift.status, 'unknown');
-      assert.equal((await cmdAdminDaemon(db, { verb: 'restart' })).plist_rewrite.blocked_by, 'unparsable');
+      const result = await cmdAdminDaemon(db, { verb: 'restart' });
+      assert.equal(result.status, 'refused');
+      assert.match(result.reason, /cannot read.*ProgramArguments/);
       assert.equal(readFileSync(path, 'utf8'), before);
     });
   } finally {
@@ -1224,6 +1227,49 @@ test('an invalid installed config cannot leave a restart stopped', () => withFak
       assert.match(plist_drift.config_problem, /installed config.*valid JSON/);
     });
   } finally {
+    db.close();
+  }
+}));
+
+
+test('restart boots the intact old plist when replacement fails', () => withFakeLaunchctl(async () => {
+  const fs = (await import('node:fs')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const dir = trackedMkdtemp('ccmem-la-');
+  const plistPath = join(dir, 'com.ccmem.daemon.plist');
+  const snapshot = join(dir, 'bootstrap-snapshot');
+  const before = plistWith(RESTART_ENV);
+  writeFileSync(plistPath, before, { mode: 0o640 });
+  const db = openDb();
+  const rename = fs.renameSync;
+  let writes = 0;
+  try {
+    fs.renameSync = (source, dest) => {
+      if (dest === plistPath) {
+        writes++;
+        throw Object.assign(new Error('injected replacement error'), { code: 'EIO' });
+      }
+      return rename(source, dest);
+    };
+    syncBuiltinESMExports();
+    const result = await withCaller({ CCMEM_LAUNCHAGENT_DIR: dir, CCMEM_FAKE_BOOTSTRAP_SNAPSHOT: snapshot },
+      () => cmdAdminDaemon(db, { verb: 'restart' }));
+    assert.equal(writes, 1);
+    assert.equal(result.status, 'restarted');
+    assert.equal(result.plist_rewrite.blocked_by, 'plist_io');
+    assert.match(result.plist_rewrite.reason, /EIO/);
+    assert.equal(readFileSync(plistPath, 'utf8'), before);
+    assert.equal(readFileSync(snapshot, 'utf8'), before);
+    assert.equal(fs.statSync(plistPath).mode & 0o777, 0o640);
+    assert.deepEqual(fs.readdirSync(dir).sort(), ['bootstrap-snapshot', 'com.ccmem.daemon.plist']);
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+    const success = await withCaller({ CCMEM_LAUNCHAGENT_DIR: dir }, () => cmdAdminDaemon(db, { verb: 'restart' }));
+    assert.equal(success.plist_rewrite.written, true);
+    assert.equal(fs.statSync(plistPath).mode & 0o777, 0o640);
+  } finally {
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
     db.close();
   }
 }));

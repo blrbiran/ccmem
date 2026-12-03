@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
+import { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -66,28 +66,21 @@ export const DAEMON_ENV_PASSTHROUGH = [
   'CLAUDE_CODE_USE_FOUNDRY'
 ];
 
-function resolveCommandFromPath(command, envPath) {
-  if (path.isAbsolute(command)) {
-    return existsSync(command) ? command : null;
+function executableFile(file) {
+  try {
+    accessSync(file, constants.X_OK);
+    return isRegularFile(file);
+  } catch {
+    return false;
   }
+}
 
-  const pathValue = String(envPath ?? '').trim();
-  if (!pathValue) {
-    return null;
-  }
-
-  for (const dir of pathValue.split(path.delimiter)) {
-    if (!dir) {
-      continue;
-    }
-
-    const candidate = path.join(dir, command);
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-
-  return null;
+function resolveCommandFromPath(command, envPath, cwd = process.cwd(), accept = () => true) {
+  if (!command) return null;
+  const candidates = command.includes('/')
+    ? [path.resolve(cwd, command)]
+    : (envPath ?? DEFAULT_PATH).split(path.delimiter).map((dir) => path.resolve(cwd, dir, command));
+  return candidates.find((file) => executableFile(file) && accept(file)) ?? null;
 }
 
 // #625: nvm keeps every node version under .nvm/versions/node/<version>, and
@@ -196,7 +189,7 @@ export function buildDaemonEnv(baseEnv = process.env, cfg = loadConfig(), resolv
 // daemon's claude -p on 2026-10-13. So an installed plist's command is kept
 // unless the caller sets CCMEM_CLAUDE_P_COMMAND on purpose. Human ruling, Orca
 // session 308b874c, 2026-10-20.
-function installedClaudeCommand({ installing, envPath, probe, warnings, dropRule }) {
+function installedClaudeCommand({ installing, envPath, probe, warnings, dropRule, resolveCommand }) {
   if (process.env.CCMEM_CLAUDE_P_COMMAND !== undefined || !isLaunchdInstalled()) {
     return {};
   }
@@ -204,16 +197,15 @@ function installedClaudeCommand({ installing, envPath, probe, warnings, dropRule
   const parsed = parseEnvDict(splitPlist(readPlist()).envText);
   const command = parsed.ok ? parsed.env.CCMEM_CLAUDE_P_COMMAND : undefined;
   if (!command) return {};
-  const dir = path.dirname(command);
-  if (sessionPathRule(dropRule(dir))) {
-    const candidate = resolveCommandFromPath('claude', envPath);
+  if (sessionPathRule(dropRule(command))) {
+    const candidate = resolveCommand('claude', envPath);
     const result = candidate && probe(candidate);
     warnings.push(`discarding installed session-scoped Claude command ${command}${
       result?.ok ? `; using ${candidate}` : result ? `; ${result.reason}` : '; no stable Claude was found'
     }`);
     return { CCMEM_CLAUDE_P_COMMAND: result?.ok ? candidate : '' };
   }
-  return { CCMEM_CLAUDE_P_COMMAND: refreshStaleClaudeCommand(command, { installing, envPath, probe, warnings, dropRule }) };
+  return { CCMEM_CLAUDE_P_COMMAND: refreshStaleClaudeCommand(command, { installing, envPath, probe, warnings, dropRule, resolveCommand }) };
 }
 
 // #625 (human ruling, Orca session 3fed6364, 2026-12-02): kept as above, except
@@ -222,13 +214,13 @@ function installedClaudeCommand({ installing, envPath, probe, warnings, dropRule
 // version's bin/claude exists, or (b) it no longer exists and claude is found on
 // the PATH. A stale command that cannot be replaced is kept and named in a
 // warning. This version swap is evaluated only for install.
-function refreshStaleClaudeCommand(command, { installing, envPath, probe, warnings, dropRule }) {
+function refreshStaleClaudeCommand(command, { installing, envPath, probe, warnings, dropRule, resolveCommand }) {
   const installed = nvmVersionOf(command);
   const why = [];
 
   if (installing && installed && installed.dir !== installing.dir) {
     const candidate = path.join(installing.dir, 'bin', 'claude');
-    if (!existsSync(candidate) || sessionPathRule(dropRule(path.dirname(candidate)))) {
+    if (!existsSync(candidate) || sessionPathRule(dropRule(candidate))) {
       why.push(`${candidate} ${existsSync(candidate) ? "is in a session directory" : "does not exist"}`);
     } else {
       const probed = probe(candidate);
@@ -237,9 +229,9 @@ function refreshStaleClaudeCommand(command, { installing, envPath, probe, warnin
     }
   }
 
-  const exists = existsSync(command);
+  const exists = !!resolveCommand(command, envPath);
   if (!exists) {
-    const found = resolveCommandFromPath('claude', envPath);
+    const found = resolveCommand('claude', envPath);
     if (!found) {
       why.push('no claude on the install shell PATH');
     } else {
@@ -378,7 +370,7 @@ done
 }
 
 function writeFallbackWrapper(nodePath) {
-  const dataRoot = getDataRoot();
+  const dataRoot = path.resolve(getDataRoot());
   const { stdoutPath, stderrPath } = getDaemonPlistPaths(dataRoot);
   const wrapperPath = getWrapperScriptPath();
 
@@ -410,13 +402,13 @@ function spawnDetachedDaemon(nodePath = process.execPath) {
   return child;
 }
 
-function spawnFallbackWrapper(nodePath = process.execPath) {
-  const installed = isLaunchdInstalled() ? parseEnvDict(splitPlist(readPlist()).envText) : null;
-  const wrapperEnv = installed?.ok ? installed.env : buildSpawnDaemonEnv();
+function spawnFallbackWrapper(nodePath, installed) {
+  const wrapperEnv = installed ? installed.env : buildSpawnDaemonEnv();
   const wrapperPath = writeFallbackWrapper(nodePath);
-  const child = spawn('/bin/sh', [wrapperPath], {
+  const child = spawn('/bin/sh', [path.resolve(wrapperPath)], {
     detached: true,
     stdio: 'ignore',
+    ...(installed ? { cwd: '/' } : {}),
     env: { HOME: os.homedir(), ...wrapperEnv }
   });
   child.unref();
@@ -447,20 +439,11 @@ function fallbackNodePath() {
 }
 
 function resolveInstalledCommand(command, envPath) {
-  if (!command) return null;
-  if (command.includes('/')) {
-    const file = path.resolve('/', command);
-    return isRegularFile(file) ? file : null;
-  }
-  for (const dir of (envPath ?? DEFAULT_PATH).split(path.delimiter)) {
-    const file = path.resolve('/', dir, command);
-    if (isRegularFile(file)) return file;
-  }
-  return null;
+  return resolveCommandFromPath(command, envPath ?? '/usr/bin:/bin', '/');
 }
 
 function probeClaudeJsonSchemaSupport(command, daemonEnv, timeoutMs) {
-  const executable = timeoutMs ? resolveInstalledCommand(command, daemonEnv.PATH) : command;
+  const executable = timeoutMs ? resolveInstalledCommand(command, daemonEnv.PATH) : resolveCommandFromPath(command, daemonEnv.PATH ?? process.env.PATH);
   if (!executable) return { ok: false, reason: `installed Claude command ${command} is missing` };
   const result = spawnSync(executable, ['-p', '--help'], {
     encoding: 'utf8',
@@ -744,14 +727,27 @@ function renderPlan(dataRoot, daemonEnv, nodePath) {
 }
 
 function planPlist() {
-  const dataRoot = getDataRoot();
+  const dataRoot = path.resolve(getDataRoot());
   const cfg = loadConfig();
   const nodePath = resolveInstallNodePath(process.env, cfg);
   const warnings = [];
   const dropRule = daemonPathRule(process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex'));
   const rawPath = process.env.PATH ?? DEFAULT_PATH;
   const { path: stablePath, dropped } = normalizeDaemonPath(rawPath, dropRule);
-  const envPath = stablePath || normalizeDaemonPath(DEFAULT_PATH, dropRule).path;
+  const explicit = process.env.CCMEM_CLAUDE_P_COMMAND;
+  const commandRule = (file) => {
+    const dirRule = dropRule(path.dirname(file));
+    if (dirRule) return dirRule;
+    if (!executableFile(file)) return null;
+    return dropRule(path.dirname(realpathSync(file)));
+  };
+  const names = configuredBackends(cfg).map((backend) => backend === 'claude' ? 'claude' : backendCommandName(cfg, backend));
+  if (!names.includes('claude')) names.push('claude');
+  const envPath = (stablePath || normalizeDaemonPath(DEFAULT_PATH, dropRule).path).split(path.delimiter).filter((dir) => {
+    const blocked = names.some((name) => !name.includes('/') && sessionPathRule(commandRule(path.join(dir, name))));
+    if (blocked) dropped.push({ dir, rule: 'session-executable' });
+    return !blocked;
+  }).join(path.delimiter);
   const installing = installingNvmVersion(nodePath, envPath);
   const otherVersion = otherNvmVersionTest(installing);
   const discoveryPath = otherVersion
@@ -762,27 +758,26 @@ function planPlist() {
     const probePath = envPath.split(path.delimiter).includes(dir) ? envPath : `${dir}${path.delimiter}${envPath}`;
     return probeClaudeJsonSchemaSupport(command, { PATH: probePath });
   };
-  const resolveCommand = (name, value) => {
-    const command = resolveCommandFromPath(name, value);
-    return command && !dropRule(path.dirname(command)) ? command : null;
-  };
-  const installed = installedClaudeCommand({ installing, envPath: discoveryPath, probe, warnings, dropRule });
-  const claudeCommand = process.env.CCMEM_CLAUDE_P_COMMAND ?? installed.CCMEM_CLAUDE_P_COMMAND;
-  if (process.env.CCMEM_CLAUDE_P_COMMAND && sessionPathRule(dropRule(path.dirname(claudeCommand)))) {
-    warnings.push(`keeping explicit CCMEM_CLAUDE_P_COMMAND in a session directory: ${claudeCommand}`);
+  const resolveCommand = (name, value) => resolveCommandFromPath(name, value, process.cwd(), (file) => !commandRule(file));
+  const installed = installedClaudeCommand({ installing, envPath: discoveryPath, probe, warnings, dropRule: commandRule, resolveCommand });
+  const claudeCommand = explicit ?? installed.CCMEM_CLAUDE_P_COMMAND;
+  const explicitFile = explicit && resolveCommandFromPath(explicit, rawPath);
+  if (explicitFile && sessionPathRule(commandRule(explicitFile))) {
+    warnings.push(`keeping explicit CCMEM_CLAUDE_P_COMMAND in a session directory: ${explicitFile}`);
   }
   const daemonEnv = buildDaemonEnv({
     ...process.env,
     PATH: daemonPathForNode(envPath, installing, cfg, claudeCommand, warnings),
     CCMEM_DATA_ROOT: dataRoot,
-    ...installed
+    ...installed,
+    ...(explicitFile ? { CCMEM_CLAUDE_P_COMMAND: explicitFile } : {})
   }, cfg, resolveCommand);
 
   for (const backend of configuredBackends(cfg)) {
     const name = backend === 'claude' ? 'claude' : backendCommandName(cfg, backend);
     const previous = resolveCommandFromPath(name, rawPath);
     if (!previous) continue;
-    const rule = dropRule(path.dirname(previous));
+    const rule = commandRule(previous);
     const next = backend === 'claude' ? daemonEnv.CCMEM_CLAUDE_P_COMMAND : resolveCommand(name, daemonEnv.PATH);
     if (rule && next !== previous) warnings.push(`${backend}: ${previous} is in a removed PATH directory (${rule}); ${next ? `using ${next}` : 'no stable command resolved'}`);
   }
@@ -883,7 +878,13 @@ function isLaunchdInstalled() {
 }
 
 function readPlist() {
-  return readFileSync(getLaunchAgentPath(), 'utf8');
+  const fd = openSync(getLaunchAgentPath(), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    if (!fstatSync(fd).isFile()) throw Object.assign(new Error('expected regular plist file'), { code: 'NOT_REGULAR' });
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function isRegularFile(candidate) {
@@ -916,16 +917,6 @@ function programMissingReason(missing) {
 function installedProgramArguments() {
   const parsed = splitPlist(readPlist()).programArgs;
   return parseProgramArguments(parsed);
-}
-
-// install 写盘前 / restart 动 launchd 前调用。返回 null 表示没有可校验的
-// ProgramArguments（未安装、或不是本构建能读的形状），否则 { ok, missing }。
-function checkInstalledProgramArguments() {
-  if (!isLaunchdInstalled()) return null;
-  const args = installedProgramArguments();
-  if (args == null) return null;
-  const missing = findMissingProgramFiles(args);
-  return { ok: missing.length === 0, missing };
 }
 
 function programMissingResult(missing) {
@@ -1086,7 +1077,9 @@ export function maybeRespawnContainerFallback(db) {
     return false;
   }
 
-  spawnFallbackWrapper(fallbackNodePath());
+  const { installed, refusal } = installedPlistContext();
+  if (refusal) return false;
+  spawnFallbackWrapper(installed?.nodePath ?? fallbackNodePath(), installed);
   return true;
 }
 
@@ -1126,8 +1119,50 @@ function bootoutDaemon() {
   return null;
 }
 
+function plistTarget(file) {
+  try {
+    const stat = lstatSync(file);
+    if (!stat.isFile()) throw Object.assign(new Error('expected regular plist file'), { code: 'NOT_REGULAR' });
+    return stat;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function replacePlist(file, text, expected) {
+  const dir = mkdtempSync(path.join(path.dirname(file), '.ccmem-plist-'));
+  const staged = path.join(dir, 'plist');
+  try {
+    const fd = openSync(staged, 'wx', 0o600);
+    try {
+      writeFileSync(fd, text);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    const current = plistTarget(file);
+    if (current?.dev !== expected?.dev || current?.ino !== expected?.ino || current?.mtimeMs !== expected?.mtimeMs) {
+      throw Object.assign(new Error('installed plist changed during replacement'), { code: 'PLIST_CHANGED' });
+    }
+    chmodSync(staged, expected ? expected.mode & 0o777 : 0o600);
+    renameSync(staged, file);
+  } finally {
+    rmSync(staged, { force: true });
+    try { rmdirSync(dir); } catch (error) {
+      process.emitWarning(`could not remove empty plist staging directory ${dir}: ${error.code}`);
+    }
+  }
+}
+
 async function installDaemon(db) {
   const plistPath = getLaunchAgentPath();
+  let baseline;
+  try {
+    baseline = plistTarget(plistPath);
+  } catch (error) {
+    return { status: 'install_failed', plist_path: plistPath, reason: `cannot replace daemon plist (${error.code}); expected a regular plist file` };
+  }
   const plan = planPlist();
   const { daemonEnv, cfg, warnings, path_dropped } = plan;
   const claudeCommand = daemonEnv.CCMEM_CLAUDE_P_COMMAND;
@@ -1193,12 +1228,6 @@ async function installDaemon(db) {
     };
   }
 
-  mkdirSync(getLaunchAgentDir(), { recursive: true, mode: 0o700 });
-  writeFileSync(plistPath, plan.text, { mode: 0o600 });
-  // An explicit install is a fresh operator intent: a start history left by a
-  // crash loop must not keep the new job from starting for the rest of the hour.
-  clearStartHistory();
-
   // #625: launchd refuses to bootstrap a loaded job (`Bootstrap failed: 5`), so
   // the loaded one is booted out first -- the bootout restart uses, which takes
   // "not loaded" (3) as done -- and the new job is bootstrapped once the old
@@ -1206,11 +1235,11 @@ async function installDaemon(db) {
   let replaced = false;
   if (job.loaded) {
     const bootoutError = bootoutDaemon();
-    if (bootoutError && readLaunchdJob().loaded) {
+    if (bootoutError) {
       return {
         status: 'install_failed',
         plist_path: plistPath,
-        reason: `the plist is written but could not boot out the loaded job (${bootoutError.reason}); launchd still runs the previous one`,
+        reason: `could not boot out the loaded job (${bootoutError.reason}); left the previous plist and job in place`,
         ...withWarnings()
       };
     }
@@ -1223,6 +1252,20 @@ async function installDaemon(db) {
       warnings.push(`the previous daemon still held the lock ${STOP_WAIT_TIMEOUT_MS} ms after bootout; the new job takes over once it exits`);
     }
   }
+
+  try {
+    mkdirSync(getLaunchAgentDir(), { recursive: true, mode: 0o700 });
+    replacePlist(plistPath, plan.text, baseline);
+  } catch (error) {
+    const recovery = replaced && baseline ? bootstrapDaemon() : null;
+    return {
+      status: 'install_failed', plist_path: plistPath,
+      reason: `could not replace daemon plist (${error.code ?? 'unknown error'}); ${
+        recovery ? `previous job could not be restored: ${recovery.reason}` : replaced && baseline ? 'reloaded the previous plist' : 'no replacement was installed'
+      }`, ...withWarnings()
+    };
+  }
+  clearStartHistory();
 
   const bootstrapError = bootstrapDaemon();
   if (bootstrapError) {
@@ -1237,7 +1280,11 @@ async function installDaemon(db) {
       };
     }
 
-    const child = spawnFallbackWrapper(nodePath);
+    const { installed, refusal } = installedPlistContext();
+    if (refusal || !installed) {
+      return { status: 'install_failed', plist_path: plistPath, reason: refusal ?? 'installed plist disappeared before fallback start', ...withWarnings() };
+    }
+    const child = spawnFallbackWrapper(installed.nodePath, installed);
     writeInstallState({ variant: 'container-fallback', source: 'wrapper', node_path: nodePath });
     return {
       status: 'installed',
@@ -1302,12 +1349,14 @@ async function uninstallDaemon(db) {
 
 async function startDaemon(db) {
   const current = loadDaemonStatus(db);
+  const { installed, refusal } = installedPlistContext();
+  if (refusal) return { ...current, status: 'refused', reason: refusal };
   if (current.alive) {
     return { status: 'already_running', ...current };
   }
 
   if (isFallbackInstalled()) {
-    const child = spawnFallbackWrapper(fallbackNodePath());
+    const child = spawnFallbackWrapper(installed?.nodePath ?? fallbackNodePath(), installed);
     const started = await waitFor(() => {
       const next = loadDaemonStatus(db);
       return next.alive && next.wrapper_pid === child.pid ? next : null;
@@ -1375,19 +1424,42 @@ function lockRowRefusal(current) {
   return null;
 }
 
-function launchdDataRootRefusal() {
-  let plist;
-  try { plist = readPlist(); } catch { return null; }
-  const match = plist.match(/<key>CCMEM_DATA_ROOT<\/key>\s*<string>([^<]*)<\/string>/);
-  if (!match) return null;
-  const served = match[1].replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
-  const here = getDataRoot();
-  if (path.resolve(served) === path.resolve(here)) return null;
-  return `the installed launchd daemon serves ${served}, not ${here}; nothing was booted out`;
+function installedPlistContext() {
+  let baseline;
+  try {
+    baseline = lstatSync(getLaunchAgentPath());
+    if (!baseline.isFile()) return { refusal: 'cannot read the installed daemon plist: expected a regular file, not a symlink' };
+  } catch (error) {
+    if (error.code === 'ENOENT') return {};
+    return { refusal: `cannot read the installed daemon plist (${error.code})` };
+  }
+  let text;
+  try {
+    text = readPlist();
+  } catch (error) {
+    return { refusal: `cannot read the installed daemon plist (${error.code})` };
+  }
+  const parts = splitPlist(text);
+  const parsed = parseEnvDict(parts.envText);
+  const programArgs = parseProgramArguments(parts.programArgs);
+  if (!parsed.ok) return { programArgs, refusal: 'cannot read the installed daemon plist environment; run `ccmem admin daemon install` to replace it' };
+  const env = parsed.env;
+  const served = path.resolve('/', env.CCMEM_DATA_ROOT ?? path.join(env.HOME ?? os.userInfo().homedir, '.claude', 'ccmem'));
+  const here = path.resolve(getDataRoot());
+  const canonical = (root) => existsSync(root) ? realpathSync(root) : root;
+  if (canonical(served) !== canonical(here)) return { refusal: `the installed launchd daemon serves ${served}, not ${here}; nothing was booted out` };
+  if (!programArgs?.[0] || !path.isAbsolute(programArgs[0])) {
+    return { refusal: 'cannot read the installed daemon plist ProgramArguments; run `ccmem admin daemon install` to replace it' };
+  }
+  return { installed: { env: { ...env, CCMEM_DATA_ROOT: served }, nodePath: programArgs[0] }, baseline, programArgs };
 }
 
 async function stopDaemon(db, { checkLaunchdRoot = false } = {}) {
   const current = loadDaemonStatus(db);
+  if (checkLaunchdRoot || isFallbackInstalled()) {
+    const { refusal } = installedPlistContext();
+    if (refusal) return { ...current, status: 'refused', reason: refusal };
+  }
 
   if (isFallbackInstalled()) {
     const hadWrapper = stopFallbackWrapper();
@@ -1405,9 +1477,6 @@ async function stopDaemon(db, { checkLaunchdRoot = false } = {}) {
   }
 
   if (isLaunchdInstalled()) {
-    // `daemon stop` and `daemon restart` check the plist's data root (tester #460).
-    const refusal = checkLaunchdRoot ? launchdDataRootRefusal() : null;
-    if (refusal) return { ...current, status: 'refused', via: 'launchctl', reason: refusal };
     const error = bootoutDaemon();
     if (error) {
       if (!readLaunchdJob().loaded) {
@@ -1450,13 +1519,13 @@ async function stopDaemon(db, { checkLaunchdRoot = false } = {}) {
 // 可与代码分歧的面（Finding 12 的形状）。
 const PLIST_PROBE_TIMEOUT_MS = 5000;
 
-function rewritePlistIfAllowed() {
+function rewritePlistIfAllowed(baseline) {
   const plistPath = getLaunchAgentPath();
   if (!existsSync(plistPath)) {
     return { written: false, blocked_by: null, reason: 'daemon is not installed under launchd' };
   }
 
-  const onDisk = readFileSync(plistPath, 'utf8');
+  const onDisk = readPlist();
   const plan = planInstalledPlist(onDisk);
   if (!plan) {
     return { written: false, blocked_by: 'unparsable', reason: 'the installed plist is not in a shape this build can read; leaving it alone' };
@@ -1485,7 +1554,7 @@ function rewritePlistIfAllowed() {
     return { written: false, blocked_by: verdict.blocked_by, reason: verdict.reason, ...note };
   }
 
-  writeFileSync(plistPath, text);
+  replacePlist(plistPath, text, baseline);
   return {
     written: true, blocked_by: null, reason: 'plist regenerated from the installed environment', ...note,
     ...(verdict.warning ? { warning: verdict.warning } : {})
@@ -1497,12 +1566,13 @@ async function restartDaemon(db) {
   // is the shape launchd keeps restarting into daemon.err.log. Refusing here
   // leaves the plist, the lock and the logs untouched and names the dead path,
   // instead of booting out a job that cannot come back.
-  const programCheck = checkInstalledProgramArguments();
-  if (programCheck && !programCheck.ok) {
-    return { ...programMissingResult(programCheck.missing), phase: 'check', plist_rewrite: null };
+  const { refusal, baseline, programArgs } = installedPlistContext();
+  if (programArgs) {
+    const missing = findMissingProgramFiles(programArgs);
+    if (missing.length) return { ...programMissingResult(missing), phase: 'check', plist_rewrite: null };
   }
-
   const current = loadDaemonStatus(db);
+  if (refusal) return { ...current, status: 'refused', reason: refusal, phase: 'check' };
   const stopped = await stopDaemon(db, { checkLaunchdRoot: true });
 
   // Tester #460: a refusal is reported as itself (`daemon restart refused — …`, exit 1), not as a failed stop phase.
@@ -1511,7 +1581,12 @@ async function restartDaemon(db) {
     return { ...stopped, status: 'restart_failed', failed_status: stopped.status, phase: 'stop', previous_pid: current.pid ?? null };
   }
 
-  const rewrite = rewritePlistIfAllowed();
+  let rewrite;
+  try {
+    rewrite = rewritePlistIfAllowed(baseline);
+  } catch (error) {
+    rewrite = { written: false, blocked_by: 'plist_io', reason: `could not replace daemon plist (${error.code ?? 'unknown error'}); restarting with the installed plist` };
+  }
   clearStartHistory();
 
   const started = await startDaemon(db);
@@ -1529,7 +1604,7 @@ function describePlistDrift() {
     return { status: 'not_installed', ...EMPTY_LISTS };
   }
 
-  const onDisk = readFileSync(plistPath, 'utf8');
+  const onDisk = readPlist();
   const parts = splitPlist(onDisk);
   const parsed = parseEnvDict(parts.envText);
   const missing_programs = findMissingProgramFiles(parseProgramArguments(parts.programArgs));

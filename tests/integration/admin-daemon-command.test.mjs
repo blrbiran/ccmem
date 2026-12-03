@@ -1698,12 +1698,14 @@ test('#625 install waits for the old daemon to release the lock before bootstrap
   }
 });
 
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 test('#625 install names the failure when the loaded job cannot be booted out', () => {
   writeFakeLaunchctlScript(launchdLifecycleScript());
   const { fakeClaudeDir } = createFakeClaudeBinary('fake-625-bootout-fails-claude');
   const pathValue = `${fakeClaudeDir}:${env.PATH}`;
   assert.equal(runCliInstall({ PATH: pathValue }).status, 0);
 
+  const original = readFileSync(getLaunchAgentPath(), 'utf8');
   writeFakeLaunchctlScript(launchdLifecycleScript({ bootoutFails: true }));
   clearLaunchctlLog();
   const second = runCliInstall({ PATH: pathValue, ANTHROPIC_SMALL_FAST_MODEL: 'claude-fast-625-refused' });
@@ -1712,6 +1714,14 @@ test('#625 install names the failure when the loaded job cannot be booted out', 
   assert.match(second.stderr, /could not boot out the loaded job/);
   assert.match(second.stderr, /Operation not permitted/);
   assert.deepEqual(launchctlVerbs().filter((verb) => verb !== 'print'), ['bootout']);
+  assert.equal(readFileSync(getLaunchAgentPath(), 'utf8'), original);
+  writeFakeLaunchctlScript(launchdLifecycleScript());
+  clearLaunchctlLog();
+  const retry = runCliInstall({ PATH: pathValue, ANTHROPIC_SMALL_FAST_MODEL: 'claude-fast-625-refused' });
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.doesNotMatch(retry.stdout, /nothing changed/);
+  assert.deepEqual(launchctlVerbs().filter((verb) => verb !== 'print'), ['bootout', 'bootstrap']);
+  assert.equal(installedEnv().ANTHROPIC_SMALL_FAST_MODEL, 'claude-fast-625-refused');
 });
 
 // nvm upgrade (#625 rulings 2 and 3). A fake nvm tree; the version being
@@ -2027,4 +2037,129 @@ test('install supplies stable defaults when every caller PATH entry is excluded'
   assert.ok(dirs.includes('/usr/bin'));
   assert.ok(dirs.includes('/bin'));
   assert.ok(dirs.every((dir) => path.isAbsolute(dir)));
+});
+
+
+test('install skips session executable symlinks and non-executable PATH matches', () => {
+  writeFakeLaunchctlScript(launchdLifecycleScript());
+  const { fakeClaudePath, fakeClaudeDir } = createFakeClaudeBinary('cmux-cli-shims/link-target');
+  const stable = createFakeClaudeBinary('stable-claude-after-link');
+  const linkDir = path.join(dataRoot, 'durable-link-dir');
+  const nonExecDir = path.join(dataRoot, 'non-executable-dir');
+  mkdirSync(linkDir);
+  mkdirSync(nonExecDir);
+  const link = path.join(linkDir, 'claude');
+  symlinkSync(fakeClaudePath, link);
+  writeFileSync(path.join(nonExecDir, 'claude'), 'not executable', { mode: 0o600 });
+  const PATH = `${linkDir}:${nonExecDir}:${stable.fakeClaudeDir}:/usr/bin:/bin`;
+  const implicit = runCliInstall({ PATH });
+  assert.equal(implicit.status, 0, implicit.stderr);
+  assert.equal(installedEnv().CCMEM_CLAUDE_P_COMMAND, stable.fakeClaudePath);
+  assert.ok(!installedEnv().PATH.split(':').includes(linkDir));
+  const explicit = runCliInstall({ PATH, CCMEM_CLAUDE_P_COMMAND: link });
+  assert.equal(explicit.status, 0, explicit.stderr);
+  assert.equal(installedEnv().CCMEM_CLAUDE_P_COMMAND, link);
+  assert.ok(explicit.stderr.includes('explicit CCMEM_CLAUDE_P_COMMAND'));
+  assert.ok(!installedEnv().PATH.split(':').includes(fakeClaudeDir));
+});
+
+
+test('fallback lifecycle refuses a foreign or malformed plist before stop or spawn', async () => {
+  await withFakeLaunchctl(async () => {
+    const foreignRoot = mkdtempSync(path.join(dataRoot, 'foreign-store-'));
+    const record = path.join(dataRoot, 'daemon-install-state.json');
+    const pid = path.join(dataRoot, 'daemon-wrapper.pid');
+    const wrapper = path.join(dataRoot, 'daemon-wrapper.sh');
+    const db = openDb();
+    try {
+      writeFileSync(record, JSON.stringify({ variant: 'container-fallback', node_path: process.execPath }));
+      writeFileSync(pid, '999999');
+      for (const body of [
+        `<key>CCMEM_DATA_ROOT</key><string>${foreignRoot.slice(1)}</string>`,
+        '<key>CCMEM_DATA_ROOT</key><data>bad</data>'
+      ]) {
+        writeFileSync(getLaunchAgentPath(), `<key>ProgramArguments</key><array><string>${process.execPath}</string></array><key>EnvironmentVariables</key><dict>${body}</dict>`);
+        const stop = await cmdAdminDaemon(db, { verb: 'stop' });
+        assert.equal(stop.status, 'refused');
+        assert.match(stop.reason, /serves|cannot read/);
+        assert.equal(readFileSync(pid, 'utf8'), '999999');
+        assert.equal((await cmdAdminDaemon(db, { verb: 'restart' })).status, 'refused');
+        assert.equal((await cmdAdminDaemon(db, { verb: 'start' })).status, 'refused');
+        assert.equal(maybeRespawnContainerFallback(db), false);
+        assert.equal(existsSync(wrapper), false);
+        assert.equal(existsSync(path.join(foreignRoot, 'global.db')), false);
+        assert.equal(readLaunchctlLog(), '');
+      }
+    } finally {
+      db.close();
+      rmSync(record, { force: true });
+      rmSync(pid, { force: true });
+    }
+  });
+});
+
+
+test('install and restart refuse a plist symlink without touching its target', async () => {
+  const target = path.join(dataRoot, 'do-not-write.txt');
+  writeFileSync(target, 'unchanged surrogate');
+  symlinkSync(target, getLaunchAgentPath());
+  const { fakeClaudePath } = createFakeClaudeBinary('symlink-install-claude');
+  const install = runCliInstall({ CCMEM_CLAUDE_P_COMMAND: fakeClaudePath });
+  assert.equal(install.status, 1, install.stderr);
+  assert.match(install.stderr, /expected a regular plist file/);
+  await withFakeLaunchctl(async () => {
+    const db = openDb();
+    try {
+      const restart = await cmdAdminDaemon(db, { verb: 'restart' });
+      assert.equal(restart.status, 'refused');
+      assert.match(restart.reason, /not a symlink/);
+      assert.equal(readLaunchctlLog(), '');
+    } finally {
+      db.close();
+    }
+  });
+  assert.equal(readFileSync(target, 'utf8'), 'unchanged surrogate');
+});
+
+
+test('install never publishes a partial plist and restores the unloaded job', async () => {
+  await withFakeLaunchctl(async () => {
+    const fs = (await import('node:fs')).default;
+    const { syncBuiltinESMExports } = await import('node:module');
+    const { fakeClaudePath } = createFakeClaudeBinary('partial-install-claude');
+    writeFakeLaunchctlScript(launchdLifecycleScript());
+    assert.equal(runCliInstall({ CCMEM_CLAUDE_P_COMMAND: fakeClaudePath }).status, 0);
+    const file = getLaunchAgentPath();
+    chmodSync(file, 0o640);
+    const before = readFileSync(file, 'utf8');
+    const write = fs.writeFileSync;
+    const previousEnv = process.env;
+    process.env = { ...previousEnv, CCMEM_CLAUDE_P_COMMAND: fakeClaudePath, ANTHROPIC_SMALL_FAST_MODEL: 'new-local-model' };
+    const db = openDb();
+    try {
+      let injected = false;
+      fs.writeFileSync = (target, value, options) => {
+        if (typeof target === 'number' && typeof value === 'string' && value.startsWith('<?xml')) {
+          injected = true;
+          write(target, value.slice(0, 32));
+          throw Object.assign(new Error('synthetic partial write'), { code: 'ENOSPC' });
+        }
+        return write(target, value, options);
+      };
+      syncBuiltinESMExports();
+      clearLaunchctlLog();
+      const failed = await cmdAdminDaemon(db, { verb: 'install' });
+      assert.equal(injected, true);
+      assert.equal(failed.status, 'install_failed');
+      assert.match(failed.reason, /ENOSPC.*reloaded the previous plist/);
+      assert.equal(readFileSync(file, 'utf8'), before);
+      assert.equal(statSync(file).mode & 0o777, 0o640);
+      assert.deepEqual(launchctlVerbs().filter((verb) => verb !== 'print'), ['bootout', 'bootstrap']);
+    } finally {
+      fs.writeFileSync = write;
+      syncBuiltinESMExports();
+      process.env = previousEnv;
+      db.close();
+    }
+  });
 });

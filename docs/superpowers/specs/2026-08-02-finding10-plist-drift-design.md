@@ -710,3 +710,29 @@ renderer assertion and two installed-command restart criteria. The daemon-harden
 its fake Claude explicitly. Keep the other lifecycle and #625 criteria, using isolated shared fixtures for their fake
 binaries. The rotate-log case already sets an explicit fake Claude. List actual amendments and mark them with the
 session's ruling in the implementation.
+
+### C.10 Implementation review resolution (2026-12-03, Orca session 74135111, Claude Opus 5.5)
+
+This section supersedes the unsafe lifecycle edges in C.9, as requested in the implementation review of `0b332b6`.
+
+- Install and restart replace the plist by renaming a synced staging file on the same filesystem. Stage privately;
+  preserve a regular target's mode, otherwise use `0600` on first install. Refuse a symlink or non-regular target;
+  do not truncate or follow it. Never replace a target whose file identity or mtime changed since it was inspected.
+  If replacement fails after bootout, attempt to bring the daemon back on the unchanged plist and report the I/O
+  failure (`plist_io` for restart) separately from startup success or failure.
+- Install replaces the plist only after launchd accepts bootout (including already unloaded) and the ordinary lock
+  wait. A refused bootout leaves both disk and loaded definition alone, so an identical retry still reloads the job.
+- Before stop, restart, or start (including opportunistic wrapper respawn), an existing plist must be readable,
+  provide valid program arguments and environment, and serve the same effective store as the caller. Resolve installed
+  relative roots from `/`, and run the installed wrapper from `/`, matching launchd. The caller still resolves its own
+  store from its working directory. A malformed existing plist never grants permission to use the calling shell's
+  environment. A legacy fallback without a plist keeps its old no-plist behavior.
+- Bare commands search for executable files, skipping denied matches and continuing along PATH. An implicit executable
+  symlink into a session directory is not stable even if its parent is. Exclude that directory during install discovery
+  so a PATH-based backend cannot select the discarded executable later. Explicit Claude overrides still win and warn.
+
+Acceptance uses fake launchctl and disposable stores: observe old bytes, mode and startup payload after injected rename
+failure; refuse a selected plist symlink without writing its target; leave old bytes after bootout failure and check the
+identical retry really reloads; refuse cross-store or malformed wrapper lifecycle without mutating either store; and
+check that non-executable files and implicit session links cannot shadow stable commands. Mutate each behavior in a
+local clone and observe its criterion fail.

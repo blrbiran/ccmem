@@ -754,7 +754,7 @@ function installNodePath() {
 // verb finishes with its own status, so whatever it was doing to the database is not cut off halfway. Any other stdout
 // error still fails as before.
 process.stdout.on('error', (error) => {
-  if (error?.code === 'EPIPE' || error?.code === 'ERR_STREAM_DESTROYED') return;
+  if (error?.code === 'EPIPE') return;
   throw error;
 });
 

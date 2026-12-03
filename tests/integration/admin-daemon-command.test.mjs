@@ -1867,6 +1867,43 @@ test('#525 an unknown admin daemon verb prints the usage and exits 64, not a sta
   assert.doesNotMatch(result.stderr, /\n\s+at /);
 });
 
+// #525: `admin daemon status bogus` ignored the extra word and ran status with exit 0, so a typo looked like an answer.
+test('#525 an argument a daemon verb does not take is a usage error (64), and nothing runs', () => {
+  for (const extra of [['status', 'bogus'], ['stop', 'now'], ['rotate-log', '--keep']]) {
+    const result = spawnSync(NODE, [CLI, 'admin', 'daemon', ...extra], { cwd: ROOT, env, encoding: 'utf8' });
+    // mutation: drop the per-verb argument check in cli.mjs -> status runs and exits 0, red
+    assert.equal(result.status, 64, `${extra.join(' ')}: ${result.stdout}${result.stderr}`);
+    assert.match(result.stderr, new RegExp(`ccmem: admin daemon ${extra[0]} does not take: ${extra.slice(1).join(' ')}`));
+    assert.equal(result.stdout, '', 'nothing ran');
+  }
+});
+
+// #525: the CLI's top-level try had only a finally, so any unexpected error printed a raw Node stack trace.
+test('#525 an unexpected error prints one ccmem line and the diagnose hint, exit 1, no stack unless CCMEM_DEBUG=1', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'ccmem-525-'));
+  try {
+    const notADir = path.join(dir, 'file');
+    writeFileSync(notADir, 'x');
+    const run = (extra = {}) => spawnSync(NODE, [CLI, 'stats'], { cwd: ROOT, env: { ...env, CCMEM_DATA_ROOT: notADir, ...extra }, encoding: 'utf8' });
+    const result = run();
+    // mutation: remove the catch -> Node prints the stack ("    at ..."), red
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /^ccmem: EEXIST/m);
+    assert.match(result.stderr, /^ccmem: run `ccmem admin diagnose` to check/m);
+    assert.doesNotMatch(result.stderr, /\n\s+at /);
+    // mutation: print the stack unconditionally (or never) -> one of these two is red
+    assert.match(run({ CCMEM_DEBUG: '1' }).stderr, /\n\s+at /);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('#525 --help points at admin diagnose for troubleshooting', () => {
+  const result = spawnSync(NODE, [CLI, '--help'], { cwd: ROOT, env, encoding: 'utf8' });
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /^Something not working\? Run `ccmem admin diagnose` first/m);
+});
+
 // #581: `admin daemon status --json` ignored the flag and printed the text lines, so a script could not read the status.
 test('#581 admin daemon status --json prints the status fields as one JSON object', () => {
   const cliEnv = { ...env, CCMEM_LAUNCHCTL_BIN: fakeLaunchctlPath, CCMEM_LAUNCHCTL_LOG: fakeLaunchctlLog };

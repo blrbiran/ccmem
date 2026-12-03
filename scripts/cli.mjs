@@ -30,7 +30,7 @@ import { getOmpAgentDir, installOmp, uninstallOmp } from './lib/install/omp.mjs'
 import { getPiAgentDir, installPi, uninstallPi } from './lib/install/pi.mjs';
 import { sharedLoaderConflict, sharedLoaderMessage } from './lib/install/shared-dir.mjs';
 import { resolveHookNodePath } from './lib/install/node-path.mjs';
-import { loadConfig } from './lib/config.mjs';
+import { ConfigError, loadConfig } from './lib/config.mjs';
 import { parseMemoryId } from './lib/memory-id.mjs';
 import { getDataRoot } from './lib/paths.mjs';
 import { resolveProjectKey } from './lib/project-key.mjs';
@@ -114,7 +114,8 @@ function printHelp() {
     '  promote <id> [--global]\n' +
     '  resurrect [--quarantined|--alerts|--revalidation|--contradictions|--promote-candidates] [--all]\n' +
     '  install <codex|omp|pi>  add the ccmem hooks (codex) or extension (omp, pi) to the agent (backs up, shows the diff)\n' +
-    '  uninstall <codex|omp|pi> remove exactly what install added\n'
+    '  uninstall <codex|omp|pi> remove exactly what install added\n' +
+    '\nSomething not working? Run `ccmem admin diagnose` first: it checks the database, the daemon, the agent installs and hook coverage.\n'
   );
 }
 
@@ -305,6 +306,20 @@ if (verb === 'admin' && args[0] === 'daemon' && args[1] != null && args[1] !== '
   process.stderr.write(`ccmem: unknown admin daemon verb: ${args[1]}\n`);
   process.stderr.write(`usage: ccmem admin daemon <${DAEMON_VERBS.join('|')}>\n`);
   process.exit(64);
+}
+// #525: an argument a known daemon verb does not take (`status bogus`) was ignored and the verb ran with exit 0.
+// status takes --json, rotate-log takes --keep-bytes <N>; the others take nothing.
+// A help flag is left to the #615 handler (usage, runs nothing).
+if (verb === 'admin' && args[0] === 'daemon' && DAEMON_VERBS.includes(args[1]) && !args.some((arg) => arg === '--help' || arg === '-h')) {
+  const rest = args.slice(2);
+  const accepted = args[1] === 'status' ? rest.every((arg) => arg === '--json')
+    : args[1] === 'rotate-log' ? rest.length === 0 || (rest.length === 2 && rest[0] === '--keep-bytes')
+      : rest.length === 0;
+  if (!accepted) {
+    process.stderr.write(`ccmem: admin daemon ${args[1]} does not take: ${rest.join(' ')}\n`);
+    process.stderr.write('usage: ccmem admin daemon <status [--json]|start|stop|restart|install|uninstall|rotate-log [--keep-bytes N]>\n');
+    process.exit(64);
+  }
 }
 
 if (verb === 'admin' && args[0] === 'cron' && args[1] == null) {
@@ -2078,6 +2093,16 @@ try {
       process.stdout.write(`ccmem: resurrected ${kept}, archived ${forgotten}, skipped ${skipped}\n`);
     }
   }
+} catch (error) {
+  // #525: an unexpected error printed a bare Node stack trace. Say what failed and where to look; the stack only on
+  // request (CCMEM_DEBUG=1).
+  process.stderr.write(`ccmem: ${error?.message ?? String(error)}\n`);
+  // A config error names the file and the fault, and diagnose reads the same config, so it would only repeat it.
+  if (!(error instanceof ConfigError)) {
+    process.stderr.write('ccmem: run `ccmem admin diagnose` to check the database, the daemon and the installs (CCMEM_DEBUG=1 shows the stack)\n');
+  }
+  if (process.env.CCMEM_DEBUG === '1' && error?.stack) process.stderr.write(`${error.stack}\n`);
+  process.exitCode = 1;
 } finally {
   closeDb();
 }

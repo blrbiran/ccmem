@@ -70,6 +70,31 @@ export function migrationNotice(hookName, error) {
   return `ccmem: memory is off for this session -- ${error.message}`;
 }
 
+/**
+ * Spec 2026-12-03-read-on-pending-migration-design.md §3.3: memory still injected from the old schema while an additive
+ * migration is pending, and nothing saved. The command is the one MigrationRequiredError prints.
+ */
+export function frozenNotice({ version, target }) {
+  return `ccmem: memory is read-only for this session -- schema ${version}, code expects ${target}: memories are still injected, but nothing from this session is saved. Run \`ccmem admin daemon stop && ccmem admin migrate\`.`;
+}
+
+/** The metrics field that counts prompts served read-only (spec §3.4). */
+export function frozenMetricFields(db) {
+  return db.pendingMigration === undefined ? {} : { schema_pending: `${db.pendingMigration.version}->${db.pendingMigration.target}` };
+}
+
+/**
+ * Spec §2.2: while frozen, a SQLite error (one carrying `errcode`) means the code read something the pending migration
+ * adds (or tried a write a skip missed): memory is off, as it was before this design, and the person is told why. Any
+ * other error is not the migration's fault and is returned unchanged (review R-N4). The handlers throw what this returns.
+ */
+export async function frozenError(db, error) {
+  if (db.pendingMigration === undefined || error?.errcode === undefined) return error;
+  process.stderr.write(`ccmem: read-only view failed (${error.message})\n`);
+  const { MigrationRequiredError } = await import('./db.mjs');
+  return new MigrationRequiredError(db.pendingMigration.version, db.pendingMigration.target);
+}
+
 export async function withHookSafety(hookName, timeoutMs, fn, tEntry = process.hrtime.bigint()) {
   const tBusinessStart = process.hrtime.bigint();
   let result;

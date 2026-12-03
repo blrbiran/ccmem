@@ -9,6 +9,7 @@ import { attributionOf, storableAgent } from '../lib/agents.mjs';
 import { runSessionStartMiniPrelude } from '../lib/tier15.mjs';
 import { proposalNotice } from '../daemon/backend-state.mjs';
 import { INJECTABLE_WHERE } from '../lib/injectable.mjs';
+import { frozenError, frozenMetricFields, frozenNotice } from '../lib/hook-safety.mjs';
 import {
   boundedInlineContext,
   cleanupStaleContextFiles,
@@ -97,7 +98,10 @@ export async function handleSessionStart(hookData) {
   const agent = hookData.ccmem_agent ?? 'claude-code';
   // #577: what the rows record; NULL for an unrecognised --agent, and only a CHECK-admitted value in recent_injections.
   const attribution = attributionOf(hookData);
-  const db = openDb();
+  // Spec 2026-12-03-read-on-pending-migration-design.md §3.2: with only additive migrations pending the store is read
+  // as it is, on a read-only connection ("frozen"); every write below is skipped and the person is told.
+  const db = openDb({ readStale: true });
+  const frozen = db.pendingMigration !== undefined;
 
   try {
     const mode = getMode(db);
@@ -149,7 +153,7 @@ export async function handleSessionStart(hookData) {
       return { additionalContext: '' };
     }
 
-    upsertSessionContext(db, hookData.session_id, projectKey, attribution);
+    if (!frozen) upsertSessionContext(db, hookData.session_id, projectKey, attribution);
 
     let notice = null;
     let inlineStable = '';
@@ -161,13 +165,15 @@ export async function handleSessionStart(hookData) {
       try {
         notice = proposalNotice(db);
       } catch (error) {
+        // Spec §2.2 (review R-S1): while frozen a SQLite error is the pending migration's, not a lookup to shrug off.
+        if (frozen && error?.errcode !== undefined) throw error;
         process.stderr.write(`ccmem: llm proposal lookup failed (${error.message})\n`);
       }
       // An existing file is rewritten even when both are empty, so a notice
       // the human already answered does not linger in it.
       if (stableRows.length || notice || existsSync(getContextFilePath(hookData.cwd, hookData.session_id))) {
         try {
-          const result = writeContextFile(hookData.cwd, [], hookData.session_id, db, { stableRows, projectKey, notice });
+          const result = writeContextFile(hookData.cwd, [], hookData.session_id, frozen ? null : db, { stableRows, projectKey, notice });
           injectedIds = result.stableIds;
           inlineStable = result.stableText;
         } catch (error) {
@@ -175,17 +181,19 @@ export async function handleSessionStart(hookData) {
         }
       }
       // Only the rows that landed in the file count as injected.
-      if (hookData.session_id && injectedIds.length && !disableScopeIsolation) {
+      if (hookData.session_id && injectedIds.length && !disableScopeIsolation && !frozen) {
         writeRecentInjection(db, hookData.session_id, 0, 'session_start', injectedIds, null, storableAgent(attribution));
       }
-    } else if (hookData.session_id && stableContext && !disableScopeIsolation) {
+    } else if (hookData.session_id && stableContext && !disableScopeIsolation && !frozen) {
       const injectedIds = [...new Set(rows.flatMap((row) => parseMemberIds(row.member_ids)))];
       writeRecentInjection(db, hookData.session_id, 0, 'session_start', injectedIds, null, storableAgent(attribution));
     }
 
-    try {
-      runSessionStartMiniPrelude(db);
-    } catch {}
+    if (!frozen) {
+      try {
+        runSessionStartMiniPrelude(db);
+      } catch {}
+    }
 
     // File-based: the conversation gets the short, fixed read instruction
     // only, identical on every call of a session (stable cache prefix).
@@ -195,10 +203,13 @@ export async function handleSessionStart(hookData) {
     const additionalContext = useFileBased
       ? [buildReadInstruction(hookData.session_id, agent), notice].filter(Boolean).join('\n')
       : stableContext;
+    const frozenFields = frozen ? { _systemMessage: frozenNotice(db.pendingMigration), _metricFields: frozenMetricFields(db) } : {};
     if (inlineBounded) {
-      return { additionalContext: boundedInlineContext([notice, inlineStable], additionalContext) };
+      return { additionalContext: boundedInlineContext([notice, inlineStable], additionalContext), ...frozenFields };
     }
-    return { additionalContext };
+    return { additionalContext, ...frozenFields };
+  } catch (error) {
+    throw await frozenError(db, error);
   } finally {
     db.close();
   }

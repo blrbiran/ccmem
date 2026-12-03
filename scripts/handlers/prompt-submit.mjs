@@ -3,6 +3,7 @@ import { openDb } from '../lib/db.mjs';
 import { inferPositiveFeedback, inferPrevTurnOutcome } from '../lib/feedback.mjs';
 import { loadConfig } from '../lib/config.mjs';
 import { boundedInlineContext, clearContextFile, contextFileName, selectStableRows, writeContextFile } from '../lib/context-file.mjs';
+import { frozenError, frozenMetricFields } from '../lib/hook-safety.mjs';
 import { getMode } from '../lib/mode.mjs';
 import { resolveProjectKey } from '../lib/project-key.mjs';
 import { getNextPromptIdx, writeRecentInjection } from '../lib/recent-injections.mjs';
@@ -38,7 +39,10 @@ function upsertSessionContext(db, sessionId, projectKey, agent) {
 }
 
 export async function handlePromptSubmit(hookData) {
-  const db = openDb();
+  // Spec 2026-12-03-read-on-pending-migration-design.md §3.2: frozen = an additive migration is pending and this is a
+  // read-only connection; the retrieval still runs, every write is skipped.
+  const db = openDb({ readStale: true });
+  const frozen = db.pendingMigration !== undefined;
 
   try {
     const mode = getMode(db);
@@ -59,7 +63,7 @@ export async function handlePromptSubmit(hookData) {
     // below take only a value their CHECK admits ('pi' since migration 024).
     const attribution = attributionOf(hookData);
     const agent = storableAgent(attribution);
-    upsertSessionContext(db, hookData.session_id, projectKey, attribution);
+    if (!frozen) upsertSessionContext(db, hookData.session_id, projectKey, attribution);
 
     // #583: shadowOr only measures (ids/counts/cosines/timings into the metrics line); the injected rows are unchanged.
     const retrieval = await retrieveMemories(db, hookData.prompt ?? '', projectKey, config, {
@@ -68,7 +72,7 @@ export async function handlePromptSubmit(hookData) {
     });
     const disableScopeIsolation = config?.eval?.disable_scope_isolation === true;
 
-    if (hookData.session_id) {
+    if (hookData.session_id && !frozen) {
       inferPrevTurnOutcome(db, hookData.session_id, hookData.prompt ?? '');
       if (config.feedback?.l1_positive?.enabled !== false) {
         inferPositiveFeedback(
@@ -101,6 +105,7 @@ export async function handlePromptSubmit(hookData) {
         try {
           notice = proposalNotice(db);
         } catch (error) {
+          if (frozen && error?.errcode !== undefined) throw error;
           process.stderr.write(`ccmem: llm proposal lookup failed (${error.message})\n`);
         }
         if (rows.length || stableRows.length || notice) {
@@ -115,22 +120,25 @@ export async function handlePromptSubmit(hookData) {
               deliveredStableIds = new Set();
             }
           }
-          const result = writeContextFile(hookData.cwd, rows, hookData.session_id, db, { stableRows, projectKey, notice, deliveredStableIds });
+          const result = writeContextFile(hookData.cwd, rows, hookData.session_id, frozen ? null : db, { stableRows, projectKey, notice, deliveredStableIds });
           contextFileWritten = result.written;
           contextFileBytes = result.bytes;
           inlineRetrieved = result.retrievedText;
           const delivered = new Set(result.retrievedIds);
           injectedRows = rows.filter((row) => delivered.has(row.id));
         } else {
-          contextFileBytes = clearContextFile(hookData.cwd, hookData.session_id, db);
+          contextFileBytes = clearContextFile(hookData.cwd, hookData.session_id, frozen ? null : db);
         }
       } catch (error) {
+        // Spec §2.2 (review R-S1): logging a SQLite error here while frozen would leave the previous prompt's context
+        // file in place as if it were this prompt's answer.
+        if (frozen && error?.errcode !== undefined) throw error;
         process.stderr.write(`ccmem: context file write failed (${error.message})\n`);
         contextFileBytes = -1;
       }
     }
 
-    if (hookData.session_id && injectedRows.length && !disableScopeIsolation) {
+    if (hookData.session_id && injectedRows.length && !disableScopeIsolation && !frozen) {
       const injectedIds = injectedRows.map((row) => row.id);
       const promptIdx = getNextPromptIdx(db, hookData.session_id);
       writeRecentInjection(
@@ -196,9 +204,12 @@ export async function handlePromptSubmit(hookData) {
         context_file_written: useFileBased ? contextFileWritten : false,
         context_file_bytes: useFileBased ? contextFileBytes : null,
         additional_context_empty: inlineBounded ? additionalContext === '' : useFileBased,
-        ...(retrieval.shadowOr ? { shadow_or: retrieval.shadowOr } : {})
+        ...(retrieval.shadowOr ? { shadow_or: retrieval.shadowOr } : {}),
+        ...frozenMetricFields(db)
       }
     };
+  } catch (error) {
+    throw await frozenError(db, error);
   } finally {
     db.close();
   }

@@ -343,11 +343,14 @@ function readQueryEmbeddingCache(db, promptText, sig) {
     return null;
   }
 
-  db.prepare(
-    `UPDATE query_embedding_cache
-     SET hit_count = hit_count + 1
-     WHERE prompt_hash = ?`
-  ).run(hash);
+  // Spec 2026-12-03 §3.2: a frozen (read-only, pending-migration) connection reads the cache and counts nothing.
+  if (db.pendingMigration === undefined) {
+    db.prepare(
+      `UPDATE query_embedding_cache
+       SET hit_count = hit_count + 1
+       WHERE prompt_hash = ?`
+    ).run(hash);
+  }
 
   return {
     hash,
@@ -623,13 +626,16 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
     try {
       [queryVec] = await provider.embed([promptText], config);
       queryVec = toFloat32Vec(queryVec);
-      recordEmbedSuccess(db);
-      if (sig && queryVec) {
-        writeQueryEmbeddingCache(db, promptText, sig, queryVec);
+      // Spec 2026-12-03 §3.2: frozen ⇒ no circuit or cache bookkeeping; the vector is used, nothing is written.
+      if (db.pendingMigration === undefined) {
+        recordEmbedSuccess(db);
+        if (sig && queryVec) {
+          writeQueryEmbeddingCache(db, promptText, sig, queryVec);
+        }
       }
     } catch (error) {
       embedMs = Date.now() - tEmbed;
-      recordEmbedFailure(db, config);
+      if (db.pendingMigration === undefined) recordEmbedFailure(db, config);
       process.stderr.write(`ccmem: embedding API failed (${error.message}), falling back to lexical retrieval\n`);
       const lexical = lexicalRetrieve(db, promptText, promptTokens, projectKey, config, limit, useFts, ftsQuery, fusedFirst, gate);
       return {

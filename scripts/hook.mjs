@@ -47,7 +47,8 @@ async function isBlacklistedSession(sessionId) {
   }
 
   const { openDb } = await import('./lib/db.mjs');
-  const db = openDb();
+  // Spec 2026-12-03 §3.2: a read; with only additive migrations pending it reads the old schema read-only.
+  const db = openDb({ readStale: true });
 
   try {
     const row = db.prepare(

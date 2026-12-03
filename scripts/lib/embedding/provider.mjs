@@ -48,7 +48,9 @@ function resolveCircuitConfig(config = null) {
 function readConfigKv(key) {
   let db;
   try {
-    db = openDb();
+    // Spec 2026-12-03 §3.2: required while an additive migration is pending -- with `null` here an `admin semantic off`
+    // in config_kv would be ignored and the config file's provider (possibly paid) called.
+    db = openDb({ readStale: true });
     const row = db.prepare(`SELECT value FROM config_kv WHERE key = ?`).get(key);
     return row?.value ?? null;
   } catch {
@@ -148,6 +150,10 @@ export function getProviderWithCircuit(db, config = null) {
     return { provider: null, circuit: 'open' };
   }
 
+  // Spec 2026-12-03 §3.2: a frozen connection cannot record the probe, so an open circuit stays open until migrated.
+  if (db.pendingMigration !== undefined) {
+    return { provider: null, circuit: 'open' };
+  }
   writeConfigKv(db, CIRCUIT_KEYS.lastProbe, now);
   return { provider, circuit: 'half-open' };
 }

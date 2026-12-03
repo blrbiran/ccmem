@@ -1791,6 +1791,10 @@ try {
       for (const { value, calls } of result.unrecognised_agents) {
         process.stdout.write(`Hooks    : ${calls} hook calls from an unrecognised agent '${value}'\n`);
       }
+      // #579: sessions that start but never run the prompt hook get no per-prompt retrieval, and nothing else says so.
+      for (const row of result.hook_calls_by_agent.agents.filter((entry) => entry.no_prompt_coverage)) {
+        process.stdout.write(`WARN     : ${row.agent} ran ${row.session_start} session starts and 0 prompt hooks in the last ${result.hook_calls_by_agent.days} days -- none of its prompts got per-prompt memory retrieval (see #579; omp runs no prompt hook for turns another extension starts)\n`);
+      }
       if (result.injections_by_agent_24h?.length) {
         const parts = result.injections_by_agent_24h.map((row) => `${row.agent ?? 'unattributed'} ${row.injections} (${row.sessions} sessions)`);
         process.stdout.write(`Injected : last 24h by agent: ${parts.join(', ')}\n`);

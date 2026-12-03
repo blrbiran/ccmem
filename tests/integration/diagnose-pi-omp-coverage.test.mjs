@@ -168,3 +168,31 @@ test('#577/#525: diagnose counts injections per agent in the last 24 h, and --js
   assert.deepEqual(parsed.injections_by_agent_24h.find((row) => row.agent === 'codex'), { agent: 'codex', injections: 1, sessions: 1 });
   assert.equal(typeof parsed.db.schema_version, 'number');
 });
+
+// #579 itself: pi and omp ran for days with session_start and stop in metrics.jsonl and no prompt_submit at all -- their
+// turns were all started by extension messages, which ran no prompt hook -- and every readout looked healthy. diagnose
+// now names an agent whose sessions start but whose prompts never reach the prompt hook.
+test('an agent that starts sessions but never runs the prompt hook is named (#579)', async () => {
+  const runHook = (mode, agent, sessionId, extra = {}) => {
+    const run = spawnSync(NODE, ['--no-warnings', '--experimental-sqlite', HOOK, mode, '--agent', agent],
+      { cwd, env, encoding: 'utf8', input: JSON.stringify({ session_id: sessionId, cwd, ...extra }) });
+    assert.equal(run.status, 0, run.stderr);
+  };
+  runHook('session-start', 'omp', 'omp-cov-1');
+  runHook('session-start', 'omp', 'omp-cov-2');
+  runHook('session-start', 'pi', 'pi-cov-1');
+  runHook('prompt-submit', 'pi', 'pi-cov-1', { prompt: 'how does the daemon restart' });
+
+  const text = diagnose();
+  // mutation: drop the WARN loop in cli.mjs (or make no_prompt_coverage always false) -> no line, red
+  assert.match(text, /^WARN {5}: omp ran 2 session starts and 0 prompt hooks in the last 14 days -- none of its prompts got per-prompt memory retrieval/m);
+  // mutation: drop the prompt_submit === 0 condition -> pi is named too, red
+  assert.doesNotMatch(text, /^WARN {5}: pi ran/m, 'pi ran its prompt hook');
+  const { hook_calls_by_agent: calls } = await diagnoseResult();
+  assert.equal(calls.days, 14);
+  const omp = calls.agents.find((row) => row.agent === 'omp');
+  assert.equal(omp.session_start, 2);
+  assert.equal(omp.prompt_submit, 0);
+  assert.equal(omp.no_prompt_coverage, true);
+  assert.equal(calls.agents.find((row) => row.agent === 'pi').no_prompt_coverage, false);
+});

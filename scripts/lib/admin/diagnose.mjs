@@ -1367,6 +1367,24 @@ export function unrecognisedAgentCalls(days) {
   return [...counts].map(([value, calls]) => ({ value, calls }));
 }
 
+/**
+ * #579: hook calls per agent from metrics.jsonl. An agent whose sessions start (session_start > 0) but never run the
+ * prompt hook (prompt_submit = 0) looks healthy on every other readout, yet none of its prompts gets per-prompt
+ * retrieval -- pi and omp ran that way for days (their turns were all started by extension messages). Attributed
+ * lines only: a NULL agent is a pre-#576 line or an unrecognised id (counted by unrecognisedAgentCalls).
+ */
+export function hookCallsByAgent(days) {
+  const counts = new Map();
+  for (const line of readMetricsLines(days)) {
+    if (typeof line.agent !== 'string' || !line.agent) continue;
+    if (line.hook !== 'session_start' && line.hook !== 'prompt_submit' && line.hook !== 'stop') continue;
+    const row = counts.get(line.agent) ?? { agent: line.agent, session_start: 0, prompt_submit: 0, stop: 0 };
+    row[line.hook] += 1;
+    counts.set(line.agent, row);
+  }
+  return [...counts.values()].map((row) => ({ ...row, no_prompt_coverage: row.session_start > 0 && row.prompt_submit === 0 }));
+}
+
 function injectionsByAgent(db, now) {
   try {
     return db.prepare(
@@ -1467,6 +1485,7 @@ export async function cmdAdminDiagnose(
     omp_sessions_24h: treeSessionReach(db, 'omp', { sessionsDir: path.join(getOmpAgentDir(), 'sessions') }),
     pi_sessions_24h: treeSessionReach(db, 'pi', { sessionsDir: process.env.PI_CODING_AGENT_SESSION_DIR || path.join(getPiAgentDir(), 'sessions') }),
     unrecognised_agents: unrecognisedAgentCalls(days),
+    hook_calls_by_agent: { days, agents: hookCallsByAgent(days) },
     // #577 criterion 1: injections per agent in the last 24 h (recent_injections.agent; NULL = rows from before
     // attribution, or an agent recorded as unknown), so "is ccmem reaching omp/pi/codex" is a count, not a guess.
     injections_by_agent_24h: injectionsByAgent(db, Date.now()),

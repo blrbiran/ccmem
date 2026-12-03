@@ -137,7 +137,7 @@ test('session_start leaves no marker when the hook has no instruction, so a late
   assert.deepEqual(sess.branch, []);
 });
 
-test('a user before_agent_start runs prompt-submit --agent pi and returns its context; a custom one runs nothing', async () => {
+test('a user before_agent_start runs prompt-submit --agent pi and returns its context', async () => {
   const sess = session();
   const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('UserPromptSubmit', 'X') });
   const pi = load(sess, spawnImpl);
@@ -149,14 +149,43 @@ test('a user before_agent_start runs prompt-submit --agent pi and returns its co
     session_id: 's1', cwd: '/work/repo', transcript_path: '/pi/sessions/s1.jsonl', prompt: 'fix the flaky test'
   });
 
-  // A run started by an extension's own custom message (pi.sendMessage with triggerTurn) is not a person's prompt.
-  const custom = { type: 'before_agent_start', messageType: 'custom', message: { role: 'custom', customType: 'other', content: 'x' }, systemPrompt: 'S' };
-  // mutation: drop the messageType guard -> prompt-submit runs on it, red
-  assert.equal(await pi.handlers.before_agent_start(custom, ctx(sess)), undefined);
-  assert.equal(calls.length, 1);
-
   const empty = load(sess, fakeSpawn({ stdout: hookOutput('UserPromptSubmit', '') }).spawnImpl);
   assert.equal(await empty.handlers.before_agent_start(userEvent('p'), ctx(sess)), undefined);
+});
+
+// #579: on this machine every pi session was a cafe barista; each of its runs starts from a cafe order sent as an
+// extension custom message with triggerTurn, never from a typed prompt. When custom-started runs ran nothing, pi had
+// 34 session starts and zero prompt_submit in metrics.jsonl: no session ever got per-prompt retrieval.
+const customEvent = (message) => ({ type: 'before_agent_start', messageType: 'custom', message, systemPrompt: 'S', systemPromptOptions: {} });
+
+test('a run started by another extension\'s custom message (a cafe order) runs prompt-submit with its text (#579)', async () => {
+  const sess = session();
+  const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('UserPromptSubmit', 'X') });
+  const pi = load(sess, spawnImpl);
+
+  // mutation: restore the messageType === 'user' guard -> no spawn, red
+  const order = customEvent({ role: 'custom', customType: 'cafe-order', content: 'Order 7: fix the flaky test', display: true });
+  assert.deepEqual(await pi.handlers.before_agent_start(order, ctx(sess)), { message: { customType: 'ccmem', content: 'X', display: false } });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args.slice(-3), ['prompt-submit', '--agent', 'pi']);
+  assert.equal(JSON.parse(calls[0].child.stdinText()).prompt, 'Order 7: fix the flaky test');
+
+  // Block content: the text blocks, joined; images carry no query.
+  const blocks = customEvent({ role: 'custom', customType: 'cafe-team', content: [{ type: 'text', text: 'a' }, { type: 'image', data: 'x' }, { type: 'text', text: 'b' }] });
+  await pi.handlers.before_agent_start(blocks, ctx(sess));
+  // mutation: take only the first block -> prompt 'a', red
+  assert.equal(JSON.parse(calls[1].child.stdinText()).prompt, 'a\nb');
+
+  // Nothing to retrieve for: ccmem's own message, an image-only message, no message. None spawns.
+  // mutation: drop the customType === 'ccmem' exclusion -> a spawn, red
+  for (const message of [
+    { role: 'custom', customType: 'ccmem', content: 'injected memories' },
+    { role: 'custom', customType: 'other', content: [{ type: 'image', data: 'x' }] },
+    undefined
+  ]) {
+    assert.equal(await pi.handlers.before_agent_start(customEvent(message), ctx(sess)), undefined);
+  }
+  assert.equal(calls.length, 2);
 });
 
 test('agent_settled runs stop with the session file; session_shutdown runs nothing', async () => {

@@ -19,8 +19,11 @@ import {
  *                         extension, and a nextTurn message is only queued, so neither memory nor the session's
  *                         messages can say "already sent". A non-context marker entry (appendEntry, customType
  *                         'ccmem-instruction') on the active branch does.
- *   before_agent_start -> prompt-submit, for a person's prompt only (messageType 'user'); returns the hook's
- *                         additionalContext, if any, as a hidden ccmem message
+ *   before_agent_start -> prompt-submit, for every run that starts from text: a typed prompt (messageType 'user')
+ *                         or another extension's custom message with triggerTurn (messageType 'custom', e.g. a
+ *                         cafe order). Returns the hook's additionalContext, if any, as a hidden ccmem message.
+ *                         #579: custom-started runs used to run nothing, and on this machine every pi session was
+ *                         a cafe barista whose turns all start that way -- so pi never ran prompt-submit at all.
  *   agent_settled      -> stop: hands the session file to ccmem's learner once the run has fully settled
  *
  * print and json runs, and ccmem's own children (CCMEM_INTERNAL=1), run nothing. Every handler resolves, never
@@ -29,7 +32,7 @@ import {
  * Kept to erasable TypeScript so Node's native type stripping can import it in tests; pi loads it with jiti.
  */
 
-// Structural slices of pi's extension API, checked against pi 1.6.0 (dist/core/extensions/types.d.ts,
+// Structural slices of pi's extension API, checked against pi 1.6.0 and 1.7.0 (dist/core/extensions/types.d.ts,
 // dist/core/session-manager.d.ts). Only what this file uses is declared.
 interface PiBranchEntry {
   type: string;
@@ -46,7 +49,12 @@ interface PiContext extends NotifyContext {
   };
 }
 
-type PiBeforeAgentStartEvent = { messageType: 'user'; prompt: string } | { messageType: 'custom' };
+// pi 1.7.0: a custom message's content is a string or an array of text/image blocks.
+type PiCustomContent = string | Array<{ type: string; text?: string }>;
+
+type PiBeforeAgentStartEvent =
+  | { messageType: 'user'; prompt: string }
+  | { messageType: 'custom'; message?: { customType?: string; content?: PiCustomContent } };
 
 interface PiExtensionApi {
   on(event: 'session_start', handler: (event: unknown, ctx: PiContext) => Promise<undefined>): void;
@@ -59,6 +67,29 @@ interface PiExtensionApi {
 export type CcmemPiExtensionOptions = HookRunnerOptions;
 
 const INSTRUCTION_MARKER = 'ccmem-instruction';
+
+// The text a run starts from, or '' when there is none to retrieve for. ccmem's own messages never start a run
+// (they are nextTurn), but are excluded anyway so a future triggerTurn of ours cannot feed itself.
+export function runPrompt(event: PiBeforeAgentStartEvent): string {
+  if (event.messageType === 'user') {
+    return typeof event.prompt === 'string' ? event.prompt : '';
+  }
+  const message = event.messageType === 'custom' ? event.message : undefined;
+  if (!message || message.customType === 'ccmem') {
+    return '';
+  }
+  const content = message.content;
+  if (typeof content === 'string') {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return '';
+  }
+  return content
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n');
+}
 
 export function createCcmemPiExtension(opts: CcmemPiExtensionOptions): (pi: PiExtensionApi) => void {
   const skip = (ctx: PiContext) => skipped('pi', ctx);
@@ -99,8 +130,9 @@ export function createCcmemPiExtension(opts: CcmemPiExtensionOptions): (pi: PiEx
 
     pi.on('before_agent_start', async (event, ctx) => {
       try {
-        if (event.messageType === 'user' && !skip(ctx)) {
-          return promptMessage(await runHook(opts, 'pi', 'prompt-submit', { ...sessionInput(ctx), prompt: event.prompt }));
+        const prompt = runPrompt(event);
+        if (prompt.trim() !== '' && !skip(ctx)) {
+          return promptMessage(await runHook(opts, 'pi', 'prompt-submit', { ...sessionInput(ctx), prompt }));
         }
       } catch {
         // Never let ccmem break the turn.

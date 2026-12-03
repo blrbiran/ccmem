@@ -251,7 +251,7 @@ function stableLineBytes(row) {
 // alone is MBs on real data). A row that does not fit is skipped and the fill
 // goes on; a row too big for the section on its own is named on stderr, and
 // any cut is reported (spec A4).
-function buildStableSection(projectKey, stableRows) {
+function buildStableSection(projectKey, stableRows, { quiet = false } = {}) {
   const rows = stableRows ?? [];
   const isProject = (row) => row.scope === 'project';
   const pinned = rows.filter((row) => row.pinned);
@@ -289,18 +289,40 @@ function buildStableSection(projectKey, stableRows) {
     }
   }
 
-  for (const row of rows) {
+  for (const row of quiet ? [] : rows) {
     const soloBytes = Buffer.byteLength(renderStableContext(projectKey, [row]), 'utf8');
     if (soloBytes > STABLE_SECTION_MAX_BYTES) {
       process.stderr.write(`ccmem: stable row m${row.id} skipped (${soloBytes}B > ${STABLE_SECTION_MAX_BYTES}B section)\n`);
     }
   }
-  if (kept.length < rows.length) {
+  if (!quiet && kept.length < rows.length) {
     process.stderr.write(`ccmem: stable section trimmed to ${kept.length} of ${rows.length} mems\n`);
   }
   // ids in file order (renderStableContext puts [GLOBAL] before [PROJECT]).
   const ids = [...kept.filter((row) => !isProject(row)), ...kept.filter(isProject)].map((row) => row.id);
   return { text, ids };
+}
+
+/**
+ * #585 criterion 5: how much of a project's stable context actually reaches a session. The same selection and fill
+ * as a real write (selectStableRows, then buildStableSection), without writing or logging: `fit` rows of the
+ * `injectable` ones the caches name (`members` counts every cached id, including rows no longer injectable).
+ */
+export function stableSectionFit(db, projectKey) {
+  const scopes = ['global', ...(projectKey ? [`project:${projectKey}`] : [])];
+  const members = db.prepare(`SELECT member_ids FROM injection_cache WHERE scope IN (${scopes.map(() => '?').join(', ')})`)
+    .all(...scopes).flatMap((row) => parseMemberIds(row.member_ids));
+  const rows = selectStableRows(db, projectKey);
+  const { ids } = buildStableSection(projectKey, rows, { quiet: true });
+  const kept = new Set(ids);
+  const count = (scope, list) => list.filter((row) => row.scope === scope).length;
+  return {
+    members: new Set(members).size,
+    injectable: rows.length,
+    fit: ids.length,
+    global: { injectable: count('global', rows), fit: count('global', rows.filter((row) => kept.has(row.id))) },
+    project: { injectable: count('project', rows), fit: count('project', rows.filter((row) => kept.has(row.id))) }
+  };
 }
 
 function nextPromptIdx(db, sessionId) {

@@ -1700,6 +1700,13 @@ try {
         }
         process.stdout.write('    Run /ccmem:forget mNNN to remove, or wait for adaptive decay.\n');
       }
+      // #585 criterion 5: the stable section is capped at 4 KiB; say how much of each scope's cache reaches a session.
+      if (inj.stable_fit.length > 0) {
+        process.stdout.write('\n  Stable section (4 KiB; global rows + the project\'s)\n');
+        for (const row of inj.stable_fit) {
+          process.stdout.write(`    ${row.scope}: stable: ${row.fit} of ${row.injectable} fit (global ${row.global.fit}/${row.global.injectable}, project ${row.project.fit}/${row.project.injectable}); ${row.members - row.injectable} cached ids no longer injectable\n`);
+        }
+      }
       process.stdout.write(`\n  Never injected (30d, active): ${inj.never_count} memories\n`);
       if (inj.never_count > 0) {
         process.stdout.write('    Run /ccmem:list --never-injected to see them.\n');

@@ -11,6 +11,7 @@ import { currentEmbeddingSig } from '../embedding/signature.mjs';
 import { codexHookTrust, getCodexHome } from '../install/codex.mjs';
 import { readManifest } from '../install/manifest.mjs';
 import { installedNodePaths } from '../install/node-path.mjs';
+import { stableSectionFit } from '../context-file.mjs';
 import { getOmpAgentDir } from '../install/omp.mjs';
 import { getPiAgentDir } from '../install/pi.mjs';
 import { getDataRoot } from '../paths.mjs';
@@ -1150,6 +1151,16 @@ function aggregateRetrievalTiming(days) {
   };
 }
 
+// #585 criterion 5: per project cache (global alone when there is none), how many stable rows fit the 4 KiB section.
+function stableFitByScope(db) {
+  try {
+    const projects = db.prepare("SELECT substr(scope, 9) AS key FROM injection_cache WHERE scope LIKE 'project:%' ORDER BY scope").all().map((row) => row.key);
+    return (projects.length ? projects : [null]).map((projectKey) => ({ scope: projectKey === null ? 'global' : `project:${projectKey}`, ...stableSectionFit(db, projectKey) }));
+  } catch {
+    return [];
+  }
+}
+
 function getInjectionDiagnostics(db, { days = 14, cfg = loadConfig() } = {}) {
   const rows = collectInjectionRows(db, days);
   const promptMetrics = readMetricsLines(days).filter((row) => row.hook === 'prompt_submit');
@@ -1215,6 +1226,7 @@ function getInjectionDiagnostics(db, { days = 14, cfg = loadConfig() } = {}) {
     low_threshold: lowThreshold,
     low_quality: decorated.filter((item) => item.avgFused < lowThreshold).slice(0, 10),
     never_count: countNeverInjected(db, 30),
+    stable_fit: stableFitByScope(db),
     perf,
     cache: {
       total_prompts: promptMetrics.length,

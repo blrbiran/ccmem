@@ -335,3 +335,24 @@ Text above is kept verbatim. The person approved §6 Q1 (a) and Q2 "widen the CH
    against 1,720,356 KB before (`du -sk`, 0.2 s sampling), i.e. ≈ 1.7 GB extra, mostly the 1,582,768,128-byte
    `global.db.bak.<ms>`. Rollback (2) from the header, run on the migrated copy, took 2.58 s and restored every number
    above exactly. The copy was deleted afterwards.
+
+## Correction (2026-12-03, Orca session `c9926f89`, implementing subagent, Claude Opus 5.5; on `8ad5126`)
+
+The text above is kept as written. Two places in it record the old pi rule, "`before_agent_start` with `messageType:
+'custom'` runs nothing": the §2.2 table row (`messageType: 'custom'` runs nothing) and §5 criterion 5 ("a `custom` one
+spawns nothing"). That rule was changed by commit `a8ec5fd`, `fix(pi): a run started by another extension's message runs
+the prompt hook; diagnose names agents with no prompt coverage (#579)`. Measured cause, from that commit: every pi
+session on the machine was a cafe barista whose turns start from another extension's custom message
+(`pi.sendMessage(…, { triggerTurn })`), so pi ran `session-start` and never `prompt-submit` (metrics.jsonl over 14
+days: pi 37 `session_start` / 0 `prompt_submit`).
+
+The rule now (`integrations/pi/ccmem-extension.ts`): pi's `before_agent_start` runs `prompt-submit --agent pi` for every
+run that starts from text -- a typed prompt (`messageType: 'user'`), or a custom message's text (`messageType:
+'custom'`: string content, or its text blocks joined) -- **except** ccmem's own message type (`customType: 'ccmem'`),
+which still runs nothing. Criterion 5's "a `custom` one spawns nothing" holds only for a ccmem custom message.
+
+Not fixed, and not changed by that commit: **omp** does not fire `before_agent_start` at all for turns another extension
+starts (`sendMessage` with `triggerTurn`), so those omp runs still get no `prompt-submit`. Read in
+`@oh-my-pi/pi-coding-agent` 18.17.0's source; the installed 19.4.1 is a compiled binary and was not checked.
+`admin diagnose` warns for an agent with session starts but no prompt hooks in its window, which is how an omp session
+of that kind shows up.

@@ -1192,7 +1192,8 @@ try {
       // #581: the same fields the text lines are made of, for scripts. plist_drift carries key names only, never values.
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     } else if (daemonVerb === 'status') {
-      const { missing_programs = [], session_path_dirs = [] } = result.plist_drift ?? {};
+      const { missing_programs = [], session_path_dirs = [], config_problem } = result.plist_drift ?? {};
+      if (config_problem) process.stderr.write(`ccmem: ${config_problem}\n`);
       if (missing_programs.length) {
         process.stderr.write(`ccmem: installed daemon programs missing: ${missing_programs.map((file) => JSON.stringify(file)).join(', ')}. If the installed nvm node was removed, or to select a replacement, run \`ccmem admin daemon install\`.\n`);
       }

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { backendOrder, describeBackendState, preferredBackend } from '../../daemon/backend-state.mjs';
 import { clearStartHistory } from '../../daemon/crash-guard.mjs';
 import { isLockRowAlive } from '../../daemon/lock.mjs';
-import { loadConfig, DEFAULT_CONFIG } from '../config.mjs';
+import { ConfigError, DEFAULT_CONFIG, loadConfig } from '../config.mjs';
 import { daemonCostFile } from '../metrics.mjs';
 import { QUEUE_OVERDUE_MS } from './cron.mjs';
 import { lastWakeAt } from '../../daemon/wake.mjs';
@@ -799,10 +799,18 @@ function planInstalledPlist(text) {
   const oldEnv = parsed.env;
   const accountHome = os.userInfo().homedir;
   const dataRoot = oldEnv.CCMEM_DATA_ROOT ?? path.join(accountHome, '.claude', 'ccmem');
-  const cfg = oldEnv.CCMEM_DATA_ROOT || oldEnv.CCMEM_CONFIG_PATH ? loadConfig({
-    configPath: oldEnv.CCMEM_CONFIG_PATH ? path.resolve('/', oldEnv.CCMEM_CONFIG_PATH) : null,
-    defaultPath: path.resolve('/', dataRoot, 'config.json')
-  }) : DEFAULT_CONFIG;
+  const configPath = oldEnv.CCMEM_CONFIG_PATH ? path.resolve('/', oldEnv.CCMEM_CONFIG_PATH) : null;
+  const defaultPath = path.resolve('/', dataRoot, 'config.json');
+  let cfg = DEFAULT_CONFIG;
+  if (oldEnv.CCMEM_DATA_ROOT || configPath) {
+    try {
+      cfg = loadConfig({ configPath, defaultPath });
+    } catch (error) {
+      if (!(error instanceof ConfigError) && !['EACCES', 'EPERM', 'EISDIR', 'ENOENT'].includes(error?.code)) throw error;
+      const file = configPath && existsSync(configPath) ? configPath : defaultPath;
+      return { config_problem: `installed config ${JSON.stringify(file)} must be a readable, valid JSON object` };
+    }
+  }
   const installedInput = { ...oldEnv, CCMEM_DATA_ROOT: dataRoot };
   return { ...renderPlan(dataRoot, buildDaemonEnv(installedInput, cfg, resolveInstalledCommand), nodePath), oldEnv, cfg };
 }
@@ -1453,6 +1461,9 @@ function rewritePlistIfAllowed() {
   if (!plan) {
     return { written: false, blocked_by: 'unparsable', reason: 'the installed plist is not in a shape this build can read; leaving it alone' };
   }
+  if (plan.config_problem) {
+    return { written: false, blocked_by: 'unparsable', reason: plan.config_problem };
+  }
   const { oldEnv, daemonEnv, cfg, text } = plan;
   const ignored = ALL_CLASSIFIED_KEYS.filter((key) =>
     key !== 'CCMEM_DATA_ROOT' && (key === 'CCMEM_CLAUDE_P_COMMAND' || classifyKey(key) !== 'free') &&
@@ -1528,9 +1539,12 @@ function describePlistDrift() {
   }
   const dropRule = daemonPathRule(path.join(os.userInfo().homedir, '.codex'));
   const session_path_dirs = env.PATH === undefined ? [] : normalizeDaemonPath(env.PATH, dropRule).dropped;
-  const expected = planInstalledPlist(onDisk)?.text;
-  const drift = expected ? comparePlist(onDisk, expected) : { status: 'unknown', ...EMPTY_LISTS };
-  return { ...drift, missing_programs: [...new Set(missing_programs)], session_path_dirs };
+  const plan = planInstalledPlist(onDisk);
+  const drift = plan?.text ? comparePlist(onDisk, plan.text) : { status: 'unknown', ...EMPTY_LISTS };
+  return {
+    ...drift, missing_programs: [...new Set(missing_programs)], session_path_dirs,
+    ...(plan?.config_problem ? { config_problem: plan.config_problem } : {})
+  };
 }
 
 // Count actual extraction calls killed by their timeout, including retries.

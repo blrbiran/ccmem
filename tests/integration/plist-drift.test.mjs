@@ -1201,3 +1201,29 @@ test('a plist without ProgramArguments never renders with the caller node', () =
     db.close();
   }
 }));
+
+
+test('an invalid installed config cannot leave a restart stopped', () => withFakeLaunchctl(async () => {
+  const dir = trackedMkdtemp('ccmem-la-');
+  const plistPath = join(dir, 'com.ccmem.daemon.plist');
+  const configPath = join(dir, 'malformed.json');
+  writeFileSync(configPath, '{');
+  const before = plistWith({ ...RESTART_ENV, CCMEM_CONFIG_PATH: configPath });
+  writeFileSync(plistPath, before);
+  const db = openDb();
+  try {
+    await withCaller({ CCMEM_LAUNCHAGENT_DIR: dir }, async () => {
+      const result = await cmdAdminDaemon(db, { verb: 'restart' });
+      assert.equal(result.status, 'restarted');
+      assert.equal(result.plist_rewrite.written, false);
+      assert.equal(result.plist_rewrite.blocked_by, 'unparsable');
+      assert.match(result.plist_rewrite.reason, /installed config.*valid JSON/);
+      assert.equal(readFileSync(plistPath, 'utf8'), before);
+      const { plist_drift } = await cmdAdminDaemon(db, { verb: 'status' });
+      assert.equal(plist_drift.status, 'unknown');
+      assert.match(plist_drift.config_problem, /installed config.*valid JSON/);
+    });
+  } finally {
+    db.close();
+  }
+}));

@@ -1192,14 +1192,17 @@ try {
       // #581: the same fields the text lines are made of, for scripts. plist_drift carries key names only, never values.
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     } else if (daemonVerb === 'status') {
-      const { missing_programs = [], session_path_dirs = [], config_problem } = result.plist_drift ?? {};
+      const { missing_programs = [], session_path_dirs = [], session_claude_dir, config_problem } = result.plist_drift ?? {};
       if (config_problem) process.stderr.write(`ccmem: ${config_problem}\n`);
       if (missing_programs.length) {
         process.stderr.write(`ccmem: installed daemon programs missing: ${missing_programs.map((file) => JSON.stringify(file)).join(', ')}. If the installed nvm node was removed, or to select a replacement, run \`ccmem admin daemon install\`.\n`);
       }
       if (session_path_dirs.length) {
         const dirs = session_path_dirs.map(({ dir }) => JSON.stringify(dir)).join(', ');
-        process.stderr.write(`ccmem: installed daemon PATH contains discarded entries: ${dirs}. Run \`ccmem admin daemon install\` from a stable shell; replace a session-scoped explicit Claude override before reinstalling.\n`);
+        process.stderr.write(`ccmem: installed daemon PATH contains discarded entries: ${dirs}. Run \`ccmem admin daemon install\` from a stable shell.\n`);
+      }
+      if (session_claude_dir) {
+        process.stderr.write(`ccmem: installed Claude is in a session directory: ${JSON.stringify(session_claude_dir)}. Remove or replace any explicit Claude override, then run \`ccmem admin daemon install\`.\n`);
       }
       if (!result.alive && result.pending_migration) {
         // #593: a stopped daemon on an older store is not a crash to chase: it refuses to start until the migration runs.

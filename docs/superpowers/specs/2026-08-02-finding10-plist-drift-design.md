@@ -736,3 +736,18 @@ failure; refuse a selected plist symlink without writing its target; leave old b
 identical retry really reloads; refuse cross-store or malformed wrapper lifecycle without mutating either store; and
 check that non-executable files and implicit session links cannot shadow stable commands. Mutate each behavior in a
 local clone and observe its criterion fail.
+
+### C.11 Follow-up review resolution (2026-12-03, Orca session 74135111, Claude Opus 5.5)
+
+Two residual cases in `c733643` refine C.10:
+
+- PATH normalization applies to directories added during composition too. Keep an explicit or retained absolute
+  Claude command without putting its excluded directory on PATH. An absolute command does not grant a PATH exception
+  to its neighbors. Status and restart cannot add an excluded directory back. Probe the executable that normal
+  lookup from `/` actually selects on the final PATH. Do not skip an excluded first match and pretend a later one
+  would run. A fixture keeps a stable absolute Claude beside a session Codex symlink and proves the final PATH
+  selects the competing stable Codex instead.
+- After `PLIST_CHANGED`, install must not bootstrap the shared path, even if it now appears valid. On other staging
+  errors after bootout, bootstrap the previous plist only if its re-read identity and bytes match the pre-bootout
+  snapshot and its effective data root still matches. Otherwise report that no job was bootstrapped. Tests replace
+  the plist while the old-store lock is held and force ordinary I/O failures with identity, content or store mismatches.

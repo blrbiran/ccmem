@@ -169,6 +169,9 @@ test('T10: an unparsable env dict is unknown, never in_sync', () => {
 
 // 接线用的独立 data root —— 跟前面纯函数测试共用的 shell 级 CCMEM_DATA_ROOT
 // 分开，避免 openDb() 落进一个被其他测试写过的目录。
+// Treat the test fixture directories under the runner's temporary HOME as durable stand-ins.
+process.env.CCMEM_TEST_MODE = '1';
+process.env.CCMEM_TEST_DAEMON_STABLE_ROOT = tmpdir();
 const wiringDataRoot = mkdtempSync(join(tmpdir(), 'ccmem-t3-wiring-'));
 process.env.CCMEM_DATA_ROOT = wiringDataRoot;
 // Ruling (#460, 2026-11-25): restart now refuses to boot out a launchd job whose plist serves another data root,

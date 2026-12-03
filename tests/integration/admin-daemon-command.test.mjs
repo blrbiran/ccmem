@@ -2008,6 +2008,7 @@ test('install discards per-session PATH entries and keeps stable lookup order ac
 });
 
 
+// Ruling: follow-up implementation review, Orca session 74135111 (2026-12-03): keep the command, not its PATH directory.
 test('install only honors a session Claude command while it is explicit', () => {
   writeFakeLaunchctlScript(launchdLifecycleScript());
   const { fakeClaudeDir, fakeClaudePath } = createFakeClaudeBinary('cmux-cli-shims/installed-shim');
@@ -2017,8 +2018,9 @@ test('install only honors a session Claude command while it is explicit', () => 
   assert.equal(explicit.status, 0, explicit.stderr);
   assert.match(explicit.stderr, /explicit CCMEM_CLAUDE_P_COMMAND/);
   assert.equal(installedEnv().CCMEM_CLAUDE_P_COMMAND, fakeClaudePath);
+  assert.ok(!installedEnv().PATH.split(':').includes(fakeClaudeDir));
   const diagnostic = runCliStatus({ PATH: '/bin:/usr/bin', TMPDIR: dataRoot });
-  assert.match(diagnostic.stderr, /explicit Claude override/);
+  assert.match(diagnostic.stderr, /installed Claude is in a session directory.*explicit Claude override/);
   assert.ok(diagnostic.stderr.includes(fakeClaudeDir));
   const next = runCliInstall({ PATH: pathValue });
   assert.equal(next.status, 0, next.stderr);
@@ -2106,7 +2108,7 @@ test('install and restart refuse a plist symlink without touching its target', a
   const { fakeClaudePath } = createFakeClaudeBinary('symlink-install-claude');
   const install = runCliInstall({ CCMEM_CLAUDE_P_COMMAND: fakeClaudePath });
   assert.equal(install.status, 1, install.stderr);
-  assert.match(install.stderr, /expected a regular plist file/);
+  assert.match(install.stderr, /expected a readable regular plist file/);
   await withFakeLaunchctl(async () => {
     const db = openDb();
     try {
@@ -2159,6 +2161,140 @@ test('install never publishes a partial plist and restores the unloaded job', as
       fs.writeFileSync = write;
       syncBuiltinESMExports();
       process.env = previousEnv;
+      db.close();
+    }
+  });
+});
+
+
+test('a retained absolute Claude does not restore a filtered Codex directory', () => {
+  writeFakeLaunchctlScript(launchdLifecycleScript());
+  const claude = createFakeClaudeBinary('retained-absolute-claude');
+  const stable = createFakeBackendBinary('stable-bare-codex', 'codex', '--ephemeral');
+  const session = createFakeBackendBinary('cmux-cli-shims/codex-target', 'codex', 'session shim');
+  const shellPath = `${claude.fakeClaudeDir}:${stable}:/usr/bin:/bin`;
+  writeBackendConfig({ backend: 'codex', backend_order: ['codex'], commands: { codex: 'codex' } });
+  try {
+    assert.equal(runCliInstall({ PATH: shellPath }).status, 0);
+    assert.equal(installedEnv().CCMEM_CLAUDE_P_COMMAND, claude.fakeClaudePath);
+    symlinkSync(path.join(session, 'codex'), path.join(claude.fakeClaudeDir, 'codex'));
+    const updated = runCliInstall({ PATH: shellPath });
+    assert.equal(updated.status, 0, updated.stderr);
+    assert.equal(installedEnv().CCMEM_CLAUDE_P_COMMAND, claude.fakeClaudePath);
+    assert.equal(installedEnv().PATH, `${stable}:/usr/bin:/bin`);
+    const actual = spawnSync('/bin/sh', ['-c', 'command -v codex; codex exec --help'], {
+      env: { PATH: installedEnv().PATH }, encoding: 'utf8'
+    });
+    assert.equal(actual.status, 0, actual.stderr);
+    assert.match(actual.stdout, new RegExp(`^${escapeRegExp(path.join(stable, 'codex'))}\\n--ephemeral`));
+    const status = runCliStatus({ PATH: shellPath });
+    assert.equal(status.status, 0, status.stderr);
+    assert.match(status.stdout, /plist=in_sync/);
+  } finally {
+    writeBackendConfig();
+  }
+});
+
+
+test('install does not bootstrap a plist replaced during bootout lock wait', async () => {
+  await withFakeLaunchctl(async () => {
+    writeFakeLaunchctlScript(launchdLifecycleScript());
+    const { fakeClaudePath } = createFakeClaudeBinary('concurrent-plist-claude');
+    assert.equal(runCliInstall({ CCMEM_CLAUDE_P_COMMAND: fakeClaudePath }).status, 0);
+    const file = getLaunchAgentPath();
+    const foreign = mkdtempSync(path.join(dataRoot, 'concurrent-foreign-'));
+    const foreignPlist = readFileSync(file, 'utf8').replace(`<string>${dataRoot}</string>`, `<string>${foreign}</string>`);
+    const substitute = path.join(launchAgentDir, 'replacement-not-ours');
+    writeFileSync(substitute, foreignPlist);
+    const db = openDb();
+    const holder = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    const previous = process.env;
+    process.env = { ...previous, CCMEM_CLAUDE_P_COMMAND: fakeClaudePath, ANTHROPIC_SMALL_FAST_MODEL: 'other-local-model' };
+    try {
+      db.prepare('UPDATE daemon_lock SET holder_pid = ? WHERE id = 1').run(holder.pid);
+      // Leave the lock in place at bootout. The test releases it after replacing the plist.
+      const script = launchdLifecycleScript().replace(/    sqlite3 .*DELETE FROM daemon_lock; DELETE FROM tasks.*\n/, '');
+      assert.notEqual(script, launchdLifecycleScript());
+      writeFakeLaunchctlScript(script);
+      clearLaunchctlLog();
+      const pending = cmdAdminDaemon(db, { verb: 'install' });
+      assert.deepEqual(launchctlVerbs().filter((verb) => verb !== 'print'), ['bootout']);
+      const { renameSync } = await import('node:fs');
+      renameSync(substitute, file);
+      db.prepare('DELETE FROM daemon_lock').run();
+      const failed = await pending;
+      assert.equal(failed.status, 'install_failed');
+      assert.match(failed.reason, /PLIST_CHANGED.*shared plist changed.*no job was bootstrapped/);
+      assert.doesNotMatch(failed.reason, /reloaded the previous plist/);
+      assert.deepEqual(launchctlVerbs().filter((verb) => verb !== 'print'), ['bootout']);
+      assert.equal(readFileSync(file, 'utf8'), foreignPlist);
+    } finally {
+      process.env = previous;
+      holder.kill('SIGTERM');
+      db.close();
+    }
+  });
+});
+
+
+test('install I/O recovery will not bootstrap an unverified previous plist', async () => {
+  await withFakeLaunchctl(async () => {
+    const fs = (await import('node:fs')).default;
+    const { syncBuiltinESMExports } = await import('node:module');
+    const { fakeClaudePath } = createFakeClaudeBinary('verify-recovery-claude');
+    const file = getLaunchAgentPath();
+    const foreign = mkdtempSync(path.join(dataRoot, 'recovery-foreign-'));
+    const write = fs.writeFileSync;
+    const fstat = fs.fstatSync;
+    const previous = process.env;
+    process.env = { ...previous, CCMEM_CLAUDE_P_COMMAND: fakeClaudePath, ANTHROPIC_SMALL_FAST_MODEL: 'different-local-model' };
+    const db = openDb();
+    try {
+      for (const mismatch of ['identity', 'bytes', 'store']) {
+        fs.writeFileSync = write;
+        fs.fstatSync = fstat;
+        syncBuiltinESMExports();
+        writeFakeLaunchctlScript(launchdLifecycleScript());
+        assert.equal(runCliInstall({ CCMEM_CLAUDE_P_COMMAND: fakeClaudePath }).status, 0);
+        const prior = readFileSync(file, 'utf8');
+        const modified = mismatch === 'store'
+          ? prior.replace(`<string>${dataRoot}</string>`, `<string>${foreign}</string>`)
+          : prior.replace('<integer>60</integer>', '<integer>61</integer>');
+        assert.notEqual(prior, modified);
+        if (mismatch === 'store') write(file, modified);
+        const originalTarget = statSync(file);
+        let injected = false;
+        fs.fstatSync = (fd) => {
+          const current = fstat(fd);
+          // Model unchanged metadata even though the file contents changed.
+          return injected && mismatch === 'bytes' && current.ino === originalTarget.ino && current.dev === originalTarget.dev
+            ? originalTarget : current;
+        };
+        fs.writeFileSync = (target, value, options) => {
+          if (typeof target !== 'number' || typeof value !== 'string' || !value.startsWith('<?xml')) return write(target, value, options);
+          injected = true;
+          if (mismatch === 'identity') {
+            const copy = path.join(launchAgentDir, 'same-bytes-new-inode');
+            write(copy, prior);
+            fs.renameSync(copy, file);
+          }
+          if (mismatch === 'bytes') write(file, modified);
+          throw Object.assign(new Error('injected staging error'), { code: 'EIO' });
+        };
+        syncBuiltinESMExports();
+        clearLaunchctlLog();
+        const failed = await cmdAdminDaemon(db, { verb: 'install' });
+        assert.equal(injected, true, mismatch);
+        assert.equal(failed.status, 'install_failed', mismatch);
+        assert.match(failed.reason, /EIO.*could not verify the previous plist/, mismatch);
+        assert.deepEqual(launchctlVerbs().filter((verb) => verb !== 'print'), ['bootout'], mismatch);
+        assert.equal(readFileSync(file, 'utf8'), mismatch === 'identity' ? prior : modified, mismatch);
+      }
+    } finally {
+      fs.writeFileSync = write;
+      fs.fstatSync = fstat;
+      syncBuiltinESMExports();
+      process.env = previous;
       db.close();
     }
   });

@@ -619,13 +619,30 @@ export async function runSummarizePending(db, task, { insert = insertMemory } = 
 
   const usedIds = usedCandidates.length ? readUsedIds(llmOutput, usedCandidates) : null;
   if (usedIds) {
-    recordJudgment(db, {
-      sessionId,
-      agent: originAgent,
-      snapshotAt,
-      judgedIds: usedCandidates.map((candidate) => candidate.id),
-      usedIds
-    });
+    // #635: the judgment is bookkeeping about memories already saved above. Its write failing (a store whose
+    // memory_feedback carries a CHECK no migration wrote refused every one) must not fail the task those memories came
+    // from (#444). The audit records the error class and codes, not the error message.
+    try {
+      recordJudgment(db, {
+        sessionId,
+        agent: originAgent,
+        snapshotAt,
+        judgedIds: usedCandidates.map((candidate) => candidate.id),
+        usedIds
+      });
+    } catch (error) {
+      try {
+        writeAudit(db, 'summarize_pending_judgment_failed', null, {
+          task_id: task.id,
+          session_id: sessionId,
+          error_class: error?.constructor?.name ?? typeof error,
+          sqlite_code: typeof error?.code === 'string' ? error.code : null,
+          sqlite_errcode: Number.isInteger(error?.errcode) ? error.errcode : null
+        });
+      } catch {
+        // An audit write that fails as well leaves the task's outcome to the inserts, as above.
+      }
+    }
   }
 
   writeAudit(db, 'summarize_pending_applied', null, {

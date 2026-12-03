@@ -1,3 +1,4 @@
+import { describeFeedbackSchema } from './feedback-schema.mjs';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { isLockRowAlive } from '../../daemon/lock.mjs';
@@ -1432,7 +1433,7 @@ export async function cmdAdminDiagnose(
     cfg = loadConfig()
   } = {}
 ) {
-  if (tuning || metrics || retrieval || synthesis || injections || contextHistory) {
+  if (!migrations && (tuning || metrics || retrieval || synthesis || injections || contextHistory)) {
     try {
       maybeRunTier15(db);
     } catch {}
@@ -1471,7 +1472,7 @@ export async function cmdAdminDiagnose(
     ? getContextHistoryDiagnostics(db, { days, sessionId, hash: contentHash })
     : null;
 
-  if (tuningDiagnostics && !tuningDiagnostics.insufficient) {
+  if (!migrations && tuningDiagnostics && !tuningDiagnostics.insufficient) {
     tuningDiagnostics.audit_id = writeAudit(db, 'tuning_suggestion_emitted', null, {
       suggestion_count: tuningDiagnostics.suggestion_count,
       signals_window_days: TUNING_WINDOW_DAYS
@@ -1541,6 +1542,7 @@ export async function cmdAdminDiagnose(
     injections: injectionDiagnostics,
     context_history: contextHistoryDiagnostics,
     restart_history: restartHistory ? loadRestartHistory(db) : null,
+    memory_feedback_schema: migrations ? describeFeedbackSchema(db) : null,
     migrations: migrations
       ? migrationRows.map((row) => ({
           from_version: row.from_version,

@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import { cmdAdminTasksPrune, TASKS_PRUNE_USAGE } from './lib/admin/tasks-prune.mjs';
 import { cmdAdminAlias } from './lib/admin/alias.mjs';
 import { cmdAdminCron } from './lib/admin/cron.mjs';
@@ -9,7 +10,7 @@ import { cmdDbStats, DB_STATS_USAGE, formatDbStats } from './lib/admin/db-stats.
 import { cmdRetrievalCheck } from './lib/admin/retrieval-check.mjs';
 import { candidateLine, lexicalLine, shadowOrLine } from './lib/admin/retrievalReadouts.mjs';
 import { cmdAdminSemantic } from './lib/admin/semantic.mjs';
-import { getSchemaVersion, MigrationRequiredError, openDb } from './lib/db.mjs';
+import { DB_BUSY_TIMEOUT_MS, getDbPath, getSchemaVersion, latestMigrationVersion, MigrationRequiredError, openDb } from './lib/db.mjs';
 import { readFileSync } from 'node:fs';
 import { cmdAuditShow } from './lib/cmd/audit.mjs';
 import { cmdExport } from './lib/cmd/export.mjs';
@@ -1575,9 +1576,26 @@ try {
       days: Number(getOptionValue('--days') ?? 7)
     });
   } else if (verb === 'admin' && args[0] === 'diagnose') {
+    const migrations = args.includes('--migrations');
+    if (migrations) {
+      if (circuitVerbFromArgv(args) !== 'status') {
+        process.stderr.write('ccmem: --migrations is read-only; run --embedding-circuit open or close separately\n');
+        process.exit(64);
+      }
+      // Do not use openDb here: its current-schema path may switch journal mode or maintain FTS.
+      db = new DatabaseSync(getDbPath(), { readOnly: true });
+      db.exec(`PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS}`);
+      const version = getSchemaVersion(db);
+      const target = latestMigrationVersion();
+      if (version < target) {
+        db.pendingMigration = { version, target };
+        warnStaleSchema(process.stderr);
+        warnedStale = true;
+      }
+    }
     const result = await cmdAdminDiagnose(getDb(), {
       cwd: process.cwd(),
-      migrations: args.includes('--migrations'),
+      migrations,
       key: args.includes('--key'),
       sessions: args.includes('--sessions'),
       security: args.includes('--security'),
@@ -1594,6 +1612,11 @@ try {
       contentHash: getOptionValue('--hash'),
       days: Number(getOptionValue('--days') ?? (args.includes('--context-history') ? 7 : 14))
     });
+
+    if (result.memory_feedback_schema?.status === 'mismatch') process.exitCode = 1;
+    if (!args.includes('--json') && result.memory_feedback_schema?.message) {
+      process.stdout.write(`ccmem: ${result.memory_feedback_schema.message}\n`);
+    }
 
     // #525 criterion 4 / #577 criterion 2: `--json` prints the whole result object instead of the text report.
     if (args.includes('--json')) {

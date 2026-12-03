@@ -208,6 +208,81 @@ test('before_agent_start returns undefined when prompt-submit has no context (th
   assert.equal(await pi.handlers.before_agent_start({ type: 'before_agent_start', prompt: 'p', systemPrompt: [] }, ctx()), undefined);
 });
 
+// #579: on this machine every omp session is a cafe barista. Each of its runs starts from a cafe order that the cafe
+// extension sends as a custom message with triggerTurn, and omp 19.4.1 fires before_agent_start only for a person's
+// prompt (or a user-attributed custom message), never for such a run -- so omp had 9 session starts and zero
+// prompt_submit in 14 days of metrics.jsonl: no session ever got per-prompt retrieval. Measured against the real omp
+// 19.4.1 (local stub provider, no model call): such a run fires agent_start, then the awaited `context` event whose last
+// message is the order, before the model request; a typed prompt fires before_agent_start first.
+const order = (text, timestamp = 1000) => ({ role: 'custom', customType: 'cafe-order', content: text, display: true, attribution: 'agent', timestamp });
+const contextEvent = (messages) => ({ type: 'context', messages });
+
+test('a run started by another extension\'s message (a cafe order) runs prompt-submit from the context event (#579)', async () => {
+  const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('UserPromptSubmit', 'X') });
+  const pi = load(spawnImpl);
+  const first = order('Order 7: fix the flaky test');
+
+  await pi.handlers.agent_start({ type: 'agent_start' }, ctx());
+  const result = await pi.handlers.context(contextEvent([first]), ctx());
+
+  // mutation: drop the context handler's hook call -> no spawn, red
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args, ['--no-warnings', '--experimental-sqlite', HOOK, 'prompt-submit', '--agent', 'omp']);
+  assert.deepEqual(JSON.parse(calls[0].child.stdinText()), {
+    session_id: 's1', cwd: '/work/repo', transcript_path: '/omp/sessions/s1.jsonl', prompt: 'Order 7: fix the flaky test'
+  });
+  // The context goes in right after the order, hidden, as before_agent_start's message would.
+  assert.equal(result.messages.length, 2);
+  assert.deepEqual(result.messages[0], first);
+  assert.deepEqual({ ...result.messages[1], timestamp: 0 }, { role: 'custom', customType: 'ccmem', content: 'X', display: false, attribution: 'agent', timestamp: 0 });
+
+  // omp's context result lives for one model call only. The next call of the same run (after a tool result, with a
+  // message another extension steered in last) is no run start: it runs no hook, but still carries the context after
+  // its order, as a persisted before_agent_start message would be.
+  const later = [first, { role: 'assistant', content: [] }, { role: 'toolResult', content: [] }, order('steered note', 2000)];
+  const again = await pi.handlers.context(contextEvent(later), ctx());
+  // mutation: arm on every context call instead of once per agent_start -> a second spawn, red
+  assert.equal(calls.length, 1);
+  // mutation: drop the re-insertion -> undefined, red
+  assert.deepEqual(again.messages.map((m) => m.content), [first.content, 'X', [], [], 'steered note']);
+});
+
+test('the context event runs prompt-submit only at the start of a run nothing else covered (#579)', async () => {
+  const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('UserPromptSubmit', '') });
+  const pi = load(spawnImpl);
+
+  // A message steered into a running run: no agent_start before it, so it is not a run start. No hook.
+  assert.equal(await pi.handlers.context(contextEvent([order('steered')]), ctx()), undefined);
+  assert.equal(calls.length, 0);
+
+  // A typed prompt runs prompt-submit at before_agent_start; the context call of that run must not run it again, even
+  // when another extension's before_agent_start message ends the list.
+  await pi.handlers.before_agent_start({ type: 'before_agent_start', prompt: 'p', systemPrompt: [] }, ctx());
+  await pi.handlers.agent_start({ type: 'agent_start' }, ctx());
+  // mutation: drop the before_agent_start disarm -> a second spawn, red
+  await pi.handlers.context(contextEvent([{ role: 'user', content: 'p' }, order('other extension note', 2)]), ctx());
+  assert.equal(calls.length, 1);
+
+  // Block content: the text blocks, joined; images carry no query.
+  await pi.handlers.agent_start({ type: 'agent_start' }, ctx());
+  await pi.handlers.context(contextEvent([{ ...order(''), content: [{ type: 'text', text: 'a' }, { type: 'image', data: 'x' }, { type: 'text', text: 'b' }] }]), ctx());
+  // mutation: take only the first block -> prompt 'a', red
+  assert.equal(JSON.parse(calls[1].child.stdinText()).prompt, 'a\nb');
+
+  // Nothing to retrieve for: ccmem's own message, an image-only message, a user message, an empty list. None spawns.
+  // mutation: drop the customType === 'ccmem' exclusion -> a spawn, red
+  for (const messages of [
+    [{ role: 'custom', customType: 'ccmem', content: 'injected memories', timestamp: 5 }],
+    [{ ...order(''), content: [{ type: 'image', data: 'x' }] }],
+    [{ role: 'user', content: 'typed' }],
+    []
+  ]) {
+    await pi.handlers.agent_start({ type: 'agent_start' }, ctx());
+    assert.equal(await pi.handlers.context(contextEvent(messages), ctx()), undefined);
+  }
+  assert.equal(calls.length, 2);
+});
+
 test('session_stop runs stop with the session file from the event and returns undefined', async () => {
   const { spawnImpl, calls } = fakeSpawn({ stdout: '{}' });
   const pi = load(spawnImpl);
@@ -250,6 +325,8 @@ test('subagents, print runs and ccmem\'s own summarizer children run no hook at 
     const pi = load(spawnImpl);
     await pi.handlers.session_start({ type: 'session_start' }, context);
     assert.equal(await pi.handlers.before_agent_start(promptEvent, context), undefined);
+    await pi.handlers.agent_start({ type: 'agent_start' }, context);
+    assert.equal(await pi.handlers.context({ type: 'context', messages: [order('Order 1')] }, context), undefined);
     assert.equal(await pi.handlers.session_stop(stopEvent, context), undefined);
     assert.equal(calls.length, 0, `${label}: no hook may run`);
     assert.deepEqual(pi.sent, [], `${label}: nothing may be sent`);
@@ -261,6 +338,10 @@ test('extension swallows hook failure and timeout', { timeout: 10_000 }, async (
   const startEvent = { type: 'session_start' };
   const promptEvent = { type: 'before_agent_start', prompt: 'p', systemPrompt: [] };
   const stopEvent = { type: 'session_stop', messages: [], session_id: 's1', session_file: '/f.jsonl' };
+  const ctxEvent = { type: 'context', messages: [order('Order 1')] };
+  // context runs the hook only in a run agent_start began without a typed prompt, so it goes before before_agent_start.
+  const handlers = [['session_start', startEvent], ['context', ctxEvent], ['before_agent_start', promptEvent], ['session_stop', stopEvent]];
+  const arm = (pi, name) => name === 'context' && pi.handlers.agent_start({ type: 'agent_start' }, ctx());
 
   const failures = {
     'spawn emits error': () => fakeSpawn({ error: Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }) }).spawnImpl,
@@ -273,7 +354,8 @@ test('extension swallows hook failure and timeout', { timeout: 10_000 }, async (
 
   for (const [label, makeSpawn] of Object.entries(failures)) {
     const pi = load(makeSpawn(), { timeoutMs });
-    for (const [name, event] of [['session_start', startEvent], ['before_agent_start', promptEvent], ['session_stop', stopEvent]]) {
+    for (const [name, event] of handlers) {
+      await arm(pi, name);
       const started = Date.now();
       assert.equal(await pi.handlers[name](event, ctx()), undefined, `${label}: ${name}`);
       assert.ok(Date.now() - started < timeoutMs, `${label}: ${name} must not wait for the timeout`);
@@ -284,13 +366,14 @@ test('extension swallows hook failure and timeout', { timeout: 10_000 }, async (
   // A hook that never exits: each handler gives up at the timeout and kills it.
   const { spawnImpl, calls } = fakeSpawn({ hang: true });
   const pi = load(spawnImpl, { timeoutMs });
-  for (const [name, event] of [['session_start', startEvent], ['before_agent_start', promptEvent], ['session_stop', stopEvent]]) {
+  for (const [name, event] of handlers) {
+    await arm(pi, name);
     const started = Date.now();
     assert.equal(await pi.handlers[name](event, ctx()), undefined, `hang: ${name}`);
     const elapsed = Date.now() - started;
     assert.ok(elapsed >= timeoutMs - 20 && elapsed < timeoutMs + 200, `hang: ${name} took ${elapsed} ms`);
   }
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 4);
   assert.ok(calls.every((call) => call.child.killed), 'a timed-out hook is killed, not left running');
   assert.deepEqual(pi.sent, []);
 });

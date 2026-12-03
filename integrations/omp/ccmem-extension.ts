@@ -25,6 +25,13 @@ import {
  *                         ccmem message. That context is non-empty only with
  *                         injection.inline_bounded on or file_based off; OMP's
  *                         system prompt is never touched
+ *   agent_start,       -> prompt-submit for a run another extension's message
+ *   context               started (#579: a cafe order, sent with triggerTurn).
+ *                         omp fires no before_agent_start for such a run; it
+ *                         fires agent_start, then the awaited `context` event
+ *                         before the model call, with the order last. The hook's
+ *                         context goes in right after the order on every later
+ *                         model call too, since a `context` result is not kept
  *   session_stop       -> stop: hands the session file to ccmem's learner
  *
  * Every handler resolves, never rejects: the shared runner
@@ -38,7 +45,8 @@ import {
 
 // Structural slices of OMP's extension API, checked against the installed
 // @oh-my-pi/pi-coding-agent 18.10.1 (src/extensibility/extensions/types.ts,
-// shared-events.ts). Only what this file uses is declared.
+// shared-events.ts); agent_start and context against the installed omp 19.4.1
+// binary's embedded source and a real run. Only what this file uses is declared.
 interface OmpContext extends NotifyContext {
   cwd: string;
   mode?: string;
@@ -53,6 +61,24 @@ interface OmpBeforeAgentStartEvent {
   prompt: string;
 }
 
+// omp 19.4.1: a custom message's content is a string or an array of text/image blocks.
+interface OmpAgentMessage {
+  role: string;
+  customType?: string;
+  content?: string | Array<{ type: string; text?: string }>;
+  timestamp?: number;
+}
+
+interface OmpContextEvent {
+  messages: OmpAgentMessage[];
+}
+
+interface CcmemAgentMessage extends CcmemMessage {
+  role: 'custom';
+  attribution: 'agent';
+  timestamp: number;
+}
+
 interface OmpSessionStopEvent {
   session_id: string;
   session_file?: string;
@@ -62,6 +88,8 @@ interface OmpSessionStopEvent {
 interface OmpExtensionApi {
   on(event: 'session_start' | 'session_switch', handler: (event: unknown, ctx: OmpContext) => Promise<undefined>): void;
   on(event: 'before_agent_start', handler: (event: OmpBeforeAgentStartEvent, ctx: OmpContext) => Promise<{ message: CcmemMessage } | undefined>): void;
+  on(event: 'agent_start', handler: (event: unknown, ctx: OmpContext) => Promise<undefined>): void;
+  on(event: 'context', handler: (event: OmpContextEvent, ctx: OmpContext) => Promise<{ messages: OmpAgentMessage[] } | undefined>): void;
   on(event: 'session_stop', handler: (event: OmpSessionStopEvent, ctx: OmpContext) => Promise<undefined>): void;
   sendMessage(
     message: { customType: string; content: string; display: boolean },
@@ -70,6 +98,28 @@ interface OmpExtensionApi {
 }
 
 export type CcmemExtensionOptions = HookRunnerOptions;
+
+// The text a run started by another extension's message starts from, or '' when there is none to retrieve for: a
+// typed prompt (before_agent_start covered it) and ccmem's own message included.
+function extensionPrompt(message: OmpAgentMessage | undefined): string {
+  if (message?.role !== 'custom' || message.customType === 'ccmem') {
+    return '';
+  }
+  const content = message.content;
+  if (typeof content === 'string') {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return '';
+  }
+  return content
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n');
+}
+
+// `context` hands over copies, so a message is known again by its type and timestamp.
+const messageKey = (message: OmpAgentMessage) => message.role === 'custom' ? `${message.customType}\u0000${message.timestamp}` : undefined;
 
 export function createCcmemExtension(opts: CcmemExtensionOptions): (pi: OmpExtensionApi) => void {
   const skip = (ctx: OmpContext) => skipped('omp', ctx);
@@ -103,13 +153,51 @@ export function createCcmemExtension(opts: CcmemExtensionOptions): (pi: OmpExten
     pi.on('session_start', instructOnce);
     pi.on('session_switch', instructOnce);
 
+    // A run's starting message gets prompt-submit once: from before_agent_start for a typed prompt, otherwise from
+    // the first `context` call after agent_start. omp fires before_agent_start before that run's agent_start.
+    let promptRun = false;
+    let runStart = false;
+    const contexts = new Map<string, CcmemAgentMessage>();
+
     pi.on('before_agent_start', async (event, ctx) => {
+      promptRun = true;
       try {
         if (!skip(ctx)) {
           return promptMessage(await runHook(opts, 'omp', 'prompt-submit', { ...sessionInput(ctx), prompt: event.prompt }));
         }
       } catch {
         // Never let ccmem break the turn.
+      }
+      return undefined;
+    });
+
+    pi.on('agent_start', async () => {
+      runStart = !promptRun;
+      promptRun = false;
+      return undefined;
+    });
+
+    pi.on('context', async (event, ctx) => {
+      try {
+        const start = runStart ? event.messages[event.messages.length - 1] : undefined;
+        runStart = false;
+        const prompt = extensionPrompt(start);
+        if (start && prompt.trim() !== '' && !skip(ctx)) {
+          const content = additionalContextOf(await runHook(opts, 'omp', 'prompt-submit', { ...sessionInput(ctx), prompt }));
+          if (content !== '') {
+            contexts.set(messageKey(start)!, { role: 'custom', customType: 'ccmem', content, display: false, attribution: 'agent', timestamp: Date.now() });
+          }
+        }
+        if (contexts.size > 0) {
+          return {
+            messages: event.messages.flatMap((message) => {
+              const context = contexts.get(messageKey(message) ?? '');
+              return context ? [message, context] : [message];
+            })
+          };
+        }
+      } catch {
+        // Never let ccmem break the model call.
       }
       return undefined;
     });

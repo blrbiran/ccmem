@@ -64,7 +64,20 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-03（Orca 会话 `9dc99821`）—— 审计不再卡住 daemon、「近期被注入的先审＋每条记忆一个水位」、#625 残余、诊断小修批、#570 抽取顺带判「用上了没」；node 24 重装
+### 1.最新 2026-12-03 上午（Orca 会话 `c9926f89`）—— pi 的 prompt hook 补上（#579）、诊断与报表一批（#625 #525 #583 #570 #576 #507 #585 #496）、迁移待执行时 hook 只读照常注入（#593 spec→评审→实现）、CLI 只读视图真只读
+
+- **人的授权（原话要点）**：开头 `allow-push`（全部完成后四仓可推）；「尽量将这些要做的 task 都完整做完」「批准改写所有必要的判据」「允许必要的付费真跑」「有 spec 先派独立 subagent review，再写 plan 并实现」「卡住先按你的建议执行，最后报审」。台账冲突项人裁「按建议走」：#593 从根上改（hook／CLI 在旧 schema 上只读服务）、#507 判据 3 与 #585 判据 5 做。
+- **已合入 main（主题行）**：
+  - `fix(pi): a run started by another extension's message runs the prompt hook; diagnose names agents with no prompt coverage (#579)`：**根因**——本机的 pi/omp 会话都是 cafe barista，每一轮都由 cafe 消息（`messageType: 'custom'`）启动，扩展只认 `'user'`，于是 14 天 pi 37／omp 8 次 session_start、prompt hook 0 次（metrics 实测）。pi 已修（真实 pi 1.7.0 的 fake provider 验证，不调模型；pi 从仓库 import 扩展，下次启动即生效）。**omp 未修**：omp 对其它扩展启动的轮次根本不发 `before_agent_start`（读 @oh-my-pi 18.17 源码；本机 19.4.1 是编译产物），要换钩子事件且没有真 omp 可测。`admin diagnose` 现对「有会话、零 prompt hook」的 agent 报 WARN（`--json` 的 `hook_calls_by_agent`）。
+  - `fix(install): hooks record an unversioned node when one can run them; diagnose fails on a recorded node that is gone (#625)`：install 依次取 `CCMEM_INSTALL_NODE_PATH`、daemon 的候选 node（探 node:sqlite＋FTS5）、当前 node；diagnose 对已不存在的记录 node 报 FAIL 并给 `ccmem uninstall <agent> && ccmem install <agent>`。**生产**：控制器已重装 pi（备份旧扩展文件在会话 scratchpad），现用 `/usr/local/bin/node`。
+  - `fix(cli): an unexpected error is one ccmem line and a diagnose hint…(#525)`（`CCMEM_DEBUG=1` 打栈，新开关）；`docs(retrieval): README gives shadow OR its real default…(#583)`；`fix(recall-report): the headline counts extraction-judged use and says when the data is too thin; --by-agent adds judged and used (#570 #576)`（<30 条已判记忆或 <5 个会话时只说数据太少）；`feat(admin): db-stats reports rows and bytes per table, file and WAL size, top audit actions, read-only (#507)`（实测库 197 MB、WAL 23.4 MB、memories 99.7 MB）；`feat(diagnose): --injections says how many stable rows fit the 4 KiB section, per project scope (#585)`（实测约 5,000 条可注入里放得下 9–11 条）；`fix(cron): an item summarize_pending fails to insert for an unexpected reason is audited by error class…(#496)`。
+  - #593（spec `docs/superpowers/specs/2026-12-03-read-on-pending-migration-design.md`，独立评审 1 个阻断＋7 条全处理，plan 同名）：`feat(db): classify pending migrations as additive, and open a read-only view for hooks`、`feat(hook): sessions keep their memories while an additive migration is pending, and say nothing is saved` 等。**要点**：待执行迁移全部是「加表／加列／建索引」（引号感知词法器＋白名单，代码判，失败即非加法）时，SessionStart／UserPromptSubmit 用 SQLite 只读连接照常注入、跳过所有写、SessionStart 告诉人「只读、本会话不保存」并给 `ccmem admin daemon stop && ccmem admin migrate`；非加法迁移照旧「记忆已关」。已发布迁移里 016–020、022、023 是加法，015、021、024 不是——**生产今天不变**。Stop、save、daemon 拒启、`admin migrate` 不变；不做 daemon 自动迁移（评估后否决）。代价：空闲时每个 hook 多约 6–11 ms（中位数，负载 ~200，在噪声内，未分辨）。
+  - `fix(cli): admin diagnose --embedding-circuit open|close is refused on a store a migration behind`、`fix(cli): the read-only view on a store a migration behind is a read-only connection, and stats/diagnose skip tier-1.5 there`：原来 CLI 的「只读视图」拿的是读写连接，`stats` 等会经 `maybeRunTier15` 写 `task_runs`，读写连接关闭时还会把 WAL checkpoint 进 `global.db`。现在是 SQLite 只读连接，33 条只读命令行在加法／非加法 × DELETE／WAL 四种冻结库上逐字节不变。
+  - 已发布 spec 的更正（不改原文，另起一节）：`2026-12-01-pi-omp-coverage-design.md`、`2026-12-03-read-on-pending-migration-design.md` 各一节 Correction。
+- **门（`TMPDIR=/tmp npm test`，各分支最终树，负载 120–200）**：诊断批 1451/1451；#593 1479/1479；只读 CLI 1485/1485。变异全在 `git clone --local` 副本：诊断批 27、#593 23、只读 CLI 3，全部见红（诊断批一条首跑存活，改判据后见红）。
+- **生产**：daemon 由 #581 自动重启到新代码（`daemon status --json` 的 `code_stale: false`，现测）。
+
+### 1.上一轮 2026-12-03（Orca 会话 `9dc99821`）—— 审计不再卡住 daemon、「近期被注入的先审＋每条记忆一个水位」、#625 残余、诊断小修批、#570 抽取顺带判「用上了没」；node 24 重装
 
 - **人的授权（原话要点）**：开头 `allow-push`（全部完成后四仓可推）；「批准改写所有必要的判据」「允许必要的付费真跑」「有 spec 先派独立 subagent review」「卡住先按你的建议执行，最后报审」；审计「按你的建议走」（不提阈值、热的先审＋增量、先修卡顿；每周上限按建议）；node 24 重装「同意」。
 - **已合入 main（主题行）**：
@@ -102,25 +115,9 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 - **门（现测，各分支最终树，`TMPDIR=/tmp npm test`）**：failover 1311/1311；小修批（rebase 后）1333/1333；eval 1357/1357；GAP 1（rebase 后）1385/1385。变异全部在 `git clone --local` 副本：failover 17、小修批 12（其中 #496 一条是在 worktree 里用 `git stash` 撤回修复做的——违反「只在副本里做」，已如实记）、eval 22、GAP 1 31，全部见红；shadow 默认那条第一版变异写错位置（被合并配置掩盖），改到 `config.mjs` 默认值后见红。
 - **生产**：daemon 先手动重启一次（plist 环境，pid 29832），之后 #581 自动重启（pid 79832，审计 09:50:58 `code-changed`）——GAP 1 于 09:48:40 合入，正好在这次 2 min 去抖之内被带上；现测磁盘代码戳＝daemon 启动时记录的戳（`daemonCodeStamp()` 与 `config_kv.daemon_startup_code_stamp` 逐字段相等），即生产跑的是本轮全部代码。
 
-### 1.上一轮 2026-12-02（Orca 会话 `69b03fab`）—— 迁移 024、生产库清理、#507/#593/#567/#583、派生信任与 time-bound 到期（#570/#568）
-
-- **人的授权**：迁移 024「按建议（加宽 CHECK）批准」、`ccmem install pi`「帮我装」、库清理「帮我清理」并同意放进 024 的停机窗口、#570/#568「目标整体最优、技术债最小、不需要人刻意干预」由 agent 定方案；本轮允许 push。
-- **已合入 main（主题行）**：
-  - 迁移 024 `feat(db): migration 024 admits pi in the three attribution columns; storableAgent stores pi`（加列-拷贝-删列-改名；DROP/RENAME 前先删三条 FTS 触发器、之后按 `db.mjs` 规范 SQL 重建——否则悬空触发器的库永远迁不动；回退两法写在 SQL 文件头）＋ `fix(db): migration 024 survives a dangling FTS trigger; a manual summarize keeps pi`。
-  - #507 `feat(daemon): daily maintenance prunes old tasks and operational audit rows`（`scripts/lib/retention.mjs`；tasks 失败 30 d／成功 90 d；`audit_log` 只裁运维噪声动作、每个动作留最新一行、先删 targets；每批 5000、每轮每表 ≤50 万；不自动 VACUUM；`retention.*` 配置键）。
-  - #593 `fix(hook): codex, omp and pi sessions are told memory is off on a pending migration`（codex 走 `systemMessage`、omp/pi 走 `ctx.ui.notify`；`admin daemon status` 点名待迁移）。
-  - #567 `fix(dedup): duplicates are caught beyond the 20 newest, named on save, skipped on import`（候选＝最近 N ∪ FTS OR 命中 ∪ 余弦近邻；`dedup.window_days` 删除；`save` 近似重复照存并在 stderr 点名，`--replaces <id>` 置旧行 superseded；`import` 规范化后完全相同即跳过计数）。
-  - #583 `feat(retrieval): measure what FTS "or" mode would change, in shadow, while "and" runs`（`retrieval.fts.shadow_or` 默认开，只写 id/计数/余弦/耗时到 metrics；`admin diagnose --retrieval --days 7` 读「shadow OR」行。**一周后读数，再决定是否翻默认**）。
-  - #570/#568（spec `docs/superpowers/specs/2026-12-02-trust-and-expiry-design.md` 含 Revision 1；plan `docs/superpowers/plans/2026-12-02-trust-and-expiry.md`）：trust ＝ `base(source, tags)` 派生值，反馈只记录不改 trust；删除信任下限归档、tier-1.5 低信任聚簇隔离、security-audit pool A/C、`resurrect` 灰区模式（裸 `ccmem resurrect` 现在是用法错误）；一次性修复（`config_kv` 标记、先 `createMigrationBackup()`）恢复下限误归档、放出聚簇隔离、`last_touched_at=0` 回填为 `created_at`；time-bound 无日期的按 `created_at + expiry.time_bound_default_days(30)` 定日期（`expire_reason='default_ttl'`，模型可给 `expires_in_days` 1–365），到期是可撤回的归档（`memory_expired` 记 `previous_decay_status`）。
-- **门（现测，各分支最终树）**：024 分支 1264/1264；batch 1278/1278；trust/expiry 1298/1298（命令 `env -u CCMEM_CONFIG_PATH CCMEM_INSTALL_NODE_PATH=/usr/local/bin/node NODE_OPTIONS=--no-warnings TMPDIR=/tmp npm test`）。变异全部在 `git clone --local` 副本：024 8 条、batch 19 条、trust/expiry 27 条，全部见红（A5a 红在后一条断言，原因是同轮 revalidation 会把行放回隔离——子 agent 的解释，未复核）。
-- **生产（本会话做的，按时间）**：
-  1. 停机窗口约 36 s：合入 024 → `admin daemon stop` → `admin migrate`（9.8 s，备份 `global.db.bak.1796141089516`＝v23 回滚点）→ `tasks-prune --failed-days 7 --success-days 90 --apply`（删 3,346,998 行失败任务，备份 `global.db.bak.1796141105412`）→ 删 `audit_log` 里 11-21 前的 `vec_backfill_error` 3,345,550 行 → VACUUM（库 1.67 GB → 190 MB，integrity ok）→ start。
-  2. 旧备份 7 份（7.9 GB）**移到** `~/.Trash/ccmem-backups-20261202/`（可恢复）；`~/.claude/ccmem` 9.7 GB → 3.2 GB，其中 3.1 GB 是上面两份 1.58 GB 回滚备份，稳定后可移走。
-  3. `ccmem install pi` 已执行（`~/.pi/agent/extensions/ccmem.ts`）；**注意**：当时用 `--help` 想看用法，命令不认 `--help` 直接装了。
-  4. daemon 重启到 batch 与 trust/expiry 代码，手动 `admin cron run daily_maintenance` 一次：信任 <0.3 的活动行 664→0、无日期 time-bound 1161→0、`last_touched_at=0` 19048→0；审计 `trust_floor_archive_reverted` 468、`security_quarantine_released` 27、`memory_expired` 835；修复前自动备份 `global.db.bak.1796144807994`（191 MB）。撤回：单条 `ccmem pin`；全局把 `expiry.time_bound_default_days` 设 0。
-- **已知未做／新登记**：`tasks` 的 `skipped` 行仍不裁；`audit_log` 无 `ts/action` 索引（要迁移）；`temporary` 行与全 NULL 的 `half_life_days` 未处理（spec §1.3）；`retrieval-eval.mjs:167` 插入不带 `lastTouchedAt`，冻结语料评测基线会变；#570 的 `admin recall-report` 未做（反馈现在只记录）；#583 等一周 shadow 读数；CCMEM-GAP 文档（`~/code/skills/memory/supermemory-engine-rea/reconstructed/CCMEM-GAP.md`）的差距 1（supersede：现有 `save --replaces`；1,198 条矛盾告警无人处理）、2（查询扩展）、3（无 LLM 合成落库）未做。
-
 ### 1.B 2026-11-25 → 12-02 各轮仍成立的结论（2026-12-02 会话 `69b03fab` 压缩：Orca 会话 `5d3d0c09` `dee8a34f` tester-ledger-batch-70 `51784279` `862140e4` `ed65fdb8` `1cdb9811` `f24a1838` `a166a5aa` `94b2f66d` `eea3b4cf` 的小节；过程原文取本压缩提交的父提交）
+
+- **会话 `69b03fab`（2026-12-02）**（2026-12-03 会话 `c9926f89` 压入，原文取本次提交的父提交）：迁移 024（pi 归因，加列-拷贝-删列-改名，先删 FTS 触发器再按 `db.mjs` 重建）已在生产执行（9.8 s，回滚点备份 `global.db.bak.1796141089516`），之后 tasks 3,346,998 行失败任务与 3,345,550 行 `vec_backfill_error` 审计已清、VACUUM 1.67 GB→190 MB；#507 每日维护裁 tasks（失败 30 d／成功 90 d）与运维噪声审计（`retention.*`，不自动 VACUUM）；#567 去重候选＝最近 N ∪ FTS OR ∪ 余弦近邻，`save --replaces`；trust 改为 `base(source, tags)` 派生、反馈只记录（spec `2026-12-02-trust-and-expiry-design.md`）；time-bound 无日期按 `created_at + expiry.time_bound_default_days(30)` 到期、可撤回。登记未做：`tasks` 的 `skipped` 行不裁；`audit_log` 无 `ts/action` 索引；`retrieval-eval.mjs:167` 插入不带 `lastTouchedAt`。
 
 - **schema 现在是 24**（生产已迁移）：021 task 历史 `reclaimed_ms`；022 合成版本化历史（`version/root_id/parent_id/superseded_by`，`ccmem revert <id>` 只还原最近一次合并，压缩前已原地覆盖的 66 次原文已丢）；023 显式到期与归因；024 pi。升级只走 `admin daemon stop` → `admin migrate` → `admin daemon start`；**不要在 Orca `test:full` 跑到一半时做生产迁移**（Rule 17 守卫会假红 19 个套件）。
 - **daemon 重启的稳妥写法**：用 PlistBuddy 读 plist 的 `PATH`／`CCMEM_DATA_ROOT`／`CCMEM_CLAUDE_P_COMMAND`／`CCMEM_CONFIG_PATH` 作环境再 `admin daemon restart`；刚重启几秒内 status 可能报 `code-changed`，半分钟后复查。代码戳覆盖 daemon 加载的全部文件（#581）。#613：失败 lease 冷却 1 h 同周期只重领一次，lease 按 `started_at` 30 天裁。
@@ -336,9 +333,10 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 0. **会话 `9dc99821`（2026-12-03）留下的**（2026-12-03 凌晨 Orca 会话 `f2558b8e` 核：本仓零代码改动；人对 ① ③ 已答复）：①每周上限 700 跟不上稳态（见 §1.最新）——**人裁「同意」先保持 700**，GAP 1 切 apply 后由人或 agent 按告警质量再定；②#570 的「used」信号攒一两周后用 `ccmem admin recall-report` 读一次，看 `used_count` 有没有区分力；③审计 spec 与 #570 的可逆决定（水位按 id、失败批重试一次后丢弃、旧格式进度行忽略；`judged_through` 存 `recorded_at`、没用上不写 used 行、候选换行压空格）——**人「同意」**。修好后的第一次周审计是 **2026-12-06（周日）04:17**，第 1 条从那之后才能做。⚠️ 会话 `f2558b8e` 核配置时把 `~/.claude/ccmem/config.json` 的 `embedding` 段整段打进了会话转录，里面有 `openai_api_key` ⇒ 人答（会话 `c9926f89`）：该 key 实际不用，不轮换；以后读这个文件仍只取需要的键。外部文档 `CCMEM-GAP.md`／`CCMEM-IMPL.md` 已补 12-03 进度（旁有 `.bak-20261203`）。
 1. **GAP 1 切 apply**：等周日 04:17 的 contradiction_audit 积累 shadow 判定后，`node --experimental-sqlite scripts/analysis/supersession-verdict.mjs --db <只读库> --dump > decisions.jsonl`，由非作者的独立判官抽样打 `{alert_id, label: correct|wrong|lost}`，`--labels labels.jsonl` 退出 0（≥40 条、lost 为 0、正确率 ≥0.95）才可先按 Rule 13 备份 `config.json` 再设 `contradiction.auto_resolve.mode: "apply"`。人裁：评测达标即可由 agent 切（可逆）。现有 1,198 条告警没有方向，最长约 5 周才会被重新检测。
-2. **GAP 2（查询扩展，入库存别名）与 GAP 3（无 LLM 合成落库）未做**；GAP 2 按 CCMEM-IMPL 需迁移——**迁移合入 main 前必须有人点头**：hook 每次跑仓库代码，main 一旦带未执行迁移，本机所有会话都读到「记忆已关」直到人 `admin migrate`（#581 也不会重启到它）。评测框架（`scripts/analysis/eval-corpus*`）可直接加新臂。
+2. **GAP 2（查询扩展，入库存别名）与 GAP 3（无 LLM 合成落库）未做**；GAP 2 按 CCMEM-IMPL 需迁移——**迁移合入 main 前必须有人点头**（仍有效，待人改）：hook 每次跑仓库代码，main 一旦带未执行迁移，本机所有会话都读到「记忆已关」直到人 `admin migrate`（#581 也不会重启到它）。**会话 `c9926f89` 之后**：若该迁移是加法（#593 的代码判定），hook 改为只读照常注入、不保存；spec §9 留给人两问——①加法、且有测试证明 hook 读路径不需要它的迁移，能否不再单独点头就合入；②冻结期间会话一律不保存可否接受（否则 Stop 的捕获要另起 spec）。GAP 2 的别名读路径要在新表／新列缺失时回退，才能享受这一条。评测框架（`scripts/analysis/eval-corpus*`）可直接加新臂。
 3. time-bound 到期归档已达 974 条（每天在涨）：觉得过激可设 `expiry.time_bound_default_days: 0` 全撤或单条 `ccmem pin`；评审抽样 12 条大多是「截至某日」的状态快照。
 4. 本轮可逆决定待审：切后端不问人（花费可能落到 codex/omp）；短 429 不计入 streak；#581 2 min 去抖、待迁移不重启；GAP 4 用模型标签作临时 ground truth、判分 sonnet、离题 case 合成；GAP 1 resurrect 的 keep_a/keep_b 改为替代（可 revert）而非归档、删掉原 spec 里的新命令 `ccmem supersede`（`save --replaces` 已覆盖）、merge 分支不写 `superseded_by`。
+5. **会话 `c9926f89` 留下的**：①omp 的 prompt hook 仍不覆盖其它扩展启动的轮次（#579 omp 一半；要换 omp 的钩子事件，需要真 omp 验证）；②#593 spec §9 两问（见第 2 条）；③本轮可逆决定待审：pi 把 custom 消息轮当 prompt、`CCMEM_DEBUG` 新开关、显式 `CCMEM_INSTALL_NODE_PATH` 不探测、recall-report「数据太少」阈值 30 条／5 会话、db-stats 独立动词、无 prompt 覆盖报 WARN（exit 0）而记录的 node 不在报 FAIL（exit 1）、#593 不做 daemon 自动迁移、CLI 只读视图不要求加法（任何待执行迁移都只读回答）。
 
 ### 5.1 ccmem 自己的
 

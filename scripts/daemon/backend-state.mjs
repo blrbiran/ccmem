@@ -38,7 +38,7 @@ export function exhaustedUntil(db, backend, now = Date.now()) {
 
 export function openProposal(db) {
   return db.prepare(
-    `SELECT *
+    `SELECT id, from_backend, to_backend, reason, created_at, approved_at, superseded_at
      FROM llm_switch_proposals
      WHERE approved_at IS NULL AND superseded_at IS NULL
      ORDER BY id DESC
@@ -48,7 +48,7 @@ export function openProposal(db) {
 
 function approvedProposals(db) {
   return db.prepare(
-    `SELECT *
+    `SELECT id, from_backend, to_backend, reason, created_at, approved_at, superseded_at
      FROM llm_switch_proposals
      WHERE approved_at IS NOT NULL AND superseded_at IS NULL
      ORDER BY id DESC`
@@ -289,7 +289,7 @@ export function recordExhaustion(db, backend, { resetAt = null, error = null, co
         `INSERT INTO llm_switch_proposals (from_backend, to_backend, reason, created_at)
          VALUES (?, ?, ?, ?)`
       ).run(backend, target, reason, now).lastInsertRowid);
-      proposal = db.prepare(`SELECT * FROM llm_switch_proposals WHERE id = ?`).get(id);
+      proposal = db.prepare(`SELECT id, from_backend, to_backend, reason, created_at, approved_at, superseded_at FROM llm_switch_proposals WHERE id = ?`).get(id);
     }
   }
 

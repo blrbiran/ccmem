@@ -356,3 +356,23 @@ starts (`sendMessage` with `triggerTurn`), so those omp runs still get no `promp
 `@oh-my-pi/pi-coding-agent` 18.17.0's source; the installed 19.4.1 is a compiled binary and was not checked.
 `admin diagnose` warns for an agent with session starts but no prompt hooks in its window, which is how an omp session
 of that kind shows up.
+
+## Correction 2 (2026-12-03, Orca session `c9926f89`, implementing subagent, Claude Opus 5.5; on `49bb69c`)
+
+The text above, the first correction included, is kept as written. The first correction says omp does not fire
+`before_agent_start` for a run another extension starts, read in `@oh-my-pi/pi-coding-agent` 18.17.0, and that the
+installed 19.4.1 was not checked. Checked now, in the 19.4.1 binary's embedded source: such a run (`#sendCustomMessage`
+with `triggerTurn`) prepares the agent start, and so fires `before_agent_start`, only when the message is user-attributed
+and displayed (`isUserAuthoredQueuedMessage`); an extension's message defaults to attribution `agent`, so cafe's orders
+still fire none. Shown against the real omp 19.4.1 in RPC mode, with a local stand-in endpoint (no model call) and a
+probe extension sending orders the way cafe does (`sendMessage(…, { triggerTurn: true, deliverAs: 'followUp' })`): the
+run fires `agent_start`, then the awaited `context` event with the order as its last message, before the model request.
+
+The rule now (`integrations/omp/ccmem-extension.ts`, commit `fix(omp): a run started by another extension's message
+runs the prompt hook from the context event (#579)`): `agent_start` arms unless `before_agent_start` ran for that run; the
+run's first `context` call runs `prompt-submit --agent omp` for the last message when it is a custom message other than
+ccmem's own, with its text (string content, or its text blocks joined). A `context` result lasts one model call, so the
+hook's context, when non-empty, is put back right after its order on every later call of the session's process. A
+message steered into a running run (no `agent_start` before it) runs nothing, as in pi. Real run, same setup: with
+`49bb69c`'s extension, 2 orders gave 0 omp `prompt_submit` rows in metrics.jsonl; with the change, 2 orders and a typed
+prompt gave 3, and each order's request carried the retrieved memory right after the order.

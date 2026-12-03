@@ -319,3 +319,13 @@ the "read-only view" wrote to the old schema whenever today's lease was free. No
   prints "skipped (read-only view until migrated)" instead of "already up to date".
 - Test: `tests/integration/read-on-pending-cli.test.mjs` runs every `isReadOnlyVerb` verb and every diagnose flag on the
   §6 fixtures (additive and rewriting pending set; DELETE and WAL-with-frames) and applies §6's byte comparison.
+
+## Ruling (2026-12-03 evening, recorded by Orca session `74135111`, Claude Opus 5.5)
+
+The human answered §9, quoted as asked ("只新增表/列/索引的迁移，能不能不再单独点头就合入？迁移没跑之前，会话一律不保存，可以接受吗？ => 同意"):
+
+1. Yes: a migration that T1 classifies additive, and whose hook read path a test on a frozen store shows does not need
+   it, may be merged into main without a separate nod. Running it stays the human's (`admin daemon stop && admin migrate`).
+   A non-additive migration still needs a nod before it is merged.
+2. Yes: while such a migration is pending, nothing from the session is saved; no spec for Stop's capture surviving a
+   pending migration.

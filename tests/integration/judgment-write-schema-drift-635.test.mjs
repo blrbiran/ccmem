@@ -160,3 +160,18 @@ test('#635 migration diagnosis refuses options that would bypass its read-only p
     assert.deepEqual(readFileSync(getDbPath()), before);
   }
 });
+
+test('#635 migration diagnosis refuses JSON retrieval before it can open the current DELETE-mode store for writes', () => {
+  deleteJournal(openDb());
+  const before = readFileSync(getDbPath());
+  const run = (...flags) => spawnSync(process.execPath, [CLI, 'admin', 'diagnose', ...flags],
+    { cwd: dataRoot, env: process.env, encoding: 'utf8' });
+  const mixed = run('--migrations', '--json', '--retrieval');
+  assert.deepEqual(readFileSync(getDbPath()), before, 'retrieval’s provider lookup must not switch the store to WAL');
+  assert.equal(mixed.status, 64, mixed.stderr);
+  assert.match(mixed.stderr, /run `ccmem admin diagnose --migrations` and `ccmem admin diagnose --retrieval` separately/);
+  assert.equal(mixed.stdout, '');
+  const plain = run('--retrieval', '--json');
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.ok(JSON.parse(plain.stdout).retrieval);
+});

@@ -41,6 +41,8 @@ let db = null;
 let warnedStale = false;
 const [verb, ...rawArgs] = process.argv.slice(2);
 const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs;
+// Retrieval's provider lookup can open a second, writable SQLite connection.
+const separateMigrationReadout = ['--retrieval', '--feedback', '--cost'].find((flag) => args.includes(flag));
 
 function getDb() {
   if (!db) {
@@ -1568,8 +1570,9 @@ try {
       process.stdout.write(`ccmem: aliased ${result.updated_count} memories from "${result.oldKey}" → "${result.newKey}"\n`);
     }
   } else if (verb === 'admin' && args[0] === 'diagnose' && args.includes('--migrations')
-      && (args.includes('--feedback') || args.includes('--cost'))) {
-    process.stderr.write('ccmem: run diagnose --migrations separately from --feedback or --cost\n');
+      && separateMigrationReadout) {
+    process.stderr.write('ccmem: run `ccmem admin diagnose --migrations` and '
+      + '`ccmem admin diagnose ' + separateMigrationReadout + '` separately\n');
     process.exitCode = 64;
   } else if (verb === 'admin' && args[0] === 'diagnose' && args.includes('--feedback')) {
     cmdDiagnoseFeedback(getDb(), {

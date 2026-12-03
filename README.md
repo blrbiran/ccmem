@@ -97,7 +97,7 @@ ccmem admin daemon status [--json]
 ccmem admin diagnose
 ```
 
-`admin diagnose` reports daemon liveness and database health. If the daemon is unavailable, inspect `ccmem admin daemon status` and `ccmem admin diagnose`; diagnose reports detected launchd or startup problems. The daemon stderr log is `daemon.err.log` under the data root (`$CCMEM_DATA_ROOT`, default `~/.claude/ccmem/`). If a restart is appropriate, run `ccmem admin daemon restart`. `diagnose --migrations` shows schema history and exits nonzero for unhealthy FTS triggers. For known legacy triggers or missing canonical triggers, stop the daemon and run `ccmem admin migrate`; it backs up the database and repairs those cases transactionally. An unrecognized trigger using a canonical name needs separate investigation.
+`admin diagnose` reports daemon liveness and database health. If the daemon is unavailable, inspect `ccmem admin daemon status` and `ccmem admin diagnose`; diagnose reports detected launchd or startup problems. The daemon stderr log is `daemon.err.log` under the data root (`$CCMEM_DATA_ROOT`, default `~/.claude/ccmem/`). If a restart is appropriate, run `ccmem admin daemon restart`. `diagnose --migrations` shows schema history and exits nonzero for unhealthy FTS triggers. Run `ccmem admin diagnose --migrations` and `ccmem admin diagnose --retrieval` separately: the read-only migration check cannot be combined with retrieval diagnostics. For known legacy triggers or missing canonical triggers, stop the daemon and run `ccmem admin migrate`; it backs up the database and repairs those cases transactionally. An unrecognized trigger using a canonical name needs separate investigation.
 
 ### Promote or review memories
 

@@ -637,3 +637,76 @@ should not change.
 Not in scope: `admin diagnose` (as §九), and the `CCMEM_CLAUDE_P_COMMAND` stale-refresh rules of §十二, which stay
 install-only except the existence check C.4 runs against the baseline PATH. There is also no "this shell would write
 PATH differently" hint in `status`. The audit offered it; once status no longer reads the shell it has no use.
+
+### C.9 Review resolution (2026-12-03, Orca session 74135111, Claude Opus 5.5)
+
+The controller selected review finding 7 on `0526248`. This section takes precedence over C.1–C.8. The installed
+plist is the sole baseline. C.3, its sidecar, credential split, migration states, and record-failure cases are withdrawn
+(findings 7, 8, 14). There is no new user-data file or Rule 13 entry. Existing installs use their plist immediately.
+
+**Install (#642).** Apply C.2 before discovery and nvm filtering. Use fixed `/tmp`, `/private/tmp`, `/var/folders`, and
+`/private/var/folders` roots. Caller `TMPDIR` cannot expand the set. Tests can inject fixture roots. Check normalized path
+components, including canonical targets of existing symlinks, and keep the first spelling of each duplicate literal
+entry. The known Codex home `tmp` tree and `codex-arg0*` components, cmux shim roots, and UUID-bearing path segments
+are session routes. A UUID-named permanent tool dir is also excluded and reported. If no entries survive, normalize
+and use the default system PATH. Report dropped entries and why on install, including when install is unchanged or fails.
+If the candidate differs after discarding a directory, or cannot resolve, name the backend and removed directory. An
+implicitly retained Claude in a session directory is stale even if it exists. Rediscover and probe on stable PATH;
+never carry that stale command back into the plist. Honor an explicit Claude override and report when install keeps its
+excluded directory. Status reports that an installed Claude directory may need a different override on reinstall.
+New plist files use `0600`, new launch-agent directories use `0700`, and existing modes are preserved. Pin umask `022`
+in the permissions check (findings 6, 11, 13, 15).
+
+**Status and restart (#627).** Both parse the on-disk env and node path, then render the current template via the same
+renderer as install. The installed env supplies captured values. Config and default roots come from the installed
+context, not the caller's config, PATH, `CODEX_HOME`, `TMPDIR`, node override, or Claude override. Resolve relative
+paths as launchd would from `/`. Use an account home for defaults. Missing or malformed program arguments, like an
+unparseable env, give `unknown` and block rewrite. Never rerun install's Claude version swap or replace a recorded
+command on existence alone. The installed PATH is the input for composition, and only computed additions can be
+written. The same holds for an existing launchd plist used by the fallback wrapper. If no plist exists, keep the
+existing detached start behavior. Report missing program files and a missing recorded Claude using filesystem checks.
+Print the paths and `ccmem admin daemon install` even if the daemon is down, and mention removal of the installed nvm
+node in the program-path diagnostic (findings 1–4, 15).
+
+Without historical bytes, hand edits to installed values become the baseline. Shell-only changes in pointing and
+credential keys no longer raise drift or reach G2/G3 on restart. G1–G3 still guard actual rewrite candidates. If a
+caller supplies different pointing or credential values, or an explicit Claude override, restart can name the keys
+only and direct the operator to `ccmem admin daemon install`. Adding a passthrough key, removing a captured key,
+changing shell PATH/node, and rotating credentials or endpoints require explicit install. A code-driven template or
+computed composition update can still propagate. This narrows §十.4 and T2; replace T2's PATH-refresh criterion with
+preservation of installed inputs when a template rewrite actually lands (findings 9, 10).
+
+**G4 (#633).** The controller amends the ledger criteria that proposed skipping equal command strings. An unchanged
+Claude command can run a different `node` via `#!/usr/bin/env node` if PATH changes. Use only the daemon env and minimal
+account information for restart probes, with both probes at cwd `/` and the original timeout. A clean run with the flag
+passes. A clean run without it fails. A missing/unresolvable command fails. Other spawn errors, nonzero exits (including
+127), signals and timeouts are indeterminate. An absent old command counts as fail. Skip G4 if Claude is not configured
+or there is no candidate command. G4 only runs when restart has a rewrite candidate.
+
+| Candidate | Old passes | Old fails (includes absent) | Old indeterminate |
+|---|---|---|---|
+| Pass | Write, skip old probe | Write, skip old probe | Write, skip old probe |
+| Fail | Block `G4` | Write with warning | Write with warning |
+| Indeterminate | Block `G4_INDETERMINATE` | Write with warning | Write with warning |
+
+Warnings distinguish failed and indeterminate checks, and the successful restart retains exit 0. A block retains exit 3
+when restart succeeds. This replaces C.5's indeterminate-old refusal; the controller requires an observed old pass to
+block. T7 needs different old/new results. T16 still checks the indeterminate diagnostic, but its fixture requires an
+old pass for a block under this ruling. T17 should exercise a real nonzero exit or spawn error on the new side and
+separately pin the missing-old outcome (findings 5, 12, 16, 17).
+
+**Acceptance.** Exercise install/status/restart through the verbs, use local fake binaries for every G4 outcome and
+record PATH-dependent probe calls. Verify the candidate was written before bootstrap and preserve a positive write
+control. Vary caller config, Claude, PATH, node, temp and Codex home while holding the installed plist fixed. Verify
+both missing-file diagnostics while stopped, malformed args, no Claude rediscovery on status/restart after a failed nvm
+upgrade probe, discarded and explicitly retained shim behavior, empty normalized PATH, warning output and modes.
+For each criterion, remove its implementation in a local clone and observe the named test go red. The historical
+#633 counts came from `audit-ccmem.md` at `db453a9`, not a run at `201efc7`.
+
+**Affected existing criteria.** The verb search includes `plist-drift.test.mjs`, `admin-daemon-command.test.mjs`,
+`daemon-hardening.test.mjs` and `admin-daemon-rotate-log.test.mjs`. Change T7, T9, T16, T17, T19, T2 rewrite side, T13,
+the CLI blocked-gate, #532, successful rewrite and two CLI status criteria in `plist-drift.test.mjs`, plus its shared
+renderer assertion and two installed-command restart criteria. The daemon-hardening install refusal fixture must select
+its fake Claude explicitly. Keep the other lifecycle and #625 criteria, using isolated shared fixtures for their fake
+binaries. The rotate-log case already sets an explicit fake Claude. List actual amendments and mark them with the
+session's ruling in the implementation.

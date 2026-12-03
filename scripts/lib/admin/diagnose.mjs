@@ -10,6 +10,7 @@ import { getProvider } from '../embedding/provider.mjs';
 import { currentEmbeddingSig } from '../embedding/signature.mjs';
 import { codexHookTrust, getCodexHome } from '../install/codex.mjs';
 import { readManifest } from '../install/manifest.mjs';
+import { installedNodePaths } from '../install/node-path.mjs';
 import { getOmpAgentDir } from '../install/omp.mjs';
 import { getPiAgentDir } from '../install/pi.mjs';
 import { getDataRoot } from '../paths.mjs';
@@ -1486,6 +1487,8 @@ export async function cmdAdminDiagnose(
     pi_sessions_24h: treeSessionReach(db, 'pi', { sessionsDir: process.env.PI_CODING_AGENT_SESSION_DIR || path.join(getPiAgentDir(), 'sessions') }),
     unrecognised_agents: unrecognisedAgentCalls(days),
     hook_calls_by_agent: { days, agents: hookCallsByAgent(days) },
+    // #625: the node each recorded install runs its hooks on; a removed one fails every hook of that agent silently.
+    install_node_paths: installedNodePaths(getDataRoot()),
     // #577 criterion 1: injections per agent in the last 24 h (recent_injections.agent; NULL = rows from before
     // attribution, or an agent recorded as unknown), so "is ccmem reaching omp/pi/codex" is a count, not a guess.
     injections_by_agent_24h: injectionsByAgent(db, Date.now()),

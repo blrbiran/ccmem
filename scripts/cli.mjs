@@ -29,6 +29,8 @@ import { getCodexHome, installCodex, REPO_ROOT, uninstallCodex } from './lib/ins
 import { getOmpAgentDir, installOmp, uninstallOmp } from './lib/install/omp.mjs';
 import { getPiAgentDir, installPi, uninstallPi } from './lib/install/pi.mjs';
 import { sharedLoaderConflict, sharedLoaderMessage } from './lib/install/shared-dir.mjs';
+import { resolveHookNodePath } from './lib/install/node-path.mjs';
+import { loadConfig } from './lib/config.mjs';
 import { parseMemoryId } from './lib/memory-id.mjs';
 import { getDataRoot } from './lib/paths.mjs';
 import { resolveProjectKey } from './lib/project-key.mjs';
@@ -720,11 +722,19 @@ function printMetrics(result) {
   );
 }
 
+// #625: the node an install writes into the agent's hooks; an unversioned one when there is one, so an nvm upgrade
+// does not strand them. Printed, so the person sees which node their hooks will run.
+function installNodePath() {
+  const node = resolveHookNodePath({ fallbacks: loadConfig().daemon?.platform_install_fallback_node_paths ?? [] });
+  process.stdout.write(`ccmem: the hooks will run ${node}\n`);
+  return node;
+}
+
 try {
   if (verb === 'install' && args[0] === 'codex') {
     let result;
     try {
-      result = installCodex({ codexHome: getCodexHome(), dataRoot: getDataRoot(), repoRoot: REPO_ROOT, execPath: process.execPath });
+      result = installCodex({ codexHome: getCodexHome(), dataRoot: getDataRoot(), repoRoot: REPO_ROOT, execPath: installNodePath() });
     } catch (error) {
       process.stderr.write(`ccmem: ${error.message}\n`);
       process.exitCode = 1;
@@ -779,7 +789,7 @@ try {
     try {
       const conflict = sharedLoaderConflict('omp', agentDir, getDataRoot());
       if (conflict) throw new Error(sharedLoaderMessage(agentDir, conflict));
-      result = installOmp({ agentDir, dataRoot: getDataRoot(), repoRoot: REPO_ROOT, execPath: process.execPath });
+      result = installOmp({ agentDir, dataRoot: getDataRoot(), repoRoot: REPO_ROOT, execPath: installNodePath() });
     } catch (error) {
       process.stderr.write(`ccmem: ${error.message}\n`);
       process.exitCode = 1;
@@ -824,7 +834,7 @@ try {
     try {
       const conflict = sharedLoaderConflict('pi', agentDir, getDataRoot());
       if (conflict) throw new Error(sharedLoaderMessage(agentDir, conflict));
-      result = installPi({ agentDir, dataRoot: getDataRoot(), repoRoot: REPO_ROOT, execPath: process.execPath });
+      result = installPi({ agentDir, dataRoot: getDataRoot(), repoRoot: REPO_ROOT, execPath: installNodePath() });
     } catch (error) {
       process.stderr.write(`ccmem: ${error.message}\n`);
       process.exitCode = 1;
@@ -1790,6 +1800,12 @@ try {
       }
       for (const { value, calls } of result.unrecognised_agents) {
         process.stdout.write(`Hooks    : ${calls} hook calls from an unrecognised agent '${value}'\n`);
+      }
+      // #625: an install whose recorded node is gone runs none of that agent's hooks; nothing else would say so.
+      for (const { agent, node } of result.install_node_paths.filter((entry) => !entry.exists)) {
+        const approve = agent === 'codex' ? ', then approve the changed hooks with /hooks in codex' : '';
+        process.stdout.write(`ccmem: FAIL install ${agent}: its hooks run ${node}, which no longer exists, so every ${agent} hook fails -- fix: ccmem uninstall ${agent} && ccmem install ${agent}${approve}\n`);
+        process.exitCode = 1;
       }
       // #579: sessions that start but never run the prompt hook get no per-prompt retrieval, and nothing else says so.
       for (const row of result.hook_calls_by_agent.agents.filter((entry) => entry.no_prompt_coverage)) {

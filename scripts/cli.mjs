@@ -1771,6 +1771,13 @@ try {
       if (result.extraction_timeouts_24h > 0) {
         process.stdout.write(`ccmem: ${result.extraction_timeouts_24h} summarize_pending tasks did not finish because of timeouts in the last 24 h\n`);
       }
+      // #496 residual: items an unexpected insert error dropped (each a lost memory), by error class.
+      for (const [kind, what] of [['error', 'dropped by unexpected insert errors'], ['refused', 'refused by the save gates']]) {
+        const rows = result.summarize_insert_errors_24h.filter((row) => row.kind === kind);
+        if (rows.length === 0) continue;
+        const total = rows.reduce((sum, row) => sum + row.count, 0);
+        process.stdout.write(`ccmem: ${total} summarize_pending memories were ${what} in the last 24 h (${rows.map((row) => `${row.error_class} ${row.count}`).join(', ')}); audit action summarize_pending_insert_error has the task and session\n`);
+      }
 
       // A launchd job that execs a path that no longer exists is a KeepAlive
       // crash loop writing into daemon.err.log; so is a job whose last exit

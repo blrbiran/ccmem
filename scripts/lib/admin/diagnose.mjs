@@ -1505,6 +1505,7 @@ export async function cmdAdminDiagnose(
     // attribution, or an agent recorded as unknown), so "is ccmem reaching omp/pi/codex" is a count, not a guess.
     injections_by_agent_24h: injectionsByAgent(db, Date.now()),
     extraction_timeouts_24h: countExtractionTimeoutTasks(db, Date.now()),
+    summarize_insert_errors_24h: summarizeInsertErrors24h(db, Date.now()),
     daemon: {
       alive: daemonAlive,
       pid: lock?.holder_pid ?? null,
@@ -1557,6 +1558,23 @@ export async function cmdAdminDiagnose(
  * claude-p.mjs) in the last 24 h. A task that timed out and then succeeded on retry finished, so it is not counted.
  * Bounded to the newest 200k task rows like describeExtractionHealth: `tasks` has no index serving this.
  */
+/**
+ * #496 residual: memories summarize_pending dropped on an unexpected insert error in the last 24 h, by error class
+ * (audit action summarize_pending_insert_error). Each one is a memory lost to a bug, not a duplicate.
+ */
+function summarizeInsertErrors24h(db, now) {
+  try {
+    return db.prepare(
+      `SELECT COALESCE(json_extract(details, '$.kind'), 'error') AS kind,
+              COALESCE(json_extract(details, '$.error_class'), 'unknown') AS error_class, count(*) AS n
+       FROM audit_log WHERE action = 'summarize_pending_insert_error' AND ts >= ?
+       GROUP BY 1, 2 ORDER BY n DESC, 1, 2`
+    ).all(now - 24 * 60 * 60 * 1000).map((row) => ({ kind: String(row.kind), error_class: String(row.error_class), count: Number(row.n) }));
+  } catch {
+    return [];
+  }
+}
+
 function countExtractionTimeoutTasks(db, now) {
   const floor = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS n FROM tasks').get().n) - 200000;
   return Number(db.prepare(

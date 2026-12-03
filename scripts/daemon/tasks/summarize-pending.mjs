@@ -331,7 +331,8 @@ function buildSummaryMeta(item) {
   return Object.keys(meta).length ? JSON.stringify(meta) : null;
 }
 
-export async function runSummarizePending(db, task) {
+// `insert` is a seam for the failure tests (#496); the daemon leaves it at the default.
+export async function runSummarizePending(db, task, { insert = insertMemory } = {}) {
   const payload = JSON.parse(task.payload ?? '{}');
   const sessionId = payload.session_id;
   const transcriptPath = payload.transcript_path;
@@ -554,7 +555,7 @@ export async function runSummarizePending(db, task) {
     }
 
     try {
-      const inserted = await insertMemory(db, {
+      const inserted = await insert(db, {
         cwd: process.cwd(),
         content: item.content,
         scope,
@@ -596,6 +597,21 @@ export async function runSummarizePending(db, task) {
           throw safeError;
         }
         throw safeError;
+      }
+      // #496 residual: any other error used to be counted as a skip and nothing else -- a bug here lost memories with no
+      // trace. The row names the error class and code only (a message can quote the memory); diagnose counts them.
+      // `refused` is a save gate saying no (exit code 64: tier-1 content gate, permanent-with-expiry); `error` is
+      // anything else, i.e. a fault.
+      try {
+        writeAudit(db, 'summarize_pending_insert_error', null, {
+          task_id: task.id,
+          session_id: sessionId,
+          kind: error?.exitCode === 64 ? 'refused' : 'error',
+          error_class: error?.constructor?.name ?? typeof error,
+          error_code: typeof error?.code === 'string' ? error.code : null
+        });
+      } catch {
+        // The skip is still counted below; an audit write that fails must not fail the task's other items.
       }
       skippedCount += 1;
     }

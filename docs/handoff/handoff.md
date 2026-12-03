@@ -64,7 +64,12 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-03 晚（Orca 会话 `74135111`）—— #635 记账失败隔离、plist 只在 install 捕获环境、GAP 评测与落地边界
+### 1.最新 2026-12-04（Orca 会话 `c151418a`）—— GAP 3 设计边界与 #593 文档
+
+- `docs: describe read-only hooks while an additive upgrade is pending (#593)` 已合入：说明加法且旧 schema 可读时，开局与 prompt hook 只读注入、整会话不保存；非加法或缺读列时不注入，诊断只读仍可用。隔离工作树 `TMPDIR=/tmp env -u ANTHROPIC_API_KEY -u OPENAI_API_KEY -u CCMEM_CLAUDE_P_COMMAND sh scripts/run-tests.sh tests/integration/read-on-pending-hooks.test.mjs tests/integration/read-on-pending-cli.test.mjs` 在 `bf89e45` 产品树（仅 README/文档改动）exit 0、14/14、无跳过。日志 `/private/tmp/ccmem-593-readme.Xxdqym/test.log`。
+- **GAP 3 只有设计**：`docs/superpowers/specs/2026-12-03-gap3-weekly-synthesis-resume-design.md` 末尾已整理独立评审的五项前提。先证明 daemon 锁原子接管、排队调用 fencing 和同进程忙库结算；再定父响应/应用游标、缺失或回滚的未知状态、embedding 签名。不是合成重试实现，未定迁移，不直接把错误抛回 daemon 重付成功调用。GAP 1 等 §5.0，GAP 2 合成离线边界不变。外部两文旧版留 `/private/tmp/orca-paired-audit.JUWPdR/CCMEM-{GAP,IMPL}.before.md`；本轮没读真实语料、写真实库、跑真模型或重启 daemon。
+
+### 1.上一轮 2026-12-03 晚（Orca 会话 `74135111`）—— #635 记账失败隔离、plist 只在 install 捕获环境、GAP 评测与落地边界
 
 - **#635 已合入**（主题行 `fix(cli): run migration and retrieval diagnosis separately (#635)` 及同批前序提交）：`summarize_pending` 判定写入失败只记错误类与 SQLite 码，不把已保存的记忆当成任务失败。`ccmem admin diagnose --migrations` 以真正只读连接比较当前库 `memory_feedback` 与随版本迁移所建表；待迁移不比对，`--retrieval`／`--feedback`／`--cost` 分开运行。不是全库检查，不自动修表，无 schema 迁移。测试者有自建形状的库先备份、找维护者修；真实库未修改。
 - **plist #627/#633/#642 已合入**（锚点 `fix(daemon): keep excluded directories off PATH and verify plist recovery`；spec `2026-08-02-finding10-plist-drift-design.md` 只追加更正与评审决议）：只有 `admin daemon install` 取并规范化当前环境。status/restart 以现装 plist 为准；换 nvm Node、PATH、凭据或端点用 install，没动过的手改值不会被 restart 恢复。留存的绝对命令不把被过滤的目录塞回 PATH；探针按发布的实际 PATH 解析。G4 不因单纯 PATH 变化放过已证实的退化；原子替换失败只在旧 plist 字节、文件身份、数据根仍匹配时恢复旧 job。无 sidecar。所有现场用 fake launchd／临时 HOME，未 install/restart 实际 daemon。
@@ -386,7 +391,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-03，Orca 会话 `9dc99821`（本段整体替换了 `69b03fab` 那条；`3fed6364` 当轮未能写入）。本轮 ccmem 的事实在 §1.最新；Orca 的 `ccmem export --json` 契约仍按 §6.1，本轮未变。
+- 2026-12-04，Orca 会话 `c151418a`：Orca 的 `ccmem export --json` 契约仍按 §6.1，不变。GAP 2 仅有合成离线回放，GAP 1 等 §5.0 的独立门；GAP 3 的 resume 设计不等于生产重试。两份外部 CCMEM 文档已按当前边界更正；测试者状态见 Orca 的 `tester-update-11.md`。
 - **复核口径（#610 更正仍有效）**：不抄备份名、行数、pid。用 `sqlite3 -readonly 'file:~/.claude/ccmem/global.db?mode=ro' 'select max(to_version) from schema_migrations'`（现应为 24，且等于 `ccmem admin daemon status` 的 `startup_schema`）。
 - **设计指针**：到期与信任 `docs/superpowers/specs/2026-12-02-trust-and-expiry-design.md`（取代 `2026-11-30-expiry-and-attribution-design.md` 里「旧 time-bound 不推定日期」那一条，旧文不改）；检索评测 `2026-11-30-retrieval-evaluation-design.md`（冻结语料仍未建）；pi/omp `2026-12-01-pi-omp-coverage-design.md`。
 

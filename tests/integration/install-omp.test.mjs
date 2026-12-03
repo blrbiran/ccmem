@@ -101,7 +101,8 @@ test('the written loader imports the real extension and default-exports a factor
   assert.equal(typeof loaded.default, 'function', 'OMP takes module.default as the extension factory');
   const events = [];
   loaded.default({ on: (event) => events.push(event), sendMessage: () => {} });
-  assert.deepEqual(events.sort(), ['before_agent_start', 'session_start', 'session_stop', 'session_switch']);
+  // agent_start and context: a run another extension's message starts (a cafe order) gets prompt-submit (#579).
+  assert.deepEqual(events.sort(), ['agent_start', 'before_agent_start', 'context', 'session_start', 'session_stop', 'session_switch']);
 });
 
 test('install backs up a different ccmem.ts, replaces it, and keeps its mode', () => {

@@ -394,7 +394,7 @@ process.stdout.write(JSON.stringify(out));
   } catch {
     check(false, 'the drive script printed its JSON', driven.stdout.slice(0, 200));
   }
-  check(JSON.stringify(out.registered) === JSON.stringify(['before_agent_start', 'session_start', 'session_stop', 'session_switch']), 'the extension registers exactly its four events', JSON.stringify(out.registered));
+  check(JSON.stringify(out.registered) === JSON.stringify(['agent_start', 'before_agent_start', 'context', 'session_start', 'session_stop', 'session_switch']), 'the extension registers exactly its six events', JSON.stringify(out.registered));
   const first = out.messages?.[0];
   check(out.afterStart === 1 && first?.message?.customType === 'ccmem' && first?.message?.display === false && first?.options?.deliverAs === 'nextTurn', 'session_start sends one hidden next-turn message');
   check(first?.message?.content?.includes(`.ccmem/${contextFileName(ompA)}`) && first.message.content.includes('after compaction') && !/claude|\/compact/i.test(first.message.content), 'it is the OMP read instruction for this session');

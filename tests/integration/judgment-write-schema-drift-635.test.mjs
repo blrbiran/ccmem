@@ -149,3 +149,14 @@ test('#635 a migrated feedback table matches, but changing only a CHECK literalâ
   rebuild(sql.replace("'pi'", "'PI'"));
   assert.equal(diagnose().report.memory_feedback_schema.status, 'mismatch');
 });
+
+test('#635 migration diagnosis refuses options that would bypass its read-only path', () => {
+  deleteJournal(openDb());
+  const before = readFileSync(getDbPath());
+  for (const flags of [['--feedback'], ['--cost'], ['--embedding-circuit', 'open']]) {
+    const result = spawnSync(process.execPath, [CLI, 'admin', 'diagnose', '--migrations', ...flags],
+      { cwd: dataRoot, env: process.env, encoding: 'utf8' });
+    assert.equal(result.status, 64, result.stderr);
+    assert.deepEqual(readFileSync(getDbPath()), before);
+  }
+});

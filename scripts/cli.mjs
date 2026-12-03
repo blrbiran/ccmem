@@ -1567,6 +1567,10 @@ try {
     } else {
       process.stdout.write(`ccmem: aliased ${result.updated_count} memories from "${result.oldKey}" → "${result.newKey}"\n`);
     }
+  } else if (verb === 'admin' && args[0] === 'diagnose' && args.includes('--migrations')
+      && (args.includes('--feedback') || args.includes('--cost'))) {
+    process.stderr.write('ccmem: run diagnose --migrations separately from --feedback or --cost\n');
+    process.exitCode = 64;
   } else if (verb === 'admin' && args[0] === 'diagnose' && args.includes('--feedback')) {
     cmdDiagnoseFeedback(getDb(), {
       days: Number(getOptionValue('--days') ?? 7)

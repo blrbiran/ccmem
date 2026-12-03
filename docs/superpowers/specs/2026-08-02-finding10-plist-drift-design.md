@@ -363,3 +363,277 @@ plist_rewrite: {
 - nvm：`PATH` 去掉同一 nvm 根下其它版本的目录（某个已配置后端只能从那里解析时保留并告警）；
   `CCMEM_CLAUDE_P_COMMAND` 仍默认沿用已装值，**只在**它属于别的 nvm 版本或已不存在、且替代者过 claude 探针时替换，否则保留并告警。
   install 用探针判；status／restart 求值不 spawn（§五「检测不 spawn」不变），只按文件存在判，restart 的 G4 仍探针。
+
+## Correction (2026-12-03, Orca session 74135111, Claude Opus 5.5)
+
+> Written by a design subagent of Orca session `74135111`, branch `design/plist-env-capture`, on ccmem `201efc7`.
+> Owner ruling, same session ("按你的建议"): reverse "restart regenerates the plist from the current shell
+> environment". Motivating tester issues: #627, #633, #642 (Orca tester ledger `issue-20261023.md`). Audit:
+> `audit-ccmem.md`, the section "Do #627, #633 and #642 share one fix?". **Not implemented yet.**
+> The text above, §十二 included, is kept as written. This section overrides it where they disagree.
+> Line numbers below were measured at `201efc7` with `grep -n`; re-measure before you quote them.
+
+### C.1 What is reversed, and why
+
+The text above makes the caller's shell the source of the expected plist, for three commands:
+
+- §五, the rewrite axis (`:166`): "bytes differ and axis ① parses and G1–G4 pass ⇒ rewrite", where the "new" side is
+  `renderPlist()`, an evaluation of the **current** environment;
+- §八 T2 (`:294`): "only `PATH` differs ⇒ … `written: true`, the plist's `PATH` is updated" — a PATH refresh from the
+  caller must reach the installed plist;
+- Appendix invariant #143 (`:313`): restart rewrites whenever the bytes differ from that evaluation;
+- §六 G4 (`:189`, `:227-228`): the probe judges only the new env.
+
+In code all three go through `planPlist()` (`scripts/lib/admin/daemon.mjs:675`), which reads `process.env.PATH`,
+`process.env.CCMEM_CLAUDE_P_COMMAND` and `resolveInstallNodePath(process.env)` / `process.execPath`. Three tester issues
+come from that one root:
+
+- **#642**: Codex and cmux put session-scoped dirs at the front of PATH (`~/.codex/tmp/arg0-macos/codex-arg0XXXXXX`,
+  `~/.cmuxterm/cmux-cli-shims/<UUID>`). `install` writes them into the plist, where they die with the session. Two
+  installs from two sessions give two different plists.
+- **#627**: `daemon status` renders "expected" from the caller's shell, so `plist=differs (…): PATH, ProgramArguments`
+  flips with the shell that asks. The alarm (`in_sync`/`drifted`) does not flip, but the word does.
+- **#633**: restart's G4 probes the command the caller's PATH resolves. A broken `claude` first on the caller's PATH
+  blocks the rewrite. Reproduced at `db453a9`: `plist-drift.test.mjs` 51/0 on a clean PATH, 48/3 with a failing `claude`
+  first on PATH (T2 rewrite side, T13, "CLI reporting: a successful rewrite adds no extra stderr noise").
+
+The new rule, in one line: **only `admin daemon install` captures the environment, and it captures it normalized.
+`status` and `restart` compare against what install recorded, never against the caller's shell.**
+
+What is given up: a PATH fix in the operator's shell no longer reaches the daemon through `restart`. The way to apply
+one is `ccmem admin daemon install` (idempotent since #625). A **code** change still reaches existing installs through
+`restart` (template, `ProgramArguments` layout, `buildDaemonEnv()` composition that adds entries), which is what
+Finding 10 was about (§一: "any fix that changes the whitelist, PATH assembly or node path resolution is silently
+ineffective for existing installs"). One part of that sentence is now covered only by install: a fix that *removes*
+something from the captured env (see C.3).
+
+### C.2 Install: PATH normalization (#642)
+
+`planPlist()`, before anything else reads the PATH (nvm filtering, claude discovery, backend resolution), runs one pure,
+exported function:
+
+```
+normalizeDaemonPath(pathString, { tmpRoots, codexHome }) → { path, dropped: [{ dir, rule }] }
+```
+
+Production passes `tmpRoots = [os.tmpdir(), realpath(os.tmpdir())]` (deduplicated) and
+`codexHome = process.env.CODEX_HOME ?? ~/.codex`. Each PATH entry is checked against the rules in this order; the first
+rule that matches drops it and is recorded:
+
+| rule id | drops an entry that… | observed case |
+|---|---|---|
+| `relative` | is empty or not absolute (`""`, `.`, `bin`) | launchd runs the job from `/`, so a relative entry means nothing there |
+| `missing` | is not an existing directory (`statSync(dir).isDirectory()` false or throws) | dead dirs from an earlier session |
+| `tmpdir` | equals a `tmpRoots` entry or lies under one (prefix + `/`) | macOS deletes files in `$TMPDIR` left unused for 3 days |
+| `codex-tmp` | lies under `<codexHome>/tmp/` | `~/.codex/tmp/arg0-macos/codex-arg0DtTEjR` |
+| `uuid-segment` | has a path segment that contains `/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i` | `~/.cmuxterm/cmux-cli-shims/CBBA3763-…` |
+| `duplicate` | is string-equal to an entry kept earlier | — |
+
+- Kept entries keep their relative order. Nothing is sorted: PATH order is precedence.
+- There is deliberately no separate `cmux-cli-shims` or `codex-arg0` rule. The two observed cases are covered by
+  `uuid-segment` and `codex-tmp`. A second rule that matches the same entries could never be seen red on its own
+  (Orca Rule 9), so it would be an untested branch.
+- Not dropped: `codex-path` under `~/.nvm/…`, `/Applications/cmux.app/Contents/Resources/bin`, the nvm dir of another
+  version that #625 keeps for a backend. None of these match a rule.
+- An explicit `CCMEM_CLAUDE_P_COMMAND` in the install shell is still honored as is (2026-10-20 ruling, Orca session
+  `308b874c`), even when its dir matches a rule. `buildDaemonEnv()` prepends its dir as today. That is an explicit
+  intent, not a session leak.
+- Backend resolution: install resolves each configured backend (`configuredBackends(cfg)`) on the raw PATH and on the
+  normalized PATH. When the resolved binary differs, or exists only on the raw PATH, install adds a warning naming the
+  backend, both paths and the rule that dropped the dir. A required backend that no longer resolves fails install
+  through the existing checks (`version_check_failed`), and the reason names the dropped dir.
+- The install result carries `path_dropped: [{ dir, rule }]` (empty array when nothing was dropped). The CLI prints one
+  stderr line per dropped dir: `ccmem: left <dir> off the daemon PATH (<rule>)`.
+
+Effect on idempotency (#625): two installs from two sessions whose PATHs differ only in session dirs render the same
+bytes, so the second one returns `unchanged`.
+
+### C.3 Install: the install record (baseline)
+
+Install writes `<dataRoot>/daemon-plist-install.json`. It is a new file, separate from the existing
+`daemon-install-state.json` (that one marks the container fallback and is cleared on paths that have nothing to do with
+the plist).
+
+```json
+{
+  "version": 1,
+  "written_at": "2026-12-03T00:00:00.000Z",
+  "node_path": "/Users/…/.nvm/versions/node/v24.22.3/bin/node",
+  "env": { "PATH": "…", "CCMEM_DATA_ROOT": "…", "CCMEM_CLAUDE_P_COMMAND": "…", "…": "…" },
+  "credential_keys": ["ANTHROPIC_API_KEY"],
+  "path_dropped": [{ "dir": "/Users/…/.cmuxterm/cmux-cli-shims/CBBA3763-…", "rule": "uuid-segment" }]
+}
+```
+
+- `env` is the final `daemonEnv` that install renders into the plist, **minus every key `classifyKey` puts in the
+  credential bucket**. Credential values are never written to this file. `credential_keys` lists their names only.
+- When a baseline is rendered (C.4), credential values come from the plist on disk, for the keys named in
+  `credential_keys`. A name in `credential_keys` that the plist on disk lacks is drift (C.4).
+- `node_path` is `plan.nodePath`, the node install puts in `ProgramArguments`.
+- Write order, same as the codex/omp install manifests (the record before the target): write the record, then the plist.
+  If the plist write fails, the record describes a plist that is not on disk, and `status` reports the difference. That
+  is accurate. A record written after the plist would fail quietly instead: the install would look like a legacy one.
+- The `unchanged` path (#625, same bytes and same program) still writes the record when it is missing or its content
+  differs. That is how an existing install adopts a baseline without being reloaded.
+- Mode: created `0600`. An existing file keeps its mode. `uninstall` deletes it on every path that deletes the plist.
+- Residue on failure: record written and plist write failed ⇒ record stays, and `status` shows the difference until the
+  next successful `install` or `uninstall`.
+
+Why the final env rather than the raw inputs: a rebuild calls `buildDaemonEnv(record.env, cfg)`, which is idempotent on
+its own output. It prepends the claude dir and backend dirs only when they are missing, and every dir it could prepend
+is already on `record.env.PATH`. So the rebuild does not depend on the caller's config either, and no config-path
+plumbing is needed. The cost: a later code fix that **adds** a key or a PATH entry reaches old installs through
+`restart`; a fix that **removes** one does not, and needs `install`. Install-time-only logic (normalization, nvm
+filtering, claude discovery) is never re-run on the record.
+
+### C.4 Status and restart: compare against the baseline (#627)
+
+One new function, `planBaselinePlist()`, replaces `renderPlist()` in `describePlistDrift()` (`daemon.mjs:1399`) and
+`rewritePlistIfAllowed()` (`:1334`). It reads nothing from `process.env` except `CCMEM_DATA_ROOT` and
+`CCMEM_LAUNCHAGENT_DIR`, which say where the record and the plist live.
+
+| baseline | when | env input | node path |
+|---|---|---|---|
+| `install` | the record exists, parses and has `version: 1` | `record.env` + credential values from the plist on disk for `record.credential_keys` | `record.node_path` |
+| `plist` | no record, or it does not parse (legacy install, see C.6) | the plist on disk's own env dict | the plist's `ProgramArguments[0]` |
+
+Both render as: `CCMEM_CLAUDE_P_COMMAND` goes through the existing existence-only `refreshStaleClaudeCommand` against
+the **baseline** PATH, never the caller's. Then `buildDaemonEnv(env, cfg)`, then `renderDaemonPlist(env.CCMEM_DATA_ROOT,
+daemonEnv, nodePath)`. `renderPlist()` keeps its meaning: install's view of the caller's environment.
+
+Status (`describePlistDrift`):
+
+- The fast path, slow path, three axes and three verdicts of §五 are unchanged, with `planBaselinePlist().text` in place
+  of `renderPlist()`.
+- Added: every name in `record.credential_keys` that the plist on disk lacks goes into `removed`, and the verdict is
+  `drifted`. Without this branch it would be invisible, because the baseline takes credential values from the disk.
+- New fields: `plist_drift.baseline: 'install' | 'plist'`, and `plist_drift.session_path_dirs: [{ dir, rule }]`.
+  The second is `normalizeDaemonPath` run over the plist on disk's PATH: a pure function with `existsSync` and
+  `statSync` only, so §五 "detection spawns nothing" still holds.
+- Printing PATH dirs is a deliberate exception to §七 "print key names, never values", in the same class as the
+  `CCMEM_DATA_ROOT` exception: local directory names, needed to act on the hint.
+- CLI text (`scripts/cli.mjs:1192-1203`): the `plist=` token is computed as today, but now from the baseline, so it no
+  longer depends on the shell. ` baseline=plist` is appended for a legacy install. When `session_path_dirs` is
+  non-empty, one stderr line: `ccmem: the installed daemon PATH has N session-scoped or missing dirs (<first dir>, …); run
+  \`ccmem admin daemon install\` to drop them`.
+
+Restart (`rewritePlistIfAllowed`):
+
+- "Expected" is `planBaselinePlist().text`. The rest of §五/§六 stands: bytes equal ⇒ no write; unparsable ⇒
+  `blocked_by: 'unparsable'`; G1–G4 (G4 as amended in C.5) all pass ⇒ write. A gate that fails still lets the restart
+  finish (`restarted`).
+- Restart never writes the record. With baseline `plist`, the render reproduces the plist's own env, so restart writes
+  only what a code change adds. It never writes a dir from the caller's PATH.
+- `CCMEM_CLAUDE_P_COMMAND` set in the caller's shell is **ignored** by restart. This reverses the part of the
+  2026-10-20 ruling that applied to restart; install still honors it. When it is set and differs from the baseline's
+  value, restart adds `plist_rewrite.note`, and the CLI prints it on stderr: `ccmem: restart ignores
+  CCMEM_CLAUDE_P_COMMAND from this shell; run \`CCMEM_CLAUDE_P_COMMAND=<path> ccmem admin daemon install\` to change
+  it`.
+- Reason strings: `'plist already matches the current environment'` becomes `'plist already matches the installed
+  baseline'`, and `'plist regenerated from the current environment'` becomes `'plist regenerated from the installed
+  baseline'`.
+
+Invariant #143 restated: *`restart` rewrites the plist only when its bytes differ from the baseline render, axis ①
+parses, and G1–G4 pass (G4 as in C.5). In every other case the plist bytes are unchanged and restart still succeeds.
+Nothing restart writes depends on the caller's `PATH`, `CCMEM_CLAUDE_P_COMMAND`, `CCMEM_INSTALL_NODE_PATH` or
+`process.execPath`.*
+
+### C.5 G4: refuse only when the change itself breaks claude (#633)
+
+§六 G4 (`:189`) and the boundary note (`:227-228`, "G4 only looks at the new env") are replaced by this table. G4 still
+runs only when claude is configured and the new env has `CCMEM_CLAUDE_P_COMMAND`. The `:232` empty-pass note stands. The
+probe still runs `(command, env)` with `PLIST_PROBE_TIMEOUT_MS`. It still probes when only PATH changed and the command
+is the same, because `claude` is `#!/usr/bin/env node` and the PATH picks the node that runs it (that is why `:108`
+leaves PATH to G4). The tester's proposal "skip G4 when the command is unchanged" is rejected for that reason.
+
+| new env probe | old env probe (run only if the new one did not pass) | result |
+|---|---|---|
+| pass | not run | write |
+| fail | pass | **block `G4`** |
+| indeterminate | pass | **block `G4_INDETERMINATE`** |
+| fail or indeterminate | indeterminate | **block `G4_INDETERMINATE`**: whether the change breaks claude is unknown |
+| fail or indeterminate | fail (or the old env has no command) | write, `plist_rewrite.warning`: `claude fails its probe under both the installed and the new environment (<new reason>); the rewrite does not make it worse` |
+
+"Old env" means `oldEnv.CCMEM_CLAUDE_P_COMMAND` probed with `oldEnv`, both parsed from the plist on disk. The warning
+goes to stderr and the exit code stays 0. Only `blocked_by` sets exit 3, as today.
+
+### C.6 Migration: existing installs (no record) after the upgrade
+
+1. **First `status`:** baseline `plist`. Expected = the current code's render of the plist's own env and node path. For
+   a plist written by the current template, that render equals the bytes on disk, so status says `plist=in_sync
+   baseline=plist` **in every shell**, which closes #627 for legacy installs too. If the template or composition
+   changed since that install, status shows `template_changed` / `benign_changed` as before, also shell-independent.
+   A plist that carries session dirs (the tester's) is not called drift. The `session_path_dirs` stderr line names them
+   and the command that drops them. Status writes nothing.
+2. **First `restart`:** the same baseline. It writes only what a code change adds, gated as usual. It never adds the
+   caller's PATH, and never creates the record. The session dirs a legacy plist already holds stay until `install`.
+3. **First `install`:** captures the normalized env, writes the record, and writes the plist if the bytes differ
+   (probably, since session dirs are dropped and the PATH is this shell's). From then on the baseline is `install`.
+4. An unreadable record (bad JSON, unknown `version`) is treated like a missing one (baseline `plist`). Status adds
+   `plist_drift.baseline_error` with the parse error, and the CLI prints `ccmem: ignoring <path>: <error>; run \`ccmem
+   admin daemon install\` to rewrite it`.
+
+Nothing is migrated automatically. Normalizing a legacy plist's PATH at restart was considered and rejected: it would
+make restart rewrite PATH again, the thing this correction removes. Install is the one place where the environment
+changes.
+
+### C.7 Criteria (each must be seen red; a test that changes gets the ruling comment)
+
+Run on a `git clone --local` copy under `/private/tmp` (for example `/private/tmp/ccmem-plist-env-mut`), with
+`env -u CCMEM_CONFIG_PATH -u CCMEM_DATA_ROOT TMPDIR=/tmp node --experimental-sqlite --test <file> > <out> 2>&1; echo $?`.
+Every mutation is one edit, reverted before the next.
+
+| id | criterion (test) | mutation that must turn it red |
+|---|---|---|
+| N1 | `normalizeDaemonPath` (unit, injected `tmpRoots`/`codexHome` and fixture dirs): one fixture per rule, each matched by **that rule only**, plus kept dirs between them; asserts the exact kept list in order and the exact `dropped` list with rule ids | delete any one rule (six mutations, six reds); sort the kept list |
+| N2 | `install` twice (`cmdAdminDaemon`, fake launchctl), PATHs differing only in a `codex-tmp` dir and a `uuid-segment` dir (cmux-shaped) ⇒ plist bytes identical, second result `unchanged`, neither dir in the plist, first result's `path_dropped` names both | `planPlist` uses the raw `process.env.PATH` |
+| N3 | a backend (`codex`) resolvable from a kept dir ⇒ still resolves and its dir stays; a backend resolvable only from a dropped dir ⇒ install warning names backend, dir and rule | skip the raw-vs-normalized comparison (warning disappears) |
+| N4 | the record after install: exists, mode `0600`, `env.PATH` equals the plist's PATH, `credential_keys` = `['ANTHROPIC_API_KEY']`, and the file's bytes do **not** contain the sentinel value set in the caller's `ANTHROPIC_API_KEY` (positive control: the plist does contain it) | write the full `daemonEnv`; drop the `mode`; skip the write on the `unchanged` path (separate assertion: delete the record, re-install, it is back) |
+| N5 | #627: install under PATH A; `status` under PATH B (other dirs, a failing `claude` first, another `CCMEM_INSTALL_NODE_PATH`) returns a `plist_drift` deep-equal to the one under PATH A, `in_sync`, all lists empty | `describePlistDrift` uses `renderPlist()` |
+| N6 | drift is still seen against the baseline: remove `CCMEM_CONFIG_PATH` from the plist on disk ⇒ `drifted`, `removed` has it (T1 wiring, rewritten on a record); remove `ANTHROPIC_API_KEY` ⇒ `drifted`, `removed` has it | build the baseline from the plist even when a record exists; delete the `credential_keys` branch |
+| N7 | T2 rewritten: record PATH `/installed/bin…`, plist on disk PATH `/stale/bin`, caller PATH `/caller/bin` ⇒ restart `written: true`, the plist PATH equals the record's, and contains neither `/stale/bin` nor `/caller/bin` | `rewritePlistIfAllowed` uses `renderPlist()` |
+| N8 | T13 rewritten the same way: the plist bootstrap saw equals `planBaselinePlist().text` | move the rewrite after `startDaemon` (the existing T13 mutation) |
+| N9 | positive control: template-only difference (one template line edited on disk, record intact) ⇒ restart `written: true` | return early whenever a record exists |
+| N10 | legacy: no record, the plist rendered by the current code ⇒ `status` `in_sync`, `baseline: 'plist'` under two caller PATHs; `restart` ⇒ `written: false`, bytes unchanged, **no record created** | fall back to `renderPlist()` when the record is missing; write the record in restart |
+| N11 | G4 truth table (pure `evaluateGates`, probe stub that records calls): (a) new pass ⇒ ok, one call; (b) new fail, old pass ⇒ `G4`; (c) both fail ⇒ ok with `warning`; (d) new indeterminate, old pass ⇒ `G4_INDETERMINATE`; (e) new fail, old indeterminate ⇒ `G4_INDETERMINATE`; (f) same command, PATH differs ⇒ the probe is called, with the new PATH | skip the probe when the command is unchanged ⇒ (f); block on any new failure (today's rule) ⇒ (c); never probe old ⇒ (b) and (c); probe old first always ⇒ (a) call count |
+| N12 | restart ignores the caller's `CCMEM_CLAUDE_P_COMMAND` (the test "restart control: an explicit CCMEM_CLAUDE_P_COMMAND still replaces the installed one", rewritten and inverted): the plist keeps the record's command, and `plist_rewrite.note` names the install command | honor the caller's value in `planBaselinePlist` |
+| N13 | `uninstall` removes the record | delete that `rmSync` |
+| N14 | hermetic suite (#633's own reproduction): with a fake `claude` that exits 127 put first on PATH (`printf '#!/bin/sh\nexit 127\n' > <dir>/claude && chmod +x <dir>/claude`), `PATH=<dir>:$PATH env -u CCMEM_CONFIG_PATH -u CCMEM_DATA_ROOT TMPDIR=/tmp node --experimental-sqlite --test tests/integration/plist-drift.test.mjs > <out> 2>&1; echo $?` prints `0`, and the pass count equals the clean-PATH run | revert `rewritePlistIfAllowed` to `renderPlist()` (`201efc7` gave 48/3) |
+| N15 | CLI: `status` prints ` baseline=plist` for a legacy install and the `session_path_dirs` line when the plist holds a `uuid-segment` dir; `restart` prints the C.5 warning line and exits 0 | delete each print (one red per line) |
+
+Tests that integration fixtures must adapt to the `tmpdir` rule: any `install` test that puts a fake `claude`, `codex`
+or `omp` on PATH from a `mkdtemp(tmpdir())` dir. Either give it `CCMEM_CLAUDE_P_COMMAND` (honored, C.2) or point
+`process.env.TMPDIR` at a separate empty dir for the install call, so the fixture dir is not under `os.tmpdir()`.
+
+Tests whose body changes (each rewritten whole, with
+`// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)`), measured with
+`grep -n "renderPlist()" tests -r` and the test titles at `201efc7`. In `tests/integration/plist-drift.test.mjs`:
+"T1 wiring: daemon status reports plist_drift", "T2 rewrite side: a benign-only difference is still written", "T13:
+rewrite must land before bootstrap reads the plist off disk", "T19: an already-matching plist is left byte-identical and
+says why", "T17: a real spawn failure reaches the caller as indeterminate, not as a capability gap", "CLI reporting: a blocked
+gate writes the remedy to stderr", "CLI reporting: a successful rewrite adds no extra stderr noise", "CLI reporting:
+daemon status surfaces plist drift by key name only", "CLI reporting: an in_sync plist that still differs names the
+differing keys", "restart keeps the installed CCMEM_CLAUDE_P_COMMAND instead of the caller PATH claude", "restart
+control: an explicit CCMEM_CLAUDE_P_COMMAND still replaces the installed one". In
+`tests/integration/admin-daemon-command.test.mjs`: the install tests with PATH fixtures under `tmpdir()`, found when the
+`tmpdir` rule lands. "T7: G4 refuses when the probe fails" and "T16: a probe that could not run is not reported as a
+missing capability" change only if their probe stub must now answer for the old env too (under C.5, T7's block needs the
+old env to pass).
+`daemon-hardening.test.mjs:214` and `v013-daemon-config-path.test.mjs:71` call `renderPlist()` as install's view and
+should not change.
+
+### C.8 Files to change
+
+| file | change |
+|---|---|
+| `scripts/lib/admin/daemon.mjs` | new exported `normalizeDaemonPath`; `planPlist` (`:675`) normalizes first and returns `path_dropped`; backend raw-vs-normalized warning; `installDaemon` (`:1008`) writes the record before the plist and on `unchanged`; `uninstallDaemon` (`:1146`) removes it; new `readPlistBaseline` / `planBaselinePlist`; `describePlistDrift` (`:1399`) and `rewritePlistIfAllowed` (`:1334`) use the baseline; the credential-name branch; restart's `note`; the two reason strings |
+| `scripts/lib/admin/plist-drift.mjs` | `evaluateGates` (`:130`) G4 per C.5, returning `warning` on the both-fail row |
+| `scripts/cli.mjs` | status ` baseline=plist`, the `session_path_dirs` and `baseline_error` lines (`:1192-1220`); restart `warning` and `note` lines next to the `blocked_by` line (`:1164-1168`); install `path_dropped` lines |
+| `tests/unit/` (new file) | N1 |
+| `tests/integration/plist-drift.test.mjs` | N5–N12, N14, N15, plus the rewrites listed in C.7 |
+| `tests/integration/admin-daemon-command.test.mjs` | N2–N4, N13, the fixture adaptations |
+| `CLAUDE.md` (ccmem), Rule 13 table | **proposed, needs the human**: a row for `<dataRoot>/daemon-plist-install.json` (written by `admin daemon install`, credential names only, `0600`, residue as in C.3). The implementer proposes the text and does not edit `CLAUDE.md` without the human's nod |
+
+Not in scope: `admin diagnose` (as §九), and the `CCMEM_CLAUDE_P_COMMAND` stale-refresh rules of §十二, which stay
+install-only except the existence check C.4 runs against the baseline PATH. There is also no "this shell would write
+PATH differently" hint in `status`. The audit offered it; once status no longer reads the shell it has no use.

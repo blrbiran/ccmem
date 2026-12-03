@@ -205,9 +205,12 @@ writes an audit row. The built-in corpus names memories of the store it was writ
 `recall-report` joins what was injected (`recent_injections`) with what was referenced (`memory_feedback`) and Orca run
 outcomes over the last `--days` days (default: `recent_injections.retention_days`, 14): per memory the injection count,
 distinct sessions, share of injection slots, mean fused score, referenced count and runs succeeded/failed; the `--top`
-most injected (default 10); how many active injectable memories were never injected; and how many injected ones were
-never referenced. `referenced` is a lower bound: a reply counts only when it quotes the whole memory or names `m<id>`,
-so most feedback rows stay `unknown`. It only reads (no LLM, no writes); `--json` prints the whole result.
+most injected (default 10); how many active injectable memories were never injected; and, as the headline, how many
+injected memories the extraction model was asked about and never judged used (`used`; below 30 judged memories in 5
+sessions it says the data is too thin instead of printing a ratio), next to how many were never referenced verbatim.
+`referenced` is a lower bound: a reply counts only when it quotes the whole memory or names `m<id>`, so most feedback
+rows stay `unknown`. `--by-agent` splits the window by agent, including judged and used. It only reads (no LLM, no
+writes); `--json` prints the whole result.
 
 ### When something looks wrong
 
@@ -220,7 +223,7 @@ so most feedback rows stay `unknown`. It only reads (no LLM, no writes); `--json
 | Background LLM calls fail or wait | `ccmem admin llm status` | `exhausted=…`, a pending `proposal` (`ccmem admin llm approve` / `reject`) |
 | A scheduled job never runs again | `ccmem admin cron list --issues` | a lease left `failed`/`running`; `ccmem admin cron run <task>` queues one now |
 | The database keeps growing | `ccmem admin tasks-prune --failed-days 30 --success-days 90`; `sqlite3 <db> "SELECT action, COUNT(*) FROM audit_log GROUP BY action ORDER BY 2 DESC LIMIT 5"` | the preview's counts (add `--apply`); an `audit_log` action with millions of rows that `retention.audit.actions` does not list. The daemon prunes both nightly, a bounded amount per run |
-| Injected memories look useless | `ccmem admin recall-report` | the top injected ids and their share of slots, never-injected and injected-but-never-referenced counts (referenced is a lower bound) |
+| Injected memories look useless | `ccmem admin recall-report` | the top injected ids and their share of slots, never-injected count, and the headline: injected memories the extraction judged never used (or "too little extraction data"), next to never-referenced-verbatim (a lower bound) |
 | Retrieval quality is in doubt | `ccmem admin diagnose --retrieval` | lexical share and candidate ratio; the `shadow OR` line: how often FTS "or" mode would add candidates or change the top-k, and what its df scan costs (off by default: set `retrieval.fts.shadow_or: true` to measure it on every prompt while mode is "and", ids and timings only; it costs the prompt hook p50 132 ms. The 2026-12-02 offline evaluation kept "and"). Under "and" the lexical line reporting that the FTS term rarely or never contributes is expected, not a fault |
 
 ## Codex CLI, OMP and pi

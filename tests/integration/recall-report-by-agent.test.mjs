@@ -53,11 +53,11 @@ test('#576 --by-agent splits injections, sessions, distinct memories and feedbac
   const report = cmdRecallReport(db, { days: 14, byAgent: true, now });
   // mutation: group by session instead of agent / drop the window bound -> red
   assert.deepEqual(report.by_agent, [
-    { agent: 'claude-code', injection_rows: 3, slots: 4, sessions: 2, distinct_memories: 3, feedback_rows: 2, helpful: 1, unknown: 1 },
-    { agent: 'codex', injection_rows: 1, slots: 3, sessions: 1, distinct_memories: 3, feedback_rows: 1, helpful: 0, unknown: 1 },
-    { agent: 'unattributed', injection_rows: 1, slots: 1, sessions: 1, distinct_memories: 1, feedback_rows: 0, helpful: 0, unknown: 0 }
+    { agent: 'claude-code', injection_rows: 3, slots: 4, sessions: 2, distinct_memories: 3, feedback_rows: 2, helpful: 1, unknown: 1, judged: 0, used: 0 },
+    { agent: 'codex', injection_rows: 1, slots: 3, sessions: 1, distinct_memories: 3, feedback_rows: 1, helpful: 0, unknown: 1, judged: 0, used: 0 },
+    { agent: 'unattributed', injection_rows: 1, slots: 1, sessions: 1, distinct_memories: 1, feedback_rows: 0, helpful: 0, unknown: 0, judged: 0, used: 0 }
   ]);
-  assert.match(formatRecallReport(report), /by agent:\n.*\n\s+claude-code\s+3\s+4\s+2\s+3\s+2\s+1\s+1\n/);
+  assert.match(formatRecallReport(report), /by agent:\n.*\n\s+claude-code\s+3\s+4\s+2\s+3\s+2\s+1\s+1\s+0\s+0\n/);
   assert.equal(cmdRecallReport(db, { days: 14, now }).by_agent, undefined, 'only when asked');
 });
 

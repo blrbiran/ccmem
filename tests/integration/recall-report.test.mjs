@@ -83,11 +83,11 @@ test('#570 per-memory injections, sessions, slot share and the top list are what
   // mutation: count rows instead of slots -> a's share is 3/3, not 3/4
   assert.deepEqual(byId[ids.a], {
     id: ids.a, injected_count: 3, sessions: 2, slot_share: 0.75, avg_fused: 0.6,
-    referenced_count: 1, used_count: 0, run_succeeded: 1, run_failed: 1
+    referenced_count: 1, judged_count: 0, used_count: 0, run_succeeded: 1, run_failed: 1
   });
   assert.deepEqual(byId[ids.b], {
     id: ids.b, injected_count: 1, sessions: 1, slot_share: 0.25, avg_fused: 0.2,
-    referenced_count: 0, used_count: 0, run_succeeded: 0, run_failed: 1
+    referenced_count: 0, judged_count: 0, used_count: 0, run_succeeded: 0, run_failed: 1
   });
   // mutation: drop the window filter -> e (injected 40 days ago) is counted
   assert.equal(byId[ids.e], undefined);

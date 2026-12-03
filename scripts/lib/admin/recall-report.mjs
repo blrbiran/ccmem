@@ -31,6 +31,12 @@ referenced AS (
   WHERE f.recorded_at >= :since AND f.outcome LIKE 'helpful%'
   GROUP BY 1
 ),
+judged AS (
+  SELECT CAST(j.value AS INTEGER) AS mem_id, count(DISTINCT f.session_id) AS n
+  FROM memory_feedback f, json_each(${json('f.injected_ids')}) j
+  WHERE f.recorded_at >= :since AND f.injection_source = 'summarize_pending' AND f.outcome = 'judged_by_extraction'
+  GROUP BY 1
+),
 used AS (
   SELECT CAST(j.value AS INTEGER) AS mem_id, count(DISTINCT f.session_id) AS n
   FROM memory_feedback f, json_each(${json('f.injected_ids')}) j
@@ -50,12 +56,14 @@ SELECT s.mem_id AS id,
        count(DISTINCT s.session_id) AS sessions,
        fused.avg_fused AS avg_fused,
        COALESCE(referenced.n, 0) AS referenced_count,
+       COALESCE(judged.n, 0) AS judged_count,
        COALESCE(used.n, 0) AS used_count,
        COALESCE(runs.succeeded, 0) AS run_succeeded,
        COALESCE(runs.failed, 0) AS run_failed
 FROM slots s
 LEFT JOIN fused ON fused.mem_id = s.mem_id
 LEFT JOIN referenced ON referenced.mem_id = s.mem_id
+LEFT JOIN judged ON judged.mem_id = s.mem_id
 LEFT JOIN used ON used.mem_id = s.mem_id
 LEFT JOIN runs ON runs.mem_id = s.mem_id
 GROUP BY s.mem_id
@@ -69,6 +77,11 @@ const UNATTRIBUTED = 'unattributed';
 // as feedback rows would lower the unknown share without any reply having been judged.
 const NOT_EXTRACTION = "injection_source <> 'summarize_pending'";
 
+// #570 follow-up: below this much extraction judgment the "never used" headline is noise, and the report says so
+// instead of printing a ratio. 30 memories across 5 sessions: enough that one odd session cannot set the number.
+export const MIN_JUDGED_MEMORIES = 30;
+export const MIN_JUDGED_SESSIONS = 5;
+
 /**
  * #576: the same window split by the agent that received the injection (recent_injections.agent) and by the agent the
  * feedback row was recorded for (memory_feedback.agent). NULL means a row from before attribution: 'unattributed'.
@@ -78,7 +91,7 @@ function byAgent(db, since) {
   const row = (agent) => {
     const key = agent ?? UNATTRIBUTED;
     if (!rows.has(key)) {
-      rows.set(key, { agent: key, injection_rows: 0, slots: 0, sessions: 0, distinct_memories: 0, feedback_rows: 0, helpful: 0, unknown: 0 });
+      rows.set(key, { agent: key, injection_rows: 0, slots: 0, sessions: 0, distinct_memories: 0, feedback_rows: 0, helpful: 0, unknown: 0, judged: 0, used: 0 });
     }
     return rows.get(key);
   };
@@ -102,6 +115,16 @@ function byAgent(db, since) {
   ).all(since)) {
     Object.assign(row(r.agent), { feedback_rows: Number(r.rows_n), helpful: Number(r.helpful), unknown: Number(r.unknown) });
   }
+  // #576 follow-up: the extraction-judged signal per agent -- distinct memories asked about, and used.
+  for (const r of db.prepare(
+    `SELECT f.agent, f.outcome, count(DISTINCT CAST(j.value AS INTEGER)) AS n
+     FROM memory_feedback f, json_each(${json('f.injected_ids')}) j
+     WHERE f.recorded_at >= ? AND f.injection_source = 'summarize_pending'
+       AND f.outcome IN ('judged_by_extraction', 'used_by_extraction')
+     GROUP BY f.agent, f.outcome`
+  ).all(since)) {
+    row(r.agent)[r.outcome === 'used_by_extraction' ? 'used' : 'judged'] = Number(r.n);
+  }
   return [...rows.values()].sort((a, b) => (a.agent < b.agent ? -1 : a.agent > b.agent ? 1 : 0));
 }
 
@@ -124,6 +147,7 @@ export function cmdRecallReport(db, { days, top = 10, byAgent: splitByAgent = fa
     slot_share: slots ? round3(Number(row.injected_count) / slots) : 0,
     avg_fused: round3(row.avg_fused),
     referenced_count: Number(row.referenced_count),
+    judged_count: Number(row.judged_count),
     used_count: Number(row.used_count),
     run_succeeded: Number(row.run_succeeded),
     run_failed: Number(row.run_failed)
@@ -158,6 +182,16 @@ export function cmdRecallReport(db, { days, top = 10, byAgent: splitByAgent = fa
     active_injectable: injectable.length,
     never_injected: injectable.filter((id) => !injected.has(id)).length,
     injected_never_referenced: memories.filter((row) => row.referenced_count === 0).length,
+    // #570 follow-up: the headline. Of the injected memories the extraction model was asked about, how many it never
+    // judged used; `enough_data` false means too few judgments to read it (the report says so).
+    injected_never_used: (() => {
+      const judged = memories.filter((row) => row.judged_count > 0);
+      return {
+        judged: judged.length,
+        unused: judged.filter((row) => row.used_count === 0).length,
+        enough_data: judged.length >= MIN_JUDGED_MEMORIES && extraction.judged_sessions >= MIN_JUDGED_SESSIONS
+      };
+    })(),
     feedback: {
       rows: Number(feedback.rows_n),
       unknown: Number(feedback.unknown),
@@ -176,13 +210,24 @@ export function cmdRecallReport(db, { days, top = 10, byAgent: splitByAgent = fa
   };
 }
 
+// #570 follow-up: the headline used to be "injected but never referenced", which counts verbatim quotes only and so
+// read as "almost nothing is used". It now leads with the extraction-judged signal, and says when there is too little.
+function neverUsedLine(report) {
+  const { judged, unused, enough_data: enough } = report.injected_never_used;
+  const referenced = `never referenced verbatim (a lower bound): ${report.injected_never_referenced} of ${report.distinct_memories}`;
+  if (!enough) {
+    return `injected but never used: too little extraction data to say (${judged} judged memories in ${report.extraction.judged_sessions} sessions; needs ${MIN_JUDGED_MEMORIES} in ${MIN_JUDGED_SESSIONS}); ${referenced}`;
+  }
+  return `injected but never used (extraction-judged): ${unused} of ${judged} judged memories; ${referenced}`;
+}
+
 export function formatRecallReport(report) {
   const pct = (n, d) => (d ? `${((n / d) * 100).toFixed(1)}%` : '0%');
   const lines = [
     `recall report, last ${report.window.days} days (injections kept ${report.window.retention_days} days)`,
     `injections: ${report.injection_rows} rows, ${report.slots} slots, ${report.distinct_memories} distinct memories`,
     `active injectable memories: ${report.active_injectable}; never injected in the window: ${report.never_injected} (${pct(report.never_injected, report.active_injectable)})`,
-    `injected but never referenced: ${report.injected_never_referenced} of ${report.distinct_memories}`,
+    neverUsedLine(report),
     `feedback rows: ${report.feedback.rows} (unknown ${report.feedback.unknown} = ${pct(report.feedback.unknown, report.feedback.rows)}, helpful ${report.feedback.helpful}, unhelpful ${report.feedback.unhelpful})`,
     `judged by extraction: ${report.extraction.judged_sessions} sessions, ${report.extraction.used_memories} of ${report.extraction.judged_memories} judged memories used`,
     '',
@@ -193,9 +238,9 @@ export function formatRecallReport(report) {
     lines.push(`  m${String(row.id).padEnd(8)}${String(row.injected_count).padStart(8)}${String(row.sessions).padStart(10)}  ${pct(row.injected_count, report.slots).padStart(6)}  ${String(row.avg_fused ?? '-').padStart(9)}  ${String(row.referenced_count).padStart(10)}${String(row.used_count).padStart(6)}  ${row.run_succeeded}/${row.run_failed}`);
   }
   if (report.by_agent) {
-    lines.push('', 'by agent:', '  agent          injections  slots  sessions  memories  feedback  helpful  unknown');
+    lines.push('', 'by agent:', '  agent          injections  slots  sessions  memories  feedback  helpful  unknown  judged  used');
     for (const row of report.by_agent) {
-      lines.push(`  ${row.agent.padEnd(13)}${String(row.injection_rows).padStart(11)}${String(row.slots).padStart(7)}${String(row.sessions).padStart(10)}${String(row.distinct_memories).padStart(10)}${String(row.feedback_rows).padStart(10)}${String(row.helpful).padStart(9)}${String(row.unknown).padStart(9)}`);
+      lines.push(`  ${row.agent.padEnd(13)}${String(row.injection_rows).padStart(11)}${String(row.slots).padStart(7)}${String(row.sessions).padStart(10)}${String(row.distinct_memories).padStart(10)}${String(row.feedback_rows).padStart(10)}${String(row.helpful).padStart(9)}${String(row.unknown).padStart(9)}${String(row.judged).padStart(8)}${String(row.used).padStart(6)}`);
     }
   }
   lines.push('', `note: referenced is ${report.notes.referenced}`, `note: used is ${report.notes.used}`, `note: ${report.notes.window}`);

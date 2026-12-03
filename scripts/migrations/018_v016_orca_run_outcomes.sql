@@ -18,7 +18,7 @@
 -- means; no other table or code path references them.
 -- Every statement is additive; no existing row or column is rewritten.
 
-CREATE TABLE orca_run_outcomes (
+CREATE TABLE IF NOT EXISTS orca_run_outcomes (
   project_key TEXT NOT NULL,
   run_id      TEXT NOT NULL,
   task_id     TEXT,
@@ -31,7 +31,7 @@ CREATE TABLE orca_run_outcomes (
   UNIQUE (project_key, run_id)
 );
 
-CREATE INDEX idx_orca_run_outcomes_recorded_at
+CREATE INDEX IF NOT EXISTS idx_orca_run_outcomes_recorded_at
   ON orca_run_outcomes (recorded_at);
 
 UPDATE schema_meta SET version = 18, applied_at = strftime('%s','now') * 1000;

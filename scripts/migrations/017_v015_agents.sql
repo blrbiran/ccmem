@@ -23,7 +23,7 @@ ALTER TABLE memories ADD COLUMN origin_agent TEXT
 ALTER TABLE session_context ADD COLUMN agent TEXT;
 
 -- Per-backend exhaustion record used by LLM failover.
-CREATE TABLE llm_backend_state (
+CREATE TABLE IF NOT EXISTS llm_backend_state (
   backend         TEXT PRIMARY KEY,
   exhausted_until INTEGER,
   last_error      TEXT,
@@ -31,7 +31,7 @@ CREATE TABLE llm_backend_state (
 );
 
 -- Backend switches proposed to the human; nothing switches without approved_at.
-CREATE TABLE llm_switch_proposals (
+CREATE TABLE IF NOT EXISTS llm_switch_proposals (
   id            INTEGER PRIMARY KEY,
   from_backend  TEXT NOT NULL,
   to_backend    TEXT NOT NULL,

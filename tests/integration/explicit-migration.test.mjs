@@ -194,6 +194,36 @@ test('admin migrate completes on a version-18 store that already has a column a 
   }
 });
 
+// Tester #454 (second half, registered unfixed in the handoff): 017 and 018 created their tables and index with a plain
+// CREATE, so a store whose version says 16 but which already holds those objects (another lineage, or a copy whose
+// bookkeeping was rolled back without the DROP steps) failed `admin migrate` with "already exists" on every try, and
+// memory stayed off for good. The objects, and a row in each table, are left in place exactly as such a store has them.
+test('admin migrate completes on a version-16 store that already holds the tables and index 017 and 018 create', (t) => {
+  const { cli, version, open } = fixture(t);
+  assert.equal(cli('admin', 'migrate').status, 0);
+  const db = open();
+  db.exec(`
+    INSERT INTO llm_backend_state (backend, exhausted_until, last_error, updated_at) VALUES ('fixture', NULL, 'kept', 1);
+    INSERT INTO orca_run_outcomes (project_key, run_id, outcome, abandoned, memory_ids, observed_at, recorded_at)
+      VALUES ('p', 'r1', 'done', 0, '[]', 1, 1);
+    DELETE FROM schema_migrations WHERE to_version > 16;
+    UPDATE schema_meta SET version = 16;
+  `);
+  db.close();
+  const result = cli('admin', 'migrate');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(version(), 24);
+  const after = open();
+  try {
+    // IF NOT EXISTS leaves an existing table as it is: the rows already there survive the upgrade.
+    assert.equal(after.prepare("SELECT last_error FROM llm_backend_state WHERE backend = 'fixture'").get().last_error, 'kept');
+    assert.equal(after.prepare("SELECT outcome FROM orca_run_outcomes WHERE run_id = 'r1'").get().outcome, 'done');
+    assert.equal(after.prepare('SELECT COUNT(*) AS n FROM schema_migrations WHERE to_version IN (17, 18)').get().n, 2);
+  } finally {
+    after.close();
+  }
+});
+
 
 test('ordinary opens leave stale FTS artifacts untouched; admin migrate backs up and repairs only known legacy triggers', (t) => {
   const { root, cli, backups, open } = fixture(t);

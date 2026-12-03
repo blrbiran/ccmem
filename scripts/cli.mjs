@@ -5,6 +5,7 @@ import { cmdAdminDaemon } from './lib/admin/daemon.mjs';
 import { cmdAdminDiagnose, cmdDiagnoseCost, cmdDiagnoseFeedback } from './lib/admin/diagnose.mjs';
 import { cmdAdminLlm, formatLlmStatus } from './lib/admin/llm.mjs';
 import { cmdRecallReport, formatRecallReport, RECALL_REPORT_USAGE } from './lib/admin/recall-report.mjs';
+import { cmdDbStats, DB_STATS_USAGE, formatDbStats } from './lib/admin/db-stats.mjs';
 import { cmdRetrievalCheck } from './lib/admin/retrieval-check.mjs';
 import { candidateLine, lexicalLine, shadowOrLine } from './lib/admin/retrievalReadouts.mjs';
 import { cmdAdminSemantic } from './lib/admin/semantic.mjs';
@@ -108,6 +109,7 @@ function printHelp() {
     '  admin semantic <on|off|status> [--provider <transformers-local|openai|jina|ollama>]\n' +
     '  admin retrieval-check [--corpus <path>] [--k 1,3,5]\n' +
     `  ${RECALL_REPORT_USAGE.slice('ccmem '.length)}   injected vs referenced per memory (#570; read-only)\n` +
+    `  ${DB_STATS_USAGE.slice('ccmem '.length)}   rows and size per table, file and WAL size (#507; read-only)\n` +
     '  admin diagnose [--json] [--retrieval] [--embedding-circuit <open|close|status>] [--migrations|--key|--sessions|--security|--tuning|--metrics|--synthesis|--restart-history|--injections|--context-history|--feedback|--cost|--config] [--session ID] [--hash HASH] [--days N]\n' +
     '  admin alias <old-project-key> <new-project-key>\n' +
     '  stats [--json|--buckets]\n' +
@@ -283,7 +285,7 @@ if (verb === 'admin' && args[0] == null) {
   process.exit(0);
 }
 
-const ADMIN_VERBS = ['daemon', 'migrate', 'tasks-prune', 'cron', 'llm', 'semantic', 'retrieval-check', 'recall-report', 'diagnose', 'alias'];
+const ADMIN_VERBS = ['daemon', 'migrate', 'tasks-prune', 'cron', 'llm', 'semantic', 'retrieval-check', 'recall-report', 'db-stats', 'diagnose', 'alias'];
 if (verb === 'admin' && !ADMIN_VERBS.includes(args[0])) {
   process.stderr.write(`ccmem: unknown admin verb: ${args[0]}\n`);
   process.stderr.write(`usage: ccmem admin <${ADMIN_VERBS.join('|')}>\n`);
@@ -1482,6 +1484,15 @@ try {
     process.stdout.write(
       `ccmem: semantic ${result.status} enabled=${result.enabled} loaded=${result.loaded} provider=${result.provider} embedded=${result.embedded} pending=${result.pending} model=${result.model} dim=${result.dim}${result.reachable === undefined ? '' : ` reachable=${result.reachable}`}${result.health ? ` health=${result.health}` : ''}\n`
     );
+  } else if (verb === 'admin' && args[0] === 'db-stats') {
+    // #507: its own read-only SQLite connection, never getDb(): nothing to migrate, nothing written.
+    const extra = args.slice(1).filter((arg) => arg !== '--json');
+    if (extra.length) {
+      process.stderr.write(`ccmem: unknown argument: ${extra[0]}\nusage: ${DB_STATS_USAGE}\n`);
+      process.exit(64);
+    }
+    const stats = cmdDbStats();
+    process.stdout.write(args.includes('--json') ? `${JSON.stringify(stats, null, 2)}\n` : formatDbStats(stats));
   } else if (verb === 'admin' && args[0] === 'recall-report') {
     const positiveInt = (flag, fallback) => {
       const raw = getOptionValue(flag);

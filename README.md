@@ -217,7 +217,7 @@ writes); `--json` prints the whole result.
 | Symptom | Command | What to look for |
 |---|---|---|
 | No memories are injected | `ccmem admin diagnose` | the mode (`off`/`shadow` inject nothing), hook reach per agent, `migration pending` |
-| Hooks print nothing after an update | `ccmem admin daemon status`, then `ccmem admin migrate` | `schema STALE` / a pending migration turns memory off until migrated |
+| Memory is read-only or off after an update | `ccmem admin diagnose`, `ccmem admin daemon status` | `migration pending` or `schema STALE`. See [Database upgrades](#database-upgrades) for when hooks can still inject and how to finish the upgrade. |
 | New memories stop appearing | `ccmem admin daemon status` | `memory extraction last_success`, `failed_24h`, `last_error`, `newest extracted memory` |
 | The daemon runs old code | `ccmem admin daemon status` | `code/schema STALE: code-changed` → `ccmem admin daemon restart` |
 | Background LLM calls fail or wait | `ccmem admin llm status` | `exhausted=…`, a pending `proposal` (`ccmem admin llm approve` / `reject`) |
@@ -343,11 +343,18 @@ as `global.db.bak.<epoch-ms>` before applying the migrations. Large stores can
 take time to back up. Start the daemon again after the upgrade. Existing backup
 retention policy still applies during daily maintenance.
 
-While an upgrade is pending, hooks return empty context and skip memory
-processing. The CLI and daemon report the command to run. If the upgrade fails,
-keep the published backup and the active database together with its SQLite
-sidecars. Restore a verified backup with all ccmem processes stopped and the
-current database files moved aside.
+When all pending migrations are additive and hook reads still work on the old
+schema, SessionStart and UserPromptSubmit can keep injecting memories from a
+read-only database connection. SessionStart reports that new memories from the
+session will not be saved while the upgrade is pending. If a pending migration
+is non-additive or the hook cannot read the old schema, memory injection turns
+off until the upgrade. Diagnostic commands such as `ccmem admin diagnose` and
+`ccmem stats` can still answer from a read-only view. Stop capture, `ccmem save`,
+and daemon startup on the new code require the upgrade.
+
+If the upgrade fails, keep the published backup and the active database together
+with its SQLite sidecars. Restore a verified backup with all ccmem processes
+stopped and the current database files moved aside.
 
 ## Running the tests
 

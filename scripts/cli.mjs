@@ -71,6 +71,8 @@ function getDb() {
  */
 function isReadOnlyVerb(currentVerb, currentArgs) {
   if (['stats', 'export', 'list', 'show', 'audit'].includes(currentVerb)) return true;
+  // `--embedding-circuit open|close` writes config_kv: on an older store it takes the blocking path like any write.
+  if (currentVerb === 'admin' && currentArgs[0] === 'diagnose' && circuitVerbFromArgv(currentArgs) !== 'status') return false;
   if (currentVerb === 'admin' && ['diagnose', 'recall-report'].includes(currentArgs[0])) return true;
   if (currentVerb === 'admin' && currentArgs[0] === 'daemon' && currentArgs[1] === 'status') return true;
   return false;

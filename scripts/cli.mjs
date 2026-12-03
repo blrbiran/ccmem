@@ -749,6 +749,15 @@ function installNodePath() {
   return node;
 }
 
+// Handoff §1.B: `ccmem admin daemon status | head -1` died with an unhandled EPIPE stack once head had its line and closed
+// the pipe. A reader that stops reading is a normal end of output, not a failure: the rest of stdout is dropped and the
+// verb finishes with its own status, so whatever it was doing to the database is not cut off halfway. Any other stdout
+// error still fails as before.
+process.stdout.on('error', (error) => {
+  if (error?.code === 'EPIPE' || error?.code === 'ERR_STREAM_DESTROYED') return;
+  throw error;
+});
+
 try {
   if (verb === 'install' && args[0] === 'codex') {
     let result;

@@ -304,3 +304,18 @@ how each was resolved (the text above is already revised; tags `R-…` mark the 
 | -- | outside | `isReadOnlyVerb` admits every `admin diagnose` argument, including `--embedding-circuit open|close`, which writes `config_kv` (`diagnose.mjs:1435`) over a read-write connection on a stale store: the CLI's "these verbs do not write" is already false. | Not in scope (non-goal 3; another agent owns `cli.mjs`/`diagnose`). Reported to the controller as a separate issue; it supports this spec's choice of a real read-only connection. |
 
 Over-engineering: the reviewer found nothing large to drop; T6 kept only in its narrowed form.
+
+## Correction (2026-12-03, implementing subagent of Orca session `c9926f89`, Claude Opus 5.5; branch `fix/cli-readonly-stale-no-writes` from `d89dd3a`)
+
+Non-goal 3 ("the CLI read-only verbs are not changed ... their read-write connection") is superseded; the text above is
+kept as written. Measured on `d89dd3a`: `stats` and `admin diagnose --tuning|--metrics|--retrieval|--synthesis|
+--injections|--context-history` call `maybeRunTier15`, which claims a `task_runs` lease and runs retention DELETEs, so
+the "read-only view" wrote to the old schema whenever today's lease was free. Now:
+
+- `openDb({ readOnly: true })` uses the same read-only open as §3.1 (`openFrozen`), without the additive check: a
+  diagnostic verb still answers on any pending set, and a write it forgot to skip fails as `SQLITE_READONLY`. With
+  nothing pending it falls through to the normal open, as `readStale` does.
+- `maybeRunTier15` returns `{ ran: false, skipped: 'pending_migration' }` while `db.pendingMigration` is set; `stats`
+  prints "skipped (read-only view until migrated)" instead of "already up to date".
+- Test: `tests/integration/read-on-pending-cli.test.mjs` runs every `isReadOnlyVerb` verb and every diagnose flag on the
+  §6 fixtures (additive and rewriting pending set; DELETE and WAL-with-frames) and applies §6's byte comparison.

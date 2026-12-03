@@ -1875,7 +1875,7 @@ try {
       process.stdout.write(`${JSON.stringify(result)}\n`);
     } else {
       process.stdout.write('Tier 1   : ok injecting / retrieving (always on)\n');
-      process.stdout.write(`Tier 1.5 : ok opportunistic maintenance ${result.tier15.ran ? 'ran now' : 'already up to date'}\n`);
+      process.stdout.write(`Tier 1.5 : ok opportunistic maintenance ${result.tier15.ran ? 'ran now' : result.tier15.skipped === 'pending_migration' ? 'skipped (read-only view until migrated)' : 'already up to date'}\n`);
 
       if (result.tier2.alive) {
         process.stdout.write(

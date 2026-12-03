@@ -61,6 +61,12 @@ export function runSessionStartMiniPrelude(db) {
 }
 
 export function maybeRunTier15(db) {
+  // #593: a store the code is ahead of is opened read-only for the CLI's diagnostic verbs. Maintenance writes (a lease,
+  // retention DELETEs, audit rows), so it waits for `ccmem admin migrate` instead of failing on the read-only connection
+  // and being reported as "already up to date".
+  if (db.pendingMigration !== undefined) {
+    return { ran: false, skipped: 'pending_migration' };
+  }
   const mode = getMode(db);
   if (mode === 'off') {
     return { ran: false, skipped: 'mode_off' };

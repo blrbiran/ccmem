@@ -881,8 +881,12 @@ export function isDatabaseBusy(error) {
  * instead of landing on an old schema. The plan itself is read read-only too: closing a read-write probe as the last
  * connection checkpoints a WAL that has frames, which rewrites global.db (review R-S3). Returns null when the normal
  * open should run instead (no store yet, the read-only open fails, or nothing is pending).
+ *
+ * `requireAdditive: false` is the CLI's read-only view (`openDb({ readOnly: true })`): a diagnostic verb answers on any
+ * pending set, additive or not, and prints a banner saying the view is read-only; the connection is read-only all the
+ * same, so a write one of those verbs forgot to skip fails loudly instead of landing on the old schema.
  */
-function openFrozen() {
+function openFrozen({ requireAdditive = true } = {}) {
   const dbPath = getDbPath();
   if (!existsSync(dbPath)) return null;
   let db;
@@ -905,7 +909,7 @@ function openFrozen() {
     return null;
   }
   const target = Number(plan.pending.at(-1).split('_', 1)[0]);
-  const blockingFile = firstNonAdditive(plan.pending);
+  const blockingFile = requireAdditive ? firstNonAdditive(plan.pending) : null;
   if (blockingFile !== null) {
     db.close();
     throw new MigrationRequiredError(plan.version, target, { blockingFile });
@@ -915,8 +919,8 @@ function openFrozen() {
 }
 
 export function openDb({ migrate = false, forDaemonStop = false, readOnly = false, readStale = false, migrationReport } = {}) {
-  if (readStale) {
-    const frozen = openFrozen();
+  if (readStale || readOnly) {
+    const frozen = openFrozen({ requireAdditive: !readOnly });
     if (frozen) return frozen;
   }
   mkdirSync(getDataRoot(), { recursive: true });
@@ -931,15 +935,6 @@ export function openDb({ migrate = false, forDaemonStop = false, readOnly = fals
     const plan = migrationPlan(db);
     if (plan.populated) {
       if (forDaemonStop) return db;
-      // #593: a diagnostic verb must still answer on an older store. `readOnly` returns the file as it is and records
-      // the pending migration on the connection instead of throwing, so `stats`, `list`, `show`, `admin diagnose` and
-      // `admin daemon status` keep working -- the state that used to be reachable only by first running the migration
-      // those very commands exist to help diagnose. Nothing after this point runs: no journal-mode write, no FTS
-      // reconciliation, so a DELETE-mode store stays DELETE and the refusal changes nothing it refuses.
-      if (readOnly) {
-        db.pendingMigration = { version: plan.version, target: Number(plan.pending.at(-1).split('_', 1)[0]) };
-        return db;
-      }
       if (!migrate) throw new MigrationRequiredError(plan.version, Number(plan.pending.at(-1).split('_', 1)[0]), { mutating: true });
       assertDaemonStopped(db);
     }

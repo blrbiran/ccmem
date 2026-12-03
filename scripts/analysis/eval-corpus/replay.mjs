@@ -7,7 +7,8 @@
  * The caller must already have pointed CCMEM_DATA_ROOT at `dataRoot` before importing the store modules: getDataRoot()
  * is read at call time, and the replay checks it rather than trusting it.
  */
-import { copyFileSync, existsSync, readdirSync } from 'node:fs';
+import { closeSync, constants, copyFileSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -49,6 +50,86 @@ export function verifyBundleFiles(bundleDir, manifest, latestSchema) {
   }
 }
 
+export const GAP2_EXPERIMENT = 'gap2-segmented-and';
+export const GAP2_INPUTS = Object.freeze(['snapshot.db', 'config.json', 'cases.jsonl']);
+
+export function readGap2File(bundleDir, name) {
+  if (realpathSync(bundleDir) !== bundleDir) throw new EvalError('E_EVAL_DATA_ROOT', 'GAP 2 bundle changed after validation');
+  const fd = openSync(path.join(bundleDir, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1) throw new EvalError('E_EVAL_DATA_ROOT', `GAP 2 refuses linked or non-file ${name}`);
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function stageGap2Bundle(bundleDir, manifest, latestSchema, dataRoot) {
+  if (manifest?.schemaVersion !== latestSchema) throw new EvalError('E_EVAL_BUNDLE', 'GAP 2 requires the current snapshot schema');
+  for (const name of GAP2_INPUTS) {
+    const expected = manifest.files?.[name];
+    const bytes = readGap2File(bundleDir, name);
+    if (typeof expected !== 'string' || createHash('sha256').update(bytes).digest('hex') !== expected) {
+      throw new EvalError('E_EVAL_BUNDLE', `${name} must match its manifest sha256`);
+    }
+    writeFileSync(path.join(dataRoot, name === 'snapshot.db' ? 'global.db' : name), bytes, { mode: 0o600, flag: 'wx' });
+  }
+}
+
+function checkGap2Scratch(file, latestSchema, getSchemaVersion, hasUsableFts) {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    if (getSchemaVersion(db) !== latestSchema) throw new Error('snapshot schema does not match the current schema');
+    const ddl = db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'memories_fts' AND type = 'table'").get()?.sql;
+    const normalized = ddl?.trim().toLowerCase().replace(/\s+/g, ' ').replace(/\s*([(),=])\s*/g, '$1');
+    if (normalized !== "create virtual table memories_fts using fts5(content,tokenize='trigram')" || !hasUsableFts(db)) {
+      throw new Error('GAP 2 requires a usable trigram memories_fts table');
+    }
+    db.prepare('SELECT rowid FROM memories_fts WHERE memories_fts MATCH ? LIMIT 1').get('"ccmem"');
+    if (db.prepare('SELECT 1 FROM memories WHERE expires_at IS NOT NULL LIMIT 1').get()) {
+      throw new Error('GAP 2 synthetic replay requires memories without expiration timestamps');
+    }
+  } catch (error) {
+    throw new EvalError('E_EVAL_BUNDLE', error.message);
+  } finally {
+    db.close();
+  }
+}
+
+function checkGap2Cases(cases, dimension) {
+  if (!cases.length) throw new EvalError('E_EVAL_BUNDLE', 'GAP 2 requires at least one case');
+  const ids = new Set();
+  return cases.map((row, index) => {
+    if (typeof row?.id !== 'string' || !row.id.trim() || ids.has(row.id)
+      || typeof row.prompt !== 'string' || typeof row.projectKey !== 'string') {
+      throw new EvalError('E_EVAL_BUNDLE', `invalid or duplicate case at index ${index}`);
+    }
+    ids.add(row.id);
+    const raw = row.vector;
+    if (!Array.isArray(raw) || raw.length !== dimension || !raw.every(Number.isFinite)) {
+      throw new EvalError('E_EVAL_BUNDLE', `invalid frozen vector at case index ${index}`);
+    }
+    const vector = Float32Array.from(raw);
+    if (!vector.every(Number.isFinite) || !vector.some((value) => value !== 0)) {
+      throw new EvalError('E_EVAL_BUNDLE', `nonfinite or zero Float32 vector at case index ${index}`);
+    }
+    return { ...row, vector };
+  });
+}
+
+function gap2Query(prompt, segmenter) {
+  const text = prompt.slice(0, 2000);
+  if (!/\p{Script=Han}/u.test(text)) return { bucket: 'non-han' };
+  const terms = new Set();
+  for (const { segment, isWordLike } of segmenter.segment(text.toLowerCase())) {
+    if (isWordLike && [...segment].length >= 3) terms.add(segment);
+    if (terms.size === 20) break;
+  }
+  const query = Array.from(terms, (term) => `"${term.replaceAll('"', '""')}"`).join(' ');
+  return { query, bucket: query ? 'han-eligible' : 'han-empty' };
+}
+
 export const armConfig = (config, arm) => ({
   ...config,
   retrieval: {
@@ -62,26 +143,51 @@ export const armConfig = (config, arm) => ({
  * Every case of `cases` replayed under both arms. Returns per case the two top-k id lists, the same-session rows
  * (excluded: extracted from the conversation the prompt came from), and the two one-sided differences without them.
  */
-export async function replayBundle({ bundleDir, manifest, cases, dataRoot }) {
+export async function replayBundle({ bundleDir, manifest, cases, dataRoot, experiment }) {
   assertIsolatedRoot(dataRoot);
-  const { latestMigrationVersion, openDb } = await import('../../lib/db.mjs');
+  const gap2 = experiment === GAP2_EXPERIMENT;
+  const { latestMigrationVersion, getSchemaVersion, hasUsableFts, openDb } = await import('../../lib/db.mjs');
   const { loadConfig } = await import('../../lib/config.mjs');
   const { retrieveMemories } = await import('../../lib/retrieval.mjs');
   const { getProvider } = await import('../../lib/embedding/provider.mjs');
   const { currentEmbeddingSig } = await import('../../lib/embedding/signature.mjs');
-  verifyBundleFiles(bundleDir, manifest, latestMigrationVersion());
-
-  copyFileSync(path.join(bundleDir, 'snapshot.db'), path.join(dataRoot, 'global.db'));
-  copyFileSync(path.join(bundleDir, 'config.json'), path.join(dataRoot, 'config.json'));
+  const schema = latestMigrationVersion();
+  let segmenter;
+  if (gap2) {
+    stageGap2Bundle(bundleDir, manifest, schema, dataRoot);
+    try {
+      segmenter = new Intl.Segmenter('zh-Hans', { granularity: 'word' });
+    } catch {
+      throw new EvalError('E_EVAL_EXPERIMENT', 'GAP 2 requires Intl.Segmenter');
+    }
+    try {
+      cases = readFileSync(path.join(dataRoot, 'cases.jsonl'), 'utf8').split('\n').filter(Boolean).map(JSON.parse);
+    } catch {
+      throw new EvalError('E_EVAL_BUNDLE', 'GAP 2 cases are not readable JSONL');
+    }
+    checkGap2Scratch(path.join(dataRoot, 'global.db'), schema, getSchemaVersion, hasUsableFts);
+  } else {
+    verifyBundleFiles(bundleDir, manifest, schema);
+    copyFileSync(path.join(bundleDir, 'snapshot.db'), path.join(dataRoot, 'global.db'));
+    copyFileSync(path.join(bundleDir, 'config.json'), path.join(dataRoot, 'config.json'));
+  }
   delete process.env.CCMEM_CONFIG_PATH;
   const config = loadConfig();
   const provider = getProvider(config);
   const sig = provider ? currentEmbeddingSig(provider, config) : null;
+  if (gap2 && (!sig || !Number.isInteger(manifest.dimension) || manifest.dimension <= 0 || manifest.dimension !== provider?.dim)) {
+    throw new EvalError('E_EVAL_VECTOR_SIGNATURE', 'GAP 2 requires a resolved signature and matching vector dimension');
+  }
   if (sig !== manifest.signature) {
     throw new EvalError('E_EVAL_VECTOR_SIGNATURE', `the frozen config's provider is ${sig}, the bundle's vectors are ${manifest.signature}`);
   }
   const k = Number(config.inject?.max_per_prompt ?? 6);
-  const arms = { A: armConfig(config, 'A'), B: armConfig(config, 'B') };
+  if (gap2 && (!Number.isInteger(k) || k <= 0 || !Number.isFinite(config.retrieval?.min_cosine_by_signature?.[sig]))) {
+    throw new EvalError('E_EVAL_BUNDLE', 'GAP 2 requires positive integer k and a finite cosine floor for the frozen signature');
+  }
+  if (gap2) cases = checkGap2Cases(cases, manifest.dimension);
+  const A = armConfig(config, 'A');
+  const arms = { A, B: gap2 ? A : armConfig(config, 'B') };
 
   const db = openDb();
   const results = [];
@@ -89,9 +195,12 @@ export async function replayBundle({ bundleDir, manifest, cases, dataRoot }) {
     const sessionOf = db.prepare('SELECT session_id FROM memories WHERE id = ?');
     for (const testCase of cases) {
       const out = { id: testCase.id, k };
+      const alternate = gap2 ? gap2Query(testCase.prompt, segmenter) : null;
+      if (alternate) out.bucket = alternate.bucket;
       for (const arm of ['A', 'B']) {
         const outcome = await retrieveMemories(db, testCase.prompt, testCase.projectKey, arms[arm], {
-          limit: k, relevanceFloor: true, queryVec: new Float32Array(testCase.vector), queryVecSig: manifest.signature
+          limit: k, relevanceFloor: true, queryVec: gap2 ? testCase.vector : new Float32Array(testCase.vector), queryVecSig: manifest.signature,
+          ...(alternate && arm === 'B' ? { evalAndFtsQuery: alternate.query } : {})
         });
         out[arm] = outcome.rows.slice(0, k).map((row) => Number(row.id));
         out[`path${arm}`] = outcome.retrievalPath ?? null;

@@ -564,7 +564,9 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
   // FTS OR switch: "and" (the default) is the pre-switch query, untouched; "or" searches the discriminative words
   // and, for the agent-facing callers, lets lexical evidence keep a row the cosine floor would drop.
   const orTerms = ftsModeOr(config) ? discriminativeTerms(db, promptText, projectKey, config, disableScopeIsolation) : null;
-  const ftsQuery = orTerms ? orTerms.query : sanitizeFtsQuery(promptText);
+  const evalVec = options?.queryVec ?? null;
+  const andOverride = evalVec !== null ? options.evalAndFtsQuery : undefined;
+  const ftsQuery = orTerms ? orTerms.query : (andOverride ?? sanitizeFtsQuery(promptText));
   const gate = orTerms && options?.relevanceFloor ? orTerms : null;
   const useFts = hasUsableFts(db);
   const baseProvider = getProvider(config);
@@ -581,7 +583,6 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
   // silently take the lexical path (a prompt with no cached vector), so the seam is explicit: `options.queryVec` plus
   // the signature it was produced under. A vector without its signature, or under a different one, is a named refusal --
   // never a vector scored against an assumed model, and never a fallback to lexical that would be read as a semantic run.
-  const evalVec = options?.queryVec ?? null;
   if (evalVec !== null) {
     if (typeof options?.queryVecSig !== 'string' || options.queryVecSig.length === 0) {
       throw Object.assign(new Error('E_EVAL_VECTOR_SIGNATURE: queryVec requires queryVecSig (the signature it was produced under)'), { code: 'E_EVAL_VECTOR_SIGNATURE' });

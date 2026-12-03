@@ -5,6 +5,7 @@
  *
  *   build  --name <b> [--n 100] [--seed 20261202]   cases from ~/.claude/projects + read-only snapshot + query vectors
  *   replay --name <b>                                 both arms at k=6 on a fresh copy (no provider, no judge)
+ *   replay --name <b> --experiment gap2-segmented-and  stdout-only pair; requires a synthetic CCMEM_EVAL_DIR
  *   judge  --name <b> --max-calls <n> [--max-cost-usd 15] [--model sonnet] [--dry-run]
  *   report --name <b> [--json]                        the verdict, by code
  *   smoke                                             real canary: does --safe-mode keep a --settings hook from firing
@@ -13,13 +14,15 @@
  * Nothing here writes the production store or its config; the judge is the only network call (plus local ollama at build).
  * Usage: node --experimental-sqlite scripts/analysis/eval-corpus.mjs <command> ...
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 import { dedupe, readCandidates, sampleCases, syntheticCases } from './eval-corpus/cases.mjs';
 import { buildSnapshot, ensurePrivateDir, resolveCaseProject, sha256File, writePrivate } from './eval-corpus/snapshot.mjs';
+
+import { EvalError, GAP2_EXPERIMENT, GAP2_INPUTS, readGap2File, replayBundle } from './eval-corpus/replay.mjs';
 
 const argv = process.argv.slice(2);
 const command = argv[0];
@@ -144,6 +147,104 @@ async function replay() {
   }
 }
 
+function selectExperiment() {
+  const positions = argv.flatMap((arg, index) => arg === '--experiment' || arg.startsWith('--experiment=') ? [index] : []);
+  if (!positions.length && !argv.some((arg) => arg.startsWith('--experiment'))) return undefined;
+  const [at] = positions;
+  if (command !== 'replay' || positions.length !== 1 || argv[at] !== '--experiment' || argv[at + 1] !== GAP2_EXPERIMENT) {
+    throw new EvalError('E_EVAL_EXPERIMENT', `use replay --name <synthetic-bundle> --experiment ${GAP2_EXPERIMENT}`);
+  }
+  return GAP2_EXPERIMENT;
+}
+
+const inside = (parent, child) => {
+  const rel = path.relative(parent, child);
+  return !rel || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+};
+
+// Resolve aliases for denial checks; never open protected paths as inputs.
+function canonicalIfPresent(name) {
+  try { return realpathSync(name); } catch (error) {
+    if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+    return path.resolve(name);
+  }
+}
+
+function gap2Paths() {
+  const root = process.env.CCMEM_EVAL_DIR;
+  const name = opt('name');
+  if (!root?.trim()) throw new EvalError('E_EVAL_DATA_ROOT', 'GAP 2 requires an explicit isolated CCMEM_EVAL_DIR');
+  if (!name || name === '.' || name === '..' || !/^[A-Za-z0-9._-]+$/.test(name)) {
+    throw new EvalError('E_EVAL_BUNDLE', 'GAP 2 requires one leaf bundle name');
+  }
+  const home = homedir();
+  const protectedPaths = [
+    ...['ccmem', 'ccmem-eval', 'projects'].map((leaf) => path.join(home, '.claude', leaf)),
+    process.env.CCMEM_DATA_ROOT, process.env.CCMEM_CONFIG_PATH
+  ].filter(Boolean).flatMap((p) => [path.resolve(p), canonicalIfPresent(p)]);
+  const protectedAt = (target) => protectedPaths.some((p) => inside(p, target));
+  const absolute = path.resolve(root);
+  if (protectedAt(absolute) || absolute === home || absolute === path.parse(absolute).root) {
+    throw new EvalError('E_EVAL_DATA_ROOT', 'GAP 2 refuses a protected fixture root');
+  }
+  const canonical = realpathSync(absolute);
+  const dir = path.join(canonical, name);
+  if (canonical === canonicalIfPresent(home) || canonical === path.parse(canonical).root
+    || protectedAt(canonical) || protectedAt(dir) || !lstatSync(dir).isDirectory() || !inside(canonical, realpathSync(dir))) {
+    throw new EvalError('E_EVAL_DATA_ROOT', 'GAP 2 refuses a protected or aliased bundle');
+  }
+  for (const name of ['manifest.json', ...GAP2_INPUTS]) {
+    const file = path.join(dir, name);
+    if (protectedAt(file)) throw new EvalError('E_EVAL_DATA_ROOT', `GAP 2 refuses protected ${name}`);
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.nlink !== 1) throw new EvalError('E_EVAL_DATA_ROOT', `GAP 2 refuses linked or non-file ${name}`);
+  }
+  const scratchParent = realpathSync(tmpdir());
+  if (protectedAt(scratchParent) || inside(dir, scratchParent)) {
+    throw new EvalError('E_EVAL_DATA_ROOT', 'GAP 2 refuses a protected scratch parent');
+  }
+  return { bundleDir: dir, scratchParent };
+}
+
+async function replayGap2() {
+  const { bundleDir, scratchParent } = gap2Paths();
+  let manifest;
+  try { manifest = JSON.parse(readGap2File(bundleDir, 'manifest.json')); } catch {
+    throw new EvalError('E_EVAL_BUNDLE', 'GAP 2 manifest is not readable JSON');
+  }
+  delete process.env.CCMEM_DATA_ROOT;
+  delete process.env.CCMEM_CONFIG_PATH;
+  const dataRoot = mkdtempSync(path.join(scratchParent, 'ccmem-eval-replay-'));
+  process.env.CCMEM_DATA_ROOT = dataRoot;
+  try {
+    const rows = await replayBundle({ bundleDir, manifest, dataRoot, experiment: GAP2_EXPERIMENT });
+    const buckets = {};
+    for (const name of ['han-eligible', 'han-empty', 'non-han']) {
+      buckets[name] = { cases: 0, noEligible: 0, membershipChanged: 0, orderOnlyChanged: 0, paths: { A: {}, B: {} } };
+    }
+    for (const row of rows) {
+      const bucket = buckets[row.bucket];
+      bucket.cases += 1;
+      if (row.bucket === 'han-empty') bucket.noEligible += 1;
+      // For churn include every selected id; label pooling separately excludes same-session ids.
+      const membershipChanged = row.A.length !== row.B.length || row.A.some((id) => !row.B.includes(id));
+      if (membershipChanged) bucket.membershipChanged += 1;
+      else if (row.A.some((id, i) => id !== row.B[i])) bucket.orderOnlyChanged += 1;
+      for (const arm of ['A', 'B']) {
+        const retrievalPath = row[`path${arm}`] ?? 'early';
+        bucket.paths[arm][retrievalPath] = (bucket.paths[arm][retrievalPath] ?? 0) + 1;
+      }
+    }
+    out({
+      experiment: GAP2_EXPERIMENT, arms: { A: 'whitespace-and', B: 'segmented-and' },
+      files: Object.fromEntries(GAP2_INPUTS.map((name) => [name, manifest.files[name]])),
+      runtime: { node: process.versions.node, icu: process.versions.icu }, buckets, rows
+    });
+  } finally {
+    rmSync(dataRoot, { recursive: true, force: true });
+  }
+}
+
 async function judge() {
   const { bundleDir, cases } = loadBundle();
   const rows = readJsonl(path.join(bundleDir, 'replay.jsonl'));
@@ -219,11 +320,14 @@ function smoke() {
 }
 
 const commands = { build, replay, judge, report, smoke };
-if (!commands[command]) {
-  process.stderr.write('usage: eval-corpus.mjs build|replay|judge|report|smoke --name <bundle> ...\n');
-  process.exit(2);
-}
-Promise.resolve().then(commands[command]).catch((error) => {
+Promise.resolve().then(() => {
+  if (selectExperiment()) return replayGap2();
+  if (!commands[command]) {
+    process.stderr.write('usage: eval-corpus.mjs build|replay|judge|report|smoke --name <bundle> ...\n');
+    process.exit(2);
+  }
+  return commands[command]();
+}).catch((error) => {
   process.stderr.write(`ccmem eval-corpus: ${error instanceof Error ? error.message : String(error)}\n`);
   process.exit(1);
 });

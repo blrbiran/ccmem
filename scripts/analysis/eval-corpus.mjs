@@ -148,13 +148,32 @@ async function replay() {
 }
 
 function selectExperiment() {
-  const positions = argv.flatMap((arg, index) => arg === '--experiment' || arg.startsWith('--experiment=') ? [index] : []);
-  if (!positions.length && !argv.some((arg) => arg.startsWith('--experiment'))) return undefined;
-  const [at] = positions;
-  if (command !== 'replay' || positions.length !== 1 || argv[at] !== '--experiment' || argv[at + 1] !== GAP2_EXPERIMENT) {
-    throw new EvalError('E_EVAL_EXPERIMENT', `use replay --name <synthetic-bundle> --experiment ${GAP2_EXPERIMENT}`);
+  // Keep opt()/flag() and their legacy behavior. This pass only finds the new
+  // selector in flag position: even a flag-shaped token can be a legacy value.
+  const valueFlags = new Map([
+    ['build', ['--name', '--n', '--seed', '--projects', '--source-root']],
+    ['replay', ['--name']],
+    ['judge', ['--name', '--max-calls', '--max-cost-usd', '--model']],
+    ['report', ['--name']],
+    ['smoke', ['--model', '--claude']]
+  ]).get(command) ?? [];
+  let experiment;
+  for (let i = 1; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (valueFlags.includes(arg)) {
+      i += 1;
+      continue;
+    }
+    const value = argv[i + 1];
+    if (arg !== '--experiment' && !arg.startsWith('--experiment=')
+      && !(arg === '--experiments' && value === GAP2_EXPERIMENT)) continue;
+    if (command !== 'replay' || experiment || arg !== '--experiment' || value !== GAP2_EXPERIMENT) {
+      throw new EvalError('E_EVAL_EXPERIMENT', `use replay --name <synthetic-bundle> --experiment ${GAP2_EXPERIMENT}`);
+    }
+    experiment = value;
+    i += 1;
   }
-  return GAP2_EXPERIMENT;
+  return experiment;
 }
 
 const inside = (parent, child) => {

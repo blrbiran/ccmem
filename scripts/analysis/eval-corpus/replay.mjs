@@ -90,6 +90,7 @@ function checkGap2Scratch(file, latestSchema, getSchemaVersion, hasUsableFts) {
     if (db.prepare('SELECT 1 FROM memories WHERE expires_at IS NOT NULL LIMIT 1').get()) {
       throw new Error('GAP 2 synthetic replay requires memories without expiration timestamps');
     }
+    return db.prepare('SELECT value FROM config_kv WHERE key = ?').get('embedding.active_provider')?.value;
   } catch (error) {
     throw new EvalError('E_EVAL_BUNDLE', error.message);
   } finally {
@@ -153,6 +154,7 @@ export async function replayBundle({ bundleDir, manifest, cases, dataRoot, exper
   const { currentEmbeddingSig } = await import('../../lib/embedding/signature.mjs');
   const schema = latestMigrationVersion();
   let segmenter;
+  let activeProvider;
   if (gap2) {
     stageGap2Bundle(bundleDir, manifest, schema, dataRoot);
     try {
@@ -165,7 +167,7 @@ export async function replayBundle({ bundleDir, manifest, cases, dataRoot, exper
     } catch {
       throw new EvalError('E_EVAL_BUNDLE', 'GAP 2 cases are not readable JSONL');
     }
-    checkGap2Scratch(path.join(dataRoot, 'global.db'), schema, getSchemaVersion, hasUsableFts);
+    activeProvider = checkGap2Scratch(path.join(dataRoot, 'global.db'), schema, getSchemaVersion, hasUsableFts);
   } else {
     verifyBundleFiles(bundleDir, manifest, schema);
     copyFileSync(path.join(bundleDir, 'snapshot.db'), path.join(dataRoot, 'global.db'));
@@ -173,6 +175,9 @@ export async function replayBundle({ bundleDir, manifest, cases, dataRoot, exper
   }
   delete process.env.CCMEM_CONFIG_PATH;
   const config = loadConfig();
+  if (gap2 && activeProvider && activeProvider !== config.embedding?.provider) {
+    throw new EvalError('E_EVAL_VECTOR_SIGNATURE', 'GAP 2 snapshot active provider differs from the frozen config provider');
+  }
   const provider = getProvider(config);
   const sig = provider ? currentEmbeddingSig(provider, config) : null;
   if (gap2 && (!sig || !Number.isInteger(manifest.dimension) || manifest.dimension <= 0 || manifest.dimension !== provider?.dim)) {

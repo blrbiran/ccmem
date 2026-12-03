@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -139,17 +139,28 @@ function fixture(t, edit = () => {}, input = gap2Cases) {
 }
 
 const cliUrl = new URL('../../scripts/analysis/eval-corpus.mjs', import.meta.url);
-const providerUrl = new URL('../../scripts/lib/embedding/openai.mjs', import.meta.url);
+const providers = {
+  'openai': 'openaiEmbedding', 'jina': 'jinaEmbedding', 'ollama': 'ollamaEmbedding', 'transformers-local': 'transformersLocal'
+};
+const providerImports = Object.entries(providers).map(([file, name]) =>
+  `import { ${name} } from ${JSON.stringify(new URL(`../../scripts/lib/embedding/${file}.mjs`, import.meta.url).href)};`).join('\n');
 const guard = `
   import fs from 'node:fs';
   import child from 'node:child_process';
   import { syncBuiltinESMExports } from 'node:module';
   import { DatabaseSync } from 'node:sqlite';
-  import { openaiEmbedding } from ${JSON.stringify(providerUrl.href)};
+  ${providerImports}
   const log = (event) => fs.appendFileSync(process.env.GAP2_DIAGNOSTICS, JSON.stringify(event) + '\\n');
   const forbidden = (name) => () => { log({ forbidden: name }); throw Error(name + ' is forbidden in replay'); };
-  openaiEmbedding.load = forbidden('load');
-  openaiEmbedding.embed = forbidden('embed');
+  for (const [name, provider] of Object.entries({ ${Object.values(providers).join(', ')} })) {
+    provider.load = forbidden(name + '.load');
+    provider.embed = forbidden(name + '.embed');
+    const apply = provider.applyConfig;
+    provider.applyConfig = function (...args) {
+      log({ provider: name });
+      return apply.apply(this, args);
+    };
+  }
   globalThis.fetch = forbidden('fetch');
   child.spawn = forbidden('spawn');
   child.spawnSync = forbidden('spawnSync');
@@ -215,7 +226,9 @@ test('named GAP 2 refuses ambiguous selectors and escaping inputs before touchin
   const f = fixture(t);
   for (const args of [gap2Args.slice(0, -1), [...gap2Args.slice(0, -1), 'bad'], [...gap2Args, ...gap2Args.slice(3)],
     [...gap2Args.slice(0, 3), '--experiment=gap2-segmented-and', 'gap2-segmented-and'],
-    ['judge', '--name', 'fixture', '--experiments', 'gap2-segmented-and'], ['judge', ...gap2Args.slice(1)], ['build', ...gap2Args.slice(1)]]) {
+    ['judge', '--name', 'fixture', '--experiments', 'gap2-segmented-and'],
+    ['judge', '--name', 'fixture', '--n', '--experiment', 'gap2-segmented-and'],
+    ['replay', '--name', '--experimental-fixture', '--experiment'], ['judge', ...gap2Args.slice(1)], ['build', ...gap2Args.slice(1)]]) {
     reject(run(f, args), /E_EVAL_EXPERIMENT/, { beforeScratch: true });
   }
   reject(run(f, gap2Args, { CCMEM_EVAL_DIR: '' }), /E_EVAL_DATA_ROOT/, { beforeScratch: true });
@@ -239,6 +252,42 @@ test('named GAP 2 refuses ambiguous selectors and escaping inputs before touchin
   rmSync(symlink.file('snapshot.db'));
   symlinkSync(target, symlink.file('snapshot.db'));
   reject(run(symlink), /E_EVAL_DATA_ROOT/, { beforeScratch: true });
+});
+
+test('experiment-like legacy argument values are not selectors', (t) => {
+  for (const name of ['--experimental-fixture', '--experiment']) {
+    const f = fixture(t, ({ config }) => { config.inject.max_per_prompt = 6; }, cases);
+    renameSync(f.dir, path.join(f.evalRoot, name));
+    const replay = run(f, ['replay', '--name', name, '--experimental-legacy-flag']);
+    assert.equal(replay.status, 0, replay.stderr);
+    assert.equal(JSON.parse(replay.stdout).rowsToJudge, 1);
+    const dryRun = run(f, ['judge', '--model', '--experimental-fixture', '--name', name, '--dry-run']);
+    assert.equal(dryRun.status, 0, dryRun.stderr);
+    assert.equal(JSON.parse(dryRun.stdout).callsNeeded, 2);
+  }
+});
+
+test('named GAP 2 refuses a different DB provider before resolving any provider identity', (t) => {
+  const override = (file, value) => {
+    const db = new DatabaseSync(file('snapshot.db'));
+    db.prepare('INSERT INTO config_kv (key, value, set_at) VALUES (?, ?, 0)').run('embedding.active_provider', value);
+    db.close();
+  };
+  const mismatch = fixture(t, ({ config, mf, file }) => {
+    override(file, 'ollama');
+    Object.assign(config.embedding, { ollama_model: 'fixture-only', ollama_dim: 3 });
+    // Before the guard, getProvider chose Ollama but currentEmbeddingSig used the JSON provider name.
+    mf.signature = 'openai:fixture-only:3';
+    config.retrieval.min_cosine_by_signature[mf.signature] = 0.6;
+  });
+  const denied = run(mismatch);
+  reject(denied, /E_EVAL_VECTOR_SIGNATURE:.*active provider.*frozen config/);
+  assert.deepEqual(denied.trace.filter((event) => event.provider), [], 'refuse before provider selection');
+
+  const same = fixture(t, ({ file }) => override(file, 'openai'));
+  const allowed = run(same);
+  assert.equal(allowed.status, 0, allowed.stderr);
+  assert.ok(allowed.trace.some((event) => event.provider === 'openaiEmbedding'));
 });
 
 test('named GAP 2 validates the whole frozen input before scoring', (t) => {

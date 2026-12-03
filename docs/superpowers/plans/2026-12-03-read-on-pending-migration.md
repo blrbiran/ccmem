@@ -114,3 +114,25 @@ S3 mutation could not go red.
 `npm test` exit 0 with the counts quoted; every mutation in Steps 1-6 seen red in the clone (table: mutation, test,
 command); clone's `git diff` and `git diff --cached` byte counts after restore = 0; handoff §5.0 item 2 left as written
 until the human answers spec §9.
+
+## Corrections found while implementing (2026-12-03, Orca session `c9926f89`, implementing subagent, Claude Opus 5.5; branch `feat/read-on-pending-migration` from `8ad5126`)
+
+The text above is kept as written; where it was wrong against the code, the implementation followed this section.
+
+1. **Step 0, `wal-frames` fixture.** "Keep a second connection open with `wal_autocheckpoint=0` holding an uncheckpointed
+   write until `t.after`" cannot make T2's R-S3 mutation go red: SQLite checkpoints (and deletes the WAL) on close only
+   for the last connection, so with the fixture's own connection still open a read-write probe's close changes nothing.
+   Measured with node:sqlite: frames written by connection A (WAL 4,152 B); B opened read-write and closed while A was
+   open -> db hash and WAL size unchanged; A closed last -> db hash changed, WAL gone. The helper instead copies
+   `global.db` and `global.db-wal` while the writing connection is open (the spec §6 preamble's "stays open across the
+   copy"), then closes it: the copy holds frames only its WAL has and no connection is open on it. The helper's
+   self-check test asserts the copied WAL is non-empty and the row is visible only through it.
+2. **Step 3, T4 fixture (spec R-S5).** `inferPrevTurnOutcome` -> `updateNegativePrompt` (`scripts/lib/feedback.mjs`
+   ~167) reads the session's latest `memory_feedback` row with `outcome = 'unknown'` and `injection_source =
+   'user_prompt_submit'`, not a `recent_injections` row. The fixture seeds that `memory_feedback` row (and a
+   `recent_injections` row as well); without it the "un-skip `inferPrevTurnOutcome`" mutation could not go red.
+3. **Step 3, mutation "un-skip the `memory_feedback` insert".** The insert shares one frozen guard with
+   `getNextPromptIdx` + `writeRecentInjection` (they form one block); the mutation run removes that guard, and the first
+   write in the block (`writeRecentInjection`) is the one that throws.
+4. **Step 0 signature.** `frozenStore(t, { journal, config, seed })` takes no `copy`: the store is built by the real
+   code, independent of which copy later reads it.

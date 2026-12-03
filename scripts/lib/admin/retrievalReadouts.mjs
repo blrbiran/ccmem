@@ -80,12 +80,18 @@ export function candidateLine(readout) {
   return `candidates: ${candidates} of ${pool} (${(ratio * 100).toFixed(1)}%) — denominator is the candidate set (cosine top 2×limit ∪ FTS/LIKE), not the store`;
 }
 
-/** #583: the lexical channel's actual share, and a plain statement when it contributed nothing. */
-export function lexicalLine(readout, weight = 0.4) {
+/**
+ * #583: the lexical channel's actual share, and a plain statement when it contributed nothing. Under fts.mode "and"
+ * (the default) a row has an FTS signal only when it holds every query word, so a low or zero share is expected and
+ * not a fault: the 2026-12-02 offline evaluation kept "and" (OR added noise and lost a third of AND's relevant rows).
+ */
+export function lexicalLine(readout, weight = 0.4, ftsMode = 'and') {
   const { scored, with_fts: withFts } = readout;
   if (!scored) return `lexical: no scored rows in the window (weight ${weight} cannot be measured)`;
   const share = withFts / scored;
-  const verdict = withFts === 0 ? `; the lexical term contributed nothing to any of them` : '';
+  const verdict = ftsMode === 'and'
+    ? '; expected under retrieval.fts.mode "and": a row gets an FTS signal only when it holds every query word, so this term rarely contributes (kept after the 2026-12-02 offline evaluation; nothing to fix)'
+    : withFts === 0 ? '; the lexical term contributed nothing to any of them' : '';
   return `lexical: ${withFts}/${scored} scored rows had an FTS signal (${(share * 100).toFixed(1)}%); weight ${weight}${verdict}`;
 }
 /**

@@ -93,7 +93,7 @@ function getRetrievalDiagnostics(db, cfg = loadConfig(), { days = 14 } = {}) {
     stale_vectors: staleVectors,
     // A zero is a finding here, not an omission: with no scored row the counts
     // stay 0 and lexicalLine says the weight cannot be measured.
-    lexical: { ...lexicalSummary, weight },
+    lexical: { ...lexicalSummary, weight, fts_mode: cfg.retrieval?.fts?.mode ?? 'and' },
     candidate_ratio: candidateSummary,
     // #583: what OR mode would have changed, measured alongside the live "and" retrieval.
     shadow_or: summarizeShadowOr(candidateRows),

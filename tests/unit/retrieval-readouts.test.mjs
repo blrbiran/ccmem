@@ -77,3 +77,28 @@ test('the candidate line names both numbers and the ratio (#584)', async () => {
   assert.match(line, /353/);
   assert.match(line, /8\.2%/);
 });
+// #583 follow-up: the lexical line read as an alarm ("contributed nothing") on a store that runs fts.mode "and", where a
+// row gets an FTS signal only when it holds every query word -- the 2026-12-02 offline evaluation kept "and" knowing
+// this. The line now says so plainly under "and"; under "or" a zero is still worth a look and keeps its old wording.
+test('lexicalLine calls a low FTS share expected under fts.mode "and", and keeps the zero verdict under "or" (#583)', async () => {
+  const { lexicalLine } = await import('../../scripts/lib/admin/retrievalReadouts.mjs');
+  const andLine = lexicalLine({ scored: 899, with_fts: 0 }, 0.4, 'and');
+  // mutation: drop the ftsMode === 'and' branch -> "contributed nothing" again, red
+  assert.match(andLine, /expected under retrieval\.fts\.mode "and".*rarely contributes.*nothing to fix/);
+  assert.doesNotMatch(andLine, /contributed nothing/);
+  assert.match(lexicalLine({ scored: 10, with_fts: 3 }, 0.4, 'and'), /3\/10 .*expected under retrieval\.fts\.mode "and"/);
+  assert.match(lexicalLine({ scored: 899, with_fts: 0 }, 0.4, 'or'), /the lexical term contributed nothing to any of them$/);
+  assert.doesNotMatch(lexicalLine({ scored: 10, with_fts: 3 }, 0.4, 'or'), /expected|contributed nothing/);
+});
+
+// #583 follow-up: README said the shadow OR measurement runs on every prompt ("set false to disable") after its default
+// became false; a reader would wait for a readout that never comes.
+test('README describes retrieval.fts.shadow_or with its real default (#583)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { DEFAULT_CONFIG } = await import('../../scripts/lib/config.mjs');
+  const readme = readFileSync(new URL('../../README.md', import.meta.url), 'utf8');
+  assert.equal(DEFAULT_CONFIG.retrieval.fts.shadow_or, false);
+  // mutation: restore the old README sentence -> red
+  assert.match(readme, /off by default: set `retrieval\.fts\.shadow_or: true`/);
+  assert.doesNotMatch(readme, /`retrieval\.fts\.shadow_or: false` turns it off/);
+});

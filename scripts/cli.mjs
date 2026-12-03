@@ -635,7 +635,7 @@ function printRetrieval(result) {
   // and what the candidate denominator is. Pure lines live in retrievalReadouts so the wording is
   // one place and the test pins it.
   if (retrieval.lexical) {
-    process.stdout.write(`${lexicalLine(retrieval.lexical, retrieval.lexical.weight)}\n`);
+    process.stdout.write(`${lexicalLine(retrieval.lexical, retrieval.lexical.weight, retrieval.lexical.fts_mode)}\n`);
   }
   if (retrieval.candidate_ratio) {
     process.stdout.write(`${candidateLine(retrieval.candidate_ratio)}\n`);

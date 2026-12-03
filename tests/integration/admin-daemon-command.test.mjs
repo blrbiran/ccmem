@@ -352,7 +352,30 @@ async function withFakeLaunchctl(run) {
   }
 }
 
-test.afterEach(async () => {
+test.afterEach(async (t) => {
+  const wrapperCommand = `/bin/sh ${path.join(dataRoot, 'daemon-wrapper.sh')}`;
+  // A daemon lock can be gone before the detached supervisor has exited. A
+  // fixture-owned supervisor must be stopped too; otherwise it can recreate
+  // global.db while teardown removes the temporary store.
+  const wrapperGroups = () => execFileSync('/bin/ps', ['-ax', '-o', 'pgid=', '-o', 'command='], { encoding: 'utf8' })
+    .split('\n').flatMap((line) => {
+      const match = line.trim().match(/^(\d+)\s+(.+)$/);
+      return match?.[2] === wrapperCommand ? [Number(match[1])] : [];
+    });
+  const groups = wrapperGroups();
+  if (groups.length) {
+    t.diagnostic(`stopping ${groups.length} surviving fixture wrapper(s)`);
+    for (const group of groups) {
+      try {
+        process.kill(-group, 'SIGTERM');
+      } catch (error) {
+        if (error.code !== 'ESRCH') throw error;
+      }
+    }
+    const deadline = Date.now() + 3000;
+    while (wrapperGroups().length && Date.now() < deadline) await sleep(50);
+    assert.deepEqual(wrapperGroups(), [], 'fixture supervisors cannot outlive teardown');
+  }
   await stopRunningDaemon();
   rmSync(getLaunchAgentPath(), { force: true });
   rmSync(fakeLaunchctlLog, { force: true });

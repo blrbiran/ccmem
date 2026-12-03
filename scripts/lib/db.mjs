@@ -703,10 +703,88 @@ export class MigrationRequiredError extends Error {
   constructor(currentVersion, targetVersion, options = {}) {
     // #593: the migration needs a stopped daemon first, and the old text named only the second step, so an operator
     // following it was refused again with no new information. Both steps, in order, with the read-only exit beside them.
+    // Spec 2026-12-03 §3.1: a hook that cannot read through the pending set names the file that keeps memory off.
+    const reason = options.blockingFile
+      ? ` (migration ${options.blockingFile} rewrites existing data, so memory stays off until then)`
+      : '';
     super(options.mutating
       ? `schema migration required (${currentVersion} → ${targetVersion}); run \`ccmem admin daemon stop && ccmem admin migrate\` (a write needs the new schema; \`ccmem admin diagnose\`, \`ccmem stats\` and \`ccmem admin daemon status\` still answer read-only)`
-      : `schema migration required (${currentVersion} → ${targetVersion}); run \`ccmem admin daemon stop && ccmem admin migrate\``);
+      : `schema migration required (${currentVersion} → ${targetVersion}); run \`ccmem admin daemon stop && ccmem admin migrate\`${reason}`);
   }
+}
+
+// Spec 2026-12-03-read-on-pending-migration-design.md §2.1: a pending migration a hook may read through. Only shapes that
+// add tables, columns and indexes and rewrite no existing value; anything this list does not recognise is not additive.
+const ADDITIVE_STATEMENTS = [
+  /^create table (if not exists )?[\w."]+ ?\(/,
+  /^create (unique )?index (if not exists )?[\w."]+ on [\w."]+ ?\(/,
+  /^alter table [\w."]+ add column [\w"]+/,
+  /^update schema_meta set /,
+  /^insert into schema_migrations[ (]/
+];
+
+// One pass over the SQL text: quotes hide everything inside them, `--` and `/* */` comments are dropped, `;` ends a
+// statement. A naive "strip `--`, split on `;`" eats a `--` inside a string literal and everything after it on the line
+// (spec review B1). Returns null when a quote or block comment is left open: such a file is not additive.
+function splitSqlStatements(sqlText) {
+  const statements = [];
+  let current = '';
+  let i = 0;
+  while (i < sqlText.length) {
+    const ch = sqlText[i];
+    const next = sqlText[i + 1];
+    if (ch === "'" || ch === '"') {
+      let j = i + 1;
+      for (;;) {
+        if (j >= sqlText.length) return null;
+        if (sqlText[j] === ch) {
+          if (sqlText[j + 1] === ch) { j += 2; continue; }
+          break;
+        }
+        j += 1;
+      }
+      current += sqlText.slice(i, j + 1);
+      i = j + 1;
+    } else if (ch === '-' && next === '-') {
+      const end = sqlText.indexOf('\n', i);
+      current += ' ';
+      i = end === -1 ? sqlText.length : end + 1;
+    } else if (ch === '/' && next === '*') {
+      const end = sqlText.indexOf('*/', i + 2);
+      if (end === -1) return null;
+      current += ' ';
+      i = end + 2;
+    } else if (ch === ';') {
+      statements.push(current);
+      current = '';
+      i += 1;
+    } else {
+      current += ch;
+      i += 1;
+    }
+  }
+  statements.push(current);
+  return statements.map((text) => text.replace(/\s+/g, ' ').trim()).filter(Boolean);
+}
+
+/** Spec §2.1: whether a migration file only adds (tables, indexes, columns, its own bookkeeping). `.cjs` is never additive. */
+export function isAdditiveMigration(fileName, sqlText) {
+  if (!fileName.endsWith('.sql')) return false;
+  const statements = splitSqlStatements(sqlText);
+  if (statements === null) return false;
+  return statements.every((statement) => ADDITIVE_STATEMENTS.some((shape) => shape.test(statement.toLowerCase())));
+}
+
+// The verdict for a pending set, read once per process: a hook opens the database several times (spec §7).
+let cachedPendingVerdict = null;
+
+function firstNonAdditive(pending) {
+  const key = pending.join('\n');
+  if (cachedPendingVerdict?.key !== key) {
+    const blocking = pending.find((file) => !isAdditiveMigration(file, file.endsWith('.sql') ? readFileSync(path.join(MIGRATIONS_DIR, file), 'utf8') : '')) ?? null;
+    cachedPendingVerdict = { key, blocking };
+  }
+  return cachedPendingVerdict.blocking;
 }
 
 function migrationPlan(db) {
@@ -796,7 +874,51 @@ export function isDatabaseBusy(error) {
   return BUSY_ERRCODES.has(error?.errcode);
 }
 
-export function openDb({ migrate = false, forDaemonStop = false, readOnly = false, migrationReport } = {}) {
+/**
+ * Spec 2026-12-03-read-on-pending-migration-design.md §3.1: the hooks' open. With every pending migration additive, the
+ * store is returned on a SQLite read-only connection with `pendingMigration` set ("frozen"): reads see the same rows the
+ * migrated store would give, and a write the caller forgot to skip fails as `attempt to write a readonly database`
+ * instead of landing on an old schema. The plan itself is read read-only too: closing a read-write probe as the last
+ * connection checkpoints a WAL that has frames, which rewrites global.db (review R-S3). Returns null when the normal
+ * open should run instead (no store yet, the read-only open fails, or nothing is pending).
+ */
+function openFrozen() {
+  const dbPath = getDbPath();
+  if (!existsSync(dbPath)) return null;
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec(`PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS};`);
+  } catch {
+    try { db?.close(); } catch {}
+    return null;
+  }
+  let plan;
+  try {
+    plan = migrationPlan(db);
+  } catch {
+    db.close();
+    return null;
+  }
+  if (!plan.populated) {
+    db.close();
+    return null;
+  }
+  const target = Number(plan.pending.at(-1).split('_', 1)[0]);
+  const blockingFile = firstNonAdditive(plan.pending);
+  if (blockingFile !== null) {
+    db.close();
+    throw new MigrationRequiredError(plan.version, target, { blockingFile });
+  }
+  db.pendingMigration = { version: plan.version, target };
+  return db;
+}
+
+export function openDb({ migrate = false, forDaemonStop = false, readOnly = false, readStale = false, migrationReport } = {}) {
+  if (readStale) {
+    const frozen = openFrozen();
+    if (frozen) return frozen;
+  }
   mkdirSync(getDataRoot(), { recursive: true });
   const db = new DatabaseSync(getDbPath());
   try {

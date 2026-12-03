@@ -44,15 +44,16 @@ export const ALL_CLASSIFIED_KEYS = [
 ];
 
 const ENV_OPEN = '<key>EnvironmentVariables</key><dict>';
-const PROGRAM_ARGS_RE = /<key>ProgramArguments<\/key>\s*<array>[\s\S]*?<\/array>/;
+const PROGRAM_ARGS_RE = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/;
 
 const STRING_RE = /<string>([^<]*)<\/string>/g;
 
 // 只解析 ProgramArguments 那段里的 <string> —— splitPlist().programArgs 的输出。
 // 用于回答"launchd 将来会 exec 哪些路径"，不看值的变化（漂移轴不在这里）。
 export function parseProgramArguments(programArgsText) {
-  if (typeof programArgsText !== 'string') return null;
-  return [...programArgsText.matchAll(STRING_RE)].map((match) => unescapeXml(match[1]));
+  const body = programArgsText?.match(PROGRAM_ARGS_RE)?.[1];
+  if (body == null || body.replace(STRING_RE, '').trim()) return null;
+  return [...body.matchAll(STRING_RE)].map((match) => unescapeXml(match[1]));
 }
 
 export function splitPlist(text) {
@@ -116,7 +117,8 @@ const REMEDY = 'run `ccmem admin daemon uninstall && ccmem admin daemon install`
 export function effectiveConfigPath(env, defaultDataRoot) {
   const root = env.CCMEM_DATA_ROOT ?? defaultDataRoot;
   const userPath = env.CCMEM_CONFIG_PATH;
-  return userPath && existsSync(userPath) ? userPath : path.join(root, 'config.json');
+  const resolved = userPath && path.resolve('/', userPath);
+  return resolved && existsSync(resolved) ? resolved : path.resolve('/', root, 'config.json');
 }
 
 const POINTING_LITERAL_KEYS = ['CCMEM_DATA_ROOT', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_FOUNDRY_BASE_URL', 'CLAUDE_CODE_USE_FOUNDRY'];
@@ -137,7 +139,7 @@ export function evaluateGates(oldEnv, newEnv, { defaultDataRoot, probe, claudeCo
   // G2 —— 指向类有效值。CCMEM_CONFIG_PATH 指向一个不存在的文件时，
   // 有效值虽然回落成默认，但写进 plist 就是一颗延时地雷：那个文件一旦被创建，
   // daemon 下次启动就跟着走了，而它已经过了这道门。所以拦。
-  if (newEnv.CCMEM_CONFIG_PATH && !existsSync(newEnv.CCMEM_CONFIG_PATH)) {
+  if (newEnv.CCMEM_CONFIG_PATH && !existsSync(path.resolve('/', newEnv.CCMEM_CONFIG_PATH))) {
     return { ok: false, blocked_by: 'G2', reason: `CCMEM_CONFIG_PATH names ${newEnv.CCMEM_CONFIG_PATH}, which does not exist; ${REMEDY}` };
   }
 
@@ -170,12 +172,20 @@ export function evaluateGates(oldEnv, newEnv, { defaultDataRoot, probe, claudeCo
   if (command && claudeConfigured) {
     const probed = probe(command, newEnv);
     if (!probed.ok) {
-      // 探针没能问成 ≠ 答案是"没有"。两者都拦（安全门失败关闭是对的），但报不同的码，
-      // 否则一次瞬时 spawn 失败看起来就跟"装了个旧 claude"一模一样。
+      const oldCommand = oldEnv.CCMEM_CLAUDE_P_COMMAND;
+      const previous = oldCommand ? probe(oldCommand, oldEnv) : { ok: false };
+      const reason = probed.reason ?? 'Claude capability probe failed';
+      if (previous.ok) {
+        return {
+          ok: false,
+          blocked_by: probed.indeterminate ? 'G4_INDETERMINATE' : 'G4',
+          reason
+        };
+      }
+      const previousResult = previous.indeterminate ? 'was indeterminate' : 'did not pass';
       return {
-        ok: false,
-        blocked_by: probed.indeterminate ? 'G4_INDETERMINATE' : 'G4',
-        reason: probed.reason ?? 'claude capability probe failed'
+        ok: true, blocked_by: null, reason: 'rewrite allowed',
+        warning: `Claude probe for the proposed plist ${probed.indeterminate ? 'was indeterminate' : 'failed'} (${reason}); the installed probe ${previousResult}`
       };
     }
   }

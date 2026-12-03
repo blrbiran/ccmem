@@ -1,0 +1,9 @@
+# Daemon plist environment capture implementation plan
+
+Orca session `74135111`, 2026-12-03, based on `28c770e`. See [Finding 10, review resolution](../specs/2026-08-02-finding10-plist-drift-design.md#c9-review-resolution-2026-12-03-orca-session-74135111-claude-opus-55).
+
+1. Add verb tests to `tests/integration/plist-drift.test.mjs` and `admin-daemon-command.test.mjs`. Pin differing shell and installed inputs, stopped-daemon diagnostics, normalized installs, stale Claude replacement, and old/new G4 comparisons. Update incompatible tests with the approved ruling comment. Use an isolated root, fake launchctl, and local binaries that implement only `--help`.
+2. Move PATH filtering ahead of install planning in `scripts/lib/admin/daemon.mjs`. Retain displayable names and reasons for discarded entries. Apply the existing nvm selection to stable candidates, probe replacements, and retain explicit overrides. Exercise a second install with a different session PATH against the loaded job.
+3. Make status and restart render from parsed installed inputs using the shared renderer. Give `loadConfig` an explicit env and root for these calls. Retain the filesystem diagnostics when stopped, and use installed env for fallback wrapper starts. Exercise a real template rewrite and verify what fake bootstrap read.
+4. Compare the new and old G4 probes through restart. Keep gate blocks distinct from warnings. Check real fake scripts for help output, nonzero exit and missing commands. Verify install, status and restart CLI diagnostics by key name or local path.
+5. Observe each negative control in a `git clone --local` under `/private/tmp`. Run `TMPDIR=/tmp npm test` from the branch under umask `022` and read the full log. Compare against the baseline at `28c770e`. Commit the scoped changes, rebase onto local `main` if needed, and leave the worktree for the controller.

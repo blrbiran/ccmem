@@ -99,6 +99,7 @@ test.afterEach(() => {
   clearStartHistory();
 });
 
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 test('install refuses a ProgramArguments path that is not a file and records nothing', () => {
   writeFakeLaunchctl();
   rmSync(plistPath, { force: true });
@@ -116,6 +117,7 @@ test('install refuses a ProgramArguments path that is not a file and records not
 
   const result = runCli(['admin', '--', 'daemon', 'install'], {
     PATH: `${fakeClaudeDir}${path.delimiter}${process.env.PATH ?? ''}`,
+    CCMEM_CLAUDE_P_COMMAND: path.join(fakeClaudeDir, 'claude'),
     CCMEM_INSTALL_NODE_PATH: directoryAsNode
   });
 

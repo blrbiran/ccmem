@@ -401,7 +401,7 @@ function applyV08Compatibility(config) {
 /** Thrown only for a config file the operator has to go fix by hand. */
 export class ConfigError extends Error {}
 
-export function loadConfig() {
+export function loadConfig({ configPath = process.env.CCMEM_CONFIG_PATH, defaultPath = getConfigPath() } = {}) {
   // Whether a process has CCMEM_CONFIG_PATH depends on how it was launched
   // and on what this machine exports (a shell rc, the launchd environment, a
   // Claude setting, a daemon plist), so processes on the same store can
@@ -412,8 +412,7 @@ export function loadConfig() {
   // degraded to lexical without a single error. The store's own config.json is
   // the answer they should have had all along; the variable now only overrides
   // it.
-  const userPath = process.env.CCMEM_CONFIG_PATH;
-  const path = userPath && existsSync(userPath) ? userPath : getConfigPath();
+  const path = configPath && existsSync(configPath) ? configPath : defaultPath;
   if (!existsSync(path)) {
     return applyV08Compatibility(DEFAULT_CONFIG);
   }

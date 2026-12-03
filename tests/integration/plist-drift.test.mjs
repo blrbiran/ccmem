@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 const { classifyKey } = await import('../../scripts/lib/admin/plist-drift.mjs');
 const { DAEMON_ENV_PASSTHROUGH } = await import('../../scripts/lib/admin/daemon.mjs');
+for (const key of [...DAEMON_ENV_PASSTHROUGH, 'CCMEM_CLAUDE_P_COMMAND', 'CCMEM_CONFIG_PATH']) delete process.env[key];
 
 // T12。Finding 10 的教训就是"别处改了、这里静默不覆盖"。分类若靠人肉清单，
 // 下次有人往 DAEMON_ENV_PASSTHROUGH 加 key，它会默默落进自由变桶而无人察觉。
@@ -173,7 +174,7 @@ process.env.CCMEM_DATA_ROOT = wiringDataRoot;
 // Ruling (#460, 2026-11-25): restart now refuses to boot out a launchd job whose plist serves another data root,
 // as stop already did. The restart fixtures below used BASE_ENV (/tmp/root, kept for the pure comparisons above) and
 // now name the data root this file runs on, so each still reaches the stop/rewrite/start path it was written for.
-const RESTART_ENV = { ...BASE_ENV, CCMEM_DATA_ROOT: wiringDataRoot };
+const RESTART_ENV = { PATH: '/usr/bin:/bin', CCMEM_DATA_ROOT: wiringDataRoot };
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { cmdAdminDaemon } = await import('../../scripts/lib/admin/daemon.mjs');
@@ -207,6 +208,7 @@ writeFileSync(fakeLaunchctlPath, [
   'printf \'%s\\n\' "$@" >> "$CCMEM_LAUNCHCTL_LOG"',
   'DB="$CCMEM_DATA_ROOT/global.db"',
   `STATE=${JSON.stringify(fakeLaunchctlStatePath)}`,
+  'PATH=/usr/bin:/bin',
   'NOW=$(($(date +%s) * 1000))',
   'set_lock() {',
   '  sqlite3 "$DB" "INSERT OR REPLACE INTO daemon_lock (id, holder_pid, hostname, acquired_at, heartbeat_at, alive) VALUES (1, 9876, \'fake-launchd-host\', $NOW, $NOW, 1);" >/dev/null 2>&1',
@@ -347,10 +349,11 @@ process.on('exit', () => {
 });
 
 // 接线测试。纯函数有测试 ≠ 接线有测试 —— 这里要证明 verb 分发真的调到了检测。
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 test('T1 wiring: daemon status reports plist_drift', async () => {
   const agentDir = trackedMkdtemp('ccmem-la-');
   process.env.CCMEM_LAUNCHAGENT_DIR = agentDir;
-  writeFileSync(join(agentDir, 'com.ccmem.daemon.plist'), plistWith(BASE_ENV));
+  writeFileSync(join(agentDir, 'com.ccmem.daemon.plist'), plistWith(RESTART_ENV));
 
   const db = openDb();
   try {
@@ -469,11 +472,12 @@ test('T6: G3 refuses a changed credential and never echoes its value', () => {
 });
 
 // T7 —— G4。
-test('T7: G4 refuses when the probe fails', () => {
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
+test('T7: G4 refuses when the new probe fails and the old one passes', () => {
   const verdict = gates(
-    { CCMEM_CLAUDE_P_COMMAND: '/usr/bin/claude' },
-    { CCMEM_CLAUDE_P_COMMAND: '/usr/bin/claude' },
-    () => ({ ok: false, reason: 'no --json-schema' })
+    { CCMEM_CLAUDE_P_COMMAND: '/usr/bin/claude', PATH: '/old' },
+    { CCMEM_CLAUDE_P_COMMAND: '/usr/bin/claude', PATH: '/new' },
+    (_, env) => env.PATH === '/old' ? okProbe() : ({ ok: false, reason: 'no --json-schema' })
   );
   assert.equal(verdict.ok, false);
   assert.equal(verdict.blocked_by, 'G4');
@@ -484,11 +488,12 @@ test('T7: G4 refuses when the probe fails', () => {
 // 两者都返回同一个 blocked_by 时，一次瞬时的 spawn 失败会伪装成永久的能力缺失，
 // 而 CLI 只打印 blocked_by/reason（cli.mjs:578），运维看到的就是同一句话。
 // 必抓：indeterminate 必须换一个 blocked_by。必不抓：T7 那条（真的缺能力）仍是 'G4'。
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 test('T16: a probe that could not run is not reported as a missing capability', () => {
   const verdict = gates(
-    { CCMEM_CLAUDE_P_COMMAND: '/usr/bin/claude' },
-    { CCMEM_CLAUDE_P_COMMAND: '/usr/bin/claude' },
-    () => ({ ok: false, indeterminate: true, reason: 'spawnSync /usr/bin/claude EAGAIN' })
+    { CCMEM_CLAUDE_P_COMMAND: '/usr/bin/claude', PATH: '/old' },
+    { CCMEM_CLAUDE_P_COMMAND: '/usr/bin/claude', PATH: '/new' },
+    (_, env) => env.PATH === '/old' ? okProbe() : ({ ok: false, indeterminate: true, reason: 'spawnSync /usr/bin/claude EAGAIN' })
   );
   assert.equal(verdict.ok, false);
   assert.notEqual(
@@ -516,17 +521,19 @@ test('effectiveConfigPath treats an absent key as the store default', () => {
 
 // T9。restart 的本职是把 daemon 起回来；用一个可疑的配置问题去阻断重启，
 // 是拿一个可疑问题换一个确定的停机。
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 test('T9: a blocked gate still lets the restart finish', () => withFakeLaunchctl(async () => {
   const agentDir = trackedMkdtemp('ccmem-la-');
   process.env.CCMEM_LAUNCHAGENT_DIR = agentDir;
   const plistPath = join(agentDir, 'com.ccmem.daemon.plist');
-  writeFileSync(plistPath, plistWith({ ...RESTART_ENV, ANTHROPIC_API_KEY: 'old' })); // Ruling (#460, 2026-11-25): the plist serves this data root
+  writeFileSync(plistPath, plistWith({ ...RESTART_ENV, CCMEM_CONFIG_PATH: join(agentDir, 'missing.json') })); // Ruling (#460, 2026-11-25): the plist serves this data root
   const before = readFileSync(plistPath, 'utf8');
 
   const db = openDb();
   const result = await cmdAdminDaemon(db, { verb: 'restart' });
 
   assert.equal(result.status, 'restarted');
+  assert.equal(result.plist_rewrite.blocked_by, 'G2');
   assert.equal(result.plist_rewrite.written, false);
   assert.equal(readFileSync(plistPath, 'utf8'), before, 'a blocked gate must leave the plist byte-identical');
 }));
@@ -619,11 +626,12 @@ test('CLI reporting: a start that never comes up says it timed out, without inve
 }));
 
 // T11。解析不出旧 env 就判不了 G1–G3，此时重写等于在看不见的前提下改配置。
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 test('T11: an unparsable plist blocks the rewrite', () => withFakeLaunchctl(async () => {
   const agentDir = trackedMkdtemp('ccmem-la-');
   process.env.CCMEM_LAUNCHAGENT_DIR = agentDir;
   const plistPath = join(agentDir, 'com.ccmem.daemon.plist');
-  writeFileSync(plistPath, plistWith(RESTART_ENV).replace('<string>/usr/bin</string>', '<data>zz</data>')); // Ruling (#460, 2026-11-25): the plist serves this data root
+  writeFileSync(plistPath, plistWith(RESTART_ENV).replace('<string>/usr/bin:/bin</string>', '<data>zz</data>')); // Ruling (#460, 2026-11-25): the plist serves this data root
   const before = readFileSync(plistPath, 'utf8');
 
   const db = openDb();
@@ -634,25 +642,28 @@ test('T11: an unparsable plist blocks the rewrite', () => withFakeLaunchctl(asyn
   assert.equal(readFileSync(plistPath, 'utf8'), before);
 }));
 
-test('T2 rewrite side: a benign-only difference is still written', () => withFakeLaunchctl(async () => {
-  const agentDir = trackedMkdtemp('ccmem-la-');
-  process.env.CCMEM_LAUNCHAGENT_DIR = agentDir;
-  const plistPath = join(agentDir, 'com.ccmem.daemon.plist');
-  // 磁盘上是一份除 PATH 外与当前求值一致的 plist：构造法是先取当前期望值，
-  // 再把 PATH 那一行改掉，确保唯一差异落在自由变桶。
-  const expected = (await import('../../scripts/lib/admin/daemon.mjs')).renderPlist();
-  const before = expected.replace(/<key>PATH<\/key><string>[^<]*<\/string>/, '<key>PATH</key><string>/stale/bin</string>');
-  writeFileSync(plistPath, before);
-
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
+test('T2 rewrite side: a template rewrite preserves captured PATH and shell overrides', () => withFakeLaunchctl(async () => {
+  const dir = trackedMkdtemp('ccmem-la-');
+  const plistPath = join(dir, 'com.ccmem.daemon.plist');
+  const captured = { ...RESTART_ENV, PATH: '/installed/bin:/usr/bin:/bin', ANTHROPIC_API_KEY: 'installed-placeholder' };
+  writeFileSync(plistPath, plistWith(captured));
   const db = openDb();
-  const result = await cmdAdminDaemon(db, { verb: 'restart' });
-
-  // cmdAdminDaemon只在 verb:'status' 时才挂 plist_drift —— restart 分支没有这个字段，
-  // 所以要验证"这个构造出来的差异确实只落在自由变桶"，必须直接对纯函数断言，
-  // 而不是读一个 restart 永远不会返回的字段。
-  assert.equal(comparePlist(before, expected).status, 'in_sync', 'the constructed diff must be benign-only');
-  assert.equal(result.plist_rewrite.written, true, 'a PATH refresh must reach the installed plist');
-  assert.doesNotMatch(readFileSync(plistPath, 'utf8'), /\/stale\/bin/);
+  try {
+    const result = await withCaller({
+      CCMEM_LAUNCHAGENT_DIR: dir, PATH: '/caller/bin:/usr/bin:/bin', ANTHROPIC_API_KEY: 'caller-placeholder',
+      CCMEM_CLAUDE_P_COMMAND: '/caller/claude'
+    }, () => cmdAdminDaemon(db, { verb: 'restart' }));
+    assert.equal(result.status, 'restarted');
+    assert.equal(result.plist_rewrite.written, true);
+    assert.deepEqual(parseEnvDict(splitPlist(readFileSync(plistPath, 'utf8')).envText).env, captured);
+    assert.match(result.plist_rewrite.note, /ccmem admin daemon install/);
+    assert.match(result.plist_rewrite.note, /ANTHROPIC_API_KEY/);
+    assert.match(result.plist_rewrite.note, /CCMEM_CLAUDE_P_COMMAND/);
+    assert.doesNotMatch(result.plist_rewrite.note, /placeholder|\/caller\/claude/);
+  } finally {
+    db.close();
+  }
 }));
 
 // T13 —— 排序不变量。rewritePlistIfAllowed() 必须夹在 stopDaemon 和 startDaemon 之间：
@@ -662,12 +673,12 @@ test('T2 rewrite side: a benign-only difference is still written', () => withFak
 // 变红：它们只看 restart 返回值和"重写结束之后"磁盘上的最终字节，两者在 rewrite 挪到
 // startDaemon 之后仍然一样。唯一能拆穿的证据是 bootstrap **那一刻**实际读到了什么——
 // 假 launchctl 的 bootstrap 分支把它收到的 plist 路径参数原样复制走，这里读回那份快照。
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 test('T13: rewrite must land before bootstrap reads the plist off disk', () => withFakeLaunchctl(async () => {
   const agentDir = trackedMkdtemp('ccmem-la-');
   process.env.CCMEM_LAUNCHAGENT_DIR = agentDir;
   const plistPath = join(agentDir, 'com.ccmem.daemon.plist');
-  const expected = (await import('../../scripts/lib/admin/daemon.mjs')).renderPlist();
-  const before = expected.replace(/<key>PATH<\/key><string>[^<]*<\/string>/, '<key>PATH</key><string>/stale/bin</string>');
+  const before = plistWith(RESTART_ENV);
   writeFileSync(plistPath, before);
 
   const snapshotDir = trackedMkdtemp('ccmem-bootstrap-snapshot-');
@@ -683,11 +694,11 @@ test('T13: rewrite must land before bootstrap reads the plist off disk', () => w
   }
 
   assert.equal(result.status, 'restarted');
-  assert.equal(result.plist_rewrite.written, true, 'a PATH refresh must reach the installed plist');
+  assert.equal(result.plist_rewrite.written, true, 'the current template must reach the installed plist');
   assert.ok(existsSync(snapshotPath), 'bootstrap must have run and been snapshotted — otherwise this test proves nothing');
   const bootstrapSaw = readFileSync(snapshotPath, 'utf8');
-  assert.doesNotMatch(bootstrapSaw, /\/stale\/bin/, 'bootstrap must not have been handed the stale, pre-rewrite plist');
-  assert.equal(bootstrapSaw, expected, 'bootstrap must have been handed the freshly rewritten plist');
+  assert.match(bootstrapSaw, /ThrottleInterval/);
+  assert.equal(bootstrapSaw, readFileSync(plistPath, 'utf8'), 'bootstrap must have been handed the freshly rewritten plist');
 }));
 
 // T18/T19 —— the two written:false returns that carry blocked_by === null.
@@ -719,11 +730,13 @@ test('T18: a missing plist is reported as not installed, never as a blocked gate
   assert.equal(isProcessAlive(result.pid), false, 'T18 must not leave the daemon it started running');
 }));
 
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 test('T19: an already-matching plist is left byte-identical and says why', () => withFakeLaunchctl(async () => {
   const agentDir = trackedMkdtemp('ccmem-la-');
   process.env.CCMEM_LAUNCHAGENT_DIR = agentDir;
   const plistPath = join(agentDir, 'com.ccmem.daemon.plist');
-  const expected = (await import('../../scripts/lib/admin/daemon.mjs')).renderPlist();
+  const { renderPlist } = await import('../../scripts/lib/admin/daemon.mjs');
+  const expected = await withCaller({ PATH: '/usr/bin:/bin' }, () => renderPlist());
   writeFileSync(plistPath, expected);
 
   const db = openDb();
@@ -731,53 +744,80 @@ test('T19: an already-matching plist is left byte-identical and says why', () =>
 
   assert.equal(result.plist_rewrite.written, false);
   assert.equal(result.plist_rewrite.blocked_by, null, 'an in-sync plist is not a blocked gate');
-  assert.equal(result.plist_rewrite.reason, 'plist already matches the current environment');
+  assert.equal(result.plist_rewrite.reason, 'plist already matches the installed environment and current template');
   assert.equal(readFileSync(plistPath, 'utf8'), expected);
 }));
 
-// T17 —— T16 的另一半，也是唯一能证明 daemon.mjs 那一侧真的置了标志的判据。
-// T16 把 probe 打了桩，所以它只证明 evaluateGates 会转译标志，**证明不了探针会置标志**；
-// 只有这条走真的 spawnSync。构造法同 T2：先把 CCMEM_CLAUDE_P_COMMAND 指到一个不存在的
-// 路径再取 renderPlist()，于是新旧 env 在这个 key 上一致（G1/G3 不动，它也不在
-// POINTING_LITERAL_KEYS 里所以 G2 不动），唯一差异仍是 PATH —— 唯一能拦下来的只有 G4。
-test('T17: a real spawn failure reaches the caller as indeterminate, not as a capability gap', () => withFakeLaunchctl(async () => {
-  const agentDir = trackedMkdtemp('ccmem-la-');
-  process.env.CCMEM_LAUNCHAGENT_DIR = agentDir;
-  const plistPath = join(agentDir, 'com.ccmem.daemon.plist');
-
-  const previousCommand = process.env.CCMEM_CLAUDE_P_COMMAND;
-  process.env.CCMEM_CLAUDE_P_COMMAND = join(agentDir, 'claude-that-does-not-exist');
-
-  let result;
-  try {
-    const expected = (await import('../../scripts/lib/admin/daemon.mjs')).renderPlist();
-    writeFileSync(plistPath, expected.replace(/<key>PATH<\/key><string>[^<]*<\/string>/, '<key>PATH</key><string>/stale/bin</string>'));
-
-    const db = openDb();
-    result = await cmdAdminDaemon(db, { verb: 'restart' });
-  } finally {
-    if (previousCommand === undefined) {
-      delete process.env.CCMEM_CLAUDE_P_COMMAND;
-    } else {
-      process.env.CCMEM_CLAUDE_P_COMMAND = previousCommand;
-    }
+async function withCaller(overrides, run) {
+  const previous = process.env;
+  process.env = { ...previous };
+  for (const key of ['CCMEM_CLAUDE_P_COMMAND', 'CCMEM_CONFIG_PATH', 'ANTHROPIC_API_KEY', 'ANTHROPIC_FOUNDRY_API_KEY']) {
+    delete process.env[key];
   }
+  Object.assign(process.env, overrides);
+  try {
+    return await run();
+  } finally {
+    process.env = previous;
+  }
+}
 
-  assert.equal(result.plist_rewrite.written, false, 'the gate must still fail closed');
-  assert.equal(
-    result.plist_rewrite.blocked_by,
-    'G4_INDETERMINATE',
-    'a probe that could not be spawned must not be reported as a missing capability'
-  );
-  // 光看 blocked_by 不够：reason 必须说出它对能力一无所知，否则运维读到的还是
-  // "这个 claude 不支持 --json-schema"，跟修之前一样会去重装一个没问题的二进制。
-  assert.match(result.plist_rewrite.reason, /says nothing about whether it supports --json-schema/);
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
+test('T17: restart compares real Claude probes under the two PATHs', () => withFakeLaunchctl(async () => {
+  const db = openDb();
+  try {
+    for (const [old, next, blocked] of [
+      ['pass', 'pass', null], ['fail', 'pass', null], ['error', 'pass', null],
+      ['pass', 'fail', 'G4'], ['fail', 'fail', null], ['error', 'fail', null],
+      ['pass', 'error', 'G4_INDETERMINATE'], ['fail', 'error', null], ['error', 'error', null],
+      ['absent', 'fail', null], ['missing', 'missing', null]
+    ]) {
+      const dir = trackedMkdtemp('ccmem-la-');
+      const oldDir = trackedMkdtemp('ccmem-old-node-');
+      const command = join(dir, 'claude');
+      const calls = join(dir, 'probes');
+      const plistPath = join(dir, 'com.ccmem.daemon.plist');
+      const oldPath = `${oldDir}:/usr/bin:/bin`;
+      const newPath = `${dir}:${oldPath}`;
+      if (next !== 'missing') writeFileSync(command, '#!/usr/bin/env node\n', { mode: 0o700 });
+      const script = (outcome) => `#!/bin/sh\n[ -z "$NODE_OPTIONS" ] || exit 99\nprintf '%s\\n' "$PATH" >> ${JSON.stringify(calls)}\n${
+        outcome === 'pass' ? 'echo --json-schema' : outcome === 'error' ? 'exit 127' : 'echo no-schema-option'
+      }\n`;
+      writeFileSync(join(dir, 'node'), script(next), { mode: 0o700 });
+      writeFileSync(join(oldDir, 'node'), script(old), { mode: 0o700 });
+      const installed = { ...RESTART_ENV, PATH: oldPath, CCMEM_CLAUDE_P_COMMAND: command };
+      if (old === 'absent') {
+        delete installed.CCMEM_CLAUDE_P_COMMAND;
+        installed.PATH = newPath;
+      }
+      const before = plistWith(installed);
+      writeFileSync(plistPath, before);
+      const result = await withCaller({ CCMEM_LAUNCHAGENT_DIR: dir, NODE_OPTIONS: '--inspect' },
+        () => cmdAdminDaemon(db, { verb: 'restart' }));
+      const label = `${old} -> ${next}`;
+      assert.equal(result.status, 'restarted', label);
+      assert.equal(result.plist_rewrite.blocked_by, blocked, label);
+      assert.equal(result.plist_rewrite.written, !blocked, label);
+      assert.equal(readFileSync(plistPath, 'utf8') === before, Boolean(blocked), label);
+      if (!blocked && next !== 'pass') assert.match(result.plist_rewrite.warning, /Claude.*probe/i, label);
+      if (next === 'missing') {
+        assert.match(result.plist_rewrite.warning, /proposed plist failed .*command .* is missing.*installed probe did not pass/);
+        assert.equal(existsSync(calls), false);
+      } else {
+        const paths = readFileSync(calls, 'utf8').trim().split('\n');
+        assert.deepEqual(paths, next === 'pass' || old === 'absent' ? [newPath] : [newPath, oldPath], label);
+      }
+    }
+  } finally {
+    db.close();
+  }
 }));
 
 // 报警轴到此为止都只对 JS 调用方可见——一个真人跑 `ccmem admin daemon restart`
 // 只看得到 stdout 的 "restarted pid=..."，blocked_by / reason / REMEDY 全部
 // 到不了终端。CCMEM_CONFIG_PATH 目标文件被删掉之后，G2 会在此后每一次 restart
 // 都拦下重写，永久且无声——跟 Finding 10 本身同一类静默无效。
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 test('CLI reporting: a blocked gate writes the remedy to stderr', () => withFakeLaunchctl(async () => {
   const { spawnSync } = await import('node:child_process');
   const { fileURLToPath } = await import('node:url');
@@ -786,7 +826,7 @@ test('CLI reporting: a blocked gate writes the remedy to stderr', () => withFake
   const agentDir = trackedMkdtemp('ccmem-la-');
   process.env.CCMEM_LAUNCHAGENT_DIR = agentDir;
   const plistPath = join(agentDir, 'com.ccmem.daemon.plist');
-  writeFileSync(plistPath, plistWith({ ...RESTART_ENV, ANTHROPIC_API_KEY: 'old' })); // Ruling (#460, 2026-11-25): the plist serves this data root
+  writeFileSync(plistPath, plistWith({ ...RESTART_ENV, CCMEM_CONFIG_PATH: join(agentDir, 'missing.json') })); // Ruling (#460, 2026-11-25): the plist serves this data root
 
   const result = spawnSync(process.execPath, [cliPath, 'admin', '--', 'daemon', 'restart'], {
     env: process.env,
@@ -796,11 +836,12 @@ test('CLI reporting: a blocked gate writes the remedy to stderr', () => withFake
   assert.match(result.stderr, /uninstall && ccmem admin daemon install/, 'a blocked gate must surface the remedy on stderr');
 }));
 
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 for (const [label, backend, backendOrder, expectedStatus, relativeConfig] of [
-  ['Claude is configured', 'claude', ['claude'], 3],
-  ['Claude is a fallback', 'codex', ['codex', 'claude'], 3],
+  ['Claude is configured', 'claude', ['claude'], 0],
+  ['Claude is a fallback', 'codex', ['codex', 'claude'], 0],
   ['only Codex is configured', 'codex', ['codex'], 0],
-  ['an empty order enables default fallbacks', 'codex', [], 3],
+  ['an empty order enables default fallbacks', 'codex', [], 0],
   ['launchd cannot resolve the shell-relative config reliably', 'codex', ['codex'], 3, true],
 ]) test(`CLI restart handles a signalled Claude binary when ${label} (#532)`, () => withFakeLaunchctl(async () => {
   const { spawnSync } = await import('node:child_process');
@@ -811,34 +852,34 @@ for (const [label, backend, backendOrder, expectedStatus, relativeConfig] of [
   writeFileSync(fakeClaude, '#!/bin/sh\nkill -KILL "$$"\n', { mode: 0o700 });
   const configPath = join(agentDir, 'config.json');
   writeFileSync(configPath, JSON.stringify({ llm: { backend, backend_order: backendOrder } }));
-  const { relative } = await import('node:path');
   const savedEnv = process.env;
   try {
     process.env = {
       ...savedEnv,
       CCMEM_LAUNCHAGENT_DIR: agentDir,
       CCMEM_CLAUDE_P_COMMAND: fakeClaude,
-      CCMEM_CONFIG_PATH: relativeConfig ? relative(process.cwd(), configPath) : configPath
+      CCMEM_CONFIG_PATH: relativeConfig ? 'config.json' : configPath
     };
-    const expected = (await import('../../scripts/lib/admin/daemon.mjs')).renderPlist();
-    const before = expected.replace(/<key>PATH<\/key><string>[^<]*<\/string>/, '<key>PATH</key><string>/stale/bin</string>');
-    assert.notEqual(before, expected);
+    const before = plistWith({ ...RESTART_ENV, CCMEM_CLAUDE_P_COMMAND: fakeClaude, CCMEM_CONFIG_PATH: process.env.CCMEM_CONFIG_PATH });
     writeFileSync(plistPath, before);
-    const result = spawnSync(process.execPath, [cliPath, 'admin', '--', 'daemon', 'restart'], { env: process.env, encoding: 'utf8' });
+    const result = spawnSync(process.execPath, [cliPath, 'admin', '--', 'daemon', 'restart'], { cwd: agentDir, env: process.env, encoding: 'utf8' });
     assert.match(result.stdout, /daemon restarted pid=/);
     assert.equal(result.status, expectedStatus, result.stderr);
-    if (expectedStatus === 3) {
-      assert.match(result.stderr, /G4_INDETERMINATE.*SIGKILL/);
+    if (relativeConfig) {
+      assert.match(result.stderr, /G2/);
       assert.equal(readFileSync(plistPath, 'utf8'), before);
     } else {
       assert.doesNotMatch(result.stderr, /plist not rewritten/);
-      assert.equal(readFileSync(plistPath, 'utf8'), expected);
+      assert.match(readFileSync(plistPath, 'utf8'), /ThrottleInterval/);
+      if (label === 'only Codex is configured') assert.doesNotMatch(result.stderr, /SIGKILL/);
+      else assert.match(result.stderr, /SIGKILL/);
     }
   } finally {
     process.env = savedEnv;
   }
 }));
 
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 test('CLI reporting: a successful rewrite adds no extra stderr noise', () => withFakeLaunchctl(async () => {
   const { spawnSync } = await import('node:child_process');
   const { fileURLToPath } = await import('node:url');
@@ -847,8 +888,7 @@ test('CLI reporting: a successful rewrite adds no extra stderr noise', () => wit
   const agentDir = trackedMkdtemp('ccmem-la-');
   process.env.CCMEM_LAUNCHAGENT_DIR = agentDir;
   const plistPath = join(agentDir, 'com.ccmem.daemon.plist');
-  const expected = (await import('../../scripts/lib/admin/daemon.mjs')).renderPlist();
-  writeFileSync(plistPath, expected.replace(/<key>PATH<\/key><string>[^<]*<\/string>/, '<key>PATH</key><string>/stale/bin</string>'));
+  writeFileSync(plistPath, plistWith(RESTART_ENV));
 
   const result = spawnSync(process.execPath, [cliPath, 'admin', '--', 'daemon', 'restart'], {
     env: process.env,
@@ -859,7 +899,13 @@ test('CLI reporting: a successful rewrite adds no extra stderr noise', () => wit
   // 那样这条测试对得起的名字是"没崩到打印那句话"，不是"成功重写"。
   assert.equal(result.status, 0, 'the CLI must exit cleanly, not merely avoid one particular stderr line');
   assert.doesNotMatch(result.stderr, /plist not rewritten/, 'a clean write must not report a block that did not happen');
-  assert.doesNotMatch(readFileSync(plistPath, 'utf8'), /\/stale\/bin/, 'the rewrite must actually have landed on disk');
+  assert.match(readFileSync(plistPath, 'utf8'), /ThrottleInterval/, 'the rewrite must actually have landed on disk');
+  const changedShell = spawnSync(process.execPath, [cliPath, 'admin', '--', 'daemon', 'restart'], {
+    env: { ...process.env, ANTHROPIC_BASE_URL: 'https://test.invalid/private-placeholder' }, encoding: 'utf8'
+  });
+  assert.equal(changedShell.status, 0, changedShell.stderr);
+  assert.match(changedShell.stderr, /ccmem admin daemon install.*ANTHROPIC_BASE_URL/);
+  assert.doesNotMatch(changedShell.stderr, /private-placeholder/);
 }));
 
 // bug-063 缺陷 3。缺陷 2 修好之后 restart_failed 第一次真的能走到 CLI，而 CLI 的
@@ -923,6 +969,7 @@ test('CLI reporting: a restart whose start times out says it timed out, not just
 
 // 报警轴（status: 'drifted'）此前只算出来、从不落地：daemon.mjs 每次 status 都挂
 // plist_drift，cli.mjs 的 status 分支从不提它——一个生产者，零个消费者，操作员永远看不到。
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 test('CLI reporting: daemon status surfaces plist drift by key name only', () => withFakeLaunchctl(async () => {
   const { spawnSync } = await import('node:child_process');
   const { fileURLToPath } = await import('node:url');
@@ -931,9 +978,7 @@ test('CLI reporting: daemon status surfaces plist drift by key name only', () =>
   const agentDir = trackedMkdtemp('ccmem-la-');
   process.env.CCMEM_LAUNCHAGENT_DIR = agentDir;
   const plistPath = join(agentDir, 'com.ccmem.daemon.plist');
-  const expected = (await import('../../scripts/lib/admin/daemon.mjs')).renderPlist();
-  // 去掉 CCMEM_DATA_ROOT 这一个指向类 key——非自由变 key 缺失必判 drifted。
-  const stale = expected.replace(/<key>CCMEM_DATA_ROOT<\/key><string>[^<]*<\/string>/, '');
+  const stale = plistWith({ PATH: '/usr/bin:/bin', ANTHROPIC_API_KEY: 'plist-test-sentinel' });
   writeFileSync(plistPath, stale);
 
   const db = openDb();
@@ -957,6 +1002,7 @@ test('CLI reporting: daemon status surfaces plist drift by key name only', () =>
   const escapedRoot = wiringDataRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   assert.doesNotMatch(result.stdout, new RegExp(escapedRoot), 'no value may leak to stdout');
   assert.doesNotMatch(result.stderr, new RegExp(escapedRoot), 'no value may leak to stderr');
+  assert.doesNotMatch(result.stdout + result.stderr, /plist-test-sentinel/);
 
   // 这条测试直接写 daemon_lock（不经过 cmdAdminDaemon），清干净给后面的测试留一个干净状态。
   const cleanupDb = openDb();
@@ -967,6 +1013,7 @@ test('CLI reporting: daemon status surfaces plist drift by key name only', () =>
 // 报警轴的 in_sync 不等于"字节相等"（spec §五：自由变 key 与模板的差异不进报警轴，
 // 但单列在 benign_changed / template_changed）。status 若只打 plist=in_sync，
 // 旧路径、旧 shim 这类差异就被咽掉了——2026-10-13 生产上就这样被误读成"plist 没变"。
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 test('CLI reporting: an in_sync plist that still differs names the differing keys', () => withFakeLaunchctl(async () => {
   const { spawnSync } = await import('node:child_process');
   const { fileURLToPath } = await import('node:url');
@@ -975,13 +1022,7 @@ test('CLI reporting: an in_sync plist that still differs names the differing key
   const agentDir = trackedMkdtemp('ccmem-la-');
   process.env.CCMEM_LAUNCHAGENT_DIR = agentDir;
   const plistPath = join(agentDir, 'com.ccmem.daemon.plist');
-  const expected = (await import('../../scripts/lib/admin/daemon.mjs')).renderPlist();
-  // 只改 PATH 的值（自由变 key）和 ProgramArguments（模板轴）——都不该抬报警轴。
-  const stale = expected
-    .replace(/(<key>PATH<\/key><string>)[^<]*(<\/string>)/, '$1/stale/bin$2')
-    .replace(/(<key>ProgramArguments<\/key>\s*<array>)/, '$1<string>/stale/node</string>');
-  assert.notEqual(stale, expected, 'the fixture must actually differ from the rendered plist');
-  writeFileSync(plistPath, stale);
+  writeFileSync(plistPath, plistWith(RESTART_ENV));
 
   const db = openDb();
   const now = Date.now();
@@ -998,7 +1039,7 @@ test('CLI reporting: an in_sync plist that still differs names the differing key
   });
 
   assert.match(result.stdout, /plist=differs \(no alarm; restart may leave it unchanged if a rewrite check fails\)/);
-  assert.match(result.stdout, /PATH/, 'the differing free key must be named');
+  assert.match(result.stdout, /template/, 'the differing template must be named');
   assert.match(result.stdout, /ProgramArguments/, 'the differing template part must be named');
   assert.doesNotMatch(result.stdout + result.stderr, /\/stale\//, 'no value may leak');
 
@@ -1010,16 +1051,17 @@ test('CLI reporting: an in_sync plist that still differs names the differing key
 // drift 检测的基准必须与 install 实际写入的内容同源——否则两处求值点分道扬镳
 // 时不会有任何症状。见 task-5-brief：declaration 本身也匹配 renderDaemonPlist(
 // 这个 pattern，所以要用负向前瞻排除声明行，断言的是"恰好一个调用方"。
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 test('install writes exactly what renderPlist produces', async () => {
   const { readFileSync } = await import('node:fs');
   const source = readFileSync(new URL('../../scripts/lib/admin/daemon.mjs', import.meta.url), 'utf8');
 
   // installDaemon 体内不得再出现第二个 renderDaemonPlist 调用点。
   const callSites = source.match(/(?<!function )renderDaemonPlist\(/g) ?? [];
-  assert.equal(callSites.length, 1, 'renderDaemonPlist must have exactly one caller: renderPlist');
+  assert.equal(callSites.length, 1, 'renderDaemonPlist must have one shared caller for both render plans');
   // #625: install writes the text planPlist evaluated (renderPlist is planPlist().text), not a second rendering.
   assert.match(source, /const plan = planPlist\(/);
-  assert.match(source, /writeFileSync\(plistPath, plan\.text\)/);
+  assert.match(source, /writeFileSync\(plistPath, plan\.text, \{ mode: 0o600 \}\)/);
   assert.match(source, /export function renderPlist\(\) \{\n  return planPlist\(\)\.text;/);
 });
 
@@ -1050,8 +1092,7 @@ async function restartWithInstalledClaude({ explicitCommand }) {
     // 已装的那份：当初从一个好 shell 装的，命令指向 installedClaude。PATH 换成旧值，
     // 保证这次重写一定发生（written=true），否则"没变"可能只是因为根本没写。
     process.env.CCMEM_CLAUDE_P_COMMAND = installedClaude;
-    const installed = (await import('../../scripts/lib/admin/daemon.mjs')).renderPlist();
-    writeFileSync(plistPath, installed.replace(/<key>PATH<\/key><string>[^<]*<\/string>/, '<key>PATH</key><string>/stale/bin</string>'));
+    writeFileSync(plistPath, plistWith({ ...RESTART_ENV, CCMEM_CLAUDE_P_COMMAND: installedClaude }));
 
     // 现在的调用方：PATH 上第一个 claude 是 shim。
     if (explicitCommand) process.env.CCMEM_CLAUDE_P_COMMAND = shimClaude;
@@ -1070,6 +1111,7 @@ async function restartWithInstalledClaude({ explicitCommand }) {
   return { result, env, installedClaude, shimClaude };
 }
 
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 test('restart keeps the installed CCMEM_CLAUDE_P_COMMAND instead of the caller PATH claude', () => withFakeLaunchctl(async () => {
   const { result, env, installedClaude } = await restartWithInstalledClaude({ explicitCommand: false });
 
@@ -1078,9 +1120,84 @@ test('restart keeps the installed CCMEM_CLAUDE_P_COMMAND instead of the caller P
   assert.equal(env.CCMEM_CLAUDE_P_COMMAND, installedClaude, 'a session-scoped claude on the caller PATH must not replace the installed command');
 }));
 
-test('restart control: an explicit CCMEM_CLAUDE_P_COMMAND still replaces the installed one', () => withFakeLaunchctl(async () => {
-  const { result, env, shimClaude } = await restartWithInstalledClaude({ explicitCommand: true });
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
+test('restart control: an explicit caller command leaves the installed one in place', () => withFakeLaunchctl(async () => {
+  const { result, env, installedClaude } = await restartWithInstalledClaude({ explicitCommand: true });
 
   assert.equal(result.plist_rewrite.written, true);
-  assert.equal(env.CCMEM_CLAUDE_P_COMMAND, shimClaude, 'a value the caller passes on purpose must win');
+  assert.equal(env.CCMEM_CLAUDE_P_COMMAND, installedClaude);
+  assert.match(result.plist_rewrite.note, /ccmem admin daemon install.*CCMEM_CLAUDE_P_COMMAND/);
+}));
+
+
+test('status and restart use installed config and node across caller shells', () => withFakeLaunchctl(async () => {
+  const dir = trackedMkdtemp('ccmem-la-');
+  const plistPath = join(dir, 'com.ccmem.daemon.plist');
+  const stable = trackedMkdtemp('ccmem-installed-backend-');
+  const configPath = join(dir, 'installed.json');
+  const callerConfig = join(dir, 'caller.json');
+  const codex = join(stable, 'codex');
+  writeFileSync(codex, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  writeFileSync(configPath, JSON.stringify({ llm: { backend: 'codex', backend_order: ['codex'], commands: { codex } } }));
+  writeFileSync(callerConfig, JSON.stringify({ llm: { backend: 'claude', backend_order: ['claude'] } }));
+  writeFileSync(plistPath, plistWith({ ...RESTART_ENV, CCMEM_CONFIG_PATH: configPath }));
+  const db = openDb();
+  try {
+    const status = await withCaller({ CCMEM_LAUNCHAGENT_DIR: dir, CCMEM_CONFIG_PATH: configPath },
+      () => cmdAdminDaemon(db, { verb: 'status' }));
+    const caller = { CCMEM_LAUNCHAGENT_DIR: dir, CCMEM_CONFIG_PATH: callerConfig, PATH: '/bin',
+      CCMEM_INSTALL_NODE_PATH: '/bin/sh', CCMEM_CLAUDE_P_COMMAND: '/other/claude', TMPDIR: stable, CODEX_HOME: dir };
+    await withCaller(caller, async () => {
+      const other = await cmdAdminDaemon(db, { verb: 'status' });
+      assert.deepEqual(other.plist_drift, status.plist_drift);
+      assert.deepEqual(other.plist_drift.benign_changed, ['PATH']);
+      assert.equal((await cmdAdminDaemon(db, { verb: 'restart' })).plist_rewrite.written, true);
+      assert.equal((await cmdAdminDaemon(db, { verb: 'status' })).plist_drift.benign_changed.length, 0);
+    });
+    assert.equal(parseEnvDict(splitPlist(readFileSync(plistPath, 'utf8')).envText).env.PATH, `${stable}:${RESTART_ENV.PATH}`);
+  } finally {
+    db.close();
+  }
+}));
+
+
+test('status names missing installed programs even when the daemon is stopped', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const dir = trackedMkdtemp('ccmem-la-');
+  const plistPath = join(dir, 'com.ccmem.daemon.plist');
+  const missingNode = join(dir, '.nvm/versions/node/v22/bin/node');
+  const missingClaude = join(dir, 'missing-claude');
+  writeFileSync(plistPath, plistWith({ ...RESTART_ENV, CCMEM_CLAUDE_P_COMMAND: missingClaude }, { programArg: missingNode }));
+  const db = openDb();
+  db.prepare('DELETE FROM daemon_lock').run();
+  db.close();
+  const cli = new URL('../../scripts/cli.mjs', import.meta.url).pathname;
+  const env = { ...process.env, CCMEM_LAUNCHAGENT_DIR: dir };
+  const text = spawnSync(process.execPath, [cli, 'admin', 'daemon', 'status'], { env, encoding: 'utf8' });
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, /daemon not running/);
+  assert.ok(text.stderr.includes(missingNode));
+  assert.ok(text.stderr.includes(missingClaude));
+  assert.match(text.stderr, /nvm.*ccmem admin daemon install/);
+  const json = spawnSync(process.execPath, [cli, 'admin', 'daemon', 'status', '--json'], { env, encoding: 'utf8' });
+  assert.equal(json.status, 0, json.stderr);
+  assert.deepEqual(JSON.parse(json.stdout).plist_drift.missing_programs, [missingNode, missingClaude]);
+});
+
+
+test('a plist without ProgramArguments never renders with the caller node', () => withFakeLaunchctl(async () => {
+  const dir = trackedMkdtemp('ccmem-la-');
+  const path = join(dir, 'com.ccmem.daemon.plist');
+  const before = plistWith(RESTART_ENV).replace(/<key>ProgramArguments<\/key>[\s\S]*?<\/array>/, '');
+  writeFileSync(path, before);
+  const db = openDb();
+  try {
+    await withCaller({ CCMEM_LAUNCHAGENT_DIR: dir }, async () => {
+      assert.equal((await cmdAdminDaemon(db, { verb: 'status' })).plist_drift.status, 'unknown');
+      assert.equal((await cmdAdminDaemon(db, { verb: 'restart' })).plist_rewrite.blocked_by, 'unparsable');
+      assert.equal(readFileSync(path, 'utf8'), before);
+    });
+  } finally {
+    db.close();
+  }
 }));

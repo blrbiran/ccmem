@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import os, { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -231,6 +231,7 @@ function writeBackendConfig(llm = {}) {
 writeBackendConfig();
 
 process.env.CCMEM_TEST_MODE = '1';
+process.env.CCMEM_TEST_DAEMON_STABLE_ROOT = dataRoot;
 process.env.CCMEM_DATA_ROOT = dataRoot;
 process.env.CCMEM_LAUNCHAGENT_DIR = launchAgentDir;
 
@@ -1379,6 +1380,7 @@ test('cli admin daemon install blocks claude binaries without json-schema suppor
   assert.equal(readLaunchctlLog(), '');
 });
 
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 test('bin ccmem resolves the real script path when invoked through a symlink', () => {
   rmSync(fakeLaunchctlLog, { force: true });
   const symlinkPath = path.join(dataRoot, 'ccmem');
@@ -1388,6 +1390,7 @@ test('bin ccmem resolves the real script path when invoked through a symlink', (
   const cliEnv = {
     ...env,
     PATH: `/usr/local/bin:${process.env.PATH ?? ''}`,
+    CCMEM_CLAUDE_P_COMMAND: createFakeClaudeBinary('symlink-claude').fakeClaudePath,
     ANTHROPIC_API_KEY: 'test-api-key',
     ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-test',
     CLAUDE_CODE_USE_FOUNDRY: '1',
@@ -1755,6 +1758,7 @@ test('#625 nvm upgrade: no claude under the new node keeps the old command and s
   assert.match(second.stderr, new RegExp(`${escapeRegExp(v24.claude)} does not exist`));
 });
 
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 test('#625 nvm upgrade: a claude under the new node that fails the probe keeps the old command and says why', () => {
   const { second, v22, v24 } = upgradeFrom22To24({ v24ClaudeHelp: 'Usage: claude -p [options]' });
   assert.equal(second.status, 0, second.stderr);
@@ -1762,6 +1766,15 @@ test('#625 nvm upgrade: a claude under the new node that fails the probe keeps t
   assert.equal(installedEnv().CCMEM_CLAUDE_P_COMMAND, v22.claude);
   assert.match(second.stderr, new RegExp(`ccmem: warning — .*${escapeRegExp(v22.claude)}`));
   assert.match(second.stderr, new RegExp(`${escapeRegExp(v24.claude)} failed the claude probe.*json-schema`));
+  const status = runCliStatus({ PATH: `${v24.bin}:${v22.bin}:${env.PATH}` });
+  assert.equal(status.status, 0, status.stderr);
+  assert.match(status.stdout, /plist=in_sync/);
+  const before = readFileSync(getLaunchAgentPath(), 'utf8');
+  const restarted = spawnSync(NODE, [CLI, 'admin', 'daemon', 'restart'], { cwd: ROOT, encoding: 'utf8', env: {
+    ...env, PATH: `${v24.bin}:${v22.bin}:${env.PATH}`, CCMEM_LAUNCHCTL_BIN: fakeLaunchctlPath, CCMEM_LAUNCHCTL_LOG: fakeLaunchctlLog
+  } });
+  assert.equal(restarted.status, 0, restarted.stderr);
+  assert.equal(readFileSync(getLaunchAgentPath(), 'utf8'), before);
 });
 
 // #625 residual (2026-12-02 night, the human's machine): the daemon's node was /usr/local/bin/node, not an nvm one, so
@@ -1917,4 +1930,78 @@ test('#581 admin daemon status --json prints the status fields as one JSON objec
   }
   assert.equal(typeof status.extraction.failed_24h, 'number');
   assert.equal(typeof status.queue.due, 'number');
+});
+
+
+test('install discards per-session PATH entries and keeps stable lookup order across sessions', () => {
+  writeFakeLaunchctlScript(launchdLifecycleScript());
+  const { fakeClaudeDir } = createFakeClaudeBinary('stable-normalization-claude');
+  const stable = path.join(dataRoot, 'codex-path');
+  mkdirSync(stable, { recursive: true });
+  const codexHome = path.join(dataRoot, 'codex-home');
+  const firstSession = path.join(codexHome, 'tmp', 'session');
+  const secondSession = path.join(dataRoot, 'b6e748ab-b90d-45e1-8f65-763b991dceaf');
+  const arg0 = path.join(dataRoot, 'codex-arg0Fake');
+  const fixedTemp = path.dirname(dataRoot);
+  mkdirSync(arg0);
+  const fakeSessionClaude = path.join(firstSession, 'claude');
+  mkdirSync(firstSession, { recursive: true });
+  mkdirSync(secondSession, { recursive: true });
+  writeFileSync(fakeSessionClaude, '#!/bin/sh\nexit 127\n', { mode: 0o700 });
+  const ambient = `${stable}:${fakeClaudeDir}:/bin:/usr/bin:${stable}:relative:${dataRoot}/gone:${fixedTemp}:${arg0}`;
+  const mode = process.umask(0o022);
+  try {
+    const first = runCliInstall({ PATH: `${firstSession}:${ambient}`, CODEX_HOME: codexHome, TMPDIR: dataRoot });
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(installedEnv().PATH, `${stable}:${fakeClaudeDir}:/bin:/usr/bin`);
+    assert.ok(first.stderr.includes(firstSession));
+    assert.ok(first.stderr.includes(fakeSessionClaude));
+    assert.match(first.stderr, /using .*stable-normalization-claude/);
+    assert.ok(first.stderr.includes(`${JSON.stringify(fixedTemp)} from install PATH discovery (temp-directory)`));
+    assert.ok(first.stderr.includes(`${JSON.stringify(arg0)} from install PATH discovery (codex-session)`));
+    assert.match(first.stderr, /duplicate/);
+    assert.match(first.stderr, /relative/);
+    assert.match(first.stderr, /missing/);
+    assert.equal(statSync(getLaunchAgentPath()).mode & 0o777, 0o600);
+    const bytes = readFileSync(getLaunchAgentPath(), 'utf8');
+    const second = runCliInstall({ PATH: `${secondSession}:${ambient}`, CODEX_HOME: '/different-codex' });
+    assert.equal(second.status, 0, second.stderr);
+    assert.match(second.stdout, /nothing changed/);
+    assert.ok(second.stderr.includes(secondSession));
+    assert.equal(readFileSync(getLaunchAgentPath(), 'utf8'), bytes);
+  } finally {
+    process.umask(mode);
+  }
+});
+
+
+test('install only honors a session Claude command while it is explicit', () => {
+  writeFakeLaunchctlScript(launchdLifecycleScript());
+  const { fakeClaudeDir, fakeClaudePath } = createFakeClaudeBinary('cmux-cli-shims/installed-shim');
+  const stable = createFakeClaudeBinary('stable-replacement-claude');
+  const pathValue = `${fakeClaudeDir}:${stable.fakeClaudeDir}:/usr/bin:/bin`;
+  const explicit = runCliInstall({ PATH: pathValue, CCMEM_CLAUDE_P_COMMAND: fakeClaudePath });
+  assert.equal(explicit.status, 0, explicit.stderr);
+  assert.match(explicit.stderr, /explicit CCMEM_CLAUDE_P_COMMAND/);
+  assert.equal(installedEnv().CCMEM_CLAUDE_P_COMMAND, fakeClaudePath);
+  const diagnostic = runCliStatus({ PATH: '/bin:/usr/bin', TMPDIR: dataRoot });
+  assert.match(diagnostic.stderr, /explicit Claude override/);
+  assert.ok(diagnostic.stderr.includes(fakeClaudeDir));
+  const next = runCliInstall({ PATH: pathValue });
+  assert.equal(next.status, 0, next.stderr);
+  assert.match(next.stderr, /session-scoped/);
+  assert.equal(installedEnv().CCMEM_CLAUDE_P_COMMAND, stable.fakeClaudePath);
+  assert.equal(installedEnv().PATH.includes(fakeClaudeDir), false);
+});
+
+
+test('install supplies stable defaults when every caller PATH entry is excluded', () => {
+  writeFakeLaunchctlScript(launchdLifecycleScript());
+  const { fakeClaudePath } = createFakeClaudeBinary('explicit-with-empty-path');
+  const result = runCliInstall({ PATH: 'relative', CCMEM_CLAUDE_P_COMMAND: fakeClaudePath });
+  assert.equal(result.status, 0, result.stderr);
+  const dirs = installedEnv().PATH.split(path.delimiter);
+  assert.ok(dirs.includes('/usr/bin'));
+  assert.ok(dirs.includes('/bin'));
+  assert.ok(dirs.every((dir) => path.isAbsolute(dir)));
 });

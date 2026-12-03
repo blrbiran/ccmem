@@ -1171,7 +1171,16 @@ try {
       process.stderr.write(`ccmem: plist not rewritten (${result.plist_rewrite.blocked_by}): ${result.plist_rewrite.reason}\n`);
     }
 
+    if (daemonVerb === 'restart') {
+      for (const message of [result.plist_rewrite?.warning, result.plist_rewrite?.note]) {
+        if (message) process.stderr.write(`ccmem: ${message}\n`);
+      }
+    }
+
     if (daemonVerb === 'install') {
+      for (const { dir, rule } of result.path_dropped ?? []) {
+        process.stderr.write(`ccmem: excluded ${JSON.stringify(dir)} from install PATH discovery (${rule})\n`);
+      }
       // #625: a stale path install kept (claude command, PATH dir) is named
       // here, as are failover backends that will not work.
       for (const warning of result.warnings ?? []) {
@@ -1183,6 +1192,14 @@ try {
       // #581: the same fields the text lines are made of, for scripts. plist_drift carries key names only, never values.
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     } else if (daemonVerb === 'status') {
+      const { missing_programs = [], session_path_dirs = [] } = result.plist_drift ?? {};
+      if (missing_programs.length) {
+        process.stderr.write(`ccmem: installed daemon programs missing: ${missing_programs.map((file) => JSON.stringify(file)).join(', ')}. If the installed nvm node was removed, or to select a replacement, run \`ccmem admin daemon install\`.\n`);
+      }
+      if (session_path_dirs.length) {
+        const dirs = session_path_dirs.map(({ dir }) => JSON.stringify(dir)).join(', ');
+        process.stderr.write(`ccmem: installed daemon PATH contains discarded entries: ${dirs}. Run \`ccmem admin daemon install\` from a stable shell; replace a session-scoped explicit Claude override before reinstalling.\n`);
+      }
       if (!result.alive && result.pending_migration) {
         // #593: a stopped daemon on an older store is not a crash to chase: it refuses to start until the migration runs.
         const { version, target } = result.pending_migration;

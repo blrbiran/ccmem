@@ -599,6 +599,7 @@ test('T15: a daemon that takes three seconds to come up is reported as started',
 // restartDaemon 会把两个 timeout 状态都改写成 restart_failed，只有裸 start verb
 // 才会把 start_timeout 原样交给 CLI。
 // launchd 那条 start_timeout 返回值不带 pid，所以这里同时钉住"不许打印 pid"。
+// Ruling: human approved rewriting necessary criteria (Orca session 74135111, 2026-12-03)
 test('CLI reporting: a start that never comes up says it timed out, without inventing a pid', () => withFakeLaunchctl(async () => {
   const { spawnSync } = await import('node:child_process');
   const { fileURLToPath } = await import('node:url');
@@ -606,7 +607,7 @@ test('CLI reporting: a start that never comes up says it timed out, without inve
 
   const agentDir = trackedMkdtemp('ccmem-la-');
   process.env.CCMEM_LAUNCHAGENT_DIR = agentDir;
-  writeFileSync(join(agentDir, 'com.ccmem.daemon.plist'), plistWith(BASE_ENV));
+  writeFileSync(join(agentDir, 'com.ccmem.daemon.plist'), plistWith(RESTART_ENV));
 
   process.env.CCMEM_FAKE_START_NEVER = '1';
   try {

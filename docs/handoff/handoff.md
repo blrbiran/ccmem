@@ -64,7 +64,13 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-04（Orca 会话 `c151418a`）—— GAP 3 设计边界与 #593 文档
+### 1.最新 2026-12-05（Orca 会话 `8f752ce6`）—— #656 slice 1：daemon 原子接管与 epoch 围栏
+
+- **已合本地 main**：`test(daemon): pin exclusive ownership and epoch-fenced consumption (#656)`、`feat(daemon): atomic lock takeover with a per-acquisition epoch (#656)`。`acquireDaemonLock` 读锁行＋接管在同一 `BEGIN IMMEDIATE`，接管 UPDATE 条件于刚读的行并核 affected-rows；每次获取铸新 epoch（`config_kv.daemon_owner_epoch`，无迁移）；心跳/释放按 epoch 条件；新增 `scripts/daemon/owned-write.mjs` 的 `consumeOwnedWrite` 在同一写事务内验 data root（realpath）与 epoch。**hook 写路径、memory_feedback、session_context 零改动**；`consumeOwnedWrite` 尚无生产调用方。全量 `TMPDIR=/tmp env -u ANTHROPIC_API_KEY -u OPENAI_API_KEY -u CCMEM_CLAUDE_P_COMMAND npm test` **1,531／1,531**，合入后 main 同计数（`/tmp/orca-644-verify.mpf5fW/ccmem-{656-full,main-full}.log`）；7 条 clone 变异各打红点名判据（`/tmp/656-slice1-logs/`）。
+- **slice 2 未做**：`recordWriteHistory` 的 spool intake、同事务收据、去重／同字节重放、per-session 顺序、跨轮反馈可见性、Stop 不可变转录窗口。**已知风险**：`admin daemon stop` 的 ESRCH 路径与 launchd bootstrap 直接写锁行、不动 epoch key；slice 2 的围栏须同时要求锁行存在且属该 epoch。设计见 Orca `docs/superpowers/specs/2026-12-04-ccmem-durable-intake-design.md`。
+- 未重启真实 daemon、未写真实库、未跑真模型。
+
+### 1.上一轮 2026-12-04（Orca 会话 `c151418a`）—— GAP 3 设计边界与 #593 文档
 
 - `docs: describe read-only hooks while an additive upgrade is pending (#593)` 已合入：说明加法且旧 schema 可读时，开局与 prompt hook 只读注入、整会话不保存；非加法或缺读列时不注入，诊断只读仍可用。隔离工作树 `TMPDIR=/tmp env -u ANTHROPIC_API_KEY -u OPENAI_API_KEY -u CCMEM_CLAUDE_P_COMMAND sh scripts/run-tests.sh tests/integration/read-on-pending-hooks.test.mjs tests/integration/read-on-pending-cli.test.mjs` 在 `bf89e45` 产品树（仅 README/文档改动）exit 0、14/14、无跳过。日志 `/private/tmp/ccmem-593-readme.Xxdqym/test.log`。
 - **GAP 3 只有设计**：`docs/superpowers/specs/2026-12-03-gap3-weekly-synthesis-resume-design.md` 末尾已整理独立评审的五项前提。先证明 daemon 锁原子接管、排队调用 fencing 和同进程忙库结算；再定父响应/应用游标、缺失或回滚的未知状态、embedding 签名。不是合成重试实现，未定迁移，不直接把错误抛回 daemon 重付成功调用。GAP 1 等 §5.0，GAP 2 合成离线边界不变。外部两文旧版留 `/private/tmp/orca-paired-audit.JUWPdR/CCMEM-{GAP,IMPL}.before.md`；本轮没读真实语料、写真实库、跑真模型或重启 daemon。

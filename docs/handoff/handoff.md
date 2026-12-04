@@ -391,7 +391,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-04，Orca 会话 `66b77ad6`：#644 的 ccmem 切片 #656 尚未实施，见 Orca `docs/superpowers/specs/2026-12-04-architecture-consolidation-design.md` §5 与 Orca handoff §3.最新。本仓代码、真实库、daemon 与 `export --json` 未动。已定位 SessionStart、UserPromptSubmit 的 `session_context` 写入、prompt 反馈和 Stop 的抽取任务入队；还需查全 CLI 写者。先定会话内排序、去重、Stop／快照保留、耐久确认和回退排空。#635／#661 旧库漂移仍走独立诊断，#593 只读注入已有、拒启记录未做；GAP 1/2/3 依 §1.最新与 §5.0。
+- 2026-12-04，Orca 会话 `8f752ce6`：#656 仅做生产边界调查，见 Orca 总设计 §5、Orca handoff §3.最新。本仓产品、真实库、daemon 与 `export --json` 未动。SessionStart／PromptSubmit 的会话、注入与反馈写入有跨轮读后写依赖；Stop 需保住原始转录窗口和序号，CLI `orca-correction`／`orca-outcome` 必须保留提交确认。建议先验证无跨轮依赖的写入与耐久 intake、同事务消费回执及有序回放，再迁关键写者；回退先排空。不以旧库漂移 #635/#661、#593 只读注入或 GAP 1/2/3 代替 #656 实现，见 §1 与 §5.0。
 - **复核口径（#610 更正仍有效）**：不抄备份名、行数、pid。用 `sqlite3 -readonly 'file:~/.claude/ccmem/global.db?mode=ro' 'select max(to_version) from schema_migrations'`（现应为 24，且等于 `ccmem admin daemon status` 的 `startup_schema`）。
 - **设计指针**：到期与信任 `docs/superpowers/specs/2026-12-02-trust-and-expiry-design.md`（取代 `2026-11-30-expiry-and-attribution-design.md` 里「旧 time-bound 不推定日期」那一条，旧文不改）；检索评测 `2026-11-30-retrieval-evaluation-design.md`（冻结语料仍未建）；pi/omp `2026-12-01-pi-omp-coverage-design.md`。
 

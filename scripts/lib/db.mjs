@@ -317,7 +317,9 @@ export function optimizeFts(db) {
   return { optimized: true, bytesBefore, bytesAfter: size() };
 }
 
-function runInTransaction(db, work) {
+// #656: exported for the daemon's ownership writes (daemon/lock.mjs, daemon/owned-write.mjs),
+// which need the same read-and-write-inside-one-write-transaction shape. Behaviour unchanged.
+export function runInTransaction(db, work) {
   // IMMEDIATE，不是裸 BEGIN：这里的 work 全是写（migration 与 FTS 对账）。deferred 事务会
   // 先读后写，别的连接一旦在中间提交，SQLite 就判读快照失效、返回 SQLITE_BUSY_SNAPSHOT，
   // 而且不调用 busy handler —— openDb() 设的 busy_timeout 对那一类失败完全无效。

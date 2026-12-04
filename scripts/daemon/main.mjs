@@ -93,6 +93,9 @@ try {
 let currentTask = null;
 let stop = false;
 let timer = null;
+// #656: the epoch this process owns, null until acquireDaemonLock returns — a SIGTERM in
+// that window has no epoch to lose and keeps the historical pid-only release.
+let ownerEpoch = null;
 
 // Installed before the lock is taken: stop/restart signal as soon as the lock
 // row appears, and a daemon killed by SIGTERM's default action in between kept
@@ -101,12 +104,17 @@ let timer = null;
 process.on('SIGTERM', () => {
   stop = true;
   clearInterval(timer);
-  releaseDaemonLock(db);
+  try {
+    releaseDaemonLock(db, ownerEpoch);
+  } catch (error) {
+    // Someone else took over: that row is a live daemon's, and deleting it would stop it.
+    process.stderr.write(`ccmem: lock not released on SIGTERM (${error.message})\n`);
+  }
   db.close();
   process.exit(0);
 });
 
-acquireDaemonLock(db);
+ownerEpoch = acquireDaemonLock(db).epoch;
 // Must run before warmSemanticProvider: its vec_backfill re-queue guard counts
 // 'running' rows, so a leftover orphan would suppress the queue for good.
 const reclaimed = reclaimOrphanedTasks(db);
@@ -123,7 +131,17 @@ await warmSemanticProvider(db);
 
 const heartbeatIntervalMs = Number(loadConfig().daemon?.self_restart_check_interval_ms ?? 20000);
 timer = setInterval(() => {
-  refreshHeartbeat(db);
+  try {
+    refreshHeartbeat(db, ownerEpoch);
+  } catch (error) {
+    // #656: another daemon took the store over. Wind down instead of throwing out of a
+    // timer (an uncaught exception here would kill the process mid-task) and instead of
+    // refreshing a heartbeat that is no longer ours.
+    process.stderr.write(`ccmem: daemon stopping — ${error.message}\n`);
+    stop = true;
+    clearInterval(timer);
+    return;
+  }
   const stale = checkSchemaStaleness(db, startupVersion);
   if (!stale.stale) {
     // #581: no schema change, but the code on disk may have moved on; restart onto it once settled and migration-free.
@@ -176,6 +194,10 @@ try {
   );
 } finally {
   clearInterval(timer);
-  releaseDaemonLock(db);
+  try {
+    releaseDaemonLock(db, ownerEpoch);
+  } catch (error) {
+    process.stderr.write(`ccmem: lock not released on exit (${error.message})\n`);
+  }
   db.close();
 }

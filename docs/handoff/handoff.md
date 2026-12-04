@@ -391,7 +391,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-04，Orca 会话 `9f08dc64`（接 `c151418a`）：Orca 的 `ccmem export --json` 契约仍按 §6.1。GAP 2 仅合成离线回放，GAP 1 等 §5.0 独立门，GAP 3 只有设计。台账复核确认 #635 的隔离已在产品代码：发布 DDL 无额外 CHECK，测试者同版历史库仍拒判定写；用 `admin diagnose --migrations` 区分库定义漂移，不把正常库重建或当场改真实库作为修法。#593 的当前待迁移诊断和只读 hook 已有；事后读取拒启事件仍没做。外部 CCMEM 文档仍以 §1.最新更正为准；本轮未读写真实数据库或动 daemon。
+- 2026-12-04，Orca 会话 `8ab46f6f`：Orca #644 总设计的 ccmem 切片是 #656，见 Orca `docs/superpowers/specs/2026-12-04-architecture-consolidation-design.md` §5；未改代码、真实库或 daemon。先查 hook 与 CLI 的全部写者，设计队列的会话内排序、去重、Stop／快照保留、入队确认及回退排空；不混入 #635／#661 旧库漂移修复。#635 已隔离记账失败，旧库先用 `admin diagnose --migrations` 诊断，未做修库。#593 只读诊断与加法迁移时的只读注入已有，事后拒启记录未做。GAP 1/2/3 依 §1.最新及 §5.0；Orca 的 `ccmem export --json` 仍按 §6.1。
 - **复核口径（#610 更正仍有效）**：不抄备份名、行数、pid。用 `sqlite3 -readonly 'file:~/.claude/ccmem/global.db?mode=ro' 'select max(to_version) from schema_migrations'`（现应为 24，且等于 `ccmem admin daemon status` 的 `startup_schema`）。
 - **设计指针**：到期与信任 `docs/superpowers/specs/2026-12-02-trust-and-expiry-design.md`（取代 `2026-11-30-expiry-and-attribution-design.md` 里「旧 time-bound 不推定日期」那一条，旧文不改）；检索评测 `2026-11-30-retrieval-evaluation-design.md`（冻结语料仍未建）；pi/omp `2026-12-01-pi-omp-coverage-design.md`。
 

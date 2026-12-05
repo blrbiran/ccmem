@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -65,6 +65,39 @@ test('a daemon SIGTERMed the moment its lock appears still releases the lock', a
   }
 
   assert.equal(leftover, 0, `${leftover}/${runs} daemons died holding the lock`);
+});
+
+test('pre-acquisition SIGTERM exits without attempting to release a same-PID lock', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'ccmem-early-sigterm-'));
+  writeFileSync(path.join(root, 'config.json'), '{}');
+  const script = `
+    import { openDb } from ${JSON.stringify(path.join(ROOT, 'scripts/lib/db.mjs'))};
+    import { acquireDaemonLock } from ${JSON.stringify(path.join(ROOT, 'scripts/daemon/lock.mjs'))};
+    const db = openDb();
+    const { epoch } = acquireDaemonLock(db);
+    db.close();
+    process.stdout.write(epoch + '\\n');
+    const on = process.on;
+    process.on = function (event, listener) {
+      if (event === 'SIGTERM') listener();
+      return on.call(this, event, listener);
+    };
+    await import(${JSON.stringify(MAIN)});
+  `;
+  const child = spawnSync(process.execPath, ['--no-warnings', '--input-type=module', '-e', script], {
+    env: { ...process.env, CCMEM_TEST_MODE: '1', CCMEM_DATA_ROOT: root },
+    encoding: 'utf8',
+    timeout: 10_000
+  });
+  assert.equal(child.status, 0, child.error?.message ?? child.stderr);
+  assert.doesNotMatch(child.stderr, /lock not released/);
+  const db = new DatabaseSync(path.join(root, 'global.db'), { readOnly: true });
+  try {
+    assert.equal(db.prepare('SELECT holder_pid FROM daemon_lock WHERE id = 1').get()?.holder_pid, child.pid);
+    assert.equal(db.prepare("SELECT value FROM config_kv WHERE key = 'daemon_owner_epoch'").get()?.value, child.stdout.trim());
+  } finally {
+    db.close();
+  }
 });
 
 test('the daemon installs its SIGTERM handler before it takes the lock', () => {

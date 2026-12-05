@@ -63,9 +63,19 @@ function assertConsistentSnapshot(snapshot, torn, where) {
   assert.equal(snapshot.pid, null, `${where} reported pid=${snapshot.pid} from a lock read that matched no row`);
 }
 
+// Ruling: Orca session `4d9a89f2` authorized revising these fixtures' setup. The retained
+// intent — a status snapshot read through a torn lock read must never claim alive with no
+// pid — is unchanged; the fixture now resets to one fresh acquisition because re-entry
+// requires the issued credential (pid equality on a live row is no longer proof).
+function freshDaemonLock(db) {
+  db.prepare('DELETE FROM daemon_lock').run();
+  db.prepare(`DELETE FROM config_kv WHERE key = 'daemon_owner_epoch'`).run();
+  return acquireDaemonLock(db);
+}
+
 test('admin daemon status never claims alive while reporting no pid', async () => {
   const db = openDb();
-  acquireDaemonLock(db);
+  freshDaemonLock(db);
 
   const torn = withTornLockRead(db);
 
@@ -77,7 +87,7 @@ test('admin daemon status never claims alive while reporting no pid', async () =
 
 test('stats never claims the daemon is alive while reporting no pid', async () => {
   const db = openDb();
-  acquireDaemonLock(db);
+  freshDaemonLock(db);
 
   const torn = withTornLockRead(db);
 
@@ -89,7 +99,7 @@ test('stats never claims the daemon is alive while reporting no pid', async () =
 
 test('admin diagnose never claims the daemon is alive while reporting no pid', async () => {
   const db = openDb();
-  acquireDaemonLock(db);
+  freshDaemonLock(db);
 
   const torn = withTornLockRead(db);
 

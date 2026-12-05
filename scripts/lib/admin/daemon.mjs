@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { backendOrder, describeBackendState, preferredBackend } from '../../daemon/backend-state.mjs';
 import { clearStartHistory } from '../../daemon/crash-guard.mjs';
-import { isLockRowAlive } from '../../daemon/lock.mjs';
+import { daemonLockCredential, isLockRowAlive, readDaemonLock, releaseObservedDaemonLock } from '../../daemon/lock.mjs';
 import { ConfigError, DEFAULT_CONFIG, loadConfig } from '../config.mjs';
 import { daemonCostFile } from '../metrics.mjs';
 import { QUEUE_OVERDUE_MS } from './cron.mjs';
@@ -1013,12 +1013,7 @@ export function describeCodeFreshness({ recorded, current, startupSchema, latest
   return { code_stale: codeStale, schema_stale: schemaStale, code_reason: codeReason, schema_reason: schemaReason };
 }
 
-function loadDaemonStatus(db) {
-  const lock = db.prepare(
-    `SELECT holder_pid, hostname, acquired_at, heartbeat_at
-     FROM daemon_lock
-     WHERE id = 1`
-  ).get();
+function loadDaemonStatus(db, lock = readDaemonLock(db)) {
   const startupSchemaRow = db.prepare(
     `SELECT value
      FROM config_kv
@@ -1442,9 +1437,20 @@ async function startDaemon(db) {
  * carries another host's or another process's pid in its lock row; a launchd job is global (one label per user) and may
  * serve another data root. Returns the refusal reason, or null when stopping is safe.
  */
+function probeUnmanagedPid(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    return { refusal: `invalid pid ${pid} in the daemon lock; nothing was signalled` };
+  }
+  try {
+    process.kill(pid, 0);
+    return {};
+  } catch (error) {
+    if (error?.code === 'ESRCH') return { absent: true };
+    return { refusal: `cannot check daemon pid ${pid} (${error.code ?? error.message}); nothing was signalled` };
+  }
+}
+
 function lockRowRefusal(current) {
-  // A pid with no live process here is a stale row: the ESRCH path below clears it, whichever host wrote it.
-  if (!current.pid || !isProcessAlive(current.pid)) return null;
   if (current.hostname && current.hostname !== os.hostname()) {
     return `the lock row names pid ${current.pid} on host ${current.hostname}, not ${os.hostname()}: this store was copied or is shared, and pid ${current.pid} here is some other process; nothing was signalled`;
   }
@@ -1484,7 +1490,8 @@ function installedPlistContext() {
 }
 
 async function stopDaemon(db, { checkLaunchdRoot = false } = {}) {
-  const current = loadDaemonStatus(db);
+  const lock = readDaemonLock(db) ?? null;
+  const current = loadDaemonStatus(db, lock);
   if (checkLaunchdRoot || isFallbackInstalled()) {
     const { refusal } = installedPlistContext();
     if (refusal) return { ...current, status: 'refused', reason: refusal };
@@ -1517,9 +1524,15 @@ async function stopDaemon(db, { checkLaunchdRoot = false } = {}) {
     return { status: current.pid ? 'stopped' : 'not_running', via: 'launchctl', ...current };
   }
 
-  if (!current.pid) {
+  if (!lock) {
     return { status: 'not_running', ...current };
   }
+
+  // The signal target and the cleanup credential come from the same observed row.
+  const observed = daemonLockCredential(lock);
+  const probe = probeUnmanagedPid(current.pid);
+  if (probe.refusal) return { ...current, status: 'refused', reason: probe.refusal };
+  if (probe.absent) return stopObservedLock(db, observed, current);
 
   const refusal = lockRowRefusal(current);
   if (refusal) return { ...current, status: 'refused', reason: refusal };
@@ -1528,8 +1541,7 @@ async function stopDaemon(db, { checkLaunchdRoot = false } = {}) {
     process.kill(current.pid, 'SIGTERM');
   } catch (error) {
     if (error?.code === 'ESRCH') {
-      db.prepare(`DELETE FROM daemon_lock WHERE id = 1`).run();
-      return { status: 'stopped', ...current };
+      return stopObservedLock(db, observed, current);
     }
 
     throw error;
@@ -1541,6 +1553,19 @@ async function stopDaemon(db, { checkLaunchdRoot = false } = {}) {
   }, STOP_WAIT_TIMEOUT_MS);
 
   return stopped ? { status: 'stopped', ...current } : { status: 'stop_timeout', ...current };
+}
+
+function stopObservedLock(db, observed, current) {
+  const released = releaseObservedDaemonLock(db, observed);
+  if (released === 'changed') {
+    return {
+      ...current,
+      status: 'refused',
+      reason: `the daemon lock ownership changed while stopping: pid ${observed.pid} on ${observed.hostname} no longer holds it; left the current owner's row alone`
+    };
+  }
+
+  return { status: 'stopped', ...current };
 }
 
 // 本地进程启动，量级远低于此；restart 是人为动作，宁可等也不要误判。

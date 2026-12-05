@@ -69,7 +69,8 @@ test('a daemon SIGTERMed the moment its lock appears still releases the lock', a
 
 test('pre-acquisition SIGTERM exits without attempting to release a same-PID lock', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'ccmem-early-sigterm-'));
-  writeFileSync(path.join(root, 'config.json'), '{}');
+  const config = path.join(root, 'config.json');
+  writeFileSync(config, '{}', { mode: 0o600 });
   const script = `
     import { openDb } from ${JSON.stringify(path.join(ROOT, 'scripts/lib/db.mjs'))};
     import { acquireDaemonLock } from ${JSON.stringify(path.join(ROOT, 'scripts/daemon/lock.mjs'))};
@@ -85,7 +86,7 @@ test('pre-acquisition SIGTERM exits without attempting to release a same-PID loc
     await import(${JSON.stringify(MAIN)});
   `;
   const child = spawnSync(process.execPath, ['--no-warnings', '--input-type=module', '-e', script], {
-    env: { ...process.env, CCMEM_TEST_MODE: '1', CCMEM_DATA_ROOT: root },
+    env: { ...process.env, CCMEM_TEST_MODE: '1', CCMEM_DATA_ROOT: root, CCMEM_CONFIG_PATH: config },
     encoding: 'utf8',
     timeout: 10_000
   });

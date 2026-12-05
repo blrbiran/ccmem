@@ -397,7 +397,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-05，Orca 会话 `b341f838`：#656 零产品改动、未接 intake、未重启 daemon；未对真实库执行 SQL 写入。新版总方案及更正见 Orca handoff §3.最新。先证旧 CLI／writer 混版排除（当前源码集中在 `scripts/daemon/lock.mjs` 不等于现装排除），再接 `recordWriteHistory`：同步输出不变，效果／收据同事务，同 hash 跨会话核 `first_seen_at`／`hit_count`，durable accepted 不等于 committed，失败不回落无围栏 SQL；排空回退、跨轮反馈、Stop 不可变窗口与 CLI 提交确认分开验。锁围栏仍是 `fix(daemon): fence lock writes and unmanaged stop by acquisition (#656)` 与私有 SIGTERM 夹具：stop 按同次观察的 PID／host／获取时间／epoch 清理、不清后继；consume 同事务核真实锁行、身份、alive 与严格 `<60 s`。历史命令、门与变异见本段前版，未核真实自重启。#635/#661、#593、GAP 1/2/3 不替代 #656。
+- 2026-12-05，Orca 会话 `b2fcfd26`：**已证 lock/epoch 不排除旧 hook 写历史。** Orca `docs/research/2026-12-05-mixed-writer-and-deployment-boundaries.md` 有双版本 clone 与命令：新 acquisition 保持完整锁行，旧 `hook.mjs session-start` 仍提交 history。下片须先证在途句柄、旧 CLI 停／重装入口与旧 daemon retention 都排除，再只迁 `recordWriteHistory`。保持同步输出；稳定 ID／同字节回放、效果＋收据同事务、跨会话同 hash 的 `first_seen_at`／`hit_count`，以及 drain/回退独立验，accepted 不等于 committed，不回落无围栏 SQL。围栏依据 `fix(daemon): fence lock writes and unmanaged stop by acquisition (#656)`；完整锁行＋epoch＋alive＋年龄严格 `<60 s`。Stop 窗口、跨轮反馈与 CLI 提交确认另片。未接 intake、未碰真实库、未重启 daemon，未跑真模型；新版总方案见 Orca handoff §3.最新。
 - **复核口径（#610 更正仍有效）**：不抄备份名、行数、pid。用 `sqlite3 -readonly 'file:~/.claude/ccmem/global.db?mode=ro' 'select max(to_version) from schema_migrations'`（现应为 24，且等于 `ccmem admin daemon status` 的 `startup_schema`）。
 - **设计指针**：到期与信任 `docs/superpowers/specs/2026-12-02-trust-and-expiry-design.md`（取代 `2026-11-30-expiry-and-attribution-design.md` 里「旧 time-bound 不推定日期」那一条，旧文不改）；检索评测 `2026-11-30-retrieval-evaluation-design.md`（冻结语料仍未建）；pi/omp `2026-12-01-pi-omp-coverage-design.md`。
 

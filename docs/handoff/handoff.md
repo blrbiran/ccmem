@@ -397,6 +397,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
+- 2026-12-06，Orca 会话 `48bf06d4`：Orca 本轮零产品改动、未碰本仓。减法优先教义＋旧 landing 恢复窗口资格＋#660 首个测试合并已进 Orca 本地 main；本仓 intake 前置（排除旧 hook/CLI/daemon writer）与 #661 非加法迁移审批状态不变。详 Orca handoff §3.最新（会话 `48bf06d4`）。
 - 2026-12-06，Orca 会话 `5668e95c`：本轮只更新交接。**已证 lock/epoch 不排除旧 hook 写历史。** Orca `docs/research/2026-12-05-mixed-writer-and-deployment-boundaries.md` 有双版本 clone 与命令：新 acquisition 保持完整锁行，旧 `hook.mjs session-start` 仍提交 history。下片须先证在途句柄、旧 CLI 停／重装入口与旧 daemon retention 都排除，再只迁 `recordWriteHistory`。保持同步输出；稳定 ID／同字节回放、效果＋收据同事务、跨会话同 hash 的 `first_seen_at`／`hit_count`，以及 drain/回退独立验，accepted 不等于 committed，不回落无围栏 SQL。围栏依据 `fix(daemon): fence lock writes and unmanaged stop by acquisition (#656)`；完整锁行＋epoch＋alive＋年龄严格 `<60 s`。Stop 窗口、跨轮反馈与 CLI 提交确认另片。未接 intake、未碰真实库、未重启 daemon，未跑真模型。#661 要处理旧 `tasks` CHECK（非加法迁移须先审批），不能仅改计数宣称完成；#662 先只读盘点，不自动清理人的备份。总方案见 Orca handoff §3.最新。
 - **复核口径（#610 更正仍有效）**：不抄备份名、行数、pid。用 `sqlite3 -readonly 'file:~/.claude/ccmem/global.db?mode=ro' 'select max(to_version) from schema_migrations'`（现应为 24，且等于 `ccmem admin daemon status` 的 `startup_schema`）。
 - **设计指针**：到期与信任 `docs/superpowers/specs/2026-12-02-trust-and-expiry-design.md`（取代 `2026-11-30-expiry-and-attribution-design.md` 里「旧 time-bound 不推定日期」那一条，旧文不改）；检索评测 `2026-11-30-retrieval-evaluation-design.md`（冻结语料仍未建）；pi/omp `2026-12-01-pi-omp-coverage-design.md`。

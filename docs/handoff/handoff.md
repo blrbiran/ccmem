@@ -397,7 +397,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-08，Orca 会话 `6fce5193`：本仓**产品零改动、不触生产**，Orca 对 ccmem 的接口未变（`ccmem export --json`、`orca-correction`、`work.memory`）。Orca 侧：#644 的「剩余质量清单」并入其 master design §9.3（逐项带测量命令）；**S5 旧 round 引擎已退役**（净 −3,618 行），S3 死去类型 −3。本仓入选的下一步仍是 **#656 slice 2**（spool intake、同事务收据、去重、顺序）——`consumeOwnedWrite` 至今无生产调用方。`#656` 的混写阻断、`#661` 非加法迁移需单独审、`#662` 只读盘点的结论**仍成立**。
+- 2026-12-08，Orca 会话 `fe168f21`（第二轮）：本仓**产品零改动、不触生产**，Orca 对 ccmem 的接口未变（`ccmem export --json`、`orca-correction`、`work.memory`）。Orca 侧：membership 索引接上了生产泵/读者/health 但**默认关**，Web 默认未切；S5 旧 round 已退役；两条开放切片由实测裁定（ccloop writer 不切、S4 后半不单独做）。本仓入选的下一步仍是 **#656 slice 2**（spool intake、同事务收据、去重、顺序）——`consumeOwnedWrite` 至今无生产调用方。`#656` 的混写阻断、`#661` 非加法迁移需单独审、`#662` 只读盘点的结论**仍成立**。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

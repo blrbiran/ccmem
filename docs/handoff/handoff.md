@@ -397,7 +397,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-07，Orca 会话 `871abe65`：本仓**产品零改动、不触生产**，Orca 对 ccmem 的接口未变（`ccmem export --json`、`orca-correction`、`work.memory`）。Orca 侧：脊柱 2e 落地（web 路径表改读 descriptor 生成模块）、2c 全 REGISTRY oracle 冻结（实现未做）、S4 每群 body 只 parse 一次（预算臂钉住）、S5 前置把 `RoundExecution` 搬成叶子（引擎未删）。四仓本轮已推。`#656` 的混写阻断、`#661` 非加法迁移需单独审、`#662` 只读盘点的结论**仍成立**。
+- 2026-12-07，Orca 会话 `871abe65` 与续：本仓**产品零改动、不触生产**，Orca 对 ccmem 的接口未变（`ccmem export --json`、`orca-correction`、`work.memory`）。Orca 侧脊柱收尾：2b 生产接线修正、2c（CLI 行改 descriptor 投影，源码净 −450 行）、2f（escape-hatch 路由表改生成）；S4 后半与 S5 引擎退役未做。四仓本轮已推。`#656` 的混写阻断、`#661` 非加法迁移需单独审、`#662` 只读盘点的结论**仍成立**。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

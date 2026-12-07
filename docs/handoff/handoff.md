@@ -397,6 +397,8 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
+- 2026-12-07 夜，Orca 会话 `59b195e2`：本仓**产品零改动、不触生产**，Orca 对 ccmem 的接口未变（`ccmem export --json`、`orca-correction`、`work.memory`）。Orca 侧：真面板 A→B→A 演练完成（制品切换＋回退，schema 27→28），脊柱批次 2a/2b/2d 进本地 main（操作面从 13 份手写镜像收成 1 份 descriptor，`controlApi.ts` 1457→1124 行）。12 笔本地未推。`#656` 的混写阻断、`#661` 非加法迁移需单独审、`#662` 只读盘点的结论**仍成立**。
+
 - 2026-12-07，Orca 会话 `f7a4c10c`：本仓**产品零改动、不触生产**。Orca 侧本轮：**A→B→A 首次在真 launchd 上跑通**（三臂，每臂 health 明说加载的构建；根因是 launchd plist 缺 `LimitLoadToSessionType`，从非 Aqua shell 安装被 exit 5 拒载——产品缺陷）；两条复审 Important 已修；重构总设计与脊柱 S1 Task 1 已落。**Orca 对 ccmem 的接口本轮未改**（`ccmem export --json`、`orca-correction`、`work.memory`）。**#656 的混写阻断仍成立**（完整锁行＋epoch 拦不住旧 hook 写历史，双版本反例见 Orca `docs/research/2026-12-05-mixed-writer-and-deployment-boundaries.md`）；#661 非加法迁移须单独审批；#662 先只读盘点。
 
 - 2026-12-06，Orca 会话 `2d3079f6`（#644 续做，接 `cb24af09`）：本仓产品零改动、不触生产。Orca 侧候选分支 `644-artifact-restore-accept` 把基座补齐，已合入 Orca main 并推送：restart 制品→制品、制品全文件集校验（未列文件/符号链接拒绝）、精确 ccloop pin 身份、激活记录原子切换与中断恢复、回退拒开不了当前 schema 的旧制品、restore 持锁＋manifest＋WAL 侧车同迁、验收并集单次组验证（30 任务 32,731→96 SQL）。Orca 对 ccmem 的接口（`ccmem export --json`、`orca-correction`）本轮未改。**#656 的混写阻断仍成立**：完整锁行＋epoch 不能拦旧 hook 写历史，双版本反例见 Orca `docs/research/2026-12-05-mixed-writer-and-deployment-boundaries.md`。先证在途句柄、旧 CLI 和旧 daemon retention 排除，再只迁 `recordWriteHistory`；效果＋收据同事务、稳定 ID／同字节重放、跨会话同 hash 顺序及 drain/回退单验。`accepted` 不等于 `committed`，不可回落裸 SQL。#661 非加法迁移须单独审批；#662 先只读盘点。

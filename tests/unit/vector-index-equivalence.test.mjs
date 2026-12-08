@@ -217,7 +217,8 @@ test('a refresh that fails half way is not taken as done: the next query rebuild
   // An I/O error on one vector read used to leave the signature and data_version recorded with nothing loaded; every
   // later query then scored 0 and returned the first ids, not the nearest.
   const db = openDb();
-  for (let i = 0; i < 20; i += 1) insert(db);
+  const ids = [];
+  for (let i = 0; i < 20; i += 1) ids.push(insert(db));
   let failNext = true;
   const open = () => {
     const conn = new DatabaseSync(getDbPath(), { readOnly: true });
@@ -245,6 +246,12 @@ test('a refresh that fails half way is not taken as done: the next query rebuild
   try {
     assert.throws(() => index.warm(SIG), /injected/);
     assertSame(db, index, 'after a failed warm');
+    // A failure in an incremental refresh: the re-embedded row's read fails. Taken as done, the old vector would stay.
+    clock += 1;
+    db.prepare('UPDATE memories SET embedding = ?, updated_at = ? WHERE id = ?').run(blob(vec()), clock, ids[0]);
+    failNext = true;
+    assert.throws(() => index.warm(SIG), /injected/);
+    assertSame(db, index, 'after a failed incremental refresh');
   } finally {
     index.close();
     db.close();

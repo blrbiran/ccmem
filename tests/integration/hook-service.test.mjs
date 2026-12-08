@@ -242,3 +242,31 @@ test("the service runs a hook with the client's environment: its PATH decides th
   assert.equal(metricsLines(root).at(-1).hook_path, 'service');
   assert.deepEqual(rowsOf(root).sessions.map((row) => row.project_key), ['github.com/acme/only-on-client-path']);
 });
+
+test('the service builds the resident vectors before it listens: the first prompt it serves reads none (spec §11 A1)', (t) => {
+  // Measured live: the first prompt after a daemon start waited 2.7 s while the service read every vector of the store.
+  const project = mkdtempSync(path.join(tmpdir(), 'ccmem-hs-project-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const root = buildStore(t, REPO, { serviceOn: true });
+  startService(t, REPO, root);
+  const input = { session_id: SESSION, cwd: project, prompt: 'how do quokkaflux deploys run' };
+  const first = hook(REPO, root, 'prompt-submit', input);
+  assert.equal(first.status, 0, first.stderr);
+  const served = metricsLines(root).at(-1);
+  assert.equal(served.hook_path, 'service');
+  assert.equal(served.retrieval_path, 'A', 'the prompt took the vector path, so it asked the index');
+  assert.equal(served.service_index_rows_read, 0, 'the first request served read no vector from the store');
+
+  // The counter is live: a vector written after the start is read by the next request, and only that one.
+  const db = new DatabaseSync(path.join(root, 'global.db'));
+  try {
+    db.prepare(`INSERT INTO memories (scope, project_key, type, content, source, decay_status, embedding, embedding_sig,
+      last_touched_at, created_at, updated_at)
+      SELECT scope, project_key, type, 'kelvinrig late rule', source, decay_status, embedding, embedding_sig,
+      last_touched_at + 1000, created_at + 1000, updated_at + 1000 FROM memories ORDER BY id DESC LIMIT 1`).run();
+  } finally {
+    db.close();
+  }
+  assert.equal(hook(REPO, root, 'prompt-submit', input).status, 0);
+  assert.equal(metricsLines(root).at(-1).service_index_rows_read, 1, 'one new vector, one read');
+});

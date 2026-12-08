@@ -38,6 +38,9 @@ export function createVectorIndex({ open, now = Date.now }) {
   // Statements compiled once per connection: a refresh re-reads every row whose updated_at moved, and feedback moves a
   // handful on every prompt.
   let statements = null;
+  // Rows whose vector this index has read from the store, ever: what a request's delta of it says is whether that
+  // request paid for building the index (spec 2026-12-09 §11 A1).
+  let rowsRead = 0;
 
   function connect() {
     if (conn) return conn;
@@ -58,6 +61,7 @@ export function createVectorIndex({ open, now = Date.now }) {
       statements.drop.run(id);
       return;
     }
+    rowsRead += 1;
     const vec = blobToVec(row.embedding);
     rows.set(id, { vec, norm: squaredNorm(vec) });
     statements.hold.run(id, row.updated_at);
@@ -162,6 +166,23 @@ export function createVectorIndex({ open, now = Date.now }) {
     }
   }
 
+  /**
+   * Builds (or brings up to date) the resident vectors for `currentSig` ahead of any query, so the first request after
+   * the service starts does not pay for reading every vector. The same refresh a query runs first; a query under
+   * another signature rebuilds as before.
+   */
+  function warm(currentSig) {
+    const db = connect();
+    db.exec('BEGIN');
+    try {
+      refresh(db, currentSig);
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
+  }
+
   function close() {
     try { conn?.close(); } catch {}
     conn = null;
@@ -170,7 +191,7 @@ export function createVectorIndex({ open, now = Date.now }) {
     rows = new Map();
   }
 
-  return { query, close, size: () => rows.size };
+  return { query, warm, close, size: () => rows.size, rowsRead: () => rowsRead };
 }
 
 /**

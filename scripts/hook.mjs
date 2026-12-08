@@ -69,7 +69,7 @@ async function viaService() {
   const msService = Number(process.hrtime.bigint() - started) / 1e6;
   if (answer.status === 'ok') {
     for (const chunk of answer.stderr) process.stderr.write(chunk);
-    return { ran: true, outcome: answer.outcome, msService };
+    return { ran: true, outcome: answer.outcome, msService, indexRowsRead: answer.indexRowsRead };
   }
   if (answer.status === 'lost' || answer.status === 'timeout') {
     // The handler may have run: running it again here would handle the prompt twice. The empty answer is what a
@@ -86,7 +86,7 @@ async function viaService() {
 const service = await viaService();
 const outcome = service.ran ? service.outcome : await hookOutcome(mode, argv, hookData);
 const pathFields = service.ran
-  ? { hook_path: 'service', service_ms: service.msService }
+  ? { hook_path: 'service', service_ms: service.msService, ...(Number.isInteger(service.indexRowsRead) ? { service_index_rows_read: service.indexRowsRead } : {}) }
   : { hook_path: 'inline', ...(service.reason ? { service_refused: service.reason } : {}) };
 
 if (outcome.kind === 'silent') {

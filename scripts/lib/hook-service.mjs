@@ -8,7 +8,8 @@ import path from 'node:path';
  *   client → { v, mode, argv, hookData, env, root }
  *   worker → { ready: true }  |  { refused: <reason> }        when the worker picks the request up
  *   client → { go: true }                                       only inside its pre-accept window
- *   worker → { done: <outcome>, stderr: [..], msBusiness }      after the handler ran
+ *   worker → { done: <outcome>, stderr: [..], msBusiness, indexRowsRead }   after the handler ran (indexRowsRead: the
+ *                                                                          vectors the request read from the store)
  *
  * The handler runs only after `go`. So the client may run the hook inline itself exactly when it has not sent `go` --
  * the prompt is then handled once, by the client. After `go` the client never runs inline.
@@ -51,7 +52,7 @@ export function lineReader(onLine, onError) {
 /**
  * Asks the service to run one hook. Resolves (never rejects) to one of:
  *   { status: 'absent' | 'refused' | 'window' | 'unavailable', reason }   nothing ran: the caller runs inline
- *   { status: 'ok', outcome, stderr, msBusiness }
+ *   { status: 'ok', outcome, stderr, msBusiness, indexRowsRead }
  *   { status: 'lost' | 'timeout' }                                          may have run: the caller must NOT run inline
  */
 export function callHookService({ socketPath, request, deadlineMs, windowMs = PRE_ACCEPT_WINDOW_MS, connect = createConnection }) {
@@ -97,7 +98,7 @@ export function callHookService({ socketPath, request, deadlineMs, windowMs = PR
         }
         return;
       }
-      if (message.done) finish({ status: 'ok', outcome: message.done, stderr: message.stderr ?? [], msBusiness: message.msBusiness });
+      if (message.done) finish({ status: 'ok', outcome: message.done, stderr: message.stderr ?? [], msBusiness: message.msBusiness, indexRowsRead: message.indexRowsRead });
     }, () => finish(committed ? { status: 'lost', reason: 'malformed reply' } : { status: 'unavailable', reason: 'malformed reply' })));
     socket.on('connect', () => socket.write(`${JSON.stringify(request)}\n`));
   });

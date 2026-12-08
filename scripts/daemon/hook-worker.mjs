@@ -73,6 +73,20 @@ async function main() {
       return conn;
     }
   });
+  // Spec §11 A1: build the resident vectors before listening. Until the socket exists every hook runs inline, so the
+  // first prompt served no longer reads every vector (2.7 s measured on the real store). The signature is the one the
+  // first request computes before its provider loads; if a request's differs, its query rebuilds as it always did.
+  try {
+    const { loadConfig } = await import('../lib/config.mjs');
+    const { getProvider } = await import('../lib/embedding/provider.mjs');
+    const { currentEmbeddingSig } = await import('../lib/embedding/signature.mjs');
+    const config = loadConfig();
+    const provider = getProvider(config);
+    const sig = provider ? currentEmbeddingSig(provider, config) : null;
+    if (sig) vectorIndex.warm(sig);
+  } catch (error) {
+    process.stderr.write(`ccmem: hook service did not pre-build the vector index (${error?.message ?? error})\n`);
+  }
 
   let stampCheckedAt = 0;
   let stampNow = loadedStamp;
@@ -152,6 +166,7 @@ async function main() {
       return true;
     };
     let outcome;
+    const rowsReadBefore = vectorIndex.rowsRead();
     try {
       outcome = await hookOutcome(request.mode, request.argv ?? [], request.hookData ?? {}, { vectorIndex });
     } catch (error) {
@@ -161,7 +176,7 @@ async function main() {
       for (const key of Object.keys(process.env)) delete process.env[key];
       Object.assign(process.env, savedEnv);
     }
-    send(socket, { done: outcome, stderr });
+    send(socket, { done: outcome, stderr, indexRowsRead: vectorIndex.rowsRead() - rowsReadBefore });
     socket.end();
   }
 

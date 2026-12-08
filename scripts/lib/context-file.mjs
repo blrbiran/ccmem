@@ -251,7 +251,7 @@ function stableLineBytes(row) {
 // alone is MBs on real data). A row that does not fit is skipped and the fill
 // goes on; a row too big for the section on its own is named on stderr, and
 // any cut is reported (spec A4).
-function buildStableSection(projectKey, stableRows, { quiet = false } = {}) {
+export function buildStableSection(projectKey, stableRows, { quiet = false } = {}) {
   const rows = stableRows ?? [];
   const isProject = (row) => row.scope === 'project';
   const pinned = rows.filter((row) => row.pinned);
@@ -263,10 +263,13 @@ function buildStableSection(projectKey, stableRows, { quiet = false } = {}) {
     { rows: unpinnedProject }
   ];
 
+  // The size renderStableContext(projectKey, kept + row) would have, kept as running sums instead of re-rendering the
+  // whole section for every candidate (that was quadratic in the cache size, ~45 ms a prompt on real data). Equality
+  // with the render is pinned by tests/unit/stable-section-bytes.test.mjs against the previous implementation.
+  const size = stableSectionSizer(projectKey);
   const kept = [];
   const keptIds = new Set();
   let projectBytes = 0;
-  let text = '';
   for (const phase of phases) {
     for (const row of phase.rows) {
       if (keptIds.has(row.id)) {
@@ -276,21 +279,21 @@ function buildStableSection(projectKey, stableRows, { quiet = false } = {}) {
       if (phase.projectShare && projectBytes + lineBytes > PROJECT_STABLE_SHARE_BYTES) {
         continue;
       }
-      const next = renderStableContext(projectKey, [...kept, row]);
-      if (Buffer.byteLength(next, 'utf8') > STABLE_SECTION_MAX_BYTES) {
+      if (size.with(row) > STABLE_SECTION_MAX_BYTES) {
         continue;
       }
+      size.add(row);
       kept.push(row);
       keptIds.add(row.id);
       if (isProject(row)) {
         projectBytes += lineBytes;
       }
-      text = next;
     }
   }
+  const text = kept.length ? renderStableContext(projectKey, kept) : '';
 
   for (const row of quiet ? [] : rows) {
-    const soloBytes = Buffer.byteLength(renderStableContext(projectKey, [row]), 'utf8');
+    const soloBytes = stableSectionSizer(projectKey).with(row);
     if (soloBytes > STABLE_SECTION_MAX_BYTES) {
       process.stderr.write(`ccmem: stable row m${row.id} skipped (${soloBytes}B > ${STABLE_SECTION_MAX_BYTES}B section)\n`);
     }
@@ -301,6 +304,53 @@ function buildStableSection(projectKey, stableRows, { quiet = false } = {}) {
   // ids in file order (renderStableContext puts [GLOBAL] before [PROJECT]).
   const ids = [...kept.filter((row) => !isProject(row)), ...kept.filter(isProject)].map((row) => row.id);
   return { text, ids };
+}
+
+/**
+ * Byte length of renderStableContext(projectKey, rows) as rows are added, in O(1) per row. The render is
+ * `[header, '', ('[GLOBAL]', ...globals, '')?, ('[PROJECT k]', ...project)?].join('\n').trim()`; every row line starts
+ * with "- ", so trim() can only remove the last line's trailing whitespace (and, with no project rows, the blank line
+ * after the globals) -- never reach into an earlier line.
+ */
+function stableSectionSizer(projectKey) {
+  const bytes = (text) => Buffer.byteLength(text, 'utf8');
+  const lineOf = (row) => `- ${row.pinned ? '(pinned) ' : ''}${row.content}`;
+  const trailing = (line) => bytes(line) - bytes(line.trimEnd());
+  const HEADER = bytes('=== ccmem: stable context ===');
+  const GLOBAL_TAG = bytes('[GLOBAL]');
+  const PROJECT_TAG = bytes(`[PROJECT ${projectKey}]`);
+  let globals = { count: 0, bytes: 0, last: null };
+  let project = { count: 0, bytes: 0, last: null };
+  const total = (g, p) => {
+    // lines: header, '', then the global block (tag, rows, ''), then the project block (tag, rows)
+    let lineBytes = HEADER;
+    let lines = 2;
+    if (g.count) {
+      lineBytes += GLOBAL_TAG + g.bytes;
+      lines += 2 + g.count;
+    }
+    if (p.count) {
+      lineBytes += PROJECT_TAG + p.bytes;
+      lines += 1 + p.count;
+    }
+    const untrimmed = lineBytes + (lines - 1);
+    if (p.count) return untrimmed - trailing(p.last);
+    if (g.count) return untrimmed - 1 - trailing(g.last);
+    return HEADER;
+  };
+  const plus = (block, row) => {
+    const line = lineOf(row);
+    return { count: block.count + 1, bytes: block.bytes + bytes(line), last: line };
+  };
+  return {
+    with(row) {
+      return row.scope === 'project' ? total(globals, plus(project, row)) : total(plus(globals, row), project);
+    },
+    add(row) {
+      if (row.scope === 'project') project = plus(project, row);
+      else globals = plus(globals, row);
+    }
+  };
 }
 
 /**

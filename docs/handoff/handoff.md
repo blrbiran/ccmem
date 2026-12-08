@@ -64,13 +64,26 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-05（Orca 会话 `8f752ce6`）—— #656 slice 1：daemon 原子接管与 epoch 围栏
+### 1.最新 2026-12-09（Orca 会话 `39dac7db`）—— warm hook 服务（默认开）、常驻向量索引、稳定区 O(n)
+
+- **为什么**：人自己的 `metrics.jsonl`（7 天）里 prompt-submit hook 每周 3,471 次、p50 807 ms／p99 3.2 s——四仓里人最常等的那一下。真库 `.backup` 副本上 profile：每条 prompt 读出并解码约 11k×4 KiB 向量、稳定区填充是 O(n²)、模块加载、git spawn，几乎都是常驻进程只需做一次的事。
+- **已在 main 且已上线**（主检出就是线上：Claude Code 插件软链、Codex hooks、daemon plist 都指 `/Users/biran/code/skills/orca/ccmem`）。spec `docs/superpowers/specs/2026-12-09-warm-hook-service-design.md`：独立 review 11 条（3 Critical）全采纳，§9 是处置、§10 是实测。
+  - daemon 的 worker 线程监听 `<dataRoot>/hook.sock`（0600）；`scripts/hook.mjs` 变成薄客户端，服务不在／拒绝（`scripts/` 或 `hooks/` 代码变了、cwd 不可读、root 不符）／100 ms 内不 ready ⇒ 原样 inline。`ready`/`go` 两段握手：只有发出 `go` 前才可能 inline，所以一条 prompt 绝不处理两次；`go` 之后连接丢失或超时 ⇒ 空上下文（同今天的预算超时）。请求带客户端整套 env，stderr 交回客户端。
+  - 常驻向量索引（`scripts/lib/vector-index.mjs`）与全表扫描**逐位相同**：只缓存向量；资格每次读库；刷新是索引自有只读连接上 TEMP 表 `(id, updated_at)` 的 SQL 差集——**无 schema 变更**（迁移会让 hook 冻结到人跑 `admin migrate`）。前提「改向量必改 updated_at」由 `tests/unit/vector-writes-bump-updated-at.test.mjs` 钉住。
+  - 稳定区填充改为累计字节数（`buildStableSection`），旧实现留作判据 oracle。inline 也受益。
+- **实测**：`docs/research/2026-12-09-warm-hook-bench.mjs`，真库两份副本、110 条真实 prompt、真 ollama：**stdout 与 context 文件 110/110 逐字节相同**；hook 进程 p50 531→335 ms、p90 753→490（负载 33）。服务内一条 prompt p50 262 ms：embed 62、向量 48、LIKE 回退 ~33、稳定区 ~37、git ~21。剩下的三项不在本片：LIKE 要 trigram FTS（= 迁移）；git 的精确缓存要追踪 git 读的全部配置文件；embed 是 ollama 本身。
+- **门**：全量 `npm test` 1,562/1,562（默认关）与 1,564/1,564（默认开）exit 0；clone 里 12 个变异全部见红（2 个首轮绿，补判据后红）。
+- **回退**：`~/.claude/ccmem/config.json` 设 `"hook_service": {"enabled": false}`（daemon 重启后不起 worker，hook 全 inline；客户端也读这个开关，立即生效），或回退提交——daemon 按 #581 自动重启到旧代码，socket 消失后 hook 自动 inline。无 schema 变化。
+- **线上核对**（合入后 daemon 按 #581 自重启，01:11 起 `hook.sock` 0600 在听）：首条真实 prompt `hook_path: service`、`error: null`，但耗时 2,676 ms——daemon 重启后**第一个请求现场建常驻索引**（负载 ~150）。下一步：worker 启动时预热索引，别让第一条 prompt 付；daemon RSS 由 ~135 MB 到 ~277 MB（常驻向量 ~80 MB＋worker）。
+- **#656 slice 2 仍未开工**（durable intake）。与本片不冲突：本片改的是「哪个进程跑 handler」，写仍同步、同序；spool 改的是「写如何被接纳」。
+
+### 1.上一轮 2026-12-05（Orca 会话 `8f752ce6`）—— #656 slice 1：daemon 原子接管与 epoch 围栏
 
 - **已合本地 main**：`test(daemon): pin exclusive ownership and epoch-fenced consumption (#656)`、`feat(daemon): atomic lock takeover with a per-acquisition epoch (#656)`。`acquireDaemonLock` 读锁行＋接管在同一 `BEGIN IMMEDIATE`，接管 UPDATE 条件于刚读的行并核 affected-rows；每次获取铸新 epoch（`config_kv.daemon_owner_epoch`，无迁移）；心跳/释放按 epoch 条件；新增 `scripts/daemon/owned-write.mjs` 的 `consumeOwnedWrite` 在同一写事务内验 data root（realpath）与 epoch。**hook 写路径、memory_feedback、session_context 零改动**；`consumeOwnedWrite` 尚无生产调用方。全量 `TMPDIR=/tmp env -u ANTHROPIC_API_KEY -u OPENAI_API_KEY -u CCMEM_CLAUDE_P_COMMAND npm test` **1,531／1,531**，合入后 main 同计数（`/tmp/orca-644-verify.mpf5fW/ccmem-{656-full,main-full}.log`）；7 条 clone 变异各打红点名判据（`/tmp/656-slice1-logs/`）。
 - **2026-12-08（Orca 会话 `67427850`）**：本仓未改动，slice 2 仍未开始。**发现一处测试泄漏**：一次 ccmem 测试跑留下的 `/tmp/ccmem-test.*/tmp/ccmem-admin-daemon-*/daemon-wrapper.sh` 及其拉起的 daemon（数据根在该临时目录，不碰真数据）活了 5 天——admin-daemon 类测试的收尾没杀掉 wrapper；进程清理已交人（Orca handoff §3.最新）。Orca 侧已加「测试文件留下活进程即失败」的守卫（Orca `tests/setup/leakedProcesses.ts`），本仓可照抄。
 - **slice 2 未做**：`recordWriteHistory` 的 spool intake、同事务收据、去重／同字节重放、per-session 顺序、跨轮反馈可见性、Stop 不可变转录窗口。~~已知风险：`admin daemon stop` 的 ESRCH 路径…~~ **已修**（2026-12-08 Orca 会话 `35a11b41` 复核）：`fix(daemon): fence lock writes and unmanaged stop by acquisition (#656)` 让未托管 stop 只按同一次读取的凭据（PID、主机、获取时间、epoch）删锁行与 epoch key，后继持有时回 refused；锁写与 launchd/detached 入口都走获取凭据（`scripts/daemon/lock.mjs`、`main.mjs`），判据 `tests/integration/admin-daemon-unmanaged-stop-observed.test.mjs`。slice 2 的围栏仍须在消费事务里同时核锁行存在、凭据一致与心跳新鲜。设计见 Orca `docs/superpowers/specs/2026-12-04-ccmem-durable-intake-design.md`。
 - 未重启真实 daemon、未写真实库、未跑真模型。
-- **2026-12-08 第三轮（Orca 会话 `35a11b41`）**：本仓零改动。slice 2 仍未开工——设计里的激活门（daemon 崩溃注入、去重与同字节重放、Stop 转录窗口、回滚排空）一轮做不完，且不能半上线；Orca 该轮优先做了 recovery 读路径（~315×）与 SyncSkill 批量推送（~14×/skill）。同轮后段：Orca membership 索引已默认开（`f9aa8361`）。第四轮（Orca 会话 `de02cde1`）：open 增量＋Web 切换与 A0' 一起发版，真面板已换新版；本仓仍零改动，slice 2 照旧另起会话。
+- 2026-12-08 三、四轮（Orca 会话 `35a11b41`、`de02cde1`）：本仓零改动（slice 2 的激活门一轮做不完、不能半上线）。
 
 ### 1.上一轮 2026-12-04（Orca 会话 `c151418a`）—— GAP 3 设计边界与 #593 文档
 

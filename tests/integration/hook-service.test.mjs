@@ -202,3 +202,43 @@ test('client: once `go` is sent, a lost connection or a deadline is never a reas
   });
   assert.equal((await callHookService({ socketPath: slow, request: {}, deadlineMs: 150 })).status, 'timeout');
 });
+
+test('client: a connection error after `go` is lost, not a reason to run inline (the error path, not only close)', async () => {
+  // A Unix socket cannot be reset from the other end on demand, so the socket is a stand-in that errors right after `go`.
+  const { EventEmitter } = await import('node:events');
+  const connect = () => {
+    const socket = new EventEmitter();
+    socket.setEncoding = () => {};
+    socket.destroy = () => {};
+    socket.write = (line) => {
+      const message = JSON.parse(line);
+      if (message.go) setImmediate(() => socket.emit('error', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })));
+      else setImmediate(() => socket.emit('data', `${JSON.stringify({ ready: true })}\n`));
+    };
+    setImmediate(() => socket.emit('connect'));
+    return socket;
+  };
+  assert.deepEqual(await callHookService({ socketPath: 'unused', request: {}, deadlineMs: 1000, connect }), { status: 'lost', reason: 'ECONNRESET' });
+});
+
+test("the service runs a hook with the client's environment: its PATH decides the project key (review finding 8)", (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'ccmem-hs-project-'));
+  const bin = mkdtempSync(path.join(tmpdir(), 'ccmem-hs-bin-'));
+  t.after(() => {
+    rmSync(project, { recursive: true, force: true });
+    rmSync(bin, { recursive: true, force: true });
+  });
+  // A git only the client can see: the service process was started without it on PATH.
+  writeFileSync(path.join(bin, 'git'), '#!/bin/sh\necho https://github.com/acme/only-on-client-path.git\n', { mode: 0o755 });
+  const root = buildStore(t, REPO, { serviceOn: true });
+  startService(t, REPO, root);
+  const out = spawnSync(process.execPath, ['--no-warnings', path.join(REPO, 'scripts', 'hook.mjs'), 'prompt-submit'], {
+    encoding: 'utf8',
+    env: isolatedEnv(root, { PATH: `${bin}:${process.env.PATH}` }),
+    timeout: 30_000,
+    input: JSON.stringify({ session_id: SESSION, cwd: project, prompt: 'how do quokkaflux deploys run' })
+  });
+  assert.equal(out.status, 0, out.stderr);
+  assert.equal(metricsLines(root).at(-1).hook_path, 'service');
+  assert.deepEqual(rowsOf(root).sessions.map((row) => row.project_key), ['github.com/acme/only-on-client-path']);
+});

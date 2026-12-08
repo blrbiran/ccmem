@@ -1,6 +1,6 @@
 # LIKE fallback and the trigram FTS index: measured, and what to do instead
 
-Orca issue #644, round seven · 2026-12-09 · Orca session "2026-12-09 round seven" (spec-only subagent) ·
+Orca issue #644, round seven · 2026-12-09 · session `43877970` (Orca session "2026-12-09 round seven") ·
 base: ccmem `main` at `8883821 docs(handoff): Orca entry -- warm hook service on by default, measured and live`.
 Spec only: no code in this commit. Every number below names the script that produced it and the `uptime` around it;
 the scripts are in the session scratchpad (`/private/tmp/claude-501/s/717317115717/scratchpad/fts/`) and their
@@ -10,7 +10,8 @@ query shapes are written out in Appendix A so they can be rebuilt if the scratch
 
 1. **The trigram FTS index is already there. Using it needs no schema migration.** `memories_fts` is already
    `fts5(content, tokenize='trigram')`, kept in sync by the triggers `memories_ai` / `memories_ad` / `memories_au`
-   (re-created by migration 024, and by `reconcileFtsArtifacts` on every read-write `openDb()`,
+   (re-created by migration 024; `reconcileFtsArtifacts` repairs them only on `admin migrate` or a new store — on a
+   normal open of an existing store `ensureSchema` only drops the triggers when the FTS5 module is missing,
    `scripts/lib/db.mjs`). On a `.backup` copy of the live store (schema version 24), the FTS content equals
    `memories.content` for all 22,458 rows (§2.4). The warm-hook spec §10 and the Orca master spec §9.11 "Decided without
    a slice" say it needs "a schema migration, so a person's `admin migrate`". That is wrong (§9).
@@ -60,8 +61,10 @@ The limit passed in is `useFts ? max(3·limit − ftsRows, limit) : 3·limit` (`
 - **Pattern:** `%token%` with no `ESCAPE`. So `_` and `%` inside a token are **wildcards** (`foo_bar` matches
   `fooXbar`). This is a latent quirk. Any new query keeps it, because equivalence comes first; fixing it is a separate
   behaviour change.
-- **Case:** `LOWER()` is SQLite's built-in (ASCII only; no ICU in `node:sqlite`; ccmem never sets
-  `case_sensitive_like` or loads an extension, per `grep` over `scripts/` and `hooks/`). `LIKE` ignores ASCII case.
+- **Case:** `LOWER()` is SQLite's built-in (ASCII only). Premise, which every equivalence claim below depends on: **no
+  ICU and no `PRAGMA case_sensitive_like`**. ccmem never sets the pragma or loads an extension (`grep` over `scripts/`
+  and `hooks/`); the independent review found no ICU in the 4 node runtimes a hook can resolve on this machine
+  (SQLite 3.50.4–3.54.1), so this holds for every node the hooks actually use, not only the one measured here. `LIKE` ignores ASCII case.
   Non-ASCII characters compare exactly: the token `été` (from the prompt `ÉTÉ`) does **not** match the content `ÉTÉ`.
 - **Filter:** `(scope = 'global' OR project_key = ?)` unless `eval.disable_scope_isolation` is set; `status = 'active'`;
   `decay_status IN ('active','probation')`; `expires_at IS NULL OR expires_at > now_ms`; at least one token matches
@@ -119,7 +122,9 @@ The ~34 MB index and its write cost (three triggers) are **already paid** on eve
   instead. On the FTS table, `a LIKE ? OR b LIKE ?` plans as `MULTI-INDEX OR`, which is **one FTS pass per branch**.
 - **`lower(c) LIKE p` ≡ `c LIKE p` when `p` comes from a JS-lowercased token** (`sem3.mjs`): 200,000 random pairs over
   an adversarial alphabet (`A a Z z _ % É é ß İ i K k 数 据 😀 Σ σ ς`, space, combining acute, `ǅ ǆ @ [` and a backtick)
-  gave 0 differences.
+  gave 0 differences. This holds under the premise in §2.2 (no ICU, no `case_sensitive_like`); with
+  `PRAGMA case_sensitive_like = ON` the two differ (`'FOO' LIKE '%foo%'` → 0, `lower('FOO') LIKE '%foo%'` → 1;
+  review script `rv/csl.mjs`). The shipped test keeps a seeded fuzz as a runtime canary for that premise (§6).
 
 ### 3.2 Candidates and their measured cost
 
@@ -202,7 +207,8 @@ Rejected:
   meantime. A person has no step to run. It is still a retrieval change on every prompt, so per this round's brief it is
   merged only while a person is awake to see it go live, but nothing in it freezes.
 - **For the record (§0.1):** if a future design does want a trigram path, the table it would read already exists on
-  every supported store and stays in sync without a migration. That design would also be additive in the same sense. It
+  every supported store and the triggers keep it in sync without a migration (repair of missing triggers happens only on
+  `admin migrate` or a new store, not on a normal open — such a design must gate on trigger health, below). That design would also be additive in the same sense. It
   could be gated per connection on `hasUsableFts(db) && ftsDiagnostics(db).trigger_health === 'ready'`, with today's
   query used otherwise.
 
@@ -216,29 +222,46 @@ Rejected:
 ## 6. Equivalence criteria (each runnable; exit 0 = pass)
 
 All of these run on a copy or a temp store, never on `~/.claude/ccmem/global.db`. Tests use `CCMEM_DATA_ROOT=<tmp>`.
+Revised after the independent review (§11).
 
 1. **Unit, synthetic** (new `tests/unit/like-search-lower.test.mjs`). It keeps today's query inline as the oracle
    (`LOWER(content) LIKE`, with the `id` tie-break). For a fixed token table it asserts that `likeSearch` returns
    identical `[id, …]` at `limit` 1, 3, 18 and ∞. The table covers: ASCII case, `_`, `%`, 2-char CJK, 4-char CJK, emoji,
-   `ß`, `ÉTÉ`/`été`, Greek, dotted I, Kelvin, a combining accent, three rows tied on `(pinned, last_touched_at)`, and
-   pinned, expired, archived, other-project and global rows. Plus a 20,000-pair fuzz of `lower(c) LIKE p` vs `c LIKE p`
-   over the §3.1 alphabet.
+   `ß`, `ÉTÉ`/`été`, Greek, dotted I, Kelvin, a combining accent, pinned, expired, archived, other-project and global
+   rows. Plus:
+   - **tie order:** the test store gets `CREATE INDEX … ON memories(decay_status)` and three rows tied on
+     `(pinned, last_touched_at)` where the `probation` row has the smallest id. With that index the planner reads
+     `decay_status = 'active'` rows first, so without `id ASC` the tied rows come back as `[2,3]` instead of `[1,2]`
+     (review script `rv/red.mjs`, plan `SEARCH memories USING INDEX i_decay`);
+   - **premise canary:** a 20,000-pair fuzz of `lower(c) LIKE p` vs `c LIKE p` with a **fixed seed** over the §3.1
+     alphabet. It is not a proof; it fails loudly if a runtime with ICU or a connection with `case_sensitive_like`
+     ever breaks the §2.2 premise.
+
    Command: `node --test tests/unit/like-search-lower.test.mjs`
-   Mutations that must be seen red: (a) `content GLOB ?` (case-sensitive: red on ASCII upper case); (b) drop the `id`
-   tie-break (red on the tied rows when they are inserted in non-id order and the row-order plan is forced; if no plan
-   can make it red, say so and drop the claim rather than keep a green that cannot fail, per Orca Rule 9);
-   (c) `MATCH` on `memories_fts` (red on `été` and `_`).
-2. **Tie-break first, separately:** commit 1 adds `, id ASC` only. Run criterion 3 before and after it; both must be
-   110/110 against the pre-change output saved to a file.
-3. **Real prompts** (new `docs/research/2026-12-09-like-lower-bench.mjs`, built from Appendix A's `bench3.mjs`; exits 1
-   on any difference). On a `.backup` copy, for every case in
-   `~/.claude/ccmem-eval/and-vs-or-2026-12-02/cases.jsonl`, at the caller's limit and at ∞:
-   `node docs/research/2026-12-09-like-lower-bench.mjs --store <copy> --cases <cases.jsonl> > out.json; echo $?`
-   Pass: exit 0 and `identical == cases` (110/110).
-4. **End to end:** run `docs/research/2026-12-09-warm-hook-bench.mjs` on a copy, before and after. Pass: stdout and the
-   context file are byte-identical for 110/110 prompts.
-5. **No freeze possible:** `git diff --stat main -- scripts/migrations` prints nothing, and
-   `node -e "import('./scripts/lib/db.mjs').then(m=>process.exit(m.latestMigrationVersion()===24?0:1))"` exits 0.
+   Mutations that must be seen red (in a `git clone --local` copy): (a) `PRAGMA case_sensitive_like = ON` on the test
+   connection (red on ASCII upper case and in the canary); (b) drop `, id ASC` (red on the tie case above); (c) replace the predicate by `MATCH` on
+   `memories_fts` (red on `été` and `_`).
+2. **Tie-break commit is a no-regression check, not a criterion that can fail on today's data.** On the real corpus
+   there are 0 cases with a tie at the `LIMIT` cut (review `rv/ties.mjs`: 41 of 110 have ties somewhere in the full list,
+   0 at the cut, 110/110 same in order with and without `id ASC`). So commit 1 is checked with criterion 3:
+   `--save-baseline` before, `--baseline` after, 110/110 equal. Its real guard is criterion 1(b).
+3. **Real prompts** (new `docs/research/2026-12-09-like-lower-bench.mjs`; exits 1 on any difference). On a `.backup`
+   copy, for every case in `~/.claude/ccmem-eval/and-vs-or-2026-12-02/cases.jsonl`, at the caller's limit and at ∞:
+   - `--save-baseline <file>`: writes today's `likeSearch` id lists per case (run on the pre-change tree);
+   - `--baseline <file>`: compares the current `likeSearch` against that file, exit 1 on any difference;
+   - without either: compares `likeSearch` against the inline `LOWER(content) LIKE … , id ASC` oracle and prints old/new
+     p50/p90 with `uptime` at start and end.
+   `node docs/research/2026-12-09-like-lower-bench.mjs --store <copy> --cases <cases.jsonl> [--baseline f] > out.json; echo $?`
+   Pass: exit 0 (110/110).
+4. *(Removed after review.)* The warm-hook bench compares inline against service on the same tree, has no baseline mode
+   and no exit code, and its output depends on ollama and `strftime('now')`. A before/after run of it cannot fail on this
+   change. Instead: `likeSearch` returns a list; callers only `dedupeMerge` it, re-read the ids, and score from the rows.
+   If the list is identical (criteria 1 and 3), everything downstream is identical, because nothing downstream reads
+   anything else from `likeSearch` (§2.2 "Merge").
+5. **No freeze possible:** `git diff --quiet main...HEAD -- scripts/migrations` exits 0, and
+   `latestMigrationVersion()` on the branch equals its value on `main` (computed from a `main` checkout, not a hard-coded
+   24): `node -e "import('./scripts/lib/db.mjs').then(m=>process.exit(m.latestMigrationVersion()===Number(process.argv[1])?0:1))" <main's value>`.
+   Mutation: add an empty `scripts/migrations/025_x.sql` → both commands exit 1.
 
 ## 7. Performance criterion
 
@@ -275,11 +298,42 @@ moves it by ~2×.
    quoted in a handoff as a user-felt saving.
 2. **Is the right lever the "and"-mode miss, not the fallback's speed?** 110 of 110 real prompts fall back. Making FTS
    hit for CJK prompts would skip LIKE on most prompts, but it changes which memories are injected. That is a relevance
-   decision for a person.
+   decision for a person. *Ruled 2026-12-09: not in this work; left to a person.*
 3. **Should the `_`/`%` wildcard quirk be fixed** (`ESCAPE '\'`)? It is a visible behaviour change, so it is left to a
-   person.
+   person. *Ruled 2026-12-09 (main session; the person: "do it as you suggest"): not in this work; left to a person.*
 4. **v6 on prompts with all tokens ≥ 3 chars** was measured on a single prompt. If English-only usage grows, measure it
    again on an English prompt set before closing the trigram path for good.
+
+## 11. Independent review disposition (2026-12-09, session `43877970`)
+
+An independent reviewer read this spec against the code and reran the measurements (scripts in
+`/private/tmp/claude-501/s/717317115717/scratchpad/rv/`). Verdict: the design conclusions hold (trigram does not help;
+dropping `LOWER()` is equivalent; `id ASC` changes nothing on the real corpus; nothing freezes); "revise the criteria,
+then implement". The main session ruled (the person: "do it as you suggest"): implement as recommended (the `id ASC`
+commit first, then drop `LOWER()`); §10 Q2 and Q3 are not done and stay with a person. Every finding is taken; where it
+replaced text above, the text above was edited in place (this spec was not yet merged).
+
+1. *(Important) criterion 5 was not a check.* Now `git diff --quiet main...HEAD -- scripts/migrations` plus the branch's
+   `latestMigrationVersion()` compared with `main`'s (no hard-coded 24); mutation: an empty `025_x.sql` turns both red.
+2. *(Important) criterion 4 could not fail.* The warm-hook bench compares inline with service, has no baseline and no
+   exit code, and depends on ollama and the clock. Removed; replaced by the argument that an identical `likeSearch`
+   list gives identical downstream results (§6 item 4). Chosen over adding a baseline-diff mode to that bench because the
+   bench is in the files another agent is changing, and a diff mode would still need ollama to be deterministic.
+3. *(Important) criteria 2/3.* The bench script gets `--save-baseline` / `--baseline`. Criterion 2 is stated as a
+   no-regression check: the real corpus has 0 ties at the cut (review `rv/ties.mjs`), so it cannot go red; the tie order
+   is guarded by criterion 1(b).
+4. *(Important) mutation 1(b) had no red.* The test store now gets an index on `decay_status` and tied rows where the
+   `probation` row has the smallest id; the reviewer showed this plan returns `[2,3]` without `id ASC` and `[1,2]` with
+   it (`rv/red.mjs`).
+5. *(Minor)* mutation 1(a) is `PRAGMA case_sensitive_like = ON` (not `GLOB`); the fuzz has a fixed seed and is
+   described as a runtime canary for the premise; §2.2/§3.1 state the premise (no ICU, no `case_sensitive_like`) and
+   that it holds for every node a hook resolves here (4 runtimes, SQLite 3.50.4–3.54.1, no ICU — reviewer's measurement);
+   §0.1/§4 corrected: `reconcileFtsArtifacts` runs only on `admin migrate` or a new store; on a normal open of an
+   existing store `ensureSchema` only drops the triggers when the FTS5 module is missing. Attribution: session
+   `43877970`.
+
+The two corrections in §9 (warm-hook spec §10, Orca master spec §9.11) will be recorded by the main session in an
+appended section of the Orca master spec; published specs are not edited from here.
 
 ## Appendix A — measurement scripts (scratchpad) and how they were run
 

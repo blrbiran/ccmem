@@ -266,3 +266,138 @@ Not in this slice, with the reason:
 - **Project-key `git` spawn** (~21 ms): an exact cache must track every config file git reads (system, global, XDG,
   repo, includes, worktree, `GIT_CONFIG_*`); a wrong key files memories under another project.
 - **Embedding** (~62 ms): ollama's own time.
+
+## 11. Round seven: first prompt, overlap, vector constants, stop and session_start (Orca session "2026-12-09 round seven")
+
+Branch `perf/644-warm-hook-2`, base ccmem `main` at `8883821`. Sections 1–10 are unchanged; this section adds to them.
+All benches on a `sqlite3 .backup` copy of the real store with the real config read-only and real ollama, on this
+machine (10 cores) at load averages of 80–190 (each figure carries its own); `--baseline` runs `main` (`8883821`) in
+the same rotation, so before and after share the load.
+
+### A1. The index is built before the socket exists
+
+The worker refreshes the resident index for the signature the first request computes (`loadConfig` → `getProvider`
+→ `currentEmbeddingSig`, before any provider `load`, as `retrieveMemories` does) and only then listens; until the
+socket exists every hook runs inline. A request whose signature differs rebuilds as before. The `done` message
+carries the vectors the request read from the store (`indexRowsRead`), recorded on the metrics line as
+`service_index_rows_read`, so a first-prompt rebuild is visible in production.
+
+Criterion (`tests/integration/hook-service.test.mjs`, "builds the resident vectors before it listens"): the first
+served prompt reads 0 vectors; one inserted afterwards is read by the next request (1). Seen red: without the warm
+call, 24 vs 0; with the counter dead, 0 vs 1. First request after listen (bench, `firstRequestMs`): service 500 ms
+vs `main`'s service 961 ms (prompt mode, load ≈ 140); 685 vs 2,336 (stop mode, load ≈ 98); 879 vs 2,112
+(session-start mode, load ≈ 104).
+
+### A2. Reads that do not need the vector run while the embedding request is in flight
+
+What is independent of the embedding (read against the writes between their new place and their old one):
+- the FTS and LIKE candidates — read `memories`/`memories_fts`; in between only `query_embedding_cache`
+  (`hit_count`, the new vector) and `config_kv` (circuit) are written;
+- the prompt hook's stable rows (`selectStableRows`) — read `injection_cache` and `memories`; in between only
+  the above plus `memory_feedback` (`inferPrevTurnOutcome`/`inferPositiveFeedback`; `applyOutcomeToSubset` writes the
+  feedback row only, #570).
+Not moved: the project-key `git` spawn and the query-cache read. The embedding can only start after the cache read,
+which writes (`hit_count`) and comes after `upsertSessionContext`, which needs the project key; starting the embedding
+before them reorders writes (and, on a `SQLITE_BUSY` at the cache, changes what is written). The stable-section render
+was not moved either: it writes to stderr, so moving it reorders stderr.
+
+Mechanics: `retrieveMemories` awaits `provider.load` as before, starts `provider.embed` (wrapped so a synchronous throw
+is caught where the awaited call's was), yields twice to the event loop, computes the lexical candidates and calls the
+caller's `whileEmbedding`, then awaits the vector. Each read made ahead is held as `{value}` or `{error}` and replayed at
+its old place, so an error is thrown there, with the writes before it already done. Two yields, measured: with none
+or one the request left the process after the busy work (one yield: red 2 of 3 runs); with two, 8 of 8 green at load
+130. A concurrent writer can now be seen a few ms earlier by these reads — the same class as §9 item 11.
+
+Criteria (`tests/unit/retrieval-embed-overlap.test.mjs`): a fake ollama in another process notes when the prompt's
+request arrives; it must arrive before the in-flight work starts (red without the yields: arrived 201 ms after; red
+without the `whileEmbedding` call). A stable-rows read that fails (dropped `injection_cache`) still surfaces as
+"context file write failed", `context_file_bytes: -1` (red when the replay swallows the error: 0 vs -1).
+
+### A3. Vector query constants
+
+The resident vectors moved from a `Map` of small `Float32Array`s to one contiguous `Float32Array` of fixed-width slots
+with `sqrt(squaredNorm)` per slot; the dot product sums the same products in the same order and divides by
+`sqrt(a) * sqrt(b)` with each sqrt precomputed (correctly rounded, so the same number) — bit-identical. A vector of
+another width, or empty, is kept apart and scored by `cosineWithNorms`. One statement lists the cheap superset with
+each row's expiry verdict (`(expires_at IS NULL OR expires_at > ?) AS live`, one `now`), replacing the pool `COUNT(*)`
+and the per-candidate eligibility lookups; top-k is the bounded heap over the eligible rows; `get(id)` answers from the
+same listing (the scan's single snapshot, rather than §9 item 11's later instant).
+
+Not done: multiple accumulators or SIMD-style unrolling (changes the summation order, so not bit-identical); caching
+`expires_at` (it changes without `updated_at`).
+
+Equivalence test strengthened (`tests/unit/vector-index-equivalence.test.mjs`): a zero vector, vectors of half/double
+width and an empty one, queries of other widths, 1,500 rows (past the first allocation), slots freed by a sweep and
+reused, a re-embed into a reused slot. Mutants, each red: other-width vectors written into slots; zero-norm check
+dropped; `Math.sqrt(qn * n)` in place of `sqrt(qn) * sqrt(n)`; freed slots ignored on allocation (overwrites a live
+slot); expiry verdict ignored.
+
+Measured (`vq-ab`: both checkouts' index in one process on the store copy, 300 queries interleaved, k = 12, project
+scope, no refresh between queries; 600 query pairs identical, 50 checked bit-for-bit against `SCAN_VECTORS`):
+p50 37.5 → 30.6 ms, p90 55.5 → 49.2 (load 98→94); second run 38.3 → 31.1, 53.5 → 48.9 (load 93→80). Of the ~31 ms,
+the listing statement alone is ~16 ms (it reads `expires_at`, which sits after the blob).
+
+### A4. stop and session_start
+
+**session_start is not excluded from the service.** In the live metrics (`metrics.jsonl.1` + `metrics.jsonl`,
+2026-12-08 17:05–17:55Z) 12 session_start lines carry `hook_path`: 2 inline before the flag was on, 2 served, **8
+inline with `service_refused: window`**. The same refusal hit stop (11 of 23) and prompt_submit (6 of 31): 25 of 76
+hooks. None of the 25 overlapped a served request (interval `[ts - ms_total, ts]`), so the worker was not busy with
+one. An isolated service probed after idle gaps of 0.2–20 s at load 52–66 answered `ready` in 0–16 ms; the code-stamp
+walk takes 1.3 ms. The mechanism found: a client process not scheduled for longer than the 100 ms window (load 100–190
+on 10 cores) wakes with the window timer due and the worker's `ready` already readable; libuv runs timers before I/O,
+so the window won. Fixed: the window verdict waits one `setImmediate`, after that turn's I/O (`go` is still the only
+commit, so nothing can run twice). Criterion: the client's thread is held 300 ms while a `ready` sent 50 ms after the
+request lands → `ok` (red before the fix: `window`). Whether this is all of the 25 is not proven; the next hour of
+live `service_refused` counts after deployment answers it. If `window` stays common, the window length (100 ms) is the
+next knob — a person's call, since every refused hook pays it before running inline.
+
+**stop through the service is faster at the same load.** "Service ~400 ms vs inline p50 219" compared an hour at load
+100–190 with a 7-day inline history. Same rotation, same load (`--mode stop`, 40 real transcripts, read only):
+
+| path | wall p50 | p90 | business p50 | p90 |
+|---|---:|---:|---:|---:|
+| inline (branch) | 506 | 1,045 | 285 | 820 |
+| service (branch) | 323 | 580 | 166 | 398 |
+| inline (`main`) | 524 | 848 | 341 | 706 |
+| service (`main`) | 332 | 575 | 166 | 378 |
+
+40 of 40 stdout and context files equal across all four; served 40/40 (branch), 39/40 (`main`). Load 98 → 113.
+
+`--mode session-start`, 40 cases, load 104 → 141: wall p50 inline 455 / service 252 (branch), 470 / 260 (`main`);
+business p50 291 / 127 (branch), 328 / 136 (`main`); 40 of 40 equal; served 40/40 both.
+
+Where a warm stop's time goes (`--cpu-prof`, 31 stops on a 10 MB transcript, load ≈ 80, 232 ms each): `git` spawn
+for the project key 68 ms, `scanTranscript` (whole-file pass for the stored counts) 62, two `openDb` 45 — of which
+`getSchemaVersion` 39: the first statement on a fresh connection parses the whole schema —, the blacklist check's
+own open 35. Warm in-process vs a cold process: 106 vs 203 ms (empty transcript), 138 vs 234 (10 MB), 191 vs 376
+(33 MB).
+
+Not done, with the reason:
+- **Connection reuse in the worker** (the schema parse, ~10–40 ms per `openDb`, twice per hook): §3.4 opens the store
+  per request so frozen/pending-migration behaviour is the inline one; a reused connection must re-detect a migration
+  and a frozen store exactly. Needs its own design.
+- **Incremental `scanTranscript`** (whole file every stop): a cache keyed by path, size and mtime must prove the file
+  was only appended to; a rewritten transcript would keep stale counts.
+- **Project-key cache**: as §10.
+
+### Prompt bench, before and after (110 real prompts)
+
+Two runs, each with `main` in the same rotation (`node docs/research/2026-12-09-warm-hook-bench.mjs --store <copy>
+--config ~/.claude/ccmem/config.json --cases ~/.claude/ccmem-eval/and-vs-or-2026-12-02/cases.jsonl --out <dir>
+--baseline <clone of main>`). **Both: 110 of 110 prompts with stdout and context file byte-identical across all four
+paths** (branch inline/service, `main` inline/service); 110/110 served by each service.
+
+| run | path | wall p50 | p90 | business p50 | p90 |
+|---|---|---:|---:|---:|---:|
+| A1+A2 (load 142 → 80) | service, branch | 261 | 362 | 202 | 292 |
+| | service, `main` | 303 | 412 | 242 | 348 |
+| | inline, branch | 401 | 631 | 328 | 542 |
+| | inline, `main` | 442 | 703 | 371 | 636 |
+| A1–A4 (load 141 → 105) | service, branch | 421 | 767 | 326 | 676 |
+| | service, `main` | 448 | 849 | 357 | 737 |
+| | inline, branch | 805 | 1,484 | 668 | 1,308 |
+| | inline, `main` | 865 | 1,434 | 731 | 1,223 |
+
+At these loads the absolute numbers move by 1.5× between runs; the same-rotation differences are the result: the
+service's p50 handler time drops 30–40 ms (≈ 10–15 %), the inline hook's 40–60 ms (A2 applies to it too).

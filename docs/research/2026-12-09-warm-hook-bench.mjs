@@ -6,6 +6,9 @@
  *   node docs/research/2026-12-09-warm-hook-bench.mjs --store <copy of global.db> --config <config.json> \
  *        --cases <cases.jsonl with {prompt, sessionId, projectKey}> --out <empty dir> [--limit N] [--baseline <checkout>]
  *
+ * --mode session-start|stop (round seven, §11 A4): the same rotation for another hook; the case's own transcript
+ * (~/.claude/projects/<project>/<sessionId>.jsonl, read only) is passed when it exists.
+ *
  * --baseline (round seven, §11): two more roots run another checkout's hook, inline and through its own service, in the
  * same rotation -- a before/after under the same machine load, and every case's output compared with the old code's.
  *
@@ -16,7 +19,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { loadavg } from 'node:os';
+import { homedir, loadavg } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -24,6 +27,7 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 const args = Object.fromEntries(process.argv.slice(2).reduce((pairs, word, i, all) => (word.startsWith('--') ? [...pairs, [word.slice(2), all[i + 1]]] : pairs), []));
 for (const need of ['store', 'config', 'cases', 'out']) if (!args[need]) throw new Error(`--${need} is required`);
 const limit = Number(args.limit ?? Infinity);
+const MODE = args.mode ?? 'prompt-submit';
 const out = path.resolve(args.out);
 mkdirSync(out, { recursive: true, mode: 0o700 });
 
@@ -104,12 +108,15 @@ for (const name of names) {
 
 for (const [i, c] of cases.entries()) {
   const cwd = projectFor(c.projectKey);
-  const input = { session_id: c.sessionId, cwd, prompt: c.prompt };
+  const transcript = c.project ? path.join(homedir(), '.claude', 'projects', c.project, `${c.sessionId}.jsonl`) : null;
+  const input = MODE === 'prompt-submit'
+    ? { session_id: c.sessionId, cwd, prompt: c.prompt }
+    : { session_id: c.sessionId, cwd, ...(transcript && existsSync(transcript) ? { transcript_path: transcript } : {}) };
   const contextFile = path.join(cwd, '.ccmem', `context-${c.sessionId}.md`);
   const order = names.map((_, k) => names[(i + k) % names.length]);
   const seen = {};
   for (const which of order) {
-    const r = run(which, 'prompt-submit', input);
+    const r = run(which, MODE, input);
     if (r.status !== 0) throw new Error(`${which} hook failed on case ${c.id}: ${r.stderr}`);
     times[which].push(r.ms);
     seen[which] = { stdout: r.stdout, context: existsSync(contextFile) ? readFileSync(contextFile, 'utf8') : null };

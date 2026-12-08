@@ -439,3 +439,37 @@ paths** (branch inline/service, `main` inline/service); 110/110 served by each s
 
 At these loads the absolute numbers move by 1.5× between runs; the same-rotation differences are the result: the
 service's p50 handler time drops 30–40 ms (≈ 10–15 %), the inline hook's 40–60 ms (A2 applies to it too).
+
+## 12. Corrections and live data after the round-seven deploy (Orca session `43877970`, 2026-12-09)
+
+**Correction to §10, "Not in this slice — LIKE fallback".** The sentence "A trigram FTS index would — a schema
+migration, so a person's `admin migrate`" is wrong on both counts. `memories_fts` has been `fts5(content,
+tokenize='trigram')` since migration 024, so using it needs no migration. Measured on 110 real prompts, it also does
+not make this fallback faster: 71% of the LIKE tokens are 2 characters, too short for a trigram. See
+`2026-12-09-trigram-fts-design.md` §0 and §3.2. What shipped instead is dropping `LOWER()`, with an `id` tie-break
+(plan `docs/superpowers/plans/2026-12-09-like-fallback.md`, commit "perf(retrieval): LIKE fallback without LOWER()").
+
+**Live data since the deploy (02:57 +08:00) up to 05:51 +08:00.** Source: `~/.claude/ccmem/metrics.jsonl`, read only.
+The command is the `node -e` aggregation over `hook`/`hook_path`/`ms_total`/`service_refused` in the Orca session
+transcript. Load at the end of the window was 16.9 (1 min) / 26.1 (15 min).
+
+| hook / path | n | p50 ms | p90 ms |
+|---|---:|---:|---:|
+| prompt_submit / service | 19 | 774 | 2089 |
+| prompt_submit / inline | 8 | 819 | 2090 |
+| stop / service | 11 | 220 | 409 |
+| stop / inline | 15 | 285 | 338 |
+| session_start / service | 4 | 243 | 1445 |
+| session_start / inline | 3 | 1067 | 1447 |
+
+- **All 26 inline runs were the window refusal** (`window: no ready within the pre-accept window`). Of 60 hook runs,
+  that is 43%.
+- `service_index_rows_read` was 1–9 rows per service request, so the vector index refreshed incrementally each time
+  and was never rebuilt.
+- A probe at load ≈ 30 put the worker's refusal latency at p50 2.9 / p90 59.6 / max 86 ms. The code-tree stamp costs
+  about 1.1 ms.
+- The likely cause is the serial request queue: a hook that arrives while another request runs synchronously on the
+  worker gets no `ready` within 100 ms.
+- A longer window only moves the cost onto the case where the service is dead. The real fix is a `ready` that does not
+  wait on the running request: an acceptor separate from the worker's synchronous SQLite work. That is a design change
+  for a later round. The 100 ms value stays until a person decides.

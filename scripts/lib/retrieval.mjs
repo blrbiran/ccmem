@@ -160,7 +160,7 @@ export function tokenize(text) {
   return [...new Set(tokens)].slice(0, 200);
 }
 
-function extractShortTokens(text, maxTerms = 5) {
+export function extractShortTokens(text, maxTerms = 5) {
   return tokenize(text).slice(0, Math.max(1, Number(maxTerms ?? 5)));
 }
 

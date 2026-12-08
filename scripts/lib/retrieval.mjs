@@ -406,9 +406,10 @@ function lexicalGate(rows, gate) {
   return rows.filter((row) => lexicalTermHits(row.content, gate.tokens) >= gate.minTerms);
 }
 
-function lexicalRetrieve(db, promptText, promptTokens, projectKey, config, limit, useFts, ftsQuery, fusedFirst = false, gate = null) {
+/** The FTS rows and the FTS ∪ LIKE candidates, as both retrieval paths read them (same queries, same limits). */
+function lexicalCandidates(db, promptText, projectKey, config, limit, useFts, ftsQuery) {
   const disableScopeIsolation = config?.eval?.disable_scope_isolation === true;
-  let ftsRows = useFts && ftsQuery ? ftsSearch(db, ftsQuery, projectKey, limit * 3, disableScopeIsolation) : [];
+  const ftsRows = useFts && ftsQuery ? ftsSearch(db, ftsQuery, projectKey, limit * 3, disableScopeIsolation) : [];
   let candidateRows = ftsRows;
   const likeEnabled = config?.retrieval?.like_fallback?.enabled !== false;
   const likeTrigger = Number(config?.retrieval?.like_fallback?.trigger_when_fts_below ?? 3);
@@ -423,6 +424,26 @@ function lexicalRetrieve(db, promptText, promptTokens, projectKey, config, limit
     );
     candidateRows = dedupeMerge(candidateRows, likeRows);
   }
+  return { ftsRows, candidateRows };
+}
+
+/** A value computed ahead of where it is used, replayed there: its result, or its error thrown at the original point. */
+export function computeAhead(fn) {
+  try {
+    return { value: fn() };
+  } catch (error) {
+    return { error };
+  }
+}
+
+export function replayAhead(ahead) {
+  if (ahead.error !== undefined) throw ahead.error;
+  return ahead.value;
+}
+
+function lexicalRetrieve(db, promptText, promptTokens, projectKey, config, limit, useFts, ftsQuery, fusedFirst = false, gate = null, ahead = null) {
+  const disableScopeIsolation = config?.eval?.disable_scope_isolation === true;
+  const { ftsRows, candidateRows } = ahead ? replayAhead(ahead) : lexicalCandidates(db, promptText, projectKey, config, limit, useFts, ftsQuery);
 
   if (!candidateRows.length) {
     const rescued = legacySubstringSearch(db, promptText, projectKey, limit, disableScopeIsolation);
@@ -481,6 +502,8 @@ function lexicalRetrieve(db, promptText, promptTokens, projectKey, config, limit
 }
 
 const round = (value, digits) => Math.round(value * 10 ** digits) / 10 ** digits;
+
+const yieldToIo = () => new Promise((resolve) => setImmediate(resolve));
 
 /**
  * #583 shadow measurement. While the store runs "and" (the default), what would "or" with `lexical_rescue` off have
@@ -634,6 +657,24 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
     }
   }
 
+  // Spec 2026-12-09 §11 A2: the embedding request is the one wait on the network. The reads that do not need its vector
+  // run while it is in flight -- the lexical candidates here, and the caller's `whileEmbedding` (the prompt hook's stable
+  // rows). They are reads of tables nothing between here and their original place writes, and an error from one is
+  // thrown where the read used to be, so the answer, the writes and their order are unchanged.
+  let embedding = null;
+  let lexicalAhead = null;
+  if (useEmbedding && !queryVec) {
+    const tEmbed = Date.now();
+    // async: a provider that throws synchronously is caught below exactly as the awaited call's throw was.
+    embedding = (async () => provider.embed([promptText], config))().then((value) => ({ value, tEmbed }), (error) => ({ error, tEmbed }));
+    // Two turns of the event loop: the request is written to the socket before the thread goes busy (measured: one is
+    // not enough for a pooled keep-alive connection).
+    await yieldToIo();
+    await yieldToIo();
+    lexicalAhead = computeAhead(() => lexicalCandidates(db, promptText, projectKey, config, limit, useFts, ftsQuery));
+    options?.whileEmbedding?.();
+  }
+
   if (!useEmbedding) {
     const lexical = lexicalRetrieve(db, promptText, promptTokens, projectKey, config, limit, useFts, ftsQuery, fusedFirst, gate);
     return {
@@ -650,9 +691,11 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
 
   let embedMs = 0;
   if (!queryVec) {
-    const tEmbed = Date.now();
+    const embedded = await embedding;
+    const tEmbed = embedded.tEmbed;
     try {
-      [queryVec] = await provider.embed([promptText], config);
+      if (embedded.error !== undefined) throw embedded.error;
+      [queryVec] = embedded.value;
       queryVec = toFloat32Vec(queryVec);
       // Spec 2026-12-03 §3.2: frozen ⇒ no circuit or cache bookkeeping; the vector is used, nothing is written.
       if (db.pendingMigration === undefined) {
@@ -665,7 +708,7 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
       embedMs = Date.now() - tEmbed;
       if (db.pendingMigration === undefined) recordEmbedFailure(db, config);
       process.stderr.write(`ccmem: embedding API failed (${error.message}), falling back to lexical retrieval\n`);
-      const lexical = lexicalRetrieve(db, promptText, promptTokens, projectKey, config, limit, useFts, ftsQuery, fusedFirst, gate);
+      const lexical = lexicalRetrieve(db, promptText, promptTokens, projectKey, config, limit, useFts, ftsQuery, fusedFirst, gate, lexicalAhead);
       return {
         rows: lexical.rows,
         total: lexical.total,
@@ -683,21 +726,9 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
     }
     embedMs = Date.now() - tEmbed;
   }
-  let ftsRows = useFts && ftsQuery ? ftsSearch(db, ftsQuery, projectKey, limit * 3, disableScopeIsolation) : [];
-  let candidateRows = ftsRows;
-  const likeEnabled = config?.retrieval?.like_fallback?.enabled !== false;
-  const likeTrigger = Number(config?.retrieval?.like_fallback?.trigger_when_fts_below ?? 3);
-  if (likeEnabled && (!useFts || candidateRows.length < likeTrigger)) {
-    const likeRows = likeSearch(
-      db,
-      promptText,
-      projectKey,
-      useFts ? Math.max((limit * 3) - candidateRows.length, limit) : (limit * 3),
-      disableScopeIsolation,
-      config?.retrieval?.like_fallback?.max_terms ?? 10
-    );
-    candidateRows = dedupeMerge(candidateRows, likeRows);
-  }
+  const { ftsRows, candidateRows } = lexicalAhead
+    ? replayAhead(lexicalAhead)
+    : lexicalCandidates(db, promptText, projectKey, config, limit, useFts, ftsQuery);
 
   const tDbRead = Date.now();
   const vecScopeClause = disableScopeIsolation ? '' : "AND (scope = 'global' OR project_key = ?)";

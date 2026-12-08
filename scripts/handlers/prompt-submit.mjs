@@ -9,7 +9,7 @@ import { resolveProjectKey } from '../lib/project-key.mjs';
 import { getNextPromptIdx, writeRecentInjection } from '../lib/recent-injections.mjs';
 import { attributionOf, storableAgent } from '../lib/agents.mjs';
 import { renderRetrievedBlock } from '../lib/render.mjs';
-import { retrieveMemories, sanitizeFtsQuery as sanitizePromptQuery } from '../lib/retrieval.mjs';
+import { computeAhead, replayAhead, retrieveMemories, sanitizeFtsQuery as sanitizePromptQuery } from '../lib/retrieval.mjs';
 
 const SHADOW_NOTICE = 'ccmem: mode=shadow (read-only diagnostic — no writes, no inject)\n';
 
@@ -66,13 +66,18 @@ export async function handlePromptSubmit(hookData, deps = {}) {
     const agent = storableAgent(attribution);
     if (!frozen) upsertSessionContext(db, hookData.session_id, projectKey, attribution);
 
+    const disableScopeIsolation = config?.eval?.disable_scope_isolation === true;
+    const useFileBased = config.injection?.file_based !== false;
+    // Spec 2026-12-09 §11 A2: read while the embedding request is in flight. Nothing this hook writes before the
+    // original read below touches injection_cache or memories, and an error is thrown there, not here.
+    let stableAhead = null;
     // #583: shadowOr only measures (ids/counts/cosines/timings into the metrics line); the injected rows are unchanged.
     const retrieval = await retrieveMemories(db, hookData.prompt ?? '', projectKey, config, {
       relevanceFloor: true,
       shadowOr: config?.retrieval?.fts?.shadow_or === true,
-      ...(deps.vectorIndex ? { vectorIndex: deps.vectorIndex } : {})
+      ...(deps.vectorIndex ? { vectorIndex: deps.vectorIndex } : {}),
+      ...(useFileBased ? { whileEmbedding: () => { stableAhead = computeAhead(() => selectStableRows(db, projectKey, { disableScopeIsolation })); } } : {})
     });
-    const disableScopeIsolation = config?.eval?.disable_scope_isolation === true;
 
     if (hookData.session_id && !frozen) {
       inferPrevTurnOutcome(db, hookData.session_id, hookData.prompt ?? '');
@@ -88,7 +93,6 @@ export async function handlePromptSubmit(hookData, deps = {}) {
     }
 
     const rows = retrieval.rows;
-    const useFileBased = config.injection?.file_based !== false;
     // #453: the gated, capped retrieved rows go into additionalContext too (default off).
     const inlineBounded = useFileBased && config.injection?.inline_bounded === true;
     let contextFileWritten = false;
@@ -100,7 +104,7 @@ export async function handlePromptSubmit(hookData, deps = {}) {
       try {
         // The rewrite keeps the session's stable section; only when there is
         // neither stable nor retrieved content does the file get the sentinel.
-        const stableRows = selectStableRows(db, projectKey, { disableScopeIsolation });
+        const stableRows = stableAhead ? replayAhead(stableAhead) : selectStableRows(db, projectKey, { disableScopeIsolation });
         // A backend switch waiting for approval stays at the top of the file
         // on every rewrite, not only the session-start one (spec §5.5).
         let notice = null;

@@ -212,3 +212,58 @@ test('more vectors than the first allocation, and slots reused after deletions, 
     db.close();
   }
 });
+
+test('a refresh that fails half way is not taken as done: the next query rebuilds and matches the scan (review of §11 A3)', () => {
+  // An I/O error on one vector read used to leave the signature and data_version recorded with nothing loaded; every
+  // later query then scored 0 and returned the first ids, not the nearest.
+  const db = openDb();
+  for (let i = 0; i < 20; i += 1) insert(db);
+  let failNext = true;
+  const open = () => {
+    const conn = new DatabaseSync(getDbPath(), { readOnly: true });
+    return new Proxy(conn, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql) => {
+            const statement = target.prepare(sql);
+            if (!sql.startsWith('SELECT embedding, embedding_sig, updated_at FROM memories WHERE id = ?')) return statement;
+            return { get: (...args) => {
+              if (failNext) {
+                failNext = false;
+                throw new Error('SQLITE_IOERR (injected)');
+              }
+              return statement.get(...args);
+            } };
+          };
+        }
+        const value = target[prop];
+        return typeof value === 'function' ? value.bind(target) : value;
+      }
+    });
+  };
+  const index = createVectorIndex({ open });
+  try {
+    assert.throws(() => index.warm(SIG), /injected/);
+    assertSame(db, index, 'after a failed warm');
+  } finally {
+    index.close();
+    db.close();
+  }
+});
+
+test('one malformed vector stored first does not set the slot width for all the others (review of §11 A3)', () => {
+  const SIG3 = 'test:vec-shape:8';
+  const db = openDb();
+  const index = createVectorIndex({ open: () => new DatabaseSync(getDbPath(), { readOnly: true }) });
+  try {
+    insert(db, { sig: SIG3, v: Float32Array.from({ length: 3 }, () => rand()) });
+    for (let i = 0; i < 20; i += 1) insert(db, { sig: SIG3 });
+    index.warm(SIG3);
+    assert.deepEqual(index.shape(), { dim: DIM, odd: 1 }, 'the common width is the slot width; only the bad row is apart');
+    const args = { sig: SIG3, queryVec: vec(), scopeSql: '', scopeParams: [], k: 500 };
+    assert.deepEqual(index.query(db, args).topIds, SCAN_VECTORS.query(db, args).topIds);
+  } finally {
+    index.close();
+    db.close();
+  }
+});

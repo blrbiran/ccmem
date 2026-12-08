@@ -75,7 +75,7 @@ export function createVectorIndex({ open, now = Date.now }) {
     if (slot !== undefined) return slot;
     slot = freeSlots.length ? freeSlots.pop() : slotOf.size + freeSlots.length;
     if ((slot + 1) * dim > vecs.length) {
-      const capacity = Math.max(1024, (slot + 1) * 2);
+      const capacity = Math.max(1024, Math.ceil((slot + 1) * 1.5));
       const grown = new Float32Array(capacity * dim);
       grown.set(vecs);
       vecs = grown;
@@ -116,10 +116,24 @@ export function createVectorIndex({ open, now = Date.now }) {
     statements.hold.run(id, row.updated_at);
   }
 
-  function reset() {
+  /**
+   * Empty, shaped for `currentSig`: `dim` is the most common vector width under it (one malformed first row must not
+   * send every other vector to `odd`), and the arrays hold every such row from the start.
+   */
+  function reset(db = null, currentSig = null) {
     dim = 0;
-    vecs = new Float32Array(0);
-    sqrtNorms = new Float64Array(0);
+    let rowsExpected = 0;
+    if (db && currentSig) {
+      const widths = db.prepare(
+        `SELECT length(embedding) AS bytes, COUNT(*) AS n FROM memories
+         WHERE embedding IS NOT NULL AND embedding_sig = ? GROUP BY 1 ORDER BY n DESC, bytes DESC`
+      ).all(currentSig);
+      const common = widths.find((row) => row.bytes > 0 && row.bytes % 4 === 0);
+      if (common) dim = common.bytes / 4;
+      rowsExpected = widths.reduce((sum, row) => sum + row.n, 0);
+    }
+    vecs = new Float32Array(rowsExpected * dim);
+    sqrtNorms = new Float64Array(rowsExpected);
     slotOf = new Map();
     freeSlots = [];
     odd = new Map();
@@ -159,13 +173,25 @@ export function createVectorIndex({ open, now = Date.now }) {
   function refresh(db, currentSig) {
     const version = db.prepare('PRAGMA data_version').get().data_version;
     if (currentSig === sig && version === dataVersion) return;
+    try {
+      refreshFrom(db, currentSig);
+    } catch (error) {
+      // Review of §11 A3: a refresh that failed half way must not be taken as done. Forgetting the signature makes the
+      // next query rebuild from nothing.
+      sig = null;
+      dataVersion = null;
+      throw error;
+    }
+    dataVersion = version;
+  }
+
+  function refreshFrom(db, currentSig) {
     if (currentSig !== sig) {
       sig = currentSig;
-      reset();
+      reset(db, currentSig);
       db.exec('DELETE FROM temp.vector_index_held');
       sweptAt = now();
     }
-    dataVersion = version;
     const changed = db.prepare(
       `SELECT m.id FROM main.memories m LEFT JOIN temp.vector_index_held h ON h.id = m.id
        WHERE m.embedding IS NOT NULL AND m.embedding_sig = ? AND (h.id IS NULL OR h.updated_at <> m.updated_at)`
@@ -200,19 +226,19 @@ export function createVectorIndex({ open, now = Date.now }) {
       const listed = db.prepare(
         `SELECT id, (expires_at IS NULL OR expires_at > ?) AS live FROM memories WHERE ${CHEAP_ELIGIBLE} ${scopeSql}`
       ).all(nowMs, currentSig, ...scopeParams);
-      const score = scorer(queryVec);
       const n = listed.length;
       const ids = new Array(n);
+      for (let i = 0; i < n; i += 1) {
+        ids[i] = listed[i].id;
+        // Inside this snapshot refresh has loaded every current-signature vector; read rather than guess.
+        if (!held(ids[i])) load(db, ids[i]);
+      }
+      // Built after every vector is held: a load above may be the one that sets `dim`.
+      const score = scorer(queryVec);
       const scores = new Float64Array(n);
       const live = [];
       for (let i = 0; i < n; i += 1) {
-        const id = listed[i].id;
-        ids[i] = id;
-        if (!held(id)) {
-          // Inside this snapshot refresh has loaded every current-signature vector; read rather than guess.
-          load(db, id);
-        }
-        scores[i] = score(id);
+        scores[i] = score(ids[i]);
         if (listed[i].live === 1) live.push(i);
       }
       const cosineMs = Date.now() - tCosine;
@@ -259,7 +285,11 @@ export function createVectorIndex({ open, now = Date.now }) {
     reset();
   }
 
-  return { query, warm, close, size: () => slotOf.size + odd.size, rowsRead: () => rowsRead };
+  return {
+    query, warm, close, size: () => slotOf.size + odd.size, rowsRead: () => rowsRead,
+    /** The slot width and how many vectors are scored apart from the slots (for tests and diagnosis). */
+    shape: () => ({ dim, odd: odd.size })
+  };
 }
 
 /** The `size` first elements under `compare` (unordered), by a bounded max-heap: O(n log size). */

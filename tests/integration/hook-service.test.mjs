@@ -1,0 +1,204 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { getContextFilePath } from '../../scripts/lib/context-file.mjs';
+import { callHookService, lineReader } from '../../scripts/lib/hook-service.mjs';
+import { isolatedEnv, metricsLines } from '../helpers/frozen-store.mjs';
+
+/**
+ * Spec 2026-12-09-warm-hook-service-design.md. Every prompt a person types waits on the prompt hook; the warm service
+ * exists to make that wait short, and is only acceptable if the person cannot tell which process answered: the same
+ * context file, the same stdout, the same rows. And a prompt must never be handled twice, whatever the service does.
+ */
+const REPO = fileURLToPath(new URL('../../', import.meta.url));
+const SESSION = '4a3f9e2c-1b7d-4c55-8f0a-6d2e9b1c7a40';
+const WORDS = ['quokkaflux', 'marbleton', 'zinnober', 'plinth', 'ostrava', 'kelvinrig'];
+
+/** A real store (schema from the real code), memories embedded with test-mode vectors under the real signature. */
+function buildStore(t, code, { serviceOn }) {
+  const root = mkdtempSync(path.join(tmpdir(), 'ccmem-hs-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({
+    embedding: { enabled: true, provider: 'transformers-local' },
+    hook_service: { enabled: serviceOn }
+  }));
+  const built = spawnSync(process.execPath, ['--no-warnings', path.join(code, 'scripts', 'cli.mjs'), 'stats'], { encoding: 'utf8', env: isolatedEnv(root), timeout: 20_000 });
+  assert.equal(built.status, 0, built.stderr);
+  const seeded = spawnSync(process.execPath, ['--no-warnings', '--input-type=module', '-e', `
+    const { openDb } = await import(${JSON.stringify(path.join(code, 'scripts', 'lib', 'db.mjs'))});
+    const { getProvider } = await import(${JSON.stringify(path.join(code, 'scripts', 'lib', 'embedding', 'provider.mjs'))});
+    const { currentEmbeddingSig } = await import(${JSON.stringify(path.join(code, 'scripts', 'lib', 'embedding', 'signature.mjs'))});
+    const { loadConfig } = await import(${JSON.stringify(path.join(code, 'scripts', 'lib', 'config.mjs'))});
+    const cfg = loadConfig();
+    const provider = getProvider(cfg);
+    await provider.load(cfg);
+    const sig = currentEmbeddingSig(provider, cfg);
+    const db = openDb();
+    const words = ${JSON.stringify(WORDS)};
+    let now = 1_800_000_000_000;
+    for (let i = 0; i < 24; i += 1) {
+      const content = words[i % words.length] + ' rule ' + i + ': deploys of ' + words[(i * 5) % words.length] + ' go through the blue pipeline';
+      const [vec] = await provider.embed([content], cfg);
+      now += 1;
+      db.prepare(\`INSERT INTO memories (scope, project_key, type, content, source, decay_status, embedding, embedding_sig,
+        last_touched_at, created_at, updated_at) VALUES ('global', NULL, 'fact', ?, 'user_explicit', 'active', ?, ?, ?, ?, ?)\`)
+        .run(content, Buffer.from(Float32Array.from(vec).buffer), sig, now, now, now);
+    }
+    db.close();
+  `], { encoding: 'utf8', env: isolatedEnv(root), timeout: 20_000 });
+  assert.equal(seeded.status, 0, seeded.stderr);
+  return root;
+}
+
+/** The daemon's host, without the rest of the daemon: starts the worker on `root` and stops it on SIGTERM. */
+function startService(t, code, root) {
+  const child = spawn(process.execPath, ['--no-warnings', '--input-type=module', '-e', `
+    const { startHookService } = await import(${JSON.stringify(path.join(code, 'scripts', 'daemon', 'hook-service-host.mjs'))});
+    const host = startHookService({ root: process.env.CCMEM_DATA_ROOT, dbPath: process.env.CCMEM_DATA_ROOT + '/global.db' });
+    const keep = setInterval(() => {}, 1000);
+    process.on('SIGTERM', async () => { await host?.stop(); clearInterval(keep); process.exit(0); });
+  `], { env: isolatedEnv(root), stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  t.after(() => child.kill('SIGTERM'));
+  const socket = path.join(root, 'hook.sock');
+  const until = Date.now() + 10_000;
+  while (!existsSync(socket)) {
+    assert.ok(Date.now() < until, `the service never listened: ${stderr}`);
+    spawnSync('sleep', ['0.05']);
+  }
+  return { child, stderr: () => stderr };
+}
+
+function hook(code, root, mode, input) {
+  return spawnSync(process.execPath, ['--no-warnings', path.join(code, 'scripts', 'hook.mjs'), mode], {
+    encoding: 'utf8', env: isolatedEnv(root), timeout: 30_000, input: JSON.stringify(input)
+  });
+}
+
+function rowsOf(root) {
+  const db = new DatabaseSync(path.join(root, 'global.db'), { readOnly: true });
+  try {
+    return {
+      injections: db.prepare('SELECT session_id, prompt_idx, inject_source, mem_ids FROM recent_injections ORDER BY id').all(),
+      feedback: db.prepare('SELECT session_id, injection_source, injected_ids, outcome, agent FROM memory_feedback ORDER BY id').all(),
+      sessions: db.prepare('SELECT session_id, project_key, agent FROM session_context ORDER BY session_id').all()
+    };
+  } finally {
+    db.close();
+  }
+}
+
+const SCRIPT = [
+  ['session-start', {}],
+  ['prompt-submit', { prompt: 'how do quokkaflux deploys run' }],
+  ['prompt-submit', { prompt: 'wrong, marbleton deploys go where' }],
+  ['prompt-submit', { prompt: 'zinnober plinth pipeline ostrava' }],
+  ['stop', {}]
+];
+
+test('the service answers every hook exactly as the inline hook does, and the client says which one ran (spec §7)', (t) => {
+  const project = mkdtempSync(path.join(tmpdir(), 'ccmem-hs-project-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const inlineRoot = buildStore(t, REPO, { serviceOn: false });
+  const serviceRoot = buildStore(t, REPO, { serviceOn: true });
+  const service = startService(t, REPO, serviceRoot);
+  const transcript = path.join(project, 'transcript.jsonl');
+  writeFileSync(transcript, '');
+
+  for (const [mode, extra] of SCRIPT) {
+    const input = { session_id: SESSION, cwd: project, transcript_path: transcript, ...extra };
+    const context = getContextFilePath(project, SESSION);
+    const inline = hook(REPO, inlineRoot, mode, input);
+    const inlineContext = existsSync(context) ? readFileSync(context, 'utf8') : null;
+    rmSync(context, { force: true });
+    const served = hook(REPO, serviceRoot, mode, input);
+    const servedContext = existsSync(context) ? readFileSync(context, 'utf8') : null;
+    rmSync(context, { force: true });
+    assert.equal(inline.status, 0, inline.stderr);
+    assert.equal(served.status, 0, `${served.stderr}\n${service.stderr()}`);
+    assert.equal(served.stdout, inline.stdout, `${mode} stdout`);
+    assert.equal(servedContext, inlineContext, `${mode} context file`);
+    // The handler's own stderr reaches the person's terminal, not the daemon's log (review finding 7).
+    assert.equal(served.stderr, inline.stderr, `${mode} stderr`);
+    appendFileSync(transcript, `${JSON.stringify({ type: 'user', message: { content: extra.prompt ?? mode } })}\n`);
+  }
+
+  assert.deepEqual(rowsOf(serviceRoot), rowsOf(inlineRoot), 'the same rows, in the same order');
+  const inlineLines = metricsLines(inlineRoot);
+  const servedLines = metricsLines(serviceRoot);
+  assert.deepEqual(servedLines.map((line) => line.hook_path), SCRIPT.map(() => 'service'), 'every hook was served');
+  assert.deepEqual(inlineLines.map((line) => line.hook_path), SCRIPT.map(() => 'inline'));
+  const strip = (line) => Object.fromEntries(Object.entries(line).filter(([key]) => !/^(ts|ms_|retrieval_.*_ms|hook_path|service_)/.test(key) && !key.endsWith('_ms')));
+  assert.deepEqual(servedLines.map(strip), inlineLines.map(strip), 'metrics lines equal apart from timings and the path');
+  assert.ok(servedLines.filter((line) => line.hook === 'prompt_submit').every((line) => line.matched > 0), 'the prompts did retrieve memories');
+});
+
+test('changed code on disk: the service refuses before running anything, the hook runs inline once (review finding 2)', (t) => {
+  const code = mkdtempSync(path.join(tmpdir(), 'ccmem-hs-code-'));
+  t.after(() => rmSync(code, { recursive: true, force: true }));
+  for (const dir of ['scripts', 'hooks']) cpSync(path.join(REPO, dir), path.join(code, dir), { recursive: true });
+  cpSync(path.join(REPO, 'config.default.json'), path.join(code, 'config.default.json'));
+  const project = mkdtempSync(path.join(tmpdir(), 'ccmem-hs-project-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const root = buildStore(t, code, { serviceOn: true });
+  startService(t, code, root);
+  const input = { session_id: SESSION, cwd: project, prompt: 'how do quokkaflux deploys run' };
+  assert.equal(hook(code, root, 'prompt-submit', input).status, 0);
+  // A handler edit: outside the daemon's own stamped dirs, which is exactly what review finding 2 caught.
+  appendFileSync(path.join(code, 'scripts', 'handlers', 'prompt-submit.mjs'), '\n// edited\n');
+  spawnSync('sleep', ['1.1']);
+  const after = hook(code, root, 'prompt-submit', input);
+  assert.equal(after.status, 0, after.stderr);
+  const lines = metricsLines(root).filter((line) => line.hook === 'prompt_submit');
+  assert.deepEqual(lines.map((line) => line.hook_path), ['service', 'inline']);
+  assert.equal(lines[1].service_refused, 'refused:code-changed');
+  assert.equal(rowsOf(root).injections.length, 2, 'two prompts, two injections: nothing ran twice');
+});
+
+function fakeService(t, behave) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ccmem-hs-fake-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const socketPath = path.join(dir, 'hook.sock');
+  const server = createServer((socket) => {
+    socket.setEncoding('utf8');
+    socket.on('error', () => {});
+    socket.on('data', lineReader((message) => behave(socket, message), () => {}));
+  });
+  t.after(() => server.close());
+  return new Promise((resolve) => server.listen(socketPath, () => resolve(socketPath)));
+}
+
+test('client: nothing listening, a refusal, or no ready inside the window -> the caller may run inline', async (t) => {
+  const missing = path.join(mkdtempSync(path.join(tmpdir(), 'ccmem-hs-none-')), 'hook.sock');
+  assert.equal((await callHookService({ socketPath: missing, request: {}, deadlineMs: 1000 })).status, 'absent');
+  const refusing = await fakeService(t, (socket) => socket.write(`${JSON.stringify({ refused: 'code-changed' })}\n`));
+  assert.deepEqual(await callHookService({ socketPath: refusing, request: {}, deadlineMs: 1000 }), { status: 'refused', reason: 'code-changed' });
+  // A worker stuck in synchronous work answers nothing: after the window the client gives up without having sent `go`.
+  let sawGo = false;
+  const silent = await fakeService(t, (_socket, message) => { if (message.go) sawGo = true; });
+  const started = Date.now();
+  assert.equal((await callHookService({ socketPath: silent, request: {}, deadlineMs: 5000, windowMs: 100 })).status, 'window');
+  assert.ok(Date.now() - started < 1000, 'the window, not the deadline, bounds the wait');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(sawGo, false, 'the worker was never told to run');
+});
+
+test('client: once `go` is sent, a lost connection or a deadline is never a reason to run inline (review finding 1)', async (t) => {
+  const dropping = await fakeService(t, (socket, message) => {
+    if (message.go) socket.destroy();
+    else socket.write(`${JSON.stringify({ ready: true })}\n`);
+  });
+  assert.equal((await callHookService({ socketPath: dropping, request: {}, deadlineMs: 1000 })).status, 'lost');
+  const slow = await fakeService(t, (socket, message) => {
+    if (!message.go) socket.write(`${JSON.stringify({ ready: true })}\n`);
+  });
+  assert.equal((await callHookService({ socketPath: slow, request: {}, deadlineMs: 150 })).status, 'timeout');
+});

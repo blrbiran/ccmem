@@ -1,15 +1,13 @@
 const T_ENTRY = process.hrtime.bigint();
 const mode = process.argv[2];
+const argv = process.argv.slice(3);
 
-const { parseAgentArg } = await import('./lib/agents.mjs');
+const { agentWarning, hookOutcome } = await import('./lib/hook-run.mjs');
 
 // `--agent <id>` names the calling agent; absent means claude-code. An unrecognised id must never break the session the
 // hook runs inside, so it gets Claude Code's output -- but it is attributed to no one (#577).
-const parsedAgent = parseAgentArg(process.argv.slice(3));
-const agent = parsedAgent.behaviour;
-if (parsedAgent.unrecognised !== null) {
-  process.stderr.write(`ccmem: unrecognised --agent '${parsedAgent.unrecognised}'; using Claude Code's output, not attributed\n`);
-}
+const warning = agentWarning(argv);
+if (warning !== null) process.stderr.write(warning);
 
 function buildHookOutput(hookMode, additionalContext = '') {
   if (hookMode === 'stop' || hookMode === 'session-end') {
@@ -24,9 +22,8 @@ function buildHookOutput(hookMode, additionalContext = '') {
   };
 }
 
-async function writeHookOutput(hookMode, additionalContext = '') {
-  const payload = JSON.stringify(buildHookOutput(hookMode, additionalContext));
-  await new Promise((resolve) => process.stdout.write(payload, resolve));
+async function writePayload(payload) {
+  await new Promise((resolve) => process.stdout.write(JSON.stringify(payload), resolve));
 }
 
 const hookData = JSON.parse(
@@ -38,92 +35,73 @@ const hookData = JSON.parse(
     process.stdin.on('end', () => resolve(raw || '{}'));
   })
 );
-hookData.ccmem_agent = agent;
-hookData.ccmem_attribution = parsedAgent.attribution;
 
-async function isBlacklistedSession(sessionId) {
-  if (!sessionId) {
-    return false;
-  }
-
-  const { openDb } = await import('./lib/db.mjs');
-  // Spec 2026-12-03 §3.2: a read; with only additive migrations pending it reads the old schema read-only.
-  const db = openDb({ readStale: true });
-
-  try {
-    const row = db.prepare(
-      `SELECT 1
-       FROM ccmem_blacklisted_sessions
-       WHERE session_id = ?
-         AND expires_at > ?`
-    ).get(sessionId, Date.now());
-
-    return Boolean(row);
-  } finally {
-    db.close();
-  }
-}
+const HOOK_NAMES = { 'session-start': 'session_start', 'prompt-submit': 'prompt_submit', stop: 'stop' };
 
 /**
- * #576: every hook's metrics line carries the agent, without each handler's own return value growing a field (the handlers'
- * results are asserted deep-equal by their tests; `_metricFields` is the channel withHookSafety already merges into the line).
+ * Spec 2026-12-09-warm-hook-service-design.md: ask the daemon's warm service first. It answers only what this process
+ * would have answered (same code, same environment); `ran: false` means nothing ran there and this process runs the
+ * hook itself, exactly as before.
  */
-function withAgentMetric(result) {
-  const answered = result && typeof result === 'object' ? result : {};
-  const fields = answered._metricFields && typeof answered._metricFields === 'object' ? answered._metricFields : {};
-  // #577: the attribution, NULL for an unrecognised id (which the line names instead, for diagnose to count).
-  const unrecognised = parsedAgent.unrecognised === null ? {} : { agent_unrecognised: parsedAgent.unrecognised };
-  // #576 remainder: the session too, so a metrics line joins to recent_injections / session_context by session.
-  const session = typeof hookData?.session_id === 'string' && hookData.session_id ? { session_id: hookData.session_id } : {};
-  return { ...answered, _metricFields: { ...fields, agent: parsedAgent.attribution, ...session, ...unrecognised } };
+async function viaService() {
+  if (!HOOK_NAMES[mode] || process.env.CCMEM_INTERNAL === '1') return { ran: false, reason: null };
+  const { HARNESS_TIMEOUT_MS, callHookService, socketPathFor } = await import('./lib/hook-service.mjs');
+  const { loadConfig } = await import('./lib/config.mjs');
+  const { getDataRoot } = await import('./lib/paths.mjs');
+  let enabled;
+  try {
+    enabled = loadConfig().hook_service?.enabled === true;
+  } catch {
+    // A broken config is the inline path's to report, as before.
+    return { ran: false, reason: null };
+  }
+  if (!enabled) return { ran: false, reason: null };
+  const root = getDataRoot();
+  const socketPath = socketPathFor(root);
+  if (socketPath === null) return { ran: false, reason: 'socket-path-too-long' };
+  const elapsed = Number(process.hrtime.bigint() - T_ENTRY) / 1e6;
+  const started = process.hrtime.bigint();
+  const answer = await callHookService({
+    socketPath,
+    deadlineMs: HARNESS_TIMEOUT_MS[mode] - 500 - elapsed,
+    request: { v: 1, mode, argv, hookData, env: { ...process.env }, root }
+  });
+  const msService = Number(process.hrtime.bigint() - started) / 1e6;
+  if (answer.status === 'ok') {
+    for (const chunk of answer.stderr) process.stderr.write(chunk);
+    return { ran: true, outcome: answer.outcome, msService };
+  }
+  if (answer.status === 'lost' || answer.status === 'timeout') {
+    // The handler may have run: running it again here would handle the prompt twice. The empty answer is what a
+    // budget expiry gives today.
+    return {
+      ran: true,
+      msService,
+      outcome: { kind: 'result', hookName: HOOK_NAMES[mode], msBusiness: msService, result: { additionalContext: '', _error: `service_${answer.status}` } }
+    };
+  }
+  return { ran: false, reason: `${answer.status}:${answer.reason}` };
 }
 
-async function runHook() {
-  if (process.env.CCMEM_INTERNAL === '1' || await isBlacklistedSession(hookData.session_id)) {
-    await writeHookOutput(mode, '');
-    process.exit(0);
-  }
+const service = await viaService();
+const outcome = service.ran ? service.outcome : await hookOutcome(mode, argv, hookData);
+const pathFields = service.ran
+  ? { hook_path: 'service', service_ms: service.msService }
+  : { hook_path: 'inline', ...(service.reason ? { service_refused: service.reason } : {}) };
 
-  if (mode === 'session-start') {
-    const { withHookSafety, HOOK_BUDGET_MS } = await import('./lib/hook-safety.mjs');
-    const { handleSessionStart } = await import('./handlers/session-start.mjs');
-    await withHookSafety('session_start', HOOK_BUDGET_MS.session_start, async () => withAgentMetric(await handleSessionStart(hookData)), T_ENTRY);
-  }
-
-  if (mode === 'prompt-submit') {
-    const { withHookSafety, PROMPT_SUBMIT_BUDGET_MS } = await import('./lib/hook-safety.mjs');
-    const { handlePromptSubmit } = await import('./handlers/prompt-submit.mjs');
-    await withHookSafety('prompt_submit', PROMPT_SUBMIT_BUDGET_MS, async () => withAgentMetric(await handlePromptSubmit(hookData)), T_ENTRY);
-  }
-
-  if (mode === 'stop') {
-    const { withHookSafety, HOOK_BUDGET_MS } = await import('./lib/hook-safety.mjs');
-    const { openDb } = await import('./lib/db.mjs');
-    const { handleStop } = await import('./handlers/stop.mjs');
-    const db = openDb();
-    await withHookSafety('stop', HOOK_BUDGET_MS.stop, async () => {
-      try {
-        return withAgentMetric(await handleStop(db, hookData));
-      } finally {
-        db.close();
-      }
-    }, T_ENTRY);
-  }
-}
-
-try {
-  await runHook();
-} catch (error) {
-  const { MigrationRequiredError } = await import('./lib/db.mjs');
-  if (!(error instanceof MigrationRequiredError)) throw error;
-  process.stderr.write(`ccmem: ${error.message}\n`);
+if (outcome.kind === 'silent') {
+  await writePayload(buildHookOutput(mode, ''));
+  process.exit(0);
+} else if (outcome.kind === 'result') {
+  const { emitHookResult } = await import('./lib/hook-safety.mjs');
+  const fields = outcome.result?._metricFields && typeof outcome.result._metricFields === 'object' ? outcome.result._metricFields : {};
+  await emitHookResult(outcome.hookName, { ...outcome.result, _metricFields: { ...fields, ...pathFields } }, outcome.msBusiness, T_ENTRY);
+} else if (outcome.kind === 'migration') {
+  process.stderr.write(`ccmem: ${outcome.message}\n`);
   // #593: the person sees why memory is off (SessionStart, every agent; omp/pi surface it through ctx.ui.notify).
-  const { migrationNotice } = await import('./lib/hook-safety.mjs');
-  const notice = migrationNotice(mode === 'session-start' ? 'session_start' : mode, error);
-  if (notice !== null) {
-    const payload = JSON.stringify({ systemMessage: notice, ...buildHookOutput(mode, '') });
-    await new Promise((resolve) => process.stdout.write(payload, resolve));
-  } else {
-    await writeHookOutput(mode, '');
-  }
+  await writePayload(outcome.notice !== null ? { systemMessage: outcome.notice, ...buildHookOutput(mode, '') } : buildHookOutput(mode, ''));
+} else if (outcome.kind === 'error') {
+  // The service caught what would have been this process's uncaught exception: fail the same way.
+  process.stderr.write(`${outcome.message}\n`);
+  process.exit(1);
 }

@@ -1,0 +1,104 @@
+import { createConnection } from 'node:net';
+import path from 'node:path';
+
+/**
+ * The warm hook service's wire (spec 2026-12-09-warm-hook-service-design.md §9 item 1). One request per connection,
+ * newline-delimited JSON:
+ *
+ *   client → { v, mode, argv, hookData, env, root }
+ *   worker → { ready: true }  |  { refused: <reason> }        when the worker picks the request up
+ *   client → { go: true }                                       only inside its pre-accept window
+ *   worker → { done: <outcome>, stderr: [..], msBusiness }      after the handler ran
+ *
+ * The handler runs only after `go`. So the client may run the hook inline itself exactly when it has not sent `go` --
+ * the prompt is then handled once, by the client. After `go` the client never runs inline.
+ */
+export const PROTOCOL_VERSION = 1;
+export const SOCKET_NAME = 'hook.sock';
+// macOS sun_path is 104 bytes with the terminator; leave room rather than fail at listen time.
+export const MAX_SOCKET_PATH = 100;
+export const PRE_ACCEPT_WINDOW_MS = 100;
+/** hooks/hooks.json's per-hook `timeout`, in ms (pinned by tests/unit/hook-service.test.mjs): the client waits at most this minus 500 ms. */
+export const HARNESS_TIMEOUT_MS = { 'session-start': 2000, 'prompt-submit': 5000, stop: 3000 };
+
+/** The socket path for a data root, or null when it would not fit (no service then; the hook runs inline). */
+export function socketPathFor(root) {
+  const full = path.join(root, SOCKET_NAME);
+  return Buffer.byteLength(full) <= MAX_SOCKET_PATH ? full : null;
+}
+
+/** Splits a stream into JSON lines; calls `onLine` with each parsed object (a malformed line is an error). */
+export function lineReader(onLine, onError) {
+  let buffer = '';
+  return (chunk) => {
+    buffer += chunk;
+    let at;
+    while ((at = buffer.indexOf('\n')) !== -1) {
+      const line = buffer.slice(0, at);
+      buffer = buffer.slice(at + 1);
+      let parsed;
+      try {
+        parsed = JSON.parse(line);
+      } catch (error) {
+        onError(error);
+        return;
+      }
+      onLine(parsed);
+    }
+  };
+}
+
+/**
+ * Asks the service to run one hook. Resolves (never rejects) to one of:
+ *   { status: 'absent' | 'refused' | 'window' | 'unavailable', reason }   nothing ran: the caller runs inline
+ *   { status: 'ok', outcome, stderr, msBusiness }
+ *   { status: 'lost' | 'timeout' }                                          may have run: the caller must NOT run inline
+ */
+export function callHookService({ socketPath, request, deadlineMs, windowMs = PRE_ACCEPT_WINDOW_MS, connect = createConnection }) {
+  return new Promise((resolve) => {
+    let committed = false;
+    let settled = false;
+    let socket;
+    const finish = (answer) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(windowTimer);
+      clearTimeout(deadlineTimer);
+      socket?.destroy();
+      resolve(answer);
+    };
+    const windowTimer = setTimeout(() => finish({ status: 'window', reason: 'no ready within the pre-accept window' }), windowMs);
+    let deadlineTimer = null;
+
+    try {
+      socket = connect(socketPath);
+    } catch (error) {
+      finish({ status: 'absent', reason: error.code ?? error.message });
+      return;
+    }
+    socket.setEncoding('utf8');
+    socket.on('error', (error) => {
+      if (committed) finish({ status: 'lost', reason: error.code ?? error.message });
+      else if (error.code === 'ENOENT' || error.code === 'ECONNREFUSED') finish({ status: 'absent', reason: error.code });
+      else finish({ status: 'unavailable', reason: error.code ?? error.message });
+    });
+    socket.on('close', () => finish(committed ? { status: 'lost', reason: 'closed after go' } : { status: 'unavailable', reason: 'closed before ready' }));
+    socket.on('data', lineReader((message) => {
+      if (!committed) {
+        if (message.refused) {
+          finish({ status: 'refused', reason: String(message.refused) });
+          return;
+        }
+        if (message.ready === true) {
+          committed = true;
+          clearTimeout(windowTimer);
+          deadlineTimer = setTimeout(() => finish({ status: 'timeout' }), Math.max(0, deadlineMs));
+          socket.write(`${JSON.stringify({ go: true })}\n`);
+        }
+        return;
+      }
+      if (message.done) finish({ status: 'ok', outcome: message.done, stderr: message.stderr ?? [], msBusiness: message.msBusiness });
+    }, () => finish(committed ? { status: 'lost', reason: 'malformed reply' } : { status: 'unavailable', reason: 'malformed reply' })));
+    socket.on('connect', () => socket.write(`${JSON.stringify(request)}\n`));
+  });
+}

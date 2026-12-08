@@ -281,6 +281,9 @@
     "self_restart_on_code_change": true,
     "self_restart_check_interval_ms": 20000
   },
+  "hook_service": {
+    "enabled": false
+  },
   "migration_backup": {
     "max_keep": 5
   },

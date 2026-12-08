@@ -1,10 +1,11 @@
 import { ConfigError, loadConfig } from '../lib/config.mjs';
-import { MigrationRequiredError, openDb } from '../lib/db.mjs';
+import { MigrationRequiredError, getDataRoot, getDbPath, openDb } from '../lib/db.mjs';
 import { getProvider } from '../lib/embedding/provider.mjs';
 import { currentEmbeddingSig } from '../lib/embedding/signature.mjs';
 import { recordDaemonStart } from './crash-guard.mjs';
 import { acquireDaemonLock, refreshHeartbeat, releaseDaemonLock } from './lock.mjs';
 import { dispatchTask } from './dispatch.mjs';
+import { startHookService } from './hook-service-host.mjs';
 import { enqueueVecBackfill, pendingEmbeddings } from './tasks/vec-backfill.mjs';
 import {
   checkCodeStaleness,
@@ -97,24 +98,38 @@ let timer = null;
 // A SIGTERM in that window issues no SQL release at all — the row, if it already exists, is
 // not proven ours, and releasing by pid alone is how a stop deletes a successor's row.
 let ownerCredential = null;
+// Spec 2026-12-09-warm-hook-service-design.md: the warm hook service, started once the lock is ours.
+let hookService = null;
 
 // Installed before the lock is taken: stop/restart signal as soon as the lock
 // row appears, and a daemon killed by SIGTERM's default action in between kept
 // its lock row, so stop waited out its budget and reported stop_timeout.
 // After acquisition releaseDaemonLock deletes only this acquisition's row.
-process.on('SIGTERM', () => {
-  stop = true;
-  clearInterval(timer);
+// Released at most once: SIGTERM and the main loop's finally can both reach it once a hook-service drain is awaited.
+let released = false;
+function releaseAndClose(onError) {
+  if (released) return;
+  released = true;
   if (ownerCredential) {
     try {
       releaseDaemonLock(db, ownerCredential);
     } catch (error) {
-      // Someone else took over: that row is a live daemon's, and deleting it would stop it.
-      process.stderr.write(`ccmem: lock not released on SIGTERM (${error.message})\n`);
+      onError(error);
     }
   }
   db.close();
-  process.exit(0);
+}
+process.on('SIGTERM', () => {
+  stop = true;
+  clearInterval(timer);
+  // Someone else took over: that row is a live daemon's, and deleting it would stop it.
+  const finish = () => {
+    releaseAndClose((error) => process.stderr.write(`ccmem: lock not released on SIGTERM (${error.message})\n`));
+    process.exit(0);
+  };
+  // Stop accepting hook requests and let the one in flight finish before the lock goes (review finding 1).
+  if (hookService) hookService.stop().finally(finish);
+  else finish();
 });
 
 ownerCredential = acquireDaemonLock(db).credential;
@@ -131,6 +146,9 @@ writeDaemonStartupState(db, startupVersion, process.pid);
 const startupCodeStamp = daemonCodeStamp();
 let codeSeen = null;
 await warmSemanticProvider(db);
+if (loadConfig().hook_service?.enabled === true) {
+  hookService = startHookService({ root: getDataRoot(), dbPath: getDbPath() });
+}
 
 const heartbeatIntervalMs = Number(loadConfig().daemon?.self_restart_check_interval_ms ?? 20000);
 timer = setInterval(() => {
@@ -197,10 +215,6 @@ try {
   );
 } finally {
   clearInterval(timer);
-  try {
-    releaseDaemonLock(db, ownerCredential);
-  } catch (error) {
-    process.stderr.write(`ccmem: lock not released on exit (${error.message})\n`);
-  }
-  db.close();
+  await hookService?.stop();
+  releaseAndClose((error) => process.stderr.write(`ccmem: lock not released on exit (${error.message})\n`));
 }

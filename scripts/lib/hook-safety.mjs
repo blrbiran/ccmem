@@ -95,22 +95,29 @@ export async function frozenError(db, error) {
   return new MigrationRequiredError(db.pendingMigration.version, db.pendingMigration.target);
 }
 
-export async function withHookSafety(hookName, timeoutMs, fn, tEntry = process.hrtime.bigint()) {
-  const tBusinessStart = process.hrtime.bigint();
-  let result;
-
+/**
+ * The handler under its budget: what the hook would answer, never a throw. Shared by the inline hook and the warm
+ * service (spec 2026-12-09-warm-hook-service-design.md §9 item 6), so a budget expiry looks the same on both paths.
+ */
+export async function runWithBudget(hookName, timeoutMs, fn) {
+  let timer;
   try {
-    result = await Promise.race([
+    return await Promise.race([
       fn(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), timeoutMs))
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), timeoutMs); })
     ]);
   } catch (error) {
     process.stderr.write(`ccmem: ${hookName} failed (${error.message})\n`);
     const notice = migrationNotice(hookName, error);
-    result = { additionalContext: '', _error: error.message, ...(notice === null ? {} : { _systemMessage: notice }) };
+    return { additionalContext: '', _error: error.message, ...(notice === null ? {} : { _systemMessage: notice }) };
+  } finally {
+    // A long-lived caller (the warm service) must not keep one timer per request; the inline hook exits right after.
+    clearTimeout(timer);
   }
+}
 
-  const tBusinessEnd = process.hrtime.bigint();
+/** Writes the hook's stdout and its metrics line, then exits. `msBusiness` is the handler's own time. */
+export async function emitHookResult(hookName, result, msBusiness, tEntry) {
   const payload = JSON.stringify(buildHookPayload(hookName, result));
 
   await new Promise((resolve) => process.stdout.write(payload, resolve));
@@ -118,11 +125,18 @@ export async function withHookSafety(hookName, timeoutMs, fn, tEntry = process.h
 
   recordMetric({
     hook: hookName,
-    ms_business: Number(tBusinessEnd - tBusinessStart) / 1e6,
+    ms_business: msBusiness,
     ms_total: Number(tStdoutDone - tEntry) / 1e6,
     error: result._error ?? null,
     ...(result._metricFields && typeof result._metricFields === 'object' ? result._metricFields : {})
   });
 
   process.exit(0);
+}
+
+export async function withHookSafety(hookName, timeoutMs, fn, tEntry = process.hrtime.bigint()) {
+  const tBusinessStart = process.hrtime.bigint();
+  const result = await runWithBudget(hookName, timeoutMs, fn);
+  const tBusinessEnd = process.hrtime.bigint();
+  await emitHookResult(hookName, result, Number(tBusinessEnd - tBusinessStart) / 1e6, tEntry);
 }

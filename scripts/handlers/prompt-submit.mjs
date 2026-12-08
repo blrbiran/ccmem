@@ -38,7 +38,8 @@ function upsertSessionContext(db, sessionId, projectKey, agent) {
   ).run(sessionId, projectKey, Date.now(), agent);
 }
 
-export async function handlePromptSubmit(hookData) {
+/** `deps.vectorIndex`: the warm service's resident vectors (spec 2026-12-09 §4); absent inline, where the scan runs. */
+export async function handlePromptSubmit(hookData, deps = {}) {
   // Spec 2026-12-03-read-on-pending-migration-design.md §3.2: frozen = an additive migration is pending and this is a
   // read-only connection; the retrieval still runs, every write is skipped.
   const db = openDb({ readStale: true });
@@ -68,7 +69,8 @@ export async function handlePromptSubmit(hookData) {
     // #583: shadowOr only measures (ids/counts/cosines/timings into the metrics line); the injected rows are unchanged.
     const retrieval = await retrieveMemories(db, hookData.prompt ?? '', projectKey, config, {
       relevanceFloor: true,
-      shadowOr: config?.retrieval?.fts?.shadow_or === true
+      shadowOr: config?.retrieval?.fts?.shadow_or === true,
+      ...(deps.vectorIndex ? { vectorIndex: deps.vectorIndex } : {})
     });
     const disableScopeIsolation = config?.eval?.disable_scope_isolation === true;
 

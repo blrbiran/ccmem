@@ -4,7 +4,10 @@
  * of a real store, with real prompts, real embeddings. Never touches the person's store or their projects:
  *
  *   node docs/research/2026-12-09-warm-hook-bench.mjs --store <copy of global.db> --config <config.json> \
- *        --cases <cases.jsonl with {prompt, sessionId, projectKey}> --out <empty dir> [--limit N]
+ *        --cases <cases.jsonl with {prompt, sessionId, projectKey}> --out <empty dir> [--limit N] [--baseline <checkout>]
+ *
+ * --baseline (round seven, §11): two more roots run another checkout's hook, inline and through its own service, in the
+ * same rotation -- a before/after under the same machine load, and every case's output compared with the old code's.
  *
  * Two roots get a byte copy of --store; A runs inline, B runs through a service started from this checkout. Each case
  * runs on both (alternating which goes first), in its own scratch git repo whose origin gives the case's projectKey.
@@ -13,6 +16,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { loadavg } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -55,65 +59,87 @@ function projectFor(projectKey) {
   return projects.get(projectKey);
 }
 
-const inlineRoot = root('inline', false);
-const serviceRoot = root('service', true);
-const host = spawn(process.execPath, ['--no-warnings', '--input-type=module', '-e', `
-  const { startHookService } = await import(${JSON.stringify(path.join(REPO, 'scripts', 'daemon', 'hook-service-host.mjs'))});
-  const h = startHookService({ root: process.env.CCMEM_DATA_ROOT, dbPath: process.env.CCMEM_DATA_ROOT + '/global.db' });
-  const keep = setInterval(() => {}, 1000);
-  process.on('SIGTERM', async () => { await h?.stop(); clearInterval(keep); process.exit(0); });
-`], { env: env(serviceRoot), stdio: ['ignore', 'ignore', 'inherit'] });
-const until = Date.now() + 30_000;
-while (!existsSync(path.join(serviceRoot, 'hook.sock'))) {
-  if (Date.now() > until) throw new Error('service did not listen');
-  spawnSync('sleep', ['0.05']);
+const loadStart = loadavg();
+const BASELINE = args.baseline ? path.resolve(args.baseline) : null;
+// name -> { dir, code, service }
+const roots = { inline: { dir: root('inline', false), code: REPO }, service: { dir: root('service', true), code: REPO, service: true } };
+if (BASELINE) {
+  roots['base-inline'] = { dir: root('base-inline', false), code: BASELINE };
+  roots['base-service'] = { dir: root('base-service', true), code: BASELINE, service: true };
+}
+const hosts = [];
+for (const r of Object.values(roots).filter((entry) => entry.service)) {
+  hosts.push(spawn(process.execPath, ['--no-warnings', '--input-type=module', '-e', `
+    const { startHookService } = await import(${JSON.stringify(path.join(r.code, 'scripts', 'daemon', 'hook-service-host.mjs'))});
+    const h = startHookService({ root: process.env.CCMEM_DATA_ROOT, dbPath: process.env.CCMEM_DATA_ROOT + '/global.db' });
+    const keep = setInterval(() => {}, 1000);
+    process.on('SIGTERM', async () => { await h?.stop(); clearInterval(keep); process.exit(0); });
+  `], { env: env(r.dir), stdio: ['ignore', 'ignore', 'inherit'] }));
+}
+const until = Date.now() + 60_000;
+for (const r of Object.values(roots).filter((entry) => entry.service)) {
+  while (!existsSync(path.join(r.dir, 'hook.sock'))) {
+    if (Date.now() > until) throw new Error('service did not listen');
+    spawnSync('sleep', ['0.05']);
+  }
 }
 
-function run(dataRoot, mode, input) {
+function run(name, mode, input) {
   const started = process.hrtime.bigint();
-  const result = spawnSync(process.execPath, ['--no-warnings', '--experimental-sqlite', path.join(REPO, 'scripts', 'hook.mjs'), mode], {
-    encoding: 'utf8', env: env(dataRoot), input: JSON.stringify(input), timeout: 30_000
+  const result = spawnSync(process.execPath, ['--no-warnings', '--experimental-sqlite', path.join(roots[name].code, 'scripts', 'hook.mjs'), mode], {
+    encoding: 'utf8', env: env(roots[name].dir), input: JSON.stringify(input), timeout: 30_000
   });
   return { ...result, ms: Number(process.hrtime.bigint() - started) / 1e6 };
 }
 
-const times = { inline: [], service: [] };
+const names = Object.keys(roots);
+const times = Object.fromEntries(names.map((name) => [name, []]));
 const differences = [];
 let equal = 0;
-// Warm-up outside the measurement: the first service request builds the resident index.
-run(serviceRoot, 'prompt-submit', { session_id: 'bench-warmup', cwd: projectFor('github.com/bench/warmup'), prompt: 'warm up' });
-run(inlineRoot, 'prompt-submit', { session_id: 'bench-warmup', cwd: projectFor('github.com/bench/warmup'), prompt: 'warm up' });
+// The first request after the service listens, timed apart: before §11 A1 it built the resident index.
+const firstRequestMs = {};
+for (const name of names) {
+  firstRequestMs[name] = Math.round(run(name, 'prompt-submit', { session_id: 'bench-warmup', cwd: projectFor('github.com/bench/warmup'), prompt: 'warm up' }).ms);
+}
 
 for (const [i, c] of cases.entries()) {
   const cwd = projectFor(c.projectKey);
   const input = { session_id: c.sessionId, cwd, prompt: c.prompt };
   const contextFile = path.join(cwd, '.ccmem', `context-${c.sessionId}.md`);
-  const order = i % 2 === 0 ? ['inline', 'service'] : ['service', 'inline'];
+  const order = names.map((_, k) => names[(i + k) % names.length]);
   const seen = {};
   for (const which of order) {
-    const r = run(which === 'inline' ? inlineRoot : serviceRoot, 'prompt-submit', input);
+    const r = run(which, 'prompt-submit', input);
     if (r.status !== 0) throw new Error(`${which} hook failed on case ${c.id}: ${r.stderr}`);
     times[which].push(r.ms);
     seen[which] = { stdout: r.stdout, context: existsSync(contextFile) ? readFileSync(contextFile, 'utf8') : null };
     rmSync(contextFile, { force: true });
   }
-  if (seen.inline.stdout === seen.service.stdout && seen.inline.context === seen.service.context) equal += 1;
-  else differences.push({ id: c.id, stdout: seen.inline.stdout === seen.service.stdout, context: seen.inline.context === seen.service.context });
+  const unequal = names.filter((name) => seen[name].stdout !== seen.inline.stdout || seen[name].context !== seen.inline.context);
+  if (unequal.length === 0) equal += 1;
+  else differences.push({ id: c.id, unequal });
 }
 
-host.kill('SIGTERM');
-for (const name of ['inline', 'service']) rmSync(path.join(out, name, 'config.json'), { force: true });
+for (const host of hosts) host.kill('SIGTERM');
+for (const name of names) rmSync(path.join(out, name, 'config.json'), { force: true });
 
 const q = (values, p) => {
   const sorted = [...values].sort((a, b) => a - b);
   return Math.round(sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))]);
 };
-const metricPaths = readFileSync(path.join(serviceRoot, 'metrics.jsonl'), 'utf8').split('\n').filter(Boolean)
-  .map((line) => JSON.parse(line)).filter((line) => line.session_id !== 'bench-warmup').map((line) => line.hook_path);
+const linesOf = (name) => readFileSync(path.join(roots[name].dir, 'metrics.jsonl'), 'utf8').split('\n').filter(Boolean)
+  .map((line) => JSON.parse(line)).filter((line) => line.session_id !== 'bench-warmup');
+const businessMs = Object.fromEntries(names.map((name) => {
+  const v = linesOf(name).map((line) => line.ms_business).filter((x) => typeof x === 'number');
+  return [name, { p50: q(v, 0.5), p90: q(v, 0.9) }];
+}));
 console.log(JSON.stringify({
   cases: cases.length,
   equal,
   differences,
-  servedByService: metricPaths.filter((p) => p === 'service').length,
-  wallMs: Object.fromEntries(Object.entries(times).map(([k, v]) => [k, { p50: q(v, 0.5), p90: q(v, 0.9), max: q(v, 1) }]))
+  servedByService: Object.fromEntries(names.filter((name) => roots[name].service).map((name) => [name, linesOf(name).filter((line) => line.hook_path === 'service').length])),
+  loadavg: { start: loadStart.map((x) => Math.round(x)), end: loadavg().map((x) => Math.round(x)) },
+  firstRequestMs,
+  wallMs: Object.fromEntries(Object.entries(times).map(([k, v]) => [k, { p50: q(v, 0.5), p90: q(v, 0.9), max: q(v, 1) }])),
+  businessMs
 }, null, 2));

@@ -64,18 +64,32 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-09（Orca 会话 `39dac7db`）—— warm hook 服务（默认开）、常驻向量索引、稳定区 O(n)
+### 1.最新 2026-12-09 第七轮（Orca 会话 `43877970`）—— 首条 prompt 预热、embed 与读取重叠、连续向量索引、stop/session_start 走服务、LIKE 回退去掉 `LOWER()`
 
-- **为什么**：人自己的 `metrics.jsonl`（7 天）里 prompt-submit hook 每周 3,471 次、p50 807 ms／p99 3.2 s——四仓里人最常等的那一下。真库 `.backup` 副本上 profile：每条 prompt 读出并解码约 11k×4 KiB 向量、稳定区填充是 O(n²)、模块加载、git spawn，几乎都是常驻进程只需做一次的事。
-- **已在 main 且已上线**（主检出就是线上：Claude Code 插件软链、Codex hooks、daemon plist 都指 `/Users/biran/code/skills/orca/ccmem`）。spec `docs/superpowers/specs/2026-12-09-warm-hook-service-design.md`：独立 review 11 条（3 Critical）全采纳，§9 是处置、§10 是实测。
-  - daemon 的 worker 线程监听 `<dataRoot>/hook.sock`（0600）；`scripts/hook.mjs` 变成薄客户端，服务不在／拒绝（`scripts/` 或 `hooks/` 代码变了、cwd 不可读、root 不符）／100 ms 内不 ready ⇒ 原样 inline。`ready`/`go` 两段握手：只有发出 `go` 前才可能 inline，所以一条 prompt 绝不处理两次；`go` 之后连接丢失或超时 ⇒ 空上下文（同今天的预算超时）。请求带客户端整套 env，stderr 交回客户端。
-  - 常驻向量索引（`scripts/lib/vector-index.mjs`）与全表扫描**逐位相同**：只缓存向量；资格每次读库；刷新是索引自有只读连接上 TEMP 表 `(id, updated_at)` 的 SQL 差集——**无 schema 变更**（迁移会让 hook 冻结到人跑 `admin migrate`）。前提「改向量必改 updated_at」由 `tests/unit/vector-writes-bump-updated-at.test.mjs` 钉住。
-  - 稳定区填充改为累计字节数（`buildStableSection`），旧实现留作判据 oracle。inline 也受益。
-- **实测**：`docs/research/2026-12-09-warm-hook-bench.mjs`，真库两份副本、110 条真实 prompt、真 ollama：**stdout 与 context 文件 110/110 逐字节相同**；hook 进程 p50 531→335 ms、p90 753→490（负载 33）。服务内一条 prompt p50 262 ms：embed 62、向量 48、LIKE 回退 ~33、稳定区 ~37、git ~21。剩下的三项不在本片：LIKE 要 trigram FTS（= 迁移）；git 的精确缓存要追踪 git 读的全部配置文件；embed 是 ollama 本身。
-- **门**：全量 `npm test` 1,562/1,562（默认关）与 1,564/1,564（默认开）exit 0；clone 里 12 个变异全部见红（2 个首轮绿，补判据后红）。
-- **回退**：`~/.claude/ccmem/config.json` 设 `"hook_service": {"enabled": false}`（daemon 重启后不起 worker，hook 全 inline；客户端也读这个开关，立即生效），或回退提交——daemon 按 #581 自动重启到旧代码，socket 消失后 hook 自动 inline。无 schema 变化。
-- **线上核对**（合入后 daemon 按 #581 自重启，01:11 起 `hook.sock` 0600 在听）：首条真实 prompt `hook_path: service`、`error: null`，但耗时 2,676 ms——daemon 重启后**第一个请求现场建常驻索引**（负载 ~150）。下一步：worker 启动时预热索引，别让第一条 prompt 付；daemon RSS 由 ~135 MB 到 ~277 MB（常驻向量 ~80 MB＋worker）。
-- **#656 slice 2 仍未开工**（durable intake）。与本片不冲突：本片改的是「哪个进程跑 handler」，写仍同步、同序；spool 改的是「写如何被接纳」。
+- **已在 main 且已上线**（主检出就是线上）。数字和测量命令在 `docs/superpowers/specs/2026-12-09-warm-hook-service-design.md` §11–§12，以及 `2026-12-09-trigram-fts-design.md`。
+  - **A1**：worker 先建好常驻索引再开 socket，首条 prompt 961→500 ms。
+  - **A2**：embedding 请求在飞时，词法和稳定区读取先跑（`computeAhead`/`replayAhead`），新增指标 `retrieval_ahead_ms`。
+  - **A3**：向量索引改成连续 `Float32Array`，与全表扫描逐位相同，查询 37.5→30.6 ms。
+  - **A4**：stop 和 session_start 也走服务，stop 从 506 ms（inline）降到 323 ms（服务）。
+  - **review 修复**：迟到的 `ready` 按 window 处理；go 超时就 destroy socket；代码树戳 1 s 复核一次，约 1.1 ms。
+- **LIKE 回退**：去掉 `LOWER()`，加 `id` 次序。110 条真实 prompt 上 p50 38.6→26.7 ms，结果 110/110 相同。trigram 索引自 migration 024 起就在，但帮不上：71% 的 token 只有 2 个字。之前「要迁移／要人跑 `admin migrate`」的说法**是错的**，已在 spec §12 记更正。
+- **死代码**：`scripts/lib/feedback.mjs` 里删了一条 191 个不可达私有包装的链，还有其他几处。`extractShortTokens` 必须保持导出，D9 的判据用它。
+- **门**：集成分支 `npm test` 1578/1578，exit 0。
+- **线上问题（下一轮）**：部署后 60 次 hook 里 26 次（43%）因 100 ms 内没有 `ready` 改走 inline。没有一次是重建索引，`service_index_rows_read` 每次只有 1–9 行。多半是串行队列：worker 正在跑同步请求时发不出 `ready`。正解是 acceptor 和同步工作分开，要先写 spec。100 ms 这个值先不动，等人裁。
+- **#656 slice 2 仍未开工**。
+
+### 1.上一轮 2026-12-09（Orca 会话 `39dac7db`）—— warm hook 服务（默认开）、常驻向量索引、稳定区 O(n)
+
+- **为什么**：prompt-submit hook 每周 3,471 次，p50 807 ms，是人最常等的那一下。
+- **机制**（spec 同上，§9 是 review 处置，§10 是实测）：
+  - daemon 的 worker 线程监听 `<dataRoot>/hook.sock`（0600），`scripts/hook.mjs` 是薄客户端。以下几种情况原样 inline：服务不在；服务拒绝（代码树变了、cwd 不可读、root 不符）；100 ms 内没有 ready。
+  - `ready`/`go` 两段握手保证一条 prompt 不会被处理两次。
+  - 常驻向量索引与全表扫描逐位相同，资格每次都读库，刷新靠 TEMP 表的 SQL 差集，**无 schema 变更**。「改向量必改 `updated_at`」由 `tests/unit/vector-writes-bump-updated-at.test.mjs` 钉住。
+  - 稳定区填充是 O(n)。
+- **回退**：两种办法，都没有 schema 变化。
+  - `~/.claude/ccmem/config.json` 里设 `"hook_service": {"enabled": false}`。客户端立即生效；daemon 重启后不再起 worker。
+  - 或者回退提交：daemon 按 #581 自重启，socket 消失后 hook 自动 inline。
+- daemon RSS 约 135→277 MB（常驻向量约 80 MB 加 worker）。该轮列的「首条 prompt 现场建索引」已在第七轮 A1 修掉。
 
 ### 1.上一轮 2026-12-05（Orca 会话 `8f752ce6`）—— #656 slice 1：daemon 原子接管与 epoch 围栏
 

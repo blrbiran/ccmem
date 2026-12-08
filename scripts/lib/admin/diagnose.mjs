@@ -896,7 +896,7 @@ function averageField(rows, key) {
   return average(rows.map((row) => row[key]));
 }
 
-export function getSynthesisDiagnostics(db, { days = 30 } = {}) {
+function getSynthesisDiagnostics(db, { days = 30 } = {}) {
   const clampedDays = Math.max(1, Math.min(90, Math.trunc(Number(days) || 30)));
   const since = Date.now() - (clampedDays * 86400000);
   const cleanStats = db.prepare(
@@ -1001,7 +1001,7 @@ function buildHookMetric(currentRows, priorRows, keyPrefix, budget) {
 }
 
 
-export function getMetricsDiagnostics(db, { days = 14, cfg = loadConfig() } = {}) {
+function getMetricsDiagnostics(db, { days = 14, cfg = loadConfig() } = {}) {
   const clampedDays = clampMetricsDays(days);
   const rows = db.prepare(
     `SELECT *
@@ -1271,7 +1271,7 @@ function rolloutFacts(file) {
   }
 }
 
-export function codexSessionReach(db, { codexHome = getCodexHome(), now = Date.now(), windowMs = 24 * 60 * 60 * 1000 } = {}) {
+function codexSessionReach(db, { codexHome = getCodexHome(), now = Date.now(), windowMs = 24 * 60 * 60 * 1000 } = {}) {
   const since = now - windowMs;
   const pad = (n) => String(n).padStart(2, '0');
   // The day directories a file touched in the window can sit in (a session started the day before and still
@@ -1344,7 +1344,7 @@ function extensionInstalled(agent) {
   }
 }
 
-export function treeSessionReach(db, agent, { sessionsDir, now = Date.now(), windowMs = 24 * 60 * 60 * 1000 } = {}) {
+function treeSessionReach(db, agent, { sessionsDir, now = Date.now(), windowMs = 24 * 60 * 60 * 1000 } = {}) {
   const since = now - windowMs;
   const ids = new Set();
   let slugs = [];
@@ -1372,7 +1372,7 @@ export function treeSessionReach(db, agent, { sessionsDir, now = Date.now(), win
 }
 
 // #577: hook calls whose --agent was not recognised are attributed to no one; the metrics line names the value.
-export function unrecognisedAgentCalls(days) {
+function unrecognisedAgentCalls(days) {
   const counts = new Map();
   for (const line of readMetricsLines(days)) {
     if (typeof line.agent_unrecognised !== 'string') continue;
@@ -1387,7 +1387,7 @@ export function unrecognisedAgentCalls(days) {
  * retrieval -- pi and omp ran that way for days (their turns were all started by extension messages). Attributed
  * lines only: a NULL agent is a pre-#576 line or an unrecognised id (counted by unrecognisedAgentCalls).
  */
-export function hookCallsByAgent(days) {
+function hookCallsByAgent(days) {
   const counts = new Map();
   for (const line of readMetricsLines(days)) {
     if (typeof line.agent !== 'string' || !line.agent) continue;

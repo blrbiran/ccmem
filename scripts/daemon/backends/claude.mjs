@@ -3,7 +3,7 @@ import { argsSelectJson, extractUsage as extractEnvelopeUsage } from '../../lib/
 
 // What claude -p prints on stderr when it is rate limited. claude-p.mjs reads a
 // retry-after out of the same text.
-export const RATE_LIMIT_PATTERN = /(rate limit|too many requests|\b429\b)/i;
+const RATE_LIMIT_PATTERN = /(rate limit|too many requests|\b429\b)/i;
 
 // What claude prints when the subscription's usage limit is hit, e.g.
 // "Claude AI usage limit reached|1760000000" or "5-hour limit reached ∙ resets 3pm".
@@ -22,7 +22,7 @@ function errorEnvelopeText(stdout) {
 // The reset in a usage-limit message: a unix epoch after '|' (seconds), or a
 // local clock time after "resets" (the next such time from now). null when
 // neither is there.
-export function parseClaudeResetAt(text, now = new Date()) {
+function parseClaudeResetAt(text, now = new Date()) {
   const source = String(text ?? '');
   const epoch = source.match(/usage limit reached\|(\d{9,})/i);
   if (epoch) {

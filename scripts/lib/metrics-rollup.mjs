@@ -14,7 +14,7 @@ function percentile(sortedValues, ratio) {
   return sortedValues[index];
 }
 
-export function aggregateHookLatencies(startMs, endMs) {
+function aggregateHookLatencies(startMs, endMs) {
   const metricsPath = path.join(getDataRoot(), 'metrics.jsonl');
   if (!fs.existsSync(metricsPath)) {
     return {};
@@ -88,7 +88,7 @@ export function aggregateHookLatencies(startMs, endMs) {
 const LLM_TASK = `type IN ('summarize_pending', 'weekly_synthesis', 'monthly_meta_synthesis',
   'security_audit', 'contradiction_audit') AND status NOT IN ('skipped', 'superseded')`;
 
-export function detectLLMDeadLetters(db, startMs, endMs) {
+function detectLLMDeadLetters(db, startMs, endMs) {
   const rows = db.prepare(
     `SELECT type, COUNT(*) AS n
      FROM tasks
@@ -110,7 +110,7 @@ function yesterdayWindow() {
   return { dayKey, dayStartMs: dayStart, dayEndMs: dayEnd };
 }
 
-export function aggregateRetrievalPaths(startMs, endMs) {
+function aggregateRetrievalPaths(startMs, endMs) {
   const metricsPath = path.join(getDataRoot(), 'metrics.jsonl');
   const buckets = { total: 0, fallback: 0, A: 0, 'B-fail': 0, 'B-off': 0, 'B-circuit': 0 };
   if (!fs.existsSync(metricsPath)) {

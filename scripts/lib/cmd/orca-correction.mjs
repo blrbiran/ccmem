@@ -13,7 +13,7 @@ const ID_PATTERN = /^[^\s\p{Cc}]{1,200}$/u;
 
 export class OrcaCorrectionInputError extends Error {}
 
-export function externalRef(id) {
+function externalRef(id) {
   return `orca:correction:${id}`;
 }
 

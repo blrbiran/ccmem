@@ -13,8 +13,8 @@ import path from 'node:path';
 import { INJECTABLE_WHERE } from './injectable.mjs';
 import { renderRetrievedBlock, renderStableContext } from './render.mjs';
 
-export const CONTEXT_DIR = '.ccmem';
-export const CONTEXT_FILE = 'context.md';
+const CONTEXT_DIR = '.ccmem';
+const CONTEXT_FILE = 'context.md';
 export const CONTEXT_EMPTY_SENTINEL = '<!-- ccmem: no relevant memories -->\n';
 export const MAX_CONTEXT_FILE_BYTES = 12288;
 export const STABLE_SECTION_MAX_BYTES = 4096;
@@ -56,7 +56,7 @@ function hasExcludeRule(text) {
   return text.split('\n').some((line) => line.trim() === EXCLUDE_RULE);
 }
 
-export function ensureContextExcluded(cwd) {
+function ensureContextExcluded(cwd) {
   const gitDir = resolveGitDir(cwd);
   if (!gitDir) {
     return false;

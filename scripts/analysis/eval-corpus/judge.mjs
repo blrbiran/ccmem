@@ -18,7 +18,7 @@ import { claudeBackend } from '../../daemon/backends/claude.mjs';
 import { shuffled } from './cases.mjs';
 import { writePrivate } from './snapshot.mjs';
 
-export const RUBRIC = [
+const RUBRIC = [
   'You judge whether stored memories would help an AI coding agent answer a user prompt.',
   'For each memory give one label:',
   '- relevant: an agent answering this prompt would act better for having this memory in its context.',
@@ -30,7 +30,7 @@ export const RUBRIC = [
   'Judge every memory independently; the order of the memories means nothing. Label every ref exactly once.'
 ].join('\n');
 
-export const LABEL_SCHEMA = {
+const LABEL_SCHEMA = {
   type: 'object',
   properties: {
     items: {
@@ -53,7 +53,7 @@ export const LABEL_SCHEMA = {
 };
 
 export const RUBRIC_SHA256 = createHash('sha256').update(`${RUBRIC}\n${JSON.stringify(LABEL_SCHEMA)}`).digest('hex');
-export const JUDGE_ARGS = ['-p', '--safe-mode', '--no-session-persistence', '--tools', '', '--model'];
+const JUDGE_ARGS = ['-p', '--safe-mode', '--no-session-persistence', '--tools', '', '--model'];
 const BATCH_MAX = 20;
 
 export const cacheKey = (row) => `${row.caseId}|${row.memoryId}|${row.rubricSha256}|${row.seed}`;
@@ -64,13 +64,13 @@ export function readLabels(file) {
 }
 
 /** The text a judge call reads on stdin. */
-export function batchPrompt(prompt, memories) {
+function batchPrompt(prompt, memories) {
   const listed = memories.map((memory) => `[${memory.ref}] (${memory.type}, ${memory.scope}) ${memory.content}`).join('\n\n');
   return `${RUBRIC}\n\nUSER PROMPT:\n${prompt}\n\nMEMORIES:\n${listed}\n`;
 }
 
 /** argv + env of one judge call (the daemon backend decides command, structured-output args and output format). */
-export function buildJudgeInvocation(text, { model, command, dataRoot }) {
+function buildJudgeInvocation(text, { model, command, dataRoot }) {
   const invocation = claudeBackend.buildInvocation(text, { jsonSchema: LABEL_SCHEMA, command, args: [...JUDGE_ARGS, model] });
   const env = { ...process.env, ...invocation.env, CCMEM_INTERNAL: '1', CCMEM_DATA_ROOT: dataRoot };
   delete env.CCMEM_CONFIG_PATH;
@@ -78,7 +78,7 @@ export function buildJudgeInvocation(text, { model, command, dataRoot }) {
 }
 
 /** The labels of one result envelope, or `{ error }` when anything about it is not exactly what was asked. */
-export function parseJudgeResult(stdout, refs) {
+function parseJudgeResult(stdout, refs) {
   let envelope;
   try { envelope = JSON.parse(String(stdout ?? '').trim()); } catch { return { error: 'not-json' }; }
   const usage = claudeBackend.extractUsage({ stdout, outputFormat: 'json' });

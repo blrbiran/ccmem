@@ -60,8 +60,6 @@ export function buildReadInstruction(sessionId, agent = 'claude-code') {
   ].join('\n');
 }
 
-export const CCMEM_READ_INSTRUCTION = buildReadInstruction('unknown');
-
 function parseMemberIds(memberIds) {
   try {
     const parsed = JSON.parse(memberIds ?? '[]');

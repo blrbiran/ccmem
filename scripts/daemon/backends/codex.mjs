@@ -33,7 +33,7 @@ function withNull(values) {
  * as "absent". Length keywords (maxLength) are kept: OpenAI documents them as
  * unsupported only for fine-tuned models.
  */
-export function strictSchema(schema) {
+function strictSchema(schema) {
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
     return schema;
   }
@@ -71,7 +71,7 @@ function to24Hour(hour, meridiem) {
  *   "2:13 PM"                 -- today
  * Anything else is null: an unknown reset time, never a guessed one.
  */
-export function parseCodexResetAt(text, now = new Date()) {
+function parseCodexResetAt(text, now = new Date()) {
   const source = String(text ?? '');
   const dated = source.match(/try again at ([A-Za-z]{3})[a-z]* (\d{1,2})(?:st|nd|rd|th)?, (\d{4}),? (\d{1,2}):(\d{2}) ?(AM|PM)/i);
   if (dated) {

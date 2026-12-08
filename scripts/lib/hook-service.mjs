@@ -14,10 +14,10 @@ import path from 'node:path';
  * the prompt is then handled once, by the client. After `go` the client never runs inline.
  */
 export const PROTOCOL_VERSION = 1;
-export const SOCKET_NAME = 'hook.sock';
+const SOCKET_NAME = 'hook.sock';
 // macOS sun_path is 104 bytes with the terminator; leave room rather than fail at listen time.
-export const MAX_SOCKET_PATH = 100;
-export const PRE_ACCEPT_WINDOW_MS = 100;
+const MAX_SOCKET_PATH = 100;
+const PRE_ACCEPT_WINDOW_MS = 100;
 /** hooks/hooks.json's per-hook `timeout`, in ms (pinned by tests/unit/hook-service.test.mjs): the client waits at most this minus 500 ms. */
 export const HARNESS_TIMEOUT_MS = { 'session-start': 2000, 'prompt-submit': 5000, stop: 3000 };
 

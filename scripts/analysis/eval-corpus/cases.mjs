@@ -11,7 +11,7 @@ import { tokenize } from '../../lib/retrieval.mjs';
 import { secretScan } from '../../lib/threat-scan.mjs';
 
 // Off-domain prompts with no user data in them (spec §1): a store holding nothing about them should return nothing.
-export const SYNTHETIC_PROMPTS = [
+const SYNTHETIC_PROMPTS = [
   '明天上海会下雨吗，需要带伞吗',
   '红烧肉怎么做才不腻',
   '去京都旅游三天怎么安排行程',
@@ -31,12 +31,12 @@ const STACK_LINE = /^\s+at .+:\d+/m;
 // Dispatch worktrees and scratch dirs: agent sessions started as `cli` in tmux (Revision 1, MUST 3).
 const AGENT_CWD = [/(^|\/)\.wt-/, /^\/tmp(\/|$)/, /^\/private\/tmp(\/|$)/, /^\/var\/folders(\/|$)/, /^\/private\/var\/folders(\/|$)/];
 
-export function isAgentCwd(cwd) {
+function isAgentCwd(cwd) {
   return AGENT_CWD.some((pattern) => pattern.test(String(cwd ?? '')));
 }
 
 /** The owner-typed text of one transcript line, or `{ skip: <reason> }`. */
-export function promptOf(entry) {
+function promptOf(entry) {
   if (!entry || entry.type !== 'user') return { skip: 'not-user' };
   if (entry.isSidechain === true) return { skip: 'sidechain' };
   if (entry.isMeta === true) return { skip: 'meta' };
@@ -57,7 +57,7 @@ export function promptOf(entry) {
   return { text };
 }
 
-export function scriptOf(text) {
+function scriptOf(text) {
   return /[㐀-鿿]/u.test(text) ? 'cjk' : 'latin';
 }
 

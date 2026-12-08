@@ -5,7 +5,7 @@
  */
 import { mulberry32 } from './cases.mjs';
 
-export const RULE = Object.freeze({
+const RULE = Object.freeze({
   minRealCases: 80,
   minSelfAgreement: 0.7,
   minMeanGain: 0.1,
@@ -22,7 +22,7 @@ const mean = (values) => (values.length === 0 ? null : values.reduce((sum, value
  * One resolved label per (case, memory): the label when every seed judged it and all agree, `disagree` when they
  * differ, `unjudged` when a seed is missing. Self-agreement is over the rows every seed judged.
  */
-export function resolveLabels(labelRows, seeds, rubricSha256) {
+function resolveLabels(labelRows, seeds, rubricSha256) {
   const bySeed = new Map();
   for (const row of labelRows) {
     if (row.rubricSha256 !== rubricSha256) continue;
@@ -49,7 +49,7 @@ export function resolveLabels(labelRows, seeds, rubricSha256) {
 }
 
 /** 95% percentile bootstrap CI of the mean, resampling cases with a fixed seed. */
-export function bootstrapCi(values, { resamples, seed }) {
+function bootstrapCi(values, { resamples, seed }) {
   if (values.length === 0) return null;
   const random = mulberry32(seed);
   const means = [];

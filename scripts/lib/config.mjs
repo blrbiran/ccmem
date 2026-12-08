@@ -309,8 +309,9 @@ export const DEFAULT_CONFIG = {
     self_restart_on_code_change: true,
     self_restart_check_interval_ms: 20000
   },
-  // Spec 2026-12-09-warm-hook-service-design.md: the daemon runs the hooks in a warm worker; off = every hook inline.
-  hook_service: { enabled: false },
+  // Spec 2026-12-09-warm-hook-service-design.md §6 step 3: the daemon runs the hooks in a warm worker (on since the
+  // real-store equivalence gate, 110/110 prompts byte-identical); `false` = every hook inline, the daemon starts no worker.
+  hook_service: { enabled: true },
   migration_backup: {
     max_keep: 5
   },

@@ -447,7 +447,7 @@ migration, so a person's `admin migrate`" is wrong on both counts. `memories_fts
 tokenize='trigram')` since migration 024, so using it needs no migration. Measured on 110 real prompts, it also does
 not make this fallback faster: 71% of the LIKE tokens are 2 characters, too short for a trigram. See
 `2026-12-09-trigram-fts-design.md` §0 and §3.2. What shipped instead is dropping `LOWER()`, with an `id` tie-break
-(plan `docs/superpowers/plans/2026-12-09-like-fallback.md`, commit "perf(retrieval): LIKE fallback without LOWER()").
+(plan `docs/superpowers/plans/2026-12-09-like-fallback.md`, commit "perf(retrieval): the LIKE fallback compares content without a lower() copy per token").
 
 **Live data since the deploy (02:57 +08:00) up to 05:51 +08:00.** Source: `~/.claude/ccmem/metrics.jsonl`, read only.
 The command is the `node -e` aggregation over `hook`/`hook_path`/`ms_total`/`service_refused` in the Orca session

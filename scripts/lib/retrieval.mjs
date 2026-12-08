@@ -240,7 +240,9 @@ export function likeSearch(db, prompt, projectKey, limit, disableScopeIsolation 
     return [];
   }
 
-  const clauses = tokens.map(() => 'LOWER(content) LIKE ?').join(' OR ');
+  // Spec 2026-12-09-trigram-fts-design.md §3.3: LIKE already ignores ASCII case and lower() changes only ASCII (no ICU,
+  // no case_sensitive_like), so `content LIKE` is `LOWER(content) LIKE` without a lower() copy of every row per token.
+  const clauses = tokens.map(() => 'content LIKE ?').join(' OR ');
   const values = tokens.map((token) => `%${token}%`);
   const scopeClause = disableScopeIsolation ? '' : "(scope = 'global' OR project_key = ?) AND";
   const scopeParams = disableScopeIsolation ? [] : [projectKey];

@@ -306,12 +306,25 @@ is caught where the awaited call's was), yields twice to the event loop, compute
 caller's `whileEmbedding`, then awaits the vector. Each read made ahead is held as `{value}` or `{error}` and replayed at
 its old place, so an error is thrown there, with the writes before it already done. Two yields, measured: with none
 or one the request left the process after the busy work (one yield: red 2 of 3 runs); with two, 8 of 8 green at load
-130. A concurrent writer can now be seen a few ms earlier by these reads — the same class as §9 item 11.
+130.
 
-Criteria (`tests/unit/retrieval-embed-overlap.test.mjs`): a fake ollama in another process notes when the prompt's
-request arrives; it must arrive before the in-flight work starts (red without the yields: arrived 201 ms after; red
-without the `whileEmbedding` call). A stable-rows read that fails (dropped `injection_cache`) still surfaces as
-"context file write failed", `context_file_bytes: -1` (red when the replay swallows the error: 0 vs -1).
+Concurrency, stated exactly: what moves earlier is the reads' snapshot, by the whole embedding latency (~60 ms of
+ollama), not "a few ms". A commit by another connection inside that interval is invisible to the lexical and
+stable-row reads and visible to the vector query that runs after the embedding. Before this change the reads were not
+in one transaction either (each statement its own snapshot, the vector query on the index's own connection), so no
+reader ever saw one instant; this is a wider gap of the same kind, not a correctness change. With no concurrent
+writer the outputs are identical (bench 110/110).
+
+Criteria (`tests/unit/retrieval-embed-overlap.test.mjs`): a fake ollama in another process drops a marker file when
+the prompt's request arrives; the in-flight work holds the thread and must see the marker appear (2 s cap) — no clocks
+compared (the first version compared `Date.now()` across processes and was red 2 of 5 under load; see "Review fixes").
+Red without the yields (marker never seen) and without the `whileEmbedding` call. A stable-rows read that fails
+(dropped `injection_cache`) still surfaces as "context file write failed", `context_file_bytes: -1` (red when the
+replay swallows the error: 0 vs -1). A LIKE read that fails surfaces after the query-embedding cache write, as when it
+came after it (red when swallowed: no rejection; red when thrown early: cache count 0 vs 1).
+
+Timing fields: `retrieval_embed_ms` is the provider's time (taken when the request settles, plus the cache write after
+it, as before); the early reads are `retrieval_ahead_ms` (null when no request was made).
 
 ### A3. Vector query constants
 
@@ -380,6 +393,31 @@ Not done, with the reason:
 - **Incremental `scanTranscript`** (whole file every stop): a cache keyed by path, size and mtime must prove the file
   was only appended to; a rewritten transcript would keep stale counts.
 - **Project-key cache**: as §10.
+
+### Review fixes (same day, independent review of this branch)
+
+1. **A4 late `ready`.** With the window verdict deferred, a client descheduled for more than `GO_WAIT_MS` (1 s) took a
+   `ready` the worker had already given up on, sent `go` into nothing and waited out its deadline (~4.4 s) for an empty
+   context (reviewer's repro: `status timeout after ms 5312`; `main`: `status window after ms 1305`). Now the client
+   refuses a `ready` read later than `GO_WAIT_MS - GO_MARGIN_MS` (1000 - 200 ms) after the call began — the worker's
+   `ready` cannot predate the call, so before that point the worker is still waiting; nothing has run, so inline is
+   right. `GO_WAIT_MS` is exported by `hook-service.mjs` and used by both ends. The worker closes the connection when
+   `go` does not come (a late `go` gets `lost` at once), and its own go-timeout waits for the loop turn's I/O, as the
+   client's window does. Repro on the fix: `status window after ms 1308`. Criteria (`tests/integration/
+   hook-service.test.mjs`): the descheduled client gets `window` and sends no `go` (red without the check: `lost`,
+   `EPIPE`); the real worker closes an abandoned connection and serves the next request (red without the close:
+   still open 4,003 ms after the request).
+2. **Overlap criterion flaky** — rewritten without clocks (above); 10 consecutive runs recorded in the handoff.
+3. **A3 failed refresh.** A refresh that threw half way left `sig`/`data_version` recorded with nothing loaded, and the
+   scorer captured `dim = 0`: every later query scored 0 (repro: index top `[1,2,3,4,5]`, scan `[18,1,9,10,19]`). Now
+   `data_version` is recorded only after success, a failure forgets the signature (next query rebuilds), and the
+   scorer is built after the query's own loads. Criterion: a failed warm, then a failed incremental refresh of a
+   re-embedded row, each followed by the full scan comparison (red with both guards removed: the stale vector's cosine
+   0.378 vs -0.358). The scorer placement alone is not pinned: once the guards exist no deterministic path
+   reaches it with `dim = 0` (mutant stays green); it is kept as the reviewer asked, defensive.
+4. **A3 slot width.** A rebuild takes the most common vector width under the signature (`length(embedding)` grouped)
+   and preallocates every row; growth is 1.5×. One malformed first vector no longer sends the rest to the slow path
+   (criterion: `shape()` is `{dim: 8, odd: 1}`; red when the width comes from the first vector).
 
 ### Prompt bench, before and after (110 real prompts)
 

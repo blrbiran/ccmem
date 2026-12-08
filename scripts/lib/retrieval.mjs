@@ -665,16 +665,24 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
   // thrown where the read used to be, so the answer, the writes and their order are unchanged.
   let embedding = null;
   let lexicalAhead = null;
+  let aheadMs = null;
   if (useEmbedding && !queryVec) {
     const tEmbed = Date.now();
     // async: a provider that throws synchronously is caught below exactly as the awaited call's throw was.
-    embedding = (async () => provider.embed([promptText], config))().then((value) => ({ value, tEmbed }), (error) => ({ error, tEmbed }));
+    // The settle time is taken when the request answers, so embedMs stays the provider's time, not the time it waited
+    // for the work below.
+    embedding = (async () => provider.embed([promptText], config))().then(
+      (value) => ({ value, tEmbed, tSettled: Date.now() }),
+      (error) => ({ error, tEmbed, tSettled: Date.now() })
+    );
     // Two turns of the event loop: the request is written to the socket before the thread goes busy (measured: one is
     // not enough for a pooled keep-alive connection).
     await yieldToIo();
     await yieldToIo();
+    const tAhead = Date.now();
     lexicalAhead = computeAhead(() => lexicalCandidates(db, promptText, projectKey, config, limit, useFts, ftsQuery));
     options?.whileEmbedding?.();
+    aheadMs = Date.now() - tAhead;
   }
 
   if (!useEmbedding) {
@@ -694,7 +702,9 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
   let embedMs = 0;
   if (!queryVec) {
     const embedded = await embedding;
-    const tEmbed = embedded.tEmbed;
+    const resumedAt = Date.now();
+    // As before: the provider's time, plus the bookkeeping after it (the cache write on success).
+    const embedTime = () => (embedded.tSettled - embedded.tEmbed) + (Date.now() - resumedAt);
     try {
       if (embedded.error !== undefined) throw embedded.error;
       [queryVec] = embedded.value;
@@ -707,7 +717,7 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
         }
       }
     } catch (error) {
-      embedMs = Date.now() - tEmbed;
+      embedMs = embedTime();
       if (db.pendingMigration === undefined) recordEmbedFailure(db, config);
       process.stderr.write(`ccmem: embedding API failed (${error.message}), falling back to lexical retrieval\n`);
       const lexical = lexicalRetrieve(db, promptText, promptTokens, projectKey, config, limit, useFts, ftsQuery, fusedFirst, gate, lexicalAhead);
@@ -722,11 +732,12 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
         timing: {
           ...(lexical.timing ?? {}),
           embedMs,
+          aheadMs,
           embedError: String(error.message ?? error)
         }
       };
     }
-    embedMs = Date.now() - tEmbed;
+    embedMs = embedTime();
   }
   const { ftsRows, candidateRows } = lexicalAhead
     ? replayAhead(lexicalAhead)
@@ -821,6 +832,7 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
     retrievalPath: 'A',
     timing: {
       embedMs,
+      aheadMs,
       dbReadMs,
       cosineMs,
       candidatePool,

@@ -196,6 +196,8 @@ export async function handlePromptSubmit(hookData, deps = {}) {
         fused_count: rows.filter((row) => row.score).length,
         cosine_contribution: retrieval.cosineContribution ?? null,
         retrieval_embed_ms: retrieval.timing?.embedMs ?? null,
+        // Spec §11 A2: the reads made while the embedding was in flight (null when no request was made).
+        retrieval_ahead_ms: retrieval.timing?.aheadMs ?? null,
         retrieval_db_ms: retrieval.timing?.dbReadMs ?? null,
         retrieval_cosine_ms: retrieval.timing?.cosineMs ?? null,
         retrieval_pool: retrieval.timing?.candidatePool ?? null,

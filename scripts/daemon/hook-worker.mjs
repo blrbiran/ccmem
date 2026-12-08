@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { parentPort, workerData } from 'node:worker_threads';
 
-import { PROTOCOL_VERSION, lineReader } from '../lib/hook-service.mjs';
+import { GO_WAIT_MS, PROTOCOL_VERSION, lineReader } from '../lib/hook-service.mjs';
 
 /**
  * The warm hook service (spec 2026-12-09-warm-hook-service-design.md): a worker thread of the daemon that runs the same
@@ -18,7 +18,6 @@ import { PROTOCOL_VERSION, lineReader } from '../lib/hook-service.mjs';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const STAMP_DIRS = ['scripts', 'hooks'];
 const STAMP_RECHECK_MS = 1000;
-const GO_WAIT_MS = 1000;
 
 /** The code this thread runs from (review finding 2): every file under scripts/ and hooks/, not only the daemon's own. */
 export function codeTreeStamp(root = REPO_ROOT) {
@@ -128,7 +127,8 @@ async function main() {
       resolve(lines.shift()?.go === true);
       return;
     }
-    const timer = setTimeout(() => done(false), GO_WAIT_MS);
+    // Same rule as the client's window (spec §11 A4): a `go` already readable when this thread wakes late is taken.
+    const timer = setTimeout(() => setImmediate(() => done(false)), GO_WAIT_MS);
     const done = (value) => {
       clearTimeout(timer);
       socket.off('close', onClose);
@@ -150,7 +150,11 @@ async function main() {
       return;
     }
     send(socket, { ready: true });
-    if (!(await waitForGo(socket, lines))) return;
+    if (!(await waitForGo(socket, lines))) {
+      // No `go`: close, so a client that sends one late learns at once that nothing ran (`lost`), not at its deadline.
+      socket.destroy();
+      return;
+    }
 
     // The request runs as the client's process would: its environment (PATH/HOME for the project-key git spawn,
     // provider keys, CCMEM_*), and its stderr returned rather than written to the daemon's log (review findings 7, 8).

@@ -9,7 +9,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { getContextFilePath } from '../../scripts/lib/context-file.mjs';
-import { callHookService, lineReader } from '../../scripts/lib/hook-service.mjs';
+import { GO_WAIT_MS, callHookService, lineReader } from '../../scripts/lib/hook-service.mjs';
 import { isolatedEnv, metricsLines } from '../helpers/frozen-store.mjs';
 
 /**
@@ -308,4 +308,86 @@ test('client: a `ready` that arrived while the client was not running is taken, 
   const until = Date.now() + 300;
   while (Date.now() < until);
   assert.equal((await answer).status, 'ok');
+});
+
+/** A worker in another process that answers like hook-worker.mjs: `ready` 50 ms after the request, then waits GO_WAIT_MS for `go` and closes. */
+async function fakeWorkerProcess(t) {
+  const child = spawn(process.execPath, ['-e', `
+    const { createServer } = require('node:net');
+    const path = require('node:path');
+    const dir = require('node:fs').mkdtempSync(path.join(require('node:os').tmpdir(), 'ccmem-hs-gone-'));
+    const socketPath = path.join(dir, 'hook.sock');
+    createServer((socket) => {
+      let buffer = '';
+      let gaveUp = null;
+      socket.on('error', () => {});
+      socket.on('data', (chunk) => {
+        buffer += chunk;
+        for (let at; (at = buffer.indexOf('\\n')) !== -1; buffer = buffer.slice(at + 1)) {
+          const message = JSON.parse(buffer.slice(0, at));
+          if (message.go) {
+            clearTimeout(gaveUp);
+            process.stdout.write('go\\n');
+            socket.end(JSON.stringify({ done: { kind: 'none' }, stderr: [] }) + '\\n');
+          } else {
+            process.stdout.write('got\\n');
+            setTimeout(() => {
+              socket.write(JSON.stringify({ ready: true }) + '\\n');
+              gaveUp = setTimeout(() => { process.stdout.write('gave up\\n'); socket.destroy(); }, ${GO_WAIT_MS});
+            }, 50);
+          }
+        }
+      });
+    }).listen(socketPath, () => process.stdout.write(socketPath + '\\n'));
+  `], { stdio: ['ignore', 'pipe', 'inherit'] });
+  t.after(() => child.kill());
+  child.stdout.setEncoding('utf8');
+  let out = '';
+  child.stdout.on('data', (chunk) => { out += chunk; });
+  const seen = (word) => new Promise((resolve) => {
+    const check = () => (out.split('\n').includes(word) ? resolve() : setTimeout(check, 5));
+    check();
+  });
+  while (!out.includes('\n')) await new Promise((resolve) => setTimeout(resolve, 5));
+  return { socketPath: out.split('\n')[0], seen, said: () => out.split('\n').slice(1).filter(Boolean) };
+}
+
+test('client: a `ready` read after the worker may have given up on `go` is the window, not a go into the void (review of §11 A4)', async (t) => {
+  // The client is held 1.3 s right after its request: the worker's `ready` lands at 50 ms and it gives up at ~1.05 s.
+  // A `go` sent then would wait out the whole deadline (~4.4 s live) for an empty answer; before the window fix the
+  // same timing ran the hook inline. Nothing has run, so inline is right.
+  const worker = await fakeWorkerProcess(t);
+  const started = Date.now();
+  const answer = callHookService({ socketPath: worker.socketPath, request: { v: 1 }, deadlineMs: 4000, windowMs: 100 });
+  await worker.seen('got');
+  const until = Date.now() + 1300;
+  while (Date.now() < until);
+  const result = await answer;
+  assert.deepEqual(result, { status: 'window', reason: 'ready too late to send go' });
+  assert.ok(Date.now() - started < 2500, `answered in ${Date.now() - started} ms`);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.ok(!worker.said().includes('go'), 'no go was sent');
+});
+
+test('the worker closes a connection whose `go` never came, and serves the next request (review of §11 A4)', async (t) => {
+  const root = buildStore(t, REPO, { serviceOn: true });
+  startService(t, REPO, root);
+  const socketPath = path.join(root, 'hook.sock');
+  const { createConnection } = await import('node:net');
+  const socket = createConnection(socketPath);
+  socket.setEncoding('utf8');
+  let received = '';
+  socket.on('data', (chunk) => { received += chunk; });
+  const closed = new Promise((resolve) => socket.on('close', resolve));
+  const project = mkdtempSync(path.join(tmpdir(), 'ccmem-hs-project-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  socket.write(`${JSON.stringify({ v: 1, mode: 'session-start', argv: [], hookData: { session_id: SESSION, cwd: project }, env: isolatedEnv(root), root })}\n`);
+  const started = Date.now();
+  const outcome = await Promise.race([closed.then(() => 'closed'), new Promise((resolve) => setTimeout(() => resolve('still open'), GO_WAIT_MS + 3000))]);
+  socket.destroy();
+  assert.match(received, /"ready":true/);
+  assert.equal(outcome, 'closed', `the worker closed the connection ${Date.now() - started} ms after the request`);
+  // The next client is served: the worker is not stuck on the abandoned one.
+  assert.equal(hook(REPO, root, 'prompt-submit', { session_id: SESSION, cwd: project, prompt: 'how do quokkaflux deploys run' }).status, 0);
+  assert.equal(metricsLines(root).at(-1).hook_path, 'service');
 });

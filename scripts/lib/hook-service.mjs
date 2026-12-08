@@ -19,6 +19,10 @@ export const SOCKET_NAME = 'hook.sock';
 // macOS sun_path is 104 bytes with the terminator; leave room rather than fail at listen time.
 export const MAX_SOCKET_PATH = 100;
 export const PRE_ACCEPT_WINDOW_MS = 100;
+/** How long the worker waits for `go` after its `ready` before it closes the connection (both ends use this). */
+export const GO_WAIT_MS = 1000;
+/** A `ready` taken later than GO_WAIT_MS minus this after the call began may meet a worker that already gave up. */
+export const GO_MARGIN_MS = 200;
 /** hooks/hooks.json's per-hook `timeout`, in ms (pinned by tests/unit/hook-service.test.mjs): the client waits at most this minus 500 ms. */
 export const HARNESS_TIMEOUT_MS = { 'session-start': 2000, 'prompt-submit': 5000, stop: 3000 };
 
@@ -57,6 +61,7 @@ export function lineReader(onLine, onError) {
  */
 export function callHookService({ socketPath, request, deadlineMs, windowMs = PRE_ACCEPT_WINDOW_MS, connect = createConnection }) {
   return new Promise((resolve) => {
+    const startedAt = performance.now();
     let committed = false;
     let settled = false;
     let socket;
@@ -96,6 +101,13 @@ export function callHookService({ socketPath, request, deadlineMs, windowMs = PR
           return;
         }
         if (message.ready === true) {
+          // Review of §11 A4: a client descheduled for a second can read a `ready` the worker has already given up on;
+          // its `go` would then wait out the whole deadline for nothing. The worker's `ready` cannot be older than this
+          // call, so past GO_WAIT_MS - GO_MARGIN_MS from it the worker may have gone: nothing has run, run inline.
+          if (performance.now() - startedAt > GO_WAIT_MS - GO_MARGIN_MS) {
+            finish({ status: 'window', reason: 'ready too late to send go' });
+            return;
+          }
           committed = true;
           clearTimeout(windowTimer);
           deadlineTimer = setTimeout(() => finish({ status: 'timeout' }), Math.max(0, deadlineMs));

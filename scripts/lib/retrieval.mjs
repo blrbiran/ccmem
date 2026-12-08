@@ -253,7 +253,7 @@ export function likeSearch(db, prompt, projectKey, limit, disableScopeIsolation 
        AND decay_status IN ('active', 'probation')
        AND (expires_at IS NULL OR expires_at > (strftime('%s','now') * 1000))
        AND (${clauses})
-     ORDER BY pinned DESC, last_touched_at DESC
+     ORDER BY pinned DESC, last_touched_at DESC, id ASC
      LIMIT ?`
   ).all(...scopeParams, ...values, limit);
 }

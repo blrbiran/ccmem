@@ -69,6 +69,7 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 - **已合本地 main**：`test(daemon): pin exclusive ownership and epoch-fenced consumption (#656)`、`feat(daemon): atomic lock takeover with a per-acquisition epoch (#656)`。`acquireDaemonLock` 读锁行＋接管在同一 `BEGIN IMMEDIATE`，接管 UPDATE 条件于刚读的行并核 affected-rows；每次获取铸新 epoch（`config_kv.daemon_owner_epoch`，无迁移）；心跳/释放按 epoch 条件；新增 `scripts/daemon/owned-write.mjs` 的 `consumeOwnedWrite` 在同一写事务内验 data root（realpath）与 epoch。**hook 写路径、memory_feedback、session_context 零改动**；`consumeOwnedWrite` 尚无生产调用方。全量 `TMPDIR=/tmp env -u ANTHROPIC_API_KEY -u OPENAI_API_KEY -u CCMEM_CLAUDE_P_COMMAND npm test` **1,531／1,531**，合入后 main 同计数（`/tmp/orca-644-verify.mpf5fW/ccmem-{656-full,main-full}.log`）；7 条 clone 变异各打红点名判据（`/tmp/656-slice1-logs/`）。
 - **slice 2 未做**：`recordWriteHistory` 的 spool intake、同事务收据、去重／同字节重放、per-session 顺序、跨轮反馈可见性、Stop 不可变转录窗口。**已知风险**：`admin daemon stop` 的 ESRCH 路径与 launchd bootstrap 直接写锁行、不动 epoch key；slice 2 的围栏须同时要求锁行存在且属该 epoch。设计见 Orca `docs/superpowers/specs/2026-12-04-ccmem-durable-intake-design.md`。
 - 未重启真实 daemon、未写真实库、未跑真模型。
+- **2026-12-08 第三轮（Orca 会话 `35a11b41`）**：本仓零改动。slice 2 仍未开工——设计里的激活门（daemon 崩溃注入、去重与同字节重放、Stop 转录窗口、回滚排空）一轮做不完，且不能半上线；Orca 该轮优先做了 recovery 读路径（~315×）与 SyncSkill 批量推送（~14×/skill）。
 
 ### 1.上一轮 2026-12-04（Orca 会话 `c151418a`）—— GAP 3 设计边界与 #593 文档
 

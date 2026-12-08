@@ -18,7 +18,7 @@ function uniq(values) {
 }
 
 // A node that can run the hooks: node:sqlite opens, with FTS5 (without it retrieval falls back to LIKE).
-export function nodeCanRunHooks(node) {
+function nodeCanRunHooks(node) {
   const probe = "new (require('node:sqlite').DatabaseSync)(':memory:').exec('CREATE VIRTUAL TABLE t USING fts5(x)')";
   const result = spawnSync(node, ['--no-warnings', '--experimental-sqlite', '-e', probe], { stdio: 'ignore', timeout: 10_000 });
   return result.status === 0;

@@ -44,7 +44,7 @@ export function getCodexHome() {
   return process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex');
 }
 
-export function codexEntries({ repoRoot, execPath }) {
+function codexEntries({ repoRoot, execPath }) {
   return EVENTS.map(([event, mode]) => ({
     event,
     group: {

@@ -29,7 +29,7 @@ function parseTags(tags) {
 }
 
 /** #567: what "the same memory" means for import: same scope, same text up to case, Unicode form and whitespace. */
-export function normalizeContent(text) {
+function normalizeContent(text) {
   return String(text ?? '').normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase();
 }
 

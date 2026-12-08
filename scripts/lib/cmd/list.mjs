@@ -1,6 +1,6 @@
 import { loadConfig } from '../config.mjs';
 import { resolveProjectKey } from '../project-key.mjs';
-import { collectInjectionRows, listNeverInjected } from '../recent-injections.mjs';
+import { listNeverInjected } from '../recent-injections.mjs';
 import { retrieveMemories } from '../retrieval.mjs';
 import { maybeRunTier15 } from '../tier15.mjs';
 

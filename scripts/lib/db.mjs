@@ -813,7 +813,7 @@ function assertDaemonStopped(db) {
   throw new Error('stop the running daemon with `ccmem admin daemon stop` before upgrading');
 }
 
-export function runMigration(db, { migrate = false, plan = migrationPlan(db) } = {}) {
+function runMigration(db, { migrate = false, plan = migrationPlan(db) } = {}) {
   const { version, pending, populated } = plan;
   if (!pending.length) return;
   if (populated && !migrate) throw new MigrationRequiredError(version, Number(pending.at(-1).split('_', 1)[0]));
@@ -845,7 +845,7 @@ export function runMigration(db, { migrate = false, plan = migrationPlan(db) } =
   return droppedLegacyFtsTriggers;
 }
 
-export { createMigrationBackup, findReusableMigrationBackup, listMigrationBackups, pruneMigrationBackups, publishMigrationSnapshot };
+export { createMigrationBackup, listMigrationBackups, pruneMigrationBackups, publishMigrationSnapshot };
 
 export function ensureSchema(db, { migrate = false, plan = migrationPlan(db) } = {}) {
   const dropped = runMigration(db, { migrate, plan }) ?? 0;

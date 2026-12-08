@@ -1,8 +1,8 @@
-export function recencyFactor(daysSinceTouched, halfLifeDays) {
+function recencyFactor(daysSinceTouched, halfLifeDays) {
   return Math.pow(0.5, daysSinceTouched / halfLifeDays);
 }
 
-export function effectiveHalfLifeDays(mem) {
+function effectiveHalfLifeDays(mem) {
   if (mem?.temporal_type === 'permanent') {
     return Number.POSITIVE_INFINITY;
   }

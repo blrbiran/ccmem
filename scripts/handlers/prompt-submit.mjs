@@ -9,11 +9,9 @@ import { resolveProjectKey } from '../lib/project-key.mjs';
 import { getNextPromptIdx, writeRecentInjection } from '../lib/recent-injections.mjs';
 import { attributionOf, storableAgent } from '../lib/agents.mjs';
 import { renderRetrievedBlock } from '../lib/render.mjs';
-import { computeAhead, replayAhead, retrieveMemories, sanitizeFtsQuery as sanitizePromptQuery } from '../lib/retrieval.mjs';
+import { computeAhead, replayAhead, retrieveMemories } from '../lib/retrieval.mjs';
 
 const SHADOW_NOTICE = 'ccmem: mode=shadow (read-only diagnostic — no writes, no inject)\n';
-
-export const sanitizeFtsQuery = sanitizePromptQuery;
 
 function upsertSessionContext(db, sessionId, projectKey, agent) {
   if (!sessionId) {

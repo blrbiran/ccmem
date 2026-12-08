@@ -4,7 +4,7 @@ import { normalizeCodexLine, parseCodexLines } from './transcripts/codex.mjs';
 import { normalizeOmpEntry, parseOmpLines, OMP_HEADER_TYPES } from './transcripts/omp.mjs';
 
 // omp and pi write the same session tree (pi without omp's leading title slot, which the header filter skips anyway).
-export function isTreeSession(agent) {
+function isTreeSession(agent) {
   return agent === 'omp' || agent === 'pi';
 }
 
@@ -171,7 +171,7 @@ export function extractEntryText(entry) {
 // The Stop hook stores this as last_message_seq, and summarize_pending slices
 // parseTranscript(path, agent) with it. For codex / omp it is therefore the
 // count of normalized entries the agent's parser returns, not of raw lines.
-export function countTranscriptLinesOf(entries) {
+function countTranscriptLinesOf(entries) {
   return entries.length;
 }
 

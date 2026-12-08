@@ -23,7 +23,7 @@ export class EvalError extends Error {
 }
 
 /** The production store, or anything that is not a dedicated directory, is refused by name. */
-export function assertIsolatedRoot(root) {
+function assertIsolatedRoot(root) {
   const production = path.join(homedir(), '.claude', 'ccmem');
   if (!root || path.resolve(root) === path.resolve(homedir()) || path.resolve(root) === production || root.endsWith('/.claude/ccmem')) {
     throw new EvalError('E_EVAL_DATA_ROOT', 'CCMEM_DATA_ROOT must name an isolated directory, never the production store');
@@ -37,7 +37,7 @@ export function assertIsolatedRoot(root) {
 }
 
 /** Hash, schema and signature checks of the frozen files, each a named refusal before anything is scored. */
-export function verifyBundleFiles(bundleDir, manifest, latestSchema) {
+function verifyBundleFiles(bundleDir, manifest, latestSchema) {
   for (const [name, expected] of Object.entries(manifest.files ?? {})) {
     const file = path.join(bundleDir, name);
     if (!existsSync(file)) throw new EvalError('E_EVAL_BUNDLE', `${name} is missing`);
@@ -131,7 +131,7 @@ function gap2Query(prompt, segmenter) {
   return { query, bucket: query ? 'han-eligible' : 'han-empty' };
 }
 
-export const armConfig = (config, arm) => ({
+const armConfig = (config, arm) => ({
   ...config,
   retrieval: {
     ...config.retrieval,

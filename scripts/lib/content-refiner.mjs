@@ -12,27 +12,6 @@ function refinerSchema(maxChars) {
   };
 }
 
-export function truncateAtWordBoundary(text, maxChars = 500) {
-  const value = String(text ?? '').trim();
-  if (value.length <= maxChars) {
-    return value;
-  }
-
-  const raw = value.slice(0, maxChars);
-  const boundary = Math.max(
-    raw.lastIndexOf(' '),
-    raw.lastIndexOf('\n'),
-    raw.lastIndexOf('。'),
-    raw.lastIndexOf('，'),
-    raw.lastIndexOf('.'),
-    raw.lastIndexOf(','),
-    raw.lastIndexOf('!'),
-    raw.lastIndexOf('?')
-  );
-  const cut = boundary >= Math.floor(maxChars * 0.6) ? raw.slice(0, boundary) : raw;
-  return cut.trimEnd();
-}
-
 // True for a call that failed because the backend could not answer now --
 // exhausted (claude-p.mjs sets error.exhaustion), rate-limited (retryAfter) or
 // timed out -- as opposed to one that answered badly. Such a failure says

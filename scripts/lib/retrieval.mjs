@@ -75,7 +75,7 @@ function lexicalTermHits(content, tokens) {
  * trigrams, not words, so it cannot answer this. The MATCH query keeps only words of 3+ characters, because the
  * trigram tokenizer matches nothing shorter.
  */
-export function discriminativeTerms(db, promptText, projectKey, config, disableScopeIsolation = false) {
+function discriminativeTerms(db, promptText, projectKey, config, disableScopeIsolation = false) {
   const candidates = tokenize(promptText).filter((token) => !STOP_WORDS.has(token)).slice(0, 20);
   let tokens = candidates;
   const maxDf = Number(config?.retrieval?.fts?.max_df_ratio ?? 0.2);
@@ -160,11 +160,11 @@ export function tokenize(text) {
   return [...new Set(tokens)].slice(0, 200);
 }
 
-export function extractShortTokens(text, maxTerms = 5) {
+function extractShortTokens(text, maxTerms = 5) {
   return tokenize(text).slice(0, Math.max(1, Number(maxTerms ?? 5)));
 }
 
-export function jaccardSimilarity(a, b) {
+function jaccardSimilarity(a, b) {
   const setA = a instanceof Set ? a : new Set(a);
   const setB = b instanceof Set ? b : new Set(b);
   if (setA.size === 0 && setB.size === 0) {
@@ -295,7 +295,7 @@ export function legacySubstringSearch(db, prompt, projectKey, limit, disableScop
     .slice(0, limit);
 }
 
-export function dedupeMerge(left, right) {
+function dedupeMerge(left, right) {
   const merged = [];
   const seen = new Set();
   for (const row of [...left, ...right]) {

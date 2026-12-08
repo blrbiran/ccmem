@@ -15,10 +15,10 @@ import path from 'node:path';
  * the prompt is then handled once, by the client. After `go` the client never runs inline.
  */
 export const PROTOCOL_VERSION = 1;
-export const SOCKET_NAME = 'hook.sock';
+const SOCKET_NAME = 'hook.sock';
 // macOS sun_path is 104 bytes with the terminator; leave room rather than fail at listen time.
-export const MAX_SOCKET_PATH = 100;
-export const PRE_ACCEPT_WINDOW_MS = 100;
+const MAX_SOCKET_PATH = 100;
+const PRE_ACCEPT_WINDOW_MS = 100;
 /** How long the worker waits for `go` after its `ready` before it closes the connection (both ends use this). */
 export const GO_WAIT_MS = 1000;
 /** A `ready` taken later than GO_WAIT_MS minus this after the call began may meet a worker that already gave up. */

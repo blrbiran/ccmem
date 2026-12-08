@@ -541,6 +541,33 @@ function shadowOrSelection(db, ctx) {
   }
 }
 
+/**
+ * Path A's vectors, read the way they always were: every eligible vector, cosined, top `k` by cosine (stable sort over
+ * the SELECT's order). vector-index.mjs answers the same question from memory; this is the oracle it is tested against.
+ */
+export const SCAN_VECTORS = {
+  query(db, { sig, queryVec, scopeSql, scopeParams, k }) {
+    const allVecs = db.prepare(
+      `SELECT id, embedding
+       FROM memories
+       WHERE embedding IS NOT NULL AND embedding_sig = ?
+         AND status = 'active'
+         AND decay_status IN ('active', 'probation')
+         AND (expires_at IS NULL OR expires_at > (strftime('%s','now') * 1000))
+         ${scopeSql}
+       ORDER BY id`
+    ).all(sig, ...scopeParams);
+    const tCosine = Date.now();
+    const cosineScores = new Map();
+    for (const row of allVecs) {
+      cosineScores.set(row.id, cosineSimilarity(queryVec, blobToVec(row.embedding)));
+    }
+    const cosineMs = Date.now() - tCosine;
+    const topIds = [...cosineScores.entries()].sort((a, b) => b[1] - a[1]).slice(0, k).map(([id]) => id);
+    return { cosineScores, topIds, pool: allVecs.length, cosineMs };
+  }
+};
+
 export async function retrieveMemories(db, prompt, projectKey, config, options = {}) {
   // Computed once and shared by every query below (including the copy of the
   // lexical block further down and the vector-candidate query) — this is the
@@ -675,15 +702,9 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
   const tDbRead = Date.now();
   const vecScopeClause = disableScopeIsolation ? '' : "AND (scope = 'global' OR project_key = ?)";
   const vecScopeParams = disableScopeIsolation ? [] : [projectKey];
-  const allVecs = db.prepare(
-    `SELECT id, embedding
-     FROM memories
-     WHERE embedding IS NOT NULL AND embedding_sig = ?
-       AND status = 'active'
-       AND decay_status IN ('active', 'probation')
-       AND (expires_at IS NULL OR expires_at > (strftime('%s','now') * 1000))
-       ${vecScopeClause}`
-  ).all(sig, ...vecScopeParams);
+  const vectors = options?.vectorIndex ?? SCAN_VECTORS;
+  const { cosineScores, topIds: cosineTopIds, pool: candidatePool, cosineMs } =
+    vectors.query(db, { sig, queryVec, scopeSql: vecScopeClause, scopeParams: vecScopeParams, k: limit * 2 });
   // Same population vec_backfill will actually touch (status/decay_status
   // predicate matches its candidate query verbatim) — otherwise archived,
   // deleted, or quarantined rows inflate this count with vectors that will
@@ -694,17 +715,9 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
        AND status = 'active'
        AND decay_status IN ('active', 'probation')`
   ).get(sig).n;
-  const dbReadMs = Date.now() - tDbRead;
-
-  const tCosine = Date.now();
-  const cosineScores = new Map();
-  for (const row of allVecs) {
-    cosineScores.set(row.id, cosineSimilarity(queryVec, blobToVec(row.embedding)));
-  }
-  const cosineMs = Date.now() - tCosine;
+  const dbReadMs = Date.now() - tDbRead - cosineMs;
 
   const candidateIds = new Set(candidateRows.map((row) => row.id));
-  const cosineTopIds = [...cosineScores.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit * 2).map(([id]) => id);
   for (const id of cosineTopIds) {
     candidateIds.add(id);
   }
@@ -777,7 +790,7 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
       embedMs,
       dbReadMs,
       cosineMs,
-      candidatePool: allVecs.length,
+      candidatePool,
       retrieval_stale_vecs: staleVecs
     }
   };

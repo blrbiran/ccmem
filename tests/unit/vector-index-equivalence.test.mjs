@@ -1,0 +1,165 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+process.env.CCMEM_TEST_MODE = '1';
+process.env.CCMEM_DATA_ROOT = mkdtempSync(path.join(tmpdir(), 'ccmem-vector-index-'));
+test.after(() => rmSync(process.env.CCMEM_DATA_ROOT, { recursive: true, force: true }));
+
+const { openDb, getDbPath } = await import('../../scripts/lib/db.mjs');
+const { DatabaseSync } = await import('node:sqlite');
+const { SCAN_VECTORS } = await import('../../scripts/lib/retrieval.mjs');
+const { createVectorIndex } = await import('../../scripts/lib/vector-index.mjs');
+
+/**
+ * Spec 2026-12-09-warm-hook-service-design.md §4. The warm service answers path A's vector question from memory; the
+ * person must get exactly the memories the scan would have given them. The scan (SCAN_VECTORS) is the oracle: same
+ * top-k ids in the same order, the same cosine for every id downstream asks about (undefined for an ineligible one),
+ * the same pool count -- after every kind of write the store sees, including the ones that do not bump updated_at.
+ */
+const SIG = 'test:vec:8';
+const OTHER_SIG = 'test:vec-other:8';
+const PROJECT = 'github.com/acme/widgets';
+const DIM = 8;
+
+let seed = 42;
+function rand() {
+  seed = (seed * 1103515245 + 12345) % 2147483648;
+  return seed / 2147483648;
+}
+function vec() {
+  return Float32Array.from({ length: DIM }, () => rand() * 2 - 1);
+}
+function blob(v) {
+  return Buffer.from(v.buffer, v.byteOffset, v.byteLength);
+}
+
+let clock = 1_800_000_000_000;
+function insert(db, { v = vec(), sig = SIG, scope = 'global', projectKey = null, status = 'active', decay = 'active', expiresAt = null } = {}) {
+  clock += 1;
+  return Number(db.prepare(
+    `INSERT INTO memories (scope, project_key, type, content, source, status, decay_status, expires_at,
+       embedding, embedding_sig, last_touched_at, created_at, updated_at)
+     VALUES (?, ?, 'fact', ?, 'user_explicit', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
+  ).get(scope, projectKey, `row ${clock}`, status, decay, expiresAt, v === null ? null : blob(v), v === null ? null : sig,
+    clock, clock, clock).id);
+}
+
+function assertSame(db, index, label) {
+  for (const disableScope of [false, true]) {
+    const scopeSql = disableScope ? '' : "AND (scope = 'global' OR project_key = ?)";
+    const scopeParams = disableScope ? [] : [PROJECT];
+    for (let q = 0; q < 6; q += 1) {
+      const queryVec = q === 0 ? Float32Array.from({ length: DIM }, () => 0) : vec();
+      for (const k of [1, 4, 12, 500]) {
+        const args = { sig: SIG, queryVec, scopeSql, scopeParams, k };
+        const want = SCAN_VECTORS.query(db, args);
+        const got = index.query(db, args);
+        const where = `${label} (scope ${disableScope ? 'off' : 'on'}, query ${q}, k ${k})`;
+        assert.deepEqual(got.topIds, want.topIds, `top ids ${where}`);
+        assert.equal(got.pool, want.pool, `pool ${where}`);
+        const allIds = db.prepare('SELECT id FROM memories').all().map((row) => row.id);
+        for (const id of [...allIds, 999_999]) {
+          // Object.is: bit-identical, not merely close.
+          assert.ok(Object.is(got.cosineScores.get(id), want.cosineScores.get(id)), `cosine of ${id} ${where}: ${got.cosineScores.get(id)} vs ${want.cosineScores.get(id)}`);
+        }
+      }
+    }
+  }
+}
+
+test('the resident index gives the scan its answer, bit for bit, through every kind of write', () => {
+  const db = openDb();
+  const index = createVectorIndex({ open: () => new DatabaseSync(getDbPath(), { readOnly: true }) });
+  try {
+    const tie = vec();
+    const ids = [];
+    for (let i = 0; i < 40; i += 1) ids.push(insert(db, { scope: i % 3 === 0 ? 'project' : 'global', projectKey: i % 3 === 0 ? (i % 2 ? PROJECT : 'other/repo') : null }));
+    // Ties: equal vectors must come back in id order, as the scan's stable sort over its SELECT gives them.
+    for (let i = 0; i < 5; i += 1) ids.push(insert(db, { v: tie }));
+    insert(db, { status: 'superseded' });
+    insert(db, { decay: 'archived' });
+    insert(db, { decay: 'probation' });
+    insert(db, { expiresAt: 1 });
+    insert(db, { expiresAt: 9_999_999_999_999 });
+    insert(db, { sig: OTHER_SIG });
+    insert(db, { v: null });
+    assertSame(db, index, 'cold');
+    assertSame(db, index, 'warm, nothing changed');
+
+    // New rows after the index was built.
+    ids.push(insert(db), insert(db, { v: tie }));
+    assertSame(db, index, 'after inserts');
+
+    // A re-embed, the way vec-backfill writes it: vector, signature and updated_at together.
+    clock += 1;
+    db.prepare('UPDATE memories SET embedding = ?, embedding_sig = ?, updated_at = ? WHERE id = ?').run(blob(tie), SIG, clock, ids[3]);
+    assertSame(db, index, 'after a re-embed');
+
+    // Writes that do NOT bump updated_at (expiry.mjs, daily-maintenance.mjs, alias.mjs do these).
+    db.prepare(`UPDATE memories SET decay_status = 'archived' WHERE id = ?`).run(ids[4]);
+    db.prepare(`UPDATE memories SET status = 'superseded' WHERE id = ?`).run(ids[5]);
+    db.prepare(`UPDATE memories SET expires_at = 1 WHERE id = ?`).run(ids[6]);
+    db.prepare(`UPDATE memories SET scope = 'project', project_key = 'other/repo' WHERE id = ?`).run(ids[7]);
+    db.prepare(`UPDATE memories SET decay_status = 'active' WHERE decay_status = 'archived' AND id <> ?`).run(ids[4]);
+    assertSame(db, index, 'after eligibility flips without updated_at');
+
+    // A vector removed, a row deleted, a row moved to another signature (as admin semantic and backfill do).
+    db.prepare('UPDATE memories SET embedding = NULL WHERE id = ?').run(ids[8]);
+    db.prepare('DELETE FROM memories WHERE id = ?').run(ids[9]);
+    clock += 1;
+    db.prepare('UPDATE memories SET embedding_sig = ?, updated_at = ? WHERE id = ?').run(OTHER_SIG, clock, ids[10]);
+    assertSame(db, index, 'after removals');
+
+    // A writer whose clock stepped back a day, and two writes stamped with the same millisecond (review finding 4).
+    db.prepare('UPDATE memories SET embedding = ?, updated_at = ? WHERE id = ?').run(blob(vec()), clock - 86_400_000, ids[11]);
+    assertSame(db, index, 'after a re-embed stamped a day in the past');
+    clock += 1;
+    db.prepare('UPDATE memories SET embedding = ?, updated_at = ? WHERE id = ?').run(blob(vec()), clock, ids[12]);
+    assertSame(db, index, 'after one write at T');
+    db.prepare('UPDATE memories SET embedding = ?, updated_at = ? WHERE id = ?').run(blob(vec()), clock, ids[13]);
+    assertSame(db, index, 'after a second write at the same T');
+  } finally {
+    index.close();
+    db.close();
+  }
+});
+
+test('a different signature is a different store: the index rebuilds instead of mixing spaces', () => {
+  const db = openDb();
+  const index = createVectorIndex({ open: () => new DatabaseSync(getDbPath(), { readOnly: true }) });
+  try {
+    for (let i = 0; i < 10; i += 1) insert(db, { sig: OTHER_SIG });
+    const args = { sig: OTHER_SIG, queryVec: vec(), scopeSql: '', scopeParams: [], k: 5 };
+    assert.deepEqual(index.query(db, args).topIds, SCAN_VECTORS.query(db, args).topIds);
+    const back = { ...args, sig: SIG };
+    assert.deepEqual(index.query(db, back).topIds, SCAN_VECTORS.query(db, back).topIds);
+    assert.equal(index.query(db, back).pool, SCAN_VECTORS.query(db, back).pool);
+  } finally {
+    index.close();
+    db.close();
+  }
+});
+
+test('when every top-scoring row is ineligible the walk goes past its sorted head and still matches the scan', () => {
+  const db = openDb();
+  const index = createVectorIndex({ open: () => new DatabaseSync(getDbPath(), { readOnly: true }) });
+  try {
+    const target = vec();
+    // 300 rows that score highest of all but are archived: the first 8k candidates are all refused.
+    for (let i = 0; i < 300; i += 1) insert(db, { v: target, decay: 'archived' });
+    for (let i = 0; i < 40; i += 1) insert(db);
+    for (const k of [1, 4, 12]) {
+      const args = { sig: SIG, queryVec: target, scopeSql: '', scopeParams: [], k };
+      const want = SCAN_VECTORS.query(db, args);
+      const got = index.query(db, args);
+      assert.equal(want.topIds.length, k, 'the scan found k eligible rows below the archived ones');
+      assert.deepEqual(got.topIds, want.topIds, `k ${k}`);
+    }
+  } finally {
+    index.close();
+    db.close();
+  }
+});

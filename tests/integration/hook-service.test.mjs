@@ -270,3 +270,42 @@ test('the service builds the resident vectors before it listens: the first promp
   assert.equal(hook(REPO, root, 'prompt-submit', input).status, 0);
   assert.equal(metricsLines(root).at(-1).service_index_rows_read, 1, 'one new vector, one read');
 });
+
+test('client: a `ready` that arrived while the client was not running is taken, not read as the window (spec §11 A4)', async (t) => {
+  // Live, a third of the hooks ran inline after "no ready within the pre-accept window" with no other request in the
+  // worker, on a machine at load 100-190 over 10 cores. A process descheduled past the window wakes with the window
+  // timer due AND the worker's answer readable; Node runs timers before I/O, so the answer used to lose. Here the
+  // client's thread is held for 300 ms while the worker's `ready` (sent 50 ms after the request) lands.
+  const child = spawn(process.execPath, ['-e', `
+    const { createServer } = require('node:net');
+    const dir = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'ccmem-hs-sched-'));
+    const socketPath = require('node:path').join(dir, 'hook.sock');
+    createServer((socket) => {
+      let buffer = '';
+      socket.on('data', (chunk) => {
+        buffer += chunk;
+        for (let at; (at = buffer.indexOf('\\n')) !== -1; buffer = buffer.slice(at + 1)) {
+          const message = JSON.parse(buffer.slice(0, at));
+          if (message.go) socket.end(JSON.stringify({ done: { kind: 'none' }, stderr: [] }) + '\\n');
+          else { process.stdout.write('got\\n'); setTimeout(() => socket.write(JSON.stringify({ ready: true }) + '\\n'), 50); }
+        }
+      });
+    }).listen(socketPath, () => process.stdout.write(socketPath + '\\n'));
+  `], { stdio: ['ignore', 'pipe', 'inherit'] });
+  t.after(() => child.kill());
+  child.stdout.setEncoding('utf8');
+  const lines = [];
+  const next = () => new Promise((resolve) => {
+    if (lines.length) return resolve(lines.shift());
+    child.stdout.once('data', (chunk) => {
+      lines.push(...chunk.split('\n').filter(Boolean));
+      resolve(lines.shift());
+    });
+  });
+  const socketPath = await next();
+  const answer = callHookService({ socketPath, request: { v: 1 }, deadlineMs: 5000, windowMs: 100 });
+  assert.equal(await next(), 'got');
+  const until = Date.now() + 300;
+  while (Date.now() < until);
+  assert.equal((await answer).status, 'ok');
+});

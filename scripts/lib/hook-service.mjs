@@ -68,7 +68,12 @@ export function callHookService({ socketPath, request, deadlineMs, windowMs = PR
       socket?.destroy();
       resolve(answer);
     };
-    const windowTimer = setTimeout(() => finish({ status: 'window', reason: 'no ready within the pre-accept window' }), windowMs);
+    // Spec §11 A4: a client the machine did not schedule for longer than the window wakes with this timer due and the
+    // worker's `ready` already readable. Timers run before I/O within a loop turn, so the verdict waits for this turn's
+    // I/O: a `ready` that has arrived is taken, one that has not still means the window. `go` stays the only commit.
+    const windowTimer = setTimeout(() => setImmediate(() => {
+      if (!committed) finish({ status: 'window', reason: 'no ready within the pre-accept window' });
+    }), windowMs);
     let deadlineTimer = null;
 
     try {

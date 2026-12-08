@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 process.env.CCMEM_DATA_ROOT = mkdtempSync(path.join(tmpdir(), 'ccmem-embed-overlap-'));
+// The hook reads its config from the data root; an inherited CCMEM_CONFIG_PATH would point it elsewhere.
+delete process.env.CCMEM_CONFIG_PATH;
 test.after(() => rmSync(process.env.CCMEM_DATA_ROOT, { recursive: true, force: true }));
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
@@ -16,10 +18,13 @@ const { handlePromptSubmit } = await import('../../scripts/handlers/prompt-submi
  * Spec 2026-12-09 §11 A2. The embedding request is the prompt hook's one wait on the network (~60 ms of ollama); the
  * reads that do not need its vector -- the lexical candidates, the stable rows -- run while it is in flight. That only
  * saves anything if the request has LEFT the process before the thread goes busy: a request still queued in the event
- * loop is sent after the busy work, and the two run back to back as before. So: a fake ollama in another process notes
- * when the prompt's request arrives; the in-flight work notes when it starts; the request must come first.
+ * loop is sent after the busy work, and the two run back to back as before. So: a fake ollama in another process drops a
+ * marker file when the prompt's request arrives, and the in-flight work -- the thread busy, its event loop stopped --
+ * must see that file appear. No clocks are compared.
  */
 function startFakeOllama(t) {
+  const marker = path.join(mkdtempSync(path.join(tmpdir(), 'ccmem-embed-marker-')), 'arrived');
+  t.after(() => rmSync(path.dirname(marker), { recursive: true, force: true }));
   const child = spawn(process.execPath, ['-e', `
     const { createServer } = require('node:http');
     const server = createServer((req, res) => {
@@ -32,7 +37,10 @@ function startFakeOllama(t) {
         }, delay);
         if (req.url === '/api/tags') return reply({ models: [{ name: 'fake:latest' }] });
         const input = JSON.parse(body).input;
-        if (input.some((text) => text.includes('quokkaflux'))) process.stdout.write('arrived ' + Date.now() + '\\n');
+        if (input.some((text) => text.includes('quokkaflux'))) {
+          require('node:fs').writeFileSync(${JSON.stringify(marker)}, '');
+          process.stdout.write('arrived ' + Date.now() + '\\n');
+        }
         reply({ embeddings: input.map(() => [0.1, 0.2, 0.3, 0.4]) }, 300);
       });
     });
@@ -50,7 +58,8 @@ function startFakeOllama(t) {
   });
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk) => { out += chunk; });
-  return { port: seen('port '), arrived: () => seen('arrived ') };
+  const within = (promise, label) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`no ${label} from the fake ollama in 5 s`)), 5000))]);
+  return { marker, port: within(seen('port '), 'port'), arrived: () => within(seen('arrived '), 'request') };
 }
 
 test('the embedding request has left the process before the reads that overlap it start', async (t) => {
@@ -59,20 +68,20 @@ test('the embedding request has left the process before the reads that overlap i
   const config = { embedding: { enabled: true, provider: 'ollama', ollama_base_url: `http://127.0.0.1:${port}`, ollama_model: 'fake', ollama_dim: 4 } };
   const db = openDb();
   t.after(() => db.close());
-  let busyFrom = null;
+  let ran = false;
+  let seenWhileBusy = false;
   const result = await retrieveMemories(db, 'how do quokkaflux deploys run', 'github.com/acme/widgets', config, {
     whileEmbedding: () => {
-      busyFrom = Date.now();
-      // The thread is busy for longer than the fake takes to answer: if the request were still queued, it would arrive
-      // after this.
-      const until = Date.now() + 200;
-      while (Date.now() < until);
+      ran = true;
+      // The thread stays busy (its event loop cannot send anything) until the fake has the request, or 2 s: a request
+      // still queued here can only arrive after this returns.
+      const until = Date.now() + 2000;
+      while (!seenWhileBusy && Date.now() < until) seenWhileBusy = existsSync(fake.marker);
     }
   });
   assert.equal(result.retrievalPath, 'A', 'the prompt was embedded');
-  assert.notEqual(busyFrom, null, 'the in-flight work ran');
-  const arrived = await fake.arrived();
-  assert.ok(arrived <= busyFrom, `the request arrived at ${arrived}, the busy work started at ${busyFrom}`);
+  assert.ok(ran, 'the in-flight work ran');
+  assert.ok(seenWhileBusy, 'the request reached the provider while the in-flight work held the thread');
 });
 
 test('a read made while the request was in flight fails where it used to: the hook still reports the file write failed', async (t) => {
@@ -107,4 +116,36 @@ test('a read made while the request was in flight fails where it used to: the ho
   assert.ok(await fake.arrived(), 'the prompt was sent to the provider, so the stable rows were read while it was in flight');
   assert.equal(result._metricFields.context_file_bytes, -1);
   assert.match(stderr.join(''), /context file write failed \(no such table: injection_cache\)/);
+});
+
+test('a lexical read made while the request was in flight fails where it used to: after the vector is cached (review of §11 A2)', async (t) => {
+  // The FTS/LIKE candidates used to be read after the embedding's bookkeeping (circuit, query cache). Read early, an
+  // error from them must still surface there -- with that bookkeeping done -- not before it and not swallowed.
+  const fake = startFakeOllama(t);
+  const port = await fake.port;
+  const config = { embedding: { enabled: true, provider: 'ollama', ollama_base_url: `http://127.0.0.1:${port}`, ollama_model: 'fake', ollama_dim: 4 } };
+  const real = openDb();
+  t.after(() => real.close());
+  const failing = new Proxy(real, {
+    get(target, prop) {
+      if (prop === 'prepare') {
+        return (sql) => {
+          if (/content LIKE \?/.test(sql)) throw new Error('SQLITE_IOERR on the LIKE read (injected)');
+          return target.prepare(sql);
+        };
+      }
+      const value = target[prop];
+      return typeof value === 'function' ? value.bind(target) : value;
+    }
+  });
+  const cached = () => real.prepare('SELECT COUNT(*) AS n FROM query_embedding_cache').get().n;
+  const before = cached();
+  // A prompt no other test embedded (a cache hit would skip the request and the early read), with no FTS match, so
+  // the LIKE fallback runs.
+  await assert.rejects(
+    retrieveMemories(failing, 'which quokkaflux canaries fail', 'github.com/acme/widgets', config, {}),
+    /LIKE read \(injected\)/
+  );
+  assert.ok(await fake.arrived(), 'the prompt was sent, so the LIKE read was made while it was in flight');
+  assert.equal(cached(), before + 1, 'the vector was cached before the error surfaced, as when the read came after it');
 });

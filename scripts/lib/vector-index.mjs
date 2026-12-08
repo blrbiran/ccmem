@@ -11,12 +11,11 @@ import { blobToVec, cosineWithNorms, squaredNorm } from './embedding/cosine.mjs'
  */
 
 // The scan's predicate minus expiry: every column it reads sits before the embedding blob in the row (or in
-// idx_memories_embedding_sig), so evaluating it over the store reads no overflow page. A superset of the eligible rows.
+// idx_memories_embedding_sig), so filtering on it reads no overflow page. A superset of the eligible rows; expiry
+// (`expires_at`, after the blob) is read only for the rows it keeps.
 const CHEAP_ELIGIBLE = `embedding IS NOT NULL AND embedding_sig = ?
        AND status = 'active'
        AND decay_status IN ('active', 'probation')`;
-const ELIGIBLE = `${CHEAP_ELIGIBLE}
-       AND (expires_at IS NULL OR expires_at > ?)`;
 
 /** Rows deleted from the store are never returned (the eligibility check fails); dropping them only frees memory. */
 const SWEEP_GONE_EVERY_MS = 10 * 60_000;
@@ -33,8 +32,16 @@ export function createVectorIndex({ open, now = Date.now }) {
   let sig = null;
   let dataVersion = null;
   let sweptAt = 0;
+  // Spec §11 A3: the vectors live in one contiguous Float32Array, `dim` floats a slot, with each slot's sqrt(squared
+  // norm) beside it -- one pass over memory instead of a Map of small arrays. A vector whose length is not `dim` (the
+  // first vector's) is kept apart in `odd` and scored the old way, so a malformed row scores exactly as the scan scores it.
+  let dim = 0;
+  let vecs = new Float32Array(0);
+  let sqrtNorms = new Float64Array(0);
+  let slotOf = new Map();
+  let freeSlots = [];
   // id -> { vec, norm }
-  let rows = new Map();
+  let odd = new Map();
   // Statements compiled once per connection: a refresh re-reads every row whose updated_at moved, and feedback moves a
   // handful on every prompt.
   let statements = null;
@@ -54,17 +61,95 @@ export function createVectorIndex({ open, now = Date.now }) {
     return conn;
   }
 
+  function forget(id) {
+    const slot = slotOf.get(id);
+    if (slot !== undefined) {
+      slotOf.delete(id);
+      freeSlots.push(slot);
+    }
+    odd.delete(id);
+  }
+
+  function slotFor(id) {
+    let slot = slotOf.get(id);
+    if (slot !== undefined) return slot;
+    slot = freeSlots.length ? freeSlots.pop() : slotOf.size + freeSlots.length;
+    if ((slot + 1) * dim > vecs.length) {
+      const capacity = Math.max(1024, (slot + 1) * 2);
+      const grown = new Float32Array(capacity * dim);
+      grown.set(vecs);
+      vecs = grown;
+      const grownNorms = new Float64Array(capacity);
+      grownNorms.set(sqrtNorms);
+      sqrtNorms = grownNorms;
+    }
+    slotOf.set(id, slot);
+    return slot;
+  }
+
+  function hold(id, vec) {
+    if (dim === 0 && vec.length > 0) dim = vec.length;
+    if (vec.length === 0 || vec.length !== dim) {
+      forget(id);
+      odd.set(id, { vec, norm: squaredNorm(vec) });
+      return;
+    }
+    odd.delete(id);
+    const slot = slotFor(id);
+    vecs.set(vec, slot * dim);
+    sqrtNorms[slot] = Math.sqrt(squaredNorm(vec));
+  }
+
+  function held(id) {
+    return slotOf.has(id) || odd.has(id);
+  }
+
   function load(_db, id) {
     const row = statements.row.get(id);
     if (!row || row.embedding == null || row.embedding_sig !== sig) {
-      rows.delete(id);
+      forget(id);
       statements.drop.run(id);
       return;
     }
     rowsRead += 1;
-    const vec = blobToVec(row.embedding);
-    rows.set(id, { vec, norm: squaredNorm(vec) });
+    hold(id, blobToVec(row.embedding));
     statements.hold.run(id, row.updated_at);
+  }
+
+  function reset() {
+    dim = 0;
+    vecs = new Float32Array(0);
+    sqrtNorms = new Float64Array(0);
+    slotOf = new Map();
+    freeSlots = [];
+    odd = new Map();
+  }
+
+  /**
+   * cosineSimilarity(queryVec, vector of `id`), bit for bit: the same products summed in the same order, and
+   * sqrt(a)*sqrt(b) with each sqrt computed once (Math.sqrt is correctly rounded, so the stored one is the same number).
+   */
+  function scorer(queryVec) {
+    // cosineSimilarity answers 0 for a missing vector, a length mismatch, an empty vector or a zero norm.
+    const queryNorm = queryVec ? squaredNorm(queryVec) : 0;
+    const sqrtQuery = Math.sqrt(queryNorm);
+    const n = dim;
+    const usable = Boolean(queryVec) && n > 0 && queryVec.length === n && queryNorm !== 0;
+    return (id) => {
+      const slot = slotOf.get(id);
+      if (slot === undefined) {
+        const other = odd.get(id);
+        return other ? cosineWithNorms(queryVec, queryNorm, other.vec, other.norm) : 0;
+      }
+      const sqrtNorm = sqrtNorms[slot];
+      if (!usable || sqrtNorm === 0) return 0;
+      const offset = slot * n;
+      let dot = 0;
+      for (let i = 0; i < n; i += 1) {
+        dot += queryVec[i] * vecs[offset + i];
+      }
+      return dot / (sqrtQuery * sqrtNorm);
+    };
   }
 
   /**
@@ -76,7 +161,7 @@ export function createVectorIndex({ open, now = Date.now }) {
     if (currentSig === sig && version === dataVersion) return;
     if (currentSig !== sig) {
       sig = currentSig;
-      rows = new Map();
+      reset();
       db.exec('DELETE FROM temp.vector_index_held');
       sweptAt = now();
     }
@@ -99,69 +184,52 @@ export function createVectorIndex({ open, now = Date.now }) {
   /**
    * The scan's `cosineScores` (only `.get` is read) and its top `k` ids by (cosine desc, id asc), plus the eligible
    * count it reports as candidatePool. `scopeSql`/`scopeParams` are retrieveMemories' own scope clause and values.
+   *
+   * Spec §11 A3: one statement lists the cheap superset with each row's expiry verdict, so the pool, the walk and
+   * `get` read eligibility from it -- the scan's predicate split in two, evaluated with one `now` in one snapshot, as
+   * the scan's single statement does -- instead of a COUNT over the store plus a primary-key lookup per candidate.
    */
   function query(_callerDb, { sig: currentSig, queryVec, scopeSql, scopeParams, k }) {
     const db = connect();
     db.exec('BEGIN');
-    let committed = false;
     try {
       refresh(db, currentSig);
       // One `now` for the whole query: the scan is one statement, so it reads one.
       const nowMs = Number(db.prepare(`SELECT strftime('%s','now') * 1000 AS t`).get().t);
-      const eligibleStmt = db.prepare(`SELECT 1 AS ok FROM memories WHERE id = ? AND ${ELIGIBLE} ${scopeSql}`);
-      const pool = Number(db.prepare(`SELECT COUNT(*) AS n FROM memories WHERE ${ELIGIBLE} ${scopeSql}`)
-        .get(currentSig, nowMs, ...scopeParams).n);
-      const verdicts = new Map();
-      const eligible = (id) => {
-        let ok = verdicts.get(id);
-        if (ok === undefined) {
-          ok = eligibleStmt.get(id, currentSig, nowMs, ...scopeParams) !== undefined;
-          verdicts.set(id, ok);
-        }
-        return ok;
-      };
-
       const tCosine = Date.now();
-      const queryNorm = squaredNorm(queryVec);
-      const ids = db.prepare(`SELECT id FROM memories WHERE ${CHEAP_ELIGIBLE} ${scopeSql}`)
-        .all(currentSig, ...scopeParams).map((row) => row.id);
-      const scores = new Float64Array(ids.length);
-      for (let i = 0; i < ids.length; i += 1) {
-        let held = rows.get(ids[i]);
-        if (!held) {
+      const listed = db.prepare(
+        `SELECT id, (expires_at IS NULL OR expires_at > ?) AS live FROM memories WHERE ${CHEAP_ELIGIBLE} ${scopeSql}`
+      ).all(nowMs, currentSig, ...scopeParams);
+      const score = scorer(queryVec);
+      const n = listed.length;
+      const ids = new Array(n);
+      const scores = new Float64Array(n);
+      const live = [];
+      for (let i = 0; i < n; i += 1) {
+        const id = listed[i].id;
+        ids[i] = id;
+        if (!held(id)) {
           // Inside this snapshot refresh has loaded every current-signature vector; read rather than guess.
-          load(db, ids[i]);
-          held = rows.get(ids[i]);
+          load(db, id);
         }
-        scores[i] = held ? cosineWithNorms(queryVec, queryNorm, held.vec, held.norm) : 0;
+        scores[i] = score(id);
+        if (listed[i].live === 1) live.push(i);
       }
       const cosineMs = Date.now() - tCosine;
-      const topIds = [];
-      const known = new Map();
-      for (const i of topOrder(ids, scores, k, (index) => eligible(ids[index]))) {
-        topIds.push(ids[i]);
-        known.set(ids[i], scores[i]);
-      }
-      const scoreOf = (id) => {
-        const held = rows.get(id);
-        return held ? cosineWithNorms(queryVec, queryNorm, held.vec, held.norm) : 0;
-      };
       db.exec('COMMIT');
-      committed = true;
+      const compare = (a, b) => (scores[b] - scores[a]) || (ids[a] - ids[b]);
+      const topIds = selectHead(live, Math.min(k, live.length), compare).sort(compare).map((i) => ids[i]);
+      let eligibleAt = null;
       const cosineScores = {
         get(id) {
-          if (known.has(id)) return known.get(id);
-          if (!eligible(id)) return undefined;
-          const score = scoreOf(id);
-          known.set(id, score);
-          return score;
+          if (eligibleAt === null) eligibleAt = new Map(live.map((i) => [ids[i], i]));
+          const i = eligibleAt.get(id);
+          return i === undefined ? undefined : scores[i];
         }
       };
-      return { cosineScores, topIds, pool, cosineMs };
+      return { cosineScores, topIds, pool: live.length, cosineMs };
     } catch (error) {
-      if (!committed) {
-        try { db.exec('ROLLBACK'); } catch {}
-      }
+      try { db.exec('ROLLBACK'); } catch {}
       throw error;
     }
   }
@@ -188,33 +256,10 @@ export function createVectorIndex({ open, now = Date.now }) {
     conn = null;
     statements = null;
     sig = null;
-    rows = new Map();
+    reset();
   }
 
-  return { query, warm, close, size: () => rows.size, rowsRead: () => rowsRead };
-}
-
-/**
- * Indices of the first `k` entries accepted by `keep`, in (score desc, id asc) order -- the scan's stable sort over an
- * id-ordered list. Sorts only a head of 8k candidates first; the whole list only when the head runs out of keepers.
- */
-function topOrder(ids, scores, k, keep) {
-  const compare = (a, b) => (scores[b] - scores[a]) || (ids[a] - ids[b]);
-  const all = Array.from(ids.keys());
-  const headSize = Math.min(all.length, Math.max(8 * k, 64));
-  const head = selectHead(all, headSize, compare).sort(compare);
-  const picked = [];
-  for (const i of head) {
-    if (picked.length >= k) return picked;
-    if (keep(i)) picked.push(i);
-  }
-  if (picked.length >= k || head.length === all.length) return picked;
-  const seen = new Set(head);
-  for (const i of all.filter((index) => !seen.has(index)).sort(compare)) {
-    if (picked.length >= k) break;
-    if (keep(i)) picked.push(i);
-  }
-  return picked;
+  return { query, warm, close, size: () => slotOf.size + odd.size, rowsRead: () => rowsRead };
 }
 
 /** The `size` first elements under `compare` (unordered), by a bounded max-heap: O(n log size). */

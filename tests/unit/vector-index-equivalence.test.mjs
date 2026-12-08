@@ -163,3 +163,52 @@ test('when every top-scoring row is ineligible the walk goes past its sorted hea
     db.close();
   }
 });
+
+test('malformed vectors, a zero vector and a query of another length score as the scan scores them (spec §11 A3)', () => {
+  // The resident vectors sit in one array of fixed-width slots; a vector of another width must not be read across a
+  // slot boundary, and every 0 the scan gives (zero norm, length mismatch, empty vector) must be the index's 0 too.
+  const db = openDb();
+  const index = createVectorIndex({ open: () => new DatabaseSync(getDbPath(), { readOnly: true }) });
+  try {
+    for (let i = 0; i < 20; i += 1) insert(db);
+    insert(db, { v: Float32Array.from({ length: DIM }, () => 0) });
+    insert(db, { v: Float32Array.from({ length: DIM / 2 }, () => rand()) });
+    insert(db, { v: Float32Array.from({ length: DIM * 2 }, () => rand()) });
+    insert(db, { v: new Float32Array(0) });
+    assertSame(db, index, 'with malformed vectors');
+    for (const queryVec of [Float32Array.from({ length: DIM / 2 }, () => rand()), Float32Array.from({ length: DIM * 2 }, () => rand()), new Float32Array(0)]) {
+      const args = { sig: SIG, queryVec, scopeSql: '', scopeParams: [], k: 500 };
+      const want = SCAN_VECTORS.query(db, args);
+      const got = index.query(db, args);
+      assert.deepEqual(got.topIds, want.topIds, `query of length ${queryVec.length}`);
+      for (const { id } of db.prepare('SELECT id FROM memories').all()) {
+        assert.ok(Object.is(got.cosineScores.get(id), want.cosineScores.get(id)), `cosine of ${id}, query of length ${queryVec.length}`);
+      }
+    }
+  } finally {
+    index.close();
+    db.close();
+  }
+});
+
+test('more vectors than the first allocation, and slots reused after deletions, still give the scan its answer', () => {
+  const db = openDb();
+  let clockMs = 0;
+  const index = createVectorIndex({ open: () => new DatabaseSync(getDbPath(), { readOnly: true }), now: () => clockMs });
+  try {
+    const ids = [];
+    for (let i = 0; i < 1500; i += 1) ids.push(insert(db));
+    assertSame(db, index, 'after 1500 inserts');
+    db.prepare(`DELETE FROM memories WHERE id IN (SELECT value FROM json_each(?))`).run(JSON.stringify(ids.filter((_, i) => i % 3 === 0)));
+    // Past the sweep interval: the deleted rows' slots are freed and handed to the rows inserted next.
+    clockMs += 11 * 60_000;
+    assertSame(db, index, 'after deleting a third');
+    for (let i = 0; i < 700; i += 1) insert(db);
+    clock += 1;
+    db.prepare('UPDATE memories SET embedding = ?, updated_at = ? WHERE id = ?').run(blob(vec()), clock, ids[1]);
+    assertSame(db, index, 'after re-inserting into freed slots and a re-embed');
+  } finally {
+    index.close();
+    db.close();
+  }
+});

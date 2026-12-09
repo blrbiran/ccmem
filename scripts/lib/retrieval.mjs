@@ -242,8 +242,10 @@ export function likeSearch(db, prompt, projectKey, limit, disableScopeIsolation 
 
   // Spec 2026-12-09-trigram-fts-design.md §3.3: LIKE already ignores ASCII case and lower() changes only ASCII (no ICU,
   // no case_sensitive_like), so `content LIKE` is `LOWER(content) LIKE` without a lower() copy of every row per token.
-  const clauses = tokens.map(() => 'content LIKE ?').join(' OR ');
-  const values = tokens.map((token) => `%${token}%`);
+  // Spec 2026-12-09-hook-service-concurrency-design.md §8.2: a prompt word is text. `\`, `%` and `_` are escaped in one
+  // pass (an added escape is never escaped again), so each matches only itself, as legacySubstringSearch's includes() does.
+  const clauses = tokens.map(() => "content LIKE ? ESCAPE '\\'").join(' OR ');
+  const values = tokens.map((token) => `%${token.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
   const scopeClause = disableScopeIsolation ? '' : "(scope = 'global' OR project_key = ?) AND";
   const scopeParams = disableScopeIsolation ? [] : [projectKey];
 

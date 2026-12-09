@@ -20,14 +20,15 @@ test('db and cosine percentiles exclude prompts whose listing ran during the emb
   const now = Date.now();
   const line = (fields) => JSON.stringify({ ts: now, hook: 'prompt_submit', retrieval_embed_ms: 300, retrieval_pool: 100, ...fields });
   const lines = [
-    ...Array.from({ length: 5 }, () => line({ retrieval_db_ms: 30, retrieval_cosine_ms: 40 })),
-    ...Array.from({ length: 5 }, () => line({ retrieval_db_ms: 0, retrieval_cosine_ms: 12, retrieval_list_ms: 20, retrieval_vector_ahead: true }))
+    // Fewer of the old kind, so a percentile over both would land on the ahead values.
+    ...Array.from({ length: 3 }, () => line({ retrieval_db_ms: 30, retrieval_cosine_ms: 40 })),
+    ...Array.from({ length: 7 }, () => line({ retrieval_db_ms: 0, retrieval_cosine_ms: 12, retrieval_list_ms: 20, retrieval_vector_ahead: true }))
   ];
   writeFileSync(path.join(process.env.CCMEM_DATA_ROOT, 'metrics.jsonl'), `${lines.join('\n')}\n`);
   const perf = aggregateRetrievalTiming(7);
   assert.deepEqual(perf.db, { p50: 30, p95: 30 }, 'db read over the prompts that listed after the embedding');
   assert.deepEqual(perf.cosine, { p50: 40, p95: 40 });
-  assert.equal(perf.ahead.n, 5);
+  assert.equal(perf.ahead.n, 7);
   assert.deepEqual(perf.ahead.list, { p50: 20, p95: 20 });
   assert.deepEqual(perf.ahead.db, { p50: 0, p95: 0 });
   assert.deepEqual(perf.ahead.cosine, { p50: 12, p95: 12 });

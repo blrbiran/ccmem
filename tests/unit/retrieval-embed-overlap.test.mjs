@@ -220,6 +220,10 @@ test('the resident index lists while the embedding is in flight and scores that 
     holds: (sig) => index.holds(sig),
     prepare(callerDb, args) {
       const listing = index.prepare(callerDb, args);
+      // As the first test: hold the thread until the request is seen at the provider (2 s cap), then ask whether it
+      // has been answered. Called after the await, the answer marker would already exist.
+      const until = Date.now() + 2000;
+      while (!existsSync(fake.marker) && Date.now() < until);
       calls.at(-1).requestOut = existsSync(fake.marker);
       calls.at(-1).answered = existsSync(`${fake.marker}.replied`);
       return listing;
@@ -335,6 +339,8 @@ test('the stale-vector count is made while the embedding is in flight (review of
       if (prop === 'prepare') {
         return (sql) => {
           if (/embedding_sig IS NULL OR embedding_sig <> \?/.test(sql)) {
+            const until = Date.now() + 2000;
+            while (!existsSync(fake.marker) && Date.now() < until);
             seen.push({ requestOut: existsSync(fake.marker), answered: existsSync(`${fake.marker}.replied`) });
           }
           return target.prepare(sql);

@@ -1,6 +1,6 @@
 // Read-only: is the lexical/stable work (retrieval_ahead_ms) hidden under the embedding wait?
 // Since concurrency spec §17 (round nine, R9-11) retrieval_ahead_ms also holds the resident index's refresh + listing
-// (retrieval_vector_ahead: true; its share is retrieval_list_ms) and the stale-vector count, so lines from before and
+// (service_vector_ahead: true; its share is retrieval_list_ms) and the stale-vector count, so lines from before and
 // after that change are not comparable on this field.
 import { readFileSync } from 'node:fs';
 const [file, since] = process.argv.slice(2);

@@ -22,7 +22,7 @@ test('db and cosine percentiles exclude prompts whose listing ran during the emb
   const lines = [
     // Fewer of the old kind, so a percentile over both would land on the ahead values.
     ...Array.from({ length: 3 }, () => line({ retrieval_db_ms: 30, retrieval_cosine_ms: 40 })),
-    ...Array.from({ length: 7 }, () => line({ retrieval_db_ms: 0, retrieval_cosine_ms: 12, retrieval_list_ms: 20, retrieval_vector_ahead: true }))
+    ...Array.from({ length: 7 }, () => line({ retrieval_db_ms: 0, retrieval_cosine_ms: 12, retrieval_list_ms: 20, service_vector_ahead: true }))
   ];
   writeFileSync(path.join(process.env.CCMEM_DATA_ROOT, 'metrics.jsonl'), `${lines.join('\n')}\n`);
   const perf = aggregateRetrievalTiming(7);

@@ -201,7 +201,7 @@ export async function handlePromptSubmit(hookData, deps = {}) {
         // Concurrency spec §17 (round nine, review): the index listing's time, and whether it ran while the embedding was
         // in flight -- then retrieval_cosine_ms is the scoring alone and retrieval_db_ms ~0 (null on the inline scan).
         retrieval_list_ms: retrieval.timing?.listMs ?? null,
-        retrieval_vector_ahead: retrieval.timing?.vectorAhead ?? null,
+        service_vector_ahead: retrieval.timing?.vectorAhead ?? null,
         retrieval_pool: retrieval.timing?.candidatePool ?? null,
         // #584: the candidate set the fused score ranked (cosine top 2×limit ∪ FTS/LIKE).
         // Recorded so the diagnose readout's denominator is measured, not reconstructed.

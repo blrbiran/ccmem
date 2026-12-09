@@ -64,7 +64,22 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-09 第八轮（Orca 会话 `20e64d09`）—— acceptor 线程与准入（窗口拒绝 43%→0）、launchd 调度钳制、ollama keep_alive、LIKE ESCAPE；BM25 CJK 评测不合入
+### 1.最新 2026-12-09 第九轮（Orca 会话 `5a6f4859`）—— prompt hook embedding 之后的串行段 −37%（向量列表挪进 embedding 等待、稳定区每行只量一次、行加载带 scope）；测试构造器
+
+- **spec**：`docs/superpowers/specs/2026-12-09-hook-service-concurrency-design.md` §17（含 §17.6 独立 review 处置，5 条全收）；测量脚本 `docs/research/2026-12-09-prompt-tail-profile.mjs`、`docs/research/2026-12-09-prompt-tail-readout.mjs`。
+- **量出来的**（110 条真实 prompt，service 路径）：embedding 之后的串行段里，项目 key 的 `git` spawn 约 39 ms（在 embedding 之前，没动，WHS §10 理由仍成立）、稳定区构建约 40 ms、向量查询约 62 ms；回复之后的记账写入 p50 合计约 0.6 ms → **不做延后写**（重开条件：线上 p50 ≥ 20 ms，§17.2）。cosine 循环四种写法逐位相同时都是约 11.5 ms，没有不改结果的提速。
+- **已在 main 且已上线**（分支 `perf/644-r9-prompt-tail` 快进合入）：
+  - 向量索引拆成 `prepare`（refresh、列表、加载）＋打分；`prepare` 和 stale 计数在 embedding 请求在途时做，结果或错误在原位置重放。带 **epoch**（reset/hold/forget 递增）：预算超时后被遗弃的 handler 与下一请求共享索引时，过期的列表会重新准备（review 抓到的真 bug，复现见 §17.6）。索引为空或要全量重建时不提前做（快速失败的 embedding 不白付重建）。
+  - 稳定区：每个缓存行的字节数只量一次（三个项目上 31→15.5、17→6.6、14→5.3 ms），边界内容 oracle（空、孤立代理、Unicode 空白）逐字节相同。
+  - `loadRowsByIds` 加 scope 子句：embedding 等待期间被改到别的项目的行不再按旧项目注入（词法候选也一并覆盖）。
+  - 指标：新增 `retrieval_list_ms` 与 `service_vector_ahead`（不叫 `retrieval_vector_ahead`：`service_` 前缀才不撞 `hook-service.test.mjs` 的「指标行除计时与路径外相等」判据）；提前做的请求里 `retrieval_cosine_ms` 只含打分、`retrieval_db_ms` 约 0；`ccmem admin diagnose --injections` 分开统计两类，避免 14 天混合窗口里看起来像假提速。
+- **数字**：bench（110 条，交替，负载 28→34）串行段 p50 153→97 ms、p90 261→189；`ms_business` p50 315→277。110/110 条 stdout 与 context 文件逐字节相同。10 个具名变异全部见红。`npm test` 1606/1606，exit 0。
+- **部署**：合入后 daemon 显示 `code-changed`、`running=none`；先 `.backup` 到 `~/.claude/ccmem/global.db.bak.1796824694660`（node:sqlite quick_check ok，22,772 条记忆；删不删归人），再 `ccmem admin daemon restart`：新 pid、`plist=in_sync`、不再 stale。**线上效果未读**：下一轮用 `node docs/research/2026-12-09-prompt-tail-readout.mjs <metrics.jsonl 副本> <部署时刻 ms>` 读（部署时刻约 1796824700000）。bench 低估了线上收益：线上 prompt 截到 2,000 字、embedding p50 约 372 ms，挪进去的读取应完全被盖住。
+- **测试构造器**（分支 `refactor/644-r9-test-builders`，已合）：`daemon-loop`、`admin-cron-command`、`stop-daemon-flow` 的重复 setup 抽到 `tests/helpers/daemon-test-builders.mjs`；用例数与断言逐字不变；测试重复率 14.4→10.8%，三文件 −1,472 行；`npm test` 1606/1606。已知：`CCMEM_ENABLE_REAL_CLAUDE_P` 的值没有任何测试检查（设 bridge 命令才是开关）。
+- **待人**：删 `/private/tmp/claude-501/s/246049340631/scratchpad/r9-11-tail`（约 4 GB 库副本与 bench 根，含私人记忆数据）与两份旧备份（`global.db.bak.1796785509473`、`global.db.bak.1796824694660`，确认线上正常后）。
+- **#656 slice 2 仍未开工**（人说另起会话）。
+
+### 1.上一轮 2026-12-09 第八轮（Orca 会话 `20e64d09`）—— acceptor 线程与准入（窗口拒绝 43%→0）、launchd 调度钳制、ollama keep_alive、LIKE ESCAPE；BM25 CJK 评测不合入
 
 - **spec 与 plan**：`docs/superpowers/specs/2026-12-09-hook-service-concurrency-design.md` §1–§16（独立 review 已处置）、`docs/superpowers/plans/2026-12-09-hook-service-concurrency.md`；对第七轮诊断的更正在 warm-hook spec §13。数字和测量命令都在 spec 里。
 - **诊断推翻**：第七轮说「串行队列挡住 ready」，证据不支持。27 次拒绝里只有 1 次和正在服务的请求重叠；7 天 5,732 次 hook 里互相重叠的只有 2.42%。尾巴来自 daemon 被 launchd 默认调度钳制（PRI 20）：探针里钳制下对照组 p99 50 ms，不钳制 16 ms。
@@ -81,19 +96,7 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 - **分支**：`design/644-trigram-fts` 和 main patch 等价，但 `branch -d` 拒删，要人 `git branch -D`。
 - **#656 slice 2 仍未开工**（人说另起会话）。
 
-### 1.上一轮 2026-12-09 第七轮（Orca 会话 `43877970`）—— 首条 prompt 预热、embed 与读取重叠、连续向量索引、stop/session_start 走服务、LIKE 回退去掉 `LOWER()`
-
-- **已在 main 且已上线**（主检出就是线上）。数字和测量命令在 `docs/superpowers/specs/2026-12-09-warm-hook-service-design.md` §11–§12，以及 `2026-12-09-trigram-fts-design.md`。
-  - **A1**：worker 先建好常驻索引再开 socket，首条 prompt 961→500 ms。
-  - **A2**：embedding 请求在飞时，词法和稳定区读取先跑（`computeAhead`/`replayAhead`），新增指标 `retrieval_ahead_ms`。
-  - **A3**：向量索引改成连续 `Float32Array`，与全表扫描逐位相同，查询 37.5→30.6 ms。
-  - **A4**：stop 和 session_start 也走服务，stop 从 506 ms（inline）降到 323 ms（服务）。
-  - **review 修复**：迟到的 `ready` 按 window 处理；go 超时就 destroy socket；代码树戳 1 s 复核一次，约 1.1 ms。
-- **LIKE 回退**：去掉 `LOWER()`，加 `id` 次序。110 条真实 prompt 上 p50 38.6→26.7 ms，结果 110/110 相同。trigram 索引自 migration 024 起就在，但帮不上：71% 的 token 只有 2 个字。之前「要迁移／要人跑 `admin migrate`」的说法**是错的**，已在 spec §12 记更正。
-- **死代码**：`scripts/lib/feedback.mjs` 里删了一条 191 个不可达私有包装的链，还有其他几处。`extractShortTokens` 必须保持导出，D9 的判据用它。
-- **门**：集成分支 `npm test` 1578/1578，exit 0。
-- **线上问题（下一轮）**：部署后 60 次 hook 里 26 次（43%）因 100 ms 内没有 `ready` 改走 inline。没有一次是重建索引，`service_index_rows_read` 每次只有 1–9 行。多半是串行队列：worker 正在跑同步请求时发不出 `ready`。正解是 acceptor 和同步工作分开，要先写 spec。100 ms 这个值先不动，等人裁。**第八轮更正**：串行队列的诊断不成立，是 launchd 调度钳制；acceptor 已上线、拒绝归零，100 ms 不改（见 §1.最新）。
-- **#656 slice 2 仍未开工**。
+> 第七轮（Orca 会话 `43877970`）的首条 prompt 预热、embed 与读取重叠、连续向量索引、stop/session_start 走服务、LIKE 回退去 `LOWER()` 都已在 main 且上线；数字在 warm-hook spec §11–§13 与 Orca master spec §9.12。第九轮压成本行，原文取本压缩提交的父提交。
 
 ### 1.上一轮 2026-12-09（Orca 会话 `39dac7db`）—— warm hook 服务（默认开）、常驻向量索引、稳定区 O(n)
 

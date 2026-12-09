@@ -237,8 +237,29 @@ export function selectStableRows(db, projectKey, { disableScopeIsolation = false
   return ids.map((id) => byId.get(id)).filter(Boolean);
 }
 
-function stableLineBytes(row) {
-  return Buffer.byteLength(`- ${row.pinned ? '(pinned) ' : ''}${row.content}\n`, 'utf8');
+/**
+ * Per row, computed once per build: the UTF-8 bytes of its section line `- [(pinned) ]content` and of that line's trailing
+ * whitespace (what the render's trim() removes when it is the last line). Round nine (#644 R9-11): every candidate used
+ * to rebuild the line string and re-measure it several times, a full pass over every row's content per check -- 40-125
+ * ms a prompt on a project whose caches name 11k rows (3.7 MB), of which ~12 fit. Splitting the measure at the prefix
+ * and at the trimmed end splits no surrogate pair (the prefix is ASCII; whitespace is BMP), so the sums are exact.
+ */
+function stableLineMeasure() {
+  const measured = new Map();
+  return (row) => {
+    let m = measured.get(row);
+    if (m === undefined) {
+      const content = `${row.content}`;
+      const prefixBytes = row.pinned ? 11 : 2; // '- (pinned) ' | '- '
+      const contentBytes = Buffer.byteLength(content, 'utf8');
+      const kept = content.trimEnd();
+      // All-whitespace content: trim() also takes the prefix's last space, leaving '-' / '- (pinned)'.
+      const trailing = kept.length ? Buffer.byteLength(content.slice(kept.length), 'utf8') : contentBytes + 1;
+      m = { bytes: prefixBytes + contentBytes, trailing };
+      measured.set(row, m);
+    }
+    return m;
+  };
 }
 
 // Whole rows only, within STABLE_SECTION_MAX_BYTES, filled in this order
@@ -266,7 +287,8 @@ export function buildStableSection(projectKey, stableRows, { quiet = false } = {
   // The size renderStableContext(projectKey, kept + row) would have, kept as running sums instead of re-rendering the
   // whole section for every candidate (that was quadratic in the cache size, ~45 ms a prompt on real data). Equality
   // with the render is pinned by tests/unit/stable-section-bytes.test.mjs against the previous implementation.
-  const size = stableSectionSizer(projectKey);
+  const measure = stableLineMeasure();
+  const size = stableSectionSizer(projectKey, measure);
   const kept = [];
   const keptIds = new Set();
   let projectBytes = 0;
@@ -275,7 +297,7 @@ export function buildStableSection(projectKey, stableRows, { quiet = false } = {
       if (keptIds.has(row.id)) {
         continue;
       }
-      const lineBytes = stableLineBytes(row);
+      const lineBytes = measure(row).bytes + 1;
       if (phase.projectShare && projectBytes + lineBytes > PROJECT_STABLE_SHARE_BYTES) {
         continue;
       }
@@ -292,8 +314,9 @@ export function buildStableSection(projectKey, stableRows, { quiet = false } = {
   }
   const text = kept.length ? renderStableContext(projectKey, kept) : '';
 
+  const solo = stableSectionSizer(projectKey, measure);
   for (const row of quiet ? [] : rows) {
-    const soloBytes = stableSectionSizer(projectKey).with(row);
+    const soloBytes = solo.with(row);
     if (soloBytes > STABLE_SECTION_MAX_BYTES) {
       process.stderr.write(`ccmem: stable row m${row.id} skipped (${soloBytes}B > ${STABLE_SECTION_MAX_BYTES}B section)\n`);
     }
@@ -312,15 +335,13 @@ export function buildStableSection(projectKey, stableRows, { quiet = false } = {
  * with "- ", so trim() can only remove the last line's trailing whitespace (and, with no project rows, the blank line
  * after the globals) -- never reach into an earlier line.
  */
-function stableSectionSizer(projectKey) {
+function stableSectionSizer(projectKey, measure) {
   const bytes = (text) => Buffer.byteLength(text, 'utf8');
-  const lineOf = (row) => `- ${row.pinned ? '(pinned) ' : ''}${row.content}`;
-  const trailing = (line) => bytes(line) - bytes(line.trimEnd());
   const HEADER = bytes('=== ccmem: stable context ===');
   const GLOBAL_TAG = bytes('[GLOBAL]');
   const PROJECT_TAG = bytes(`[PROJECT ${projectKey}]`);
-  let globals = { count: 0, bytes: 0, last: null };
-  let project = { count: 0, bytes: 0, last: null };
+  let globals = { count: 0, bytes: 0, lastTrailing: 0 };
+  let project = { count: 0, bytes: 0, lastTrailing: 0 };
   const total = (g, p) => {
     // lines: header, '', then the global block (tag, rows, ''), then the project block (tag, rows)
     let lineBytes = HEADER;
@@ -334,13 +355,13 @@ function stableSectionSizer(projectKey) {
       lines += 1 + p.count;
     }
     const untrimmed = lineBytes + (lines - 1);
-    if (p.count) return untrimmed - trailing(p.last);
-    if (g.count) return untrimmed - 1 - trailing(g.last);
+    if (p.count) return untrimmed - p.lastTrailing;
+    if (g.count) return untrimmed - 1 - g.lastTrailing;
     return HEADER;
   };
   const plus = (block, row) => {
-    const line = lineOf(row);
-    return { count: block.count + 1, bytes: block.bytes + bytes(line), last: line };
+    const m = measure(row);
+    return { count: block.count + 1, bytes: block.bytes + m.bytes, lastTrailing: m.trailing };
   };
   return {
     with(row) {

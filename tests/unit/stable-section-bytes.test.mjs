@@ -112,3 +112,36 @@ test('the running-sum fill picks the same rows, text and messages as re-renderin
     }
   }
 });
+
+/**
+ * Round nine (#644 R9-11): each row's line is measured once per build, split at the ASCII prefix and at the trimmed end,
+ * instead of re-rendering the line for every check. The split is exact only if no character straddles it, so this
+ * round's edge content goes through the same oracle: empty content, lone surrogates next to the split points, and the
+ * non-ASCII whitespace trimEnd() removes (U+3000, U+00A0, U+FEFF, U+2028), at the end of a row and as a whole row.
+ */
+const EDGE_PIECES = ['', '\uD83D', '\uDE80', '🚀', '　', ' ', '﻿', ' ', ' ', '规则', 'a', 'é'.repeat(40), '中'.repeat(700)];
+function edgeContent() {
+  const n = Math.floor(rand() * 5);
+  let text = '';
+  for (let i = 0; i < n; i += 1) text += EDGE_PIECES[Math.floor(rand() * EDGE_PIECES.length)];
+  return text;
+}
+
+test('measuring each line once picks the same rows, text and messages on empty, surrogate and Unicode-whitespace content', () => {
+  for (let round = 0; round < 400; round += 1) {
+    const count = Math.floor(rand() * 80);
+    const rows = Array.from({ length: count }, (_, i) => ({
+      id: i + 1,
+      scope: rand() < 0.45 ? 'project' : 'global',
+      pinned: rand() < 0.2 ? 1 : 0,
+      content: edgeContent()
+    }));
+    const projectKey = rand() < 0.5 ? 'github.com/acme/widgets' : '项目/repo';
+    for (const quiet of [false, true]) {
+      const want = capture(() => oldBuildStableSection(projectKey, rows, { quiet }));
+      const got = capture(() => buildStableSection(projectKey, rows, { quiet }));
+      assert.deepEqual(got.value, want.value, `edge round ${round} quiet ${quiet}`);
+      assert.deepEqual(got.lines, want.lines, `edge round ${round} quiet ${quiet} messages`);
+    }
+  }
+});

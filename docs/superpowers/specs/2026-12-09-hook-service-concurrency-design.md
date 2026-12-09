@@ -695,3 +695,18 @@ in `tests/integration/hook-service.test.mjs`. Seen red before the code (2 fail);
 
 **Not built in this session:** (a) part 2 (acceptor + admission, A1–A9), its load gate A6, (p) and (f). They stop
 here at the session's token budget (Orca Rule 6), not on a finding.
+
+Gate results added after the section above was committed:
+- **(d)** commit `310853d`. `npm test` 1579/1579, exit 0 (load 125 → 122).
+- **(a) part 1** commit `62c1e81`. The first `npm test` gave 1577/1578, exit 1: in `hook-service.test.mjs` a hook that
+  should have been served went inline. That is a window refusal under load, the production defect itself. Reruns of
+  that file (a rerun, not a gate):
+
+  | tree | runs | failed | 1-min load of the failed runs |
+  |---|---:|---:|---|
+  | this branch | 14 | 3 (npm test, rerun 1, rerun 7) | 115–144 |
+  | the (d) tree, `hook.mjs` unchanged | 10 | 0 | — (4 of the runs were at load ≥ 160) |
+
+  The second `npm test` gave 1578/1578, exit 0 (load 59.6 → 64.2). Nothing the change adds runs before the verdict.
+  The two-tree difference is not attributed: the baseline's later runs fell at loads of 43–87, so tree and load are
+  confounded. The new `service_wait_ms` field is the measurement that will settle it.

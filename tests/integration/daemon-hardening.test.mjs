@@ -216,6 +216,13 @@ test('the installed plist throttles launchd restarts', () => {
   assert.match(renderPlist(), /<key>ThrottleInterval<\/key><integer>60<\/integer>/);
 });
 
+// Concurrency spec 2026-12-09 §4.7, criterion P1: without a ProcessType launchd clamps the daemon to PRI 20, and the
+// §4.6 probe measured that clamp as the >100 ms tail the hook window sees. The key reaches launchd on the next
+// `ccmem admin daemon restart` (rewritePlistIfAllowed).
+test('the installed plist runs the daemon as an Interactive process', () => {
+  assert.match(renderPlist(), /<key>ProcessType<\/key><string>Interactive<\/string>/);
+});
+
 test('the crash-loop guard allows the limit, refuses after it, and records only real starts', () => {
   const statePath = path.join(dataRoot, 'guard-test', 'daemon-start-history.json');
   const t0 = 1_700_000_000_000;

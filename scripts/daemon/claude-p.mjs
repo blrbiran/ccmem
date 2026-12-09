@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 import { openDb } from '../lib/db.mjs';
@@ -201,7 +201,8 @@ function runClaudeP(prompt, opts, queuedAt) {
   }
 
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
+    const [spawnCommand, spawnArgs] = demotedSpawn(command, args, { env: childEnv });
+    const child = spawn(spawnCommand, spawnArgs, {
       ...(workDir ? { cwd: workDir } : {}),
       env: childEnv,
       stdio: ['pipe', 'pipe', 'pipe']
@@ -355,6 +356,34 @@ function runClaudeP(prompt, opts, queuedAt) {
 
     child.stdin.end(invocation.stdin);
   });
+}
+
+const TASKPOLICY = '/usr/sbin/taskpolicy';
+
+/**
+ * Concurrency spec §4.7, slice (p): the daemon runs at launchd ProcessType Interactive so the hook socket answers
+ * inside its window, but an LLM child (summaries and the other background callers) is background work and must not
+ * compete with the person's foreground at that class. On macOS it runs under `taskpolicy -c utility`, the clamp the
+ * whole daemon had before (PRI 20). Elsewhere, or without taskpolicy, the child is spawned as is.
+ */
+export function demotedSpawn(command, args, { env = process.env, platform = process.platform, taskpolicy = existsSync(TASKPOLICY) ? TASKPOLICY : null } = {}) {
+  if (platform !== 'darwin' || !taskpolicy) return [command, args];
+  // A command that cannot be run must still fail the spawn itself (ENOENT/EACCES): that is how a backend is recognised
+  // as unavailable (#445, failover spec §2.1). Behind taskpolicy it would be a child exiting 1 instead, so such a
+  // command is spawned unwrapped and fails exactly as before.
+  const executable = resolveExecutable(command, env.PATH ?? '');
+  return executable ? [taskpolicy, ['-c', 'utility', executable, ...args]] : [command, args];
+}
+
+function resolveExecutable(command, searchPath) {
+  const candidates = command.includes('/') ? [command] : searchPath.split(':').filter(Boolean).map((dir) => path.join(dir, command));
+  for (const candidate of candidates) {
+    try {
+      accessSync(candidate, constants.X_OK);
+      if (statSync(candidate).isFile()) return candidate;
+    } catch {}
+  }
+  return null;
 }
 
 export function callClaudeP(prompt, opts = {}) {

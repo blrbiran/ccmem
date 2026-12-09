@@ -657,6 +657,14 @@ function oversizedStderrLog() {
   }
 }
 
+/**
+ * Concurrency spec 2026-12-09-hook-service-concurrency-design.md §4.7, slice (p). With no ProcessType launchd applies
+ * its default light limits (the observed PRI 20, the utility clamp). The daemon answers the hook socket inside a 100 ms
+ * window on every prompt; the §4.6 probe measured that clamp as the tail the window sees. Interactive lifts it. The
+ * daemon's own background LLM work stays clamped: claude-p.mjs spawns its children under `taskpolicy -c utility`.
+ */
+export const DAEMON_PROCESS_TYPE = 'Interactive';
+
 function renderDaemonPlist(dataRoot, daemonEnv, nodePath) {
   const paths = getDaemonPlistPaths(dataRoot);
 
@@ -671,6 +679,7 @@ ${renderProgramArguments(buildLaunchdProgramArguments(nodePath))}
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>${THROTTLE_INTERVAL_SECONDS}</integer>
+  <key>ProcessType</key><string>${DAEMON_PROCESS_TYPE}</string>
   <key>StandardErrorPath</key><string>${escapeXml(paths.stderrPath)}</string>
   <key>StandardOutPath</key><string>${escapeXml(paths.stdoutPath)}</string>
   <key>EnvironmentVariables</key><dict>

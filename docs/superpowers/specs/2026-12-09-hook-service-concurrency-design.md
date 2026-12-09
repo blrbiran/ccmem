@@ -668,3 +668,30 @@ under `docs/research/`. Every run's output was redirected to a file and read bac
   `vector-writes-bump-updated-at.test.mjs`) that write it without `updated_at`. Result (total / without
   `updated_at`): content 0/0, pinned 1/0, scope 2/0, project_key 3/0, tags 0/0, last_touched_at 3/1, status 7/0,
   decay_status 19/1, expires_at 3/3.
+
+## 15. As built (session `20e64d09`, 2026-12-09)
+
+**(g)** branch `perf/644-r8-keepalive`, commit `0672d54` "perf(embedding): ask ollama to keep the model loaded for 30
+minutes", off `main` `c22be5c`. `resolveOllamaKeepAlive` lives in `config.mjs`, and `embedBatch` sends
+`keep_alive`. G1 is `tests/unit/ollama-keep-alive.test.mjs` (5 tests). Seen red before the code (missing export).
+Mutations, each red in a `git clone --local` copy: (i) field dropped → 3 of 5 fail; (ii) unvalidated pass-through →
+1 fail; G2, the key removed from `DEFAULT_CONFIG` → the parity/sync tests fail (1). Restore proof: worktree `git diff`
+5,403 bytes and `--cached` 0 before and after. `npm test`: 1583/1583, exit 0, under nvm node v22.23.4.
+
+**(d)** branch `fix/644-r8-like-escape`, off `main` `c22be5c`. `likeSearch` escapes `\` `%` `_` in one pass and
+adds `ESCAPE '\'`. The bench oracle follows. D1 (`like-search-lower.test.mjs`) was seen red before the code
+(`foo_bar` matched `fooXbar`). Mutations: (i) `ESCAPE` dropped → 2 fail; (ii) `\` not escaped → 2 fail. Restore
+proof: 7,301 / 0 bytes before and after. D2 on a `.backup` copy (261,861,376 bytes, 09:48), with the 110 cases:
+- `--save-baseline` from `main`, then `--baseline` on the branch: **110 of 110 lists unchanged**, at the caller's
+  limit and at ∞.
+- 16 of 110 prompts carry a token with `_` (18 occurrences in 860 tokens; none with `%` or `\`), and on this store
+  the wildcard matched nothing extra.
+- Oracle mode: 110/110, likeSearch p50 46.3 / p90 108.2 ms at load 132 → 150.
+
+**(a) part 1 (§4.5)** branch `perf/644-r8-acceptor`. `callHookService` takes an optional `timing` object and fills
+`waitMs` at the verdict. `hook.mjs` writes `service_wait_ms` and `load1` on every hook that tried the service. A0 is
+in `tests/integration/hook-service.test.mjs`. Seen red before the code (2 fail); mutation "no `service_wait_ms`" →
+2 fail. Restore proof: 7,214 / 0 bytes before and after.
+
+**Not built in this session:** (a) part 2 (acceptor + admission, A1–A9), its load gate A6, (p) and (f). They stop
+here at the session's token budget (Orca Rule 6), not on a finding.

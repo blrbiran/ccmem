@@ -64,7 +64,24 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-09 第七轮（Orca 会话 `43877970`）—— 首条 prompt 预热、embed 与读取重叠、连续向量索引、stop/session_start 走服务、LIKE 回退去掉 `LOWER()`
+### 1.最新 2026-12-09 第八轮（Orca 会话 `20e64d09`）—— acceptor 线程与准入（窗口拒绝 43%→0）、launchd 调度钳制、ollama keep_alive、LIKE ESCAPE；BM25 CJK 评测不合入
+
+- **spec 与 plan**：`docs/superpowers/specs/2026-12-09-hook-service-concurrency-design.md` §1–§16（独立 review 已处置）、`docs/superpowers/plans/2026-12-09-hook-service-concurrency.md`；对第七轮诊断的更正在 warm-hook spec §13。数字和测量命令都在 spec 里。
+- **诊断推翻**：第七轮说「串行队列挡住 ready」，证据不支持。27 次拒绝里只有 1 次和正在服务的请求重叠；7 天 5,732 次 hook 里互相重叠的只有 2.42%。尾巴来自 daemon 被 launchd 默认调度钳制（PRI 20）：探针里钳制下对照组 p99 50 ms，不钳制 16 ms。
+- **已在 main 且已上线**（主检出就是线上）：
+  - (g) `perf(embedding): ask ollama to keep the model loaded for 30 minutes …`：config `embedding.ollama_keep_alive`，默认 `"30m"`，有校验。空闲超过 6 min 后 embedding p50 是 1,409 ms，热态约 330 ms；`/api/ps` 核过，bge-m3 现在用后约 30 min 才过期。
+  - (d) 提交主题行以 `fix(retrieval):` 开头、含 `match only themselves in the LIKE fallback`：LIKE 回退加 ESCAPE，`_`、`%`、`\` 只匹配自身。110 条真实 prompt 结果不变。
+  - (a) `feat(hook): an acceptor thread answers the hook socket; admission instead of a blind wait …`（前置 `feat(hook): record the wait for the service's verdict and the load average …`）：acceptor 线程＋准入队列＋协议 v2——`refused:busy`；按截止时间判；排队后客户端已走就跳过；ready 后没有 go 的计数；代码戳改成 1 s 定时器。A6 探针：旧的单 worker 2,936 个样本里 1,367 个超过 100 ms，acceptor 是 40 个（钳制）／0 个（不钳制）。负载门见 `docs/research/` 下 A6/A7。
+  - (p) `perf(daemon): launchd ProcessType Interactive for the daemon; its claude -p children stay under the utility clamp …`：plist 加 `ProcessType Interactive`；daemon 拉起的 `claude -p` 子进程用 `taskpolicy -c utility` 降回 PRI 20。
+- **部署**：main 合了两次（`npm test` 1584/1584、1595/1595，exit 0）。daemon 按 #581 自重启后，先用 `.backup` 备份库（`~/.claude/ccmem/global.db.bak.1796785509473`，262 MB，删不删归人），再 `ccmem admin daemon restart` 重生成 plist：daemon PRI 31，plist `in_sync`，`hook.sock` 0600。
+- **线上结果**（acceptor 部署后 4 h、154 次 hook；`node docs/research/2026-12-09-hook-refusal-readout.mjs <metrics.jsonl 副本> 1796785520000`）：窗口拒绝 0（之前 26/60＝43%），`refused:busy` 1 次，走服务 153/154；p50 stop 157 ms、session_start 185 ms、prompt 559 ms（卡在 embedding 上）。100 ms 窗口不改。
+- **用数字关掉的**（重开条件在 spec）：(c) 常驻词法索引和 (e) 稳定区缓存——词法和稳定区读取已经和 embedding 等待重叠（57 条 prompt 上 `retrieval_ahead_ms` p50 53 ms，每条都短于 embedding），哪个都缩短不了 hook。计算 worker 保持 K=1：7 天内 busy 超过 2% 或重叠超过 5% 再开。
+- **(f) BM25 CJK 排序（D9 Q2）**：在 `~/.claude/ccmem-eval/and-vs-or-2026-12-02/` 包上离线评测，付费 judge 132 次 `claude -p`，工具报的 `total_cost_usd` 是 1.239761。判定 exit 3：两臂都没过「不变差」（C-order Δrelevant −0.04，C-full −0.27）。**不合入**，分支 `feat/644-r8-lexical-bm25` 留作记录。D9 Q3 就是上面的 (d)。
+- **测试**：`hook-service.test.mjs` 的 flake 查清了——测试等的是 socket 文件，它在 bind 时就出现，早于 listen；已改成等服务接受（`test(hook): wait for the service to accept, not for its socket file …`）。已知：stub 子进程现在跑在 PRI 20，daemon 的两条测试（llm-failover A10、「a killed call records the output」）对负载更敏感了。
+- **分支**：`design/644-trigram-fts` 和 main patch 等价，但 `branch -d` 拒删，要人 `git branch -D`。
+- **#656 slice 2 仍未开工**（人说另起会话）。
+
+### 1.上一轮 2026-12-09 第七轮（Orca 会话 `43877970`）—— 首条 prompt 预热、embed 与读取重叠、连续向量索引、stop/session_start 走服务、LIKE 回退去掉 `LOWER()`
 
 - **已在 main 且已上线**（主检出就是线上）。数字和测量命令在 `docs/superpowers/specs/2026-12-09-warm-hook-service-design.md` §11–§12，以及 `2026-12-09-trigram-fts-design.md`。
   - **A1**：worker 先建好常驻索引再开 socket，首条 prompt 961→500 ms。
@@ -75,7 +92,7 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 - **LIKE 回退**：去掉 `LOWER()`，加 `id` 次序。110 条真实 prompt 上 p50 38.6→26.7 ms，结果 110/110 相同。trigram 索引自 migration 024 起就在，但帮不上：71% 的 token 只有 2 个字。之前「要迁移／要人跑 `admin migrate`」的说法**是错的**，已在 spec §12 记更正。
 - **死代码**：`scripts/lib/feedback.mjs` 里删了一条 191 个不可达私有包装的链，还有其他几处。`extractShortTokens` 必须保持导出，D9 的判据用它。
 - **门**：集成分支 `npm test` 1578/1578，exit 0。
-- **线上问题（下一轮）**：部署后 60 次 hook 里 26 次（43%）因 100 ms 内没有 `ready` 改走 inline。没有一次是重建索引，`service_index_rows_read` 每次只有 1–9 行。多半是串行队列：worker 正在跑同步请求时发不出 `ready`。正解是 acceptor 和同步工作分开，要先写 spec。100 ms 这个值先不动，等人裁。
+- **线上问题（下一轮）**：部署后 60 次 hook 里 26 次（43%）因 100 ms 内没有 `ready` 改走 inline。没有一次是重建索引，`service_index_rows_read` 每次只有 1–9 行。多半是串行队列：worker 正在跑同步请求时发不出 `ready`。正解是 acceptor 和同步工作分开，要先写 spec。100 ms 这个值先不动，等人裁。**第八轮更正**：串行队列的诊断不成立，是 launchd 调度钳制；acceptor 已上线、拒绝归零，100 ms 不改（见 §1.最新）。
 - **#656 slice 2 仍未开工**。
 
 ### 1.上一轮 2026-12-09（Orca 会话 `39dac7db`）—— warm hook 服务（默认开）、常驻向量索引、稳定区 O(n)
@@ -137,33 +154,17 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 - **门（各分支最终树，`TMPDIR=/tmp npm test`）**：审计＋小修批 1423/1423（负载 11–33）；#570 1432/1432（负载 30）。变异全在 `git clone --local` 副本：审计批 22 条 21 红（存活的那条只在「告警去重窗口过期后的对」上有差别，已如实记）；#570 25 条全红（其中 M7 首跑假绿——原测试拿 prompt 跟构造函数自己的输出比——已改判据后见红）。
 - **生产**：两次合入后 daemon 都由 #581 自动重启到新代码（无迁移）。node 24 重装：等 `running=none`、备份到 `~/.claude/ccmem-backup-1796226062160`（库用 sqlite `.backup`，quick_check ok；含 plist），`CCMEM_CLAUDE_P_COMMAND=<v24 claude> ccmem admin daemon install` 两次：第一次重写，第二次 `nothing changed`；plist 现只含 v24 目录。⚠️ `daemon status` 的 `plist=differs: PATH` 取决于**调用者 shell 的 PATH**（§5.2），在非 nvm shell 里看到它不是漂移。
 
-### 1.上一轮 2026-12-02 晚（Orca 会话 `3fed6364`；本节由会话 `9dc99821` 补写——当轮两次编辑被 auto 模式「无判定」拦下）—— 矛盾审计不再整批作废、`recall-report`（#570 骨架）、#625 install 幂等；审计规模更正
-
-- **已合入 main（主题行）**：`fix(cron): a failed contradiction-audit batch is skipped and counted, the resolver still runs, and a week resumes where the last stopped`（单批失败跳过并计数、resolver 每次都跑、游标跨周续跑、每周上限 `contradiction.audit.max_llm_calls_per_week`＝700；有批失败时任务记 `failed`，失败批游标照样越过、下一轮再判）；`feat(admin): recall-report joins injections with references and run outcomes per memory, read-only (#570)`（默认 14 天＝表只留 14 天）；`fix(daemon): install is idempotent and survives an nvm node upgrade (#625)` 及其 refactor/docs（显式 install 视为接管 job、等锁超时仍 bootstrap 只告警、status/restart 走同一 PATH 过滤并按存在刷新 claude 命令）。GAP 1 的 shadow 判定此前一直 0，原因即审计整批作废。
-- **规模更正（只读副本实测）**：先前「W46→W48 候选对涨约 10 倍、一轮约 7,000 次调用」是误读（W47/W48 的 `pairs_scanned` 只含死在 global 之前的对数）。整轮真实对数 W46 458,223 → **739,608**（约 **24,654 次调用**，按 700/周约 35 周一轮）。两因各约 6 倍：embedding 换 bge-m3（同一批 10,528 行在 0.7 下 20,919 → 124,684 对）＋ openai 无额度期间约 16k 行无向量、11-20 回填后一次性进审计。命中率在余弦 0.70–0.90 基本持平（每千对 15.7–21.6 条告警）⇒ 提阈值按比例丢矛盾；人裁（会话 `9dc99821`）：不提阈值，改「热的先审＋水位增量」。`pairs_scanned` 只计本次扫到的作用域。
-- **付费如实记**：子 agent 误用 §0.3 旧单文件配方真调 `claude -p` 15 次（opus，cache_creation 1,420,996 tokens；工具未报花费）⇒ §0.3 已改。
-- **门**：最终树 1405/1405；变异（`git clone --local` 副本）审计 11、recall 8、#625 13，全部见红。
-- **人已同意的可逆决定**（会话 `9dc99821`）：有批失败记 `failed`；失败批游标越过；`recall-report` 默认 14 天；#625 的接管/告警/PATH 处理；后端 not found 告警每次 install 都打。
-
-### 1.上一轮 2026-12-02 上午（Orca 会话 `b1bc857e`）—— 失败自动切后端、#581 代码变更自重启、#615/#583/#496/#577/#576、GAP 4 离线评测（结论：保持 AND）、GAP 1 事实替代（shadow）
-
-- **人的授权（原话要点）**：开头 `allow-push`；「尽量将这些要做的 task 都完整做完」「批准改写所有必要的判据」「允许必要的付费真跑」「有 spec 先派独立 subagent review，再写 plan 并实现」「卡住先按你的建议执行，最后报审」。本轮人裁：claude 起不来时「连续 N 次非额度失败就切到下一个健康后端并能看到提示 => 按你的建议改」（推翻 #445「只报不切」）；#581「同意」（推翻「只报 STALE」）；#583 影子 OR「按你的建议走」（关掉，由离线评测定）；CCMEM-GAP「先评测拿基线，再做 1，然后 2、3」「同意做」；其余「原则是整体最优、技术债最小、尽量不要人干预。按你的建议走」。
-- **起因（现测）**：12-02 00:57→08:07 claude CLI 重装期间，daemon 54 次 `spawn … claude EACCES/ENOENT`，任务被判不可重试直接 failed，5 个会话里 4 个之后再无成功抽取（记忆丢失）；只在 `daemon status` 里报 unhealthy，没切 codex。四个会话已 `admin cron run summarize_pending --session <id>` 补抽，全部 success（task `3360603`–`3360606` 起）。
-- **已合入 main（主题行）**：
-  - 失败切后端（spec `docs/superpowers/specs/2026-12-02-unhealthy-backend-failover-design.md` 含 Revision 1/2，经独立评审）：`feat(daemon): a down backend hands work to the next usable one, says so, and loses no task`；`fix(daemon): a rate limit with its own retry-after does not count toward a down backend`。要点：spawn 失败标 `backendUnavailable`，重试不计 attempts、`error_excerpt` 记 `backend_unavailable:<n>:`、1 min 起翻倍封顶 1 h；首选后端「down」＝非额度连续失败 ≥3 且最近一次 <30 min，down 时转给 `backend_order` 里下一个已知、未耗尽、未 down 的后端；每 30 min 放一次探测（选中即刷新时钟，超时也不会钉死）；切换状态从 streak 推导、不新增状态行，进入/退出各审计一次（`llm_backend_failover`／`llm_backend_switch`）；`daemon status`／`admin llm status` 有 `llm failover` 行，会话 context 文件首行提示；只有首选后端的额度耗尽才开提议（§5.5 不变）；带 retry-after 的短 429 不计入 streak；`llm.failover_on_unhealthy: false` 关。
-  - #615 `fix(cli): a help flag anywhere prints the usage and runs nothing`（`admin daemon stop/restart --help` 读码同样会真执行；15 个写动词零写入测试）。
-  - #583 `fix(retrieval): the shadow OR measurement is off by default`（hook 路径每 prompt 多 p50 132 ms／p95 357 ms）。
-  - #496 判据 6 `fix(cron): cron list --issues names the failed tasks of the last 24 hours`。
-  - #577/#525 `feat(diagnose): injections per agent in the last 24 h, and --json prints the result`（本机现测 24 h：claude-code 328、pi 14、codex 4、未归因 2）。
-  - #576 `fix(hook): every hook metrics line carries its session_id`。
-  - #581 `feat(daemon): a daemon restarts onto changed code once it has settled and needs no migration`（代码戳连续 2 min 不变才重启；新代码有待执行迁移时只报不重启——否则新 daemon 拒启；`daemon.self_restart_on_code_change: false` 关）。**生产实测**：12-02 09:50:58 审计 `daemon_self_restart {"reason":"code-changed"}`，launchd pid 一致。
-  - GAP 4 离线评测（spec `2026-12-02-eval-corpus-pooled-model-labels-design.md` 含 Revision 1，plan 同名）：`scripts/analysis/` 下建语料（只收 `entrypoint=="cli"` 的人工提问、排除 worktree/tmp cwd 与疑似密钥）、只读快照（冻结 owner config 去凭据、去掉已过期行、记 asOf）、AND/OR 两臂 k=6 回放、只判两臂 top-6 的对称差（sonnet，双 seed，标签按 (case, memory, rubricSha, seed) 缓存）、代码给结论；附带修了 `retrieval-eval.mjs` 的 `require` 与 config 未冻结。数据在 `~/.claude/ccmem-eval/and-vs-or-2026-12-02/`（0700/0600，含原始提问，是用户数据）。
-  - GAP 1 事实替代（spec `2026-12-02-fact-supersession-design.md` 含 Revision 1，plan 同名；**无迁移**，迁移目录与 `db.mjs` 零改动已核）：唯一写入方 `supersede.mjs`（事务内带条件 UPDATE，范围规则：同 scope 同项目或 global 替代 project），`save --replaces` 插入前预检、`revert m<id>` 可撤销替代；周审计只给 `direction`，独立代码 resolver 每次运行处理所有未确认且带方向的告警（同类型且非 episode、可注入、未 pin、人未裁过——「人已裁」从 `audit_log` 读，告警删后仍有效），**默认 `contradiction.auto_resolve.mode: "shadow"`**、每次上限 100；`export`／`list` 不再列已替代行；`scripts/analysis/supersession-verdict.mjs` 判能否切 apply。
-- **评测结论（真跑，2026-12-02，工具报数）**：真实 case 100 + 合成 10；54 个两臂不同、判 275 行（108 次调用，sonnet，judge `total_cost_usd` 1.120584）；自一致率 244/275＝0.8873；真实 case 平均 gain 0.1、95% CI [-0.13, 0.33]；丢失比例 0.33（三分之一的 case 里 OR 丢掉 AND 找到的相关行）；合成离题 case 上 OR 平均多 1.9 行噪声 ⇒ **规则判 keep：`retrieval.fts.mode` 保持 `and`**，#583 结案方向。canary 冒烟证实 `--safe-mode` 下 hook 不跑（不带它的那一臂单次 1.190832 USD）。
-- **门（现测，各分支最终树，`TMPDIR=/tmp npm test`）**：failover 1311/1311；小修批（rebase 后）1333/1333；eval 1357/1357；GAP 1（rebase 后）1385/1385。变异全部在 `git clone --local` 副本：failover 17、小修批 12（其中 #496 一条是在 worktree 里用 `git stash` 撤回修复做的——违反「只在副本里做」，已如实记）、eval 22、GAP 1 31，全部见红；shadow 默认那条第一版变异写错位置（被合并配置掩盖），改到 `config.mjs` 默认值后见红。
-- **生产**：daemon 先手动重启一次（plist 环境，pid 29832），之后 #581 自动重启（pid 79832，审计 09:50:58 `code-changed`）——GAP 1 于 09:48:40 合入，正好在这次 2 min 去抖之内被带上；现测磁盘代码戳＝daemon 启动时记录的戳（`daemonCodeStamp()` 与 `config_kv.daemon_startup_code_stamp` 逐字段相等），即生产跑的是本轮全部代码。
-
 ### 1.B 2026-11-25 → 12-02 各轮仍成立的结论（2026-12-02 会话 `69b03fab` 压缩：Orca 会话 `5d3d0c09` `dee8a34f` tester-ledger-batch-70 `51784279` `862140e4` `ed65fdb8` `1cdb9811` `f24a1838` `a166a5aa` `94b2f66d` `eea3b4cf` 的小节；过程原文取本压缩提交的父提交）
+
+- **会话 `b1bc857e`、`3fed6364`（2026-12-02 上午／晚）**（2026-12-09 第八轮会话 `20e64d09` 压入：都已合入、已上线，之后各轮在其上继续；删的是授权原话、门计数、变异清单和生产 pid，原文取本压缩提交的父提交）：
+  - **失败切后端**（spec `docs/superpowers/specs/2026-12-02-unhealthy-backend-failover-design.md` 含 Revision 1/2）：spawn 失败标 `backendUnavailable`，重试不计 attempts，退避 1 min 起翻倍、封顶 1 h；首选后端非额度连续失败 ≥3 且最近一次 <30 min 即「down」，转给 `backend_order` 里下一个可用后端，每 30 min 探测一次；带 retry-after 的短 429 不计；`daemon status`／`admin llm status` 有 `llm failover` 行；`llm.failover_on_unhealthy: false` 关。这推翻了下面 #445 的「只报不切」。
+  - **#581 代码变更自重启**：代码戳连续 2 min 不变才重启；新代码有待执行迁移时只报不重启；`daemon.self_restart_on_code_change: false` 关。
+  - **小修**：#615 任意位置的 help flag 只打印用法；#583 shadow OR 测量默认关（hook 每 prompt 多 p50 132 ms）；#496 `cron list --issues` 列 24 h 内失败任务；#577/#525 diagnose 按 agent 报 24 h 注入数、`--json`；#576 每条 hook metrics 带 `session_id`。
+  - **GAP 4 离线评测（结论：`retrieval.fts.mode` 保持 `and`）**：spec `2026-12-02-eval-corpus-pooled-model-labels-design.md`；真实 case 平均 gain 0.1、95% CI [-0.13, 0.33]，丢失比例 0.33，合成离题 case 上 OR 平均多 1.9 行噪声。数据在 `~/.claude/ccmem-eval/and-vs-or-2026-12-02/`（0700/0600，含原始提问，是用户数据；第八轮 BM25 评测也用它）。
+  - **GAP 1 事实替代**（spec `2026-12-02-fact-supersession-design.md`，无迁移）：唯一写入方 `supersede.mjs`；`save --replaces` 预检、`revert m<id>` 可撤销；默认 `contradiction.auto_resolve.mode: "shadow"`，每次上限 100；`scripts/analysis/supersession-verdict.mjs` 判能否切 apply。
+  - **矛盾审计与 recall**：单批失败跳过并计数，resolver 每次都跑，游标跨周续跑，每周上限 `contradiction.audit.max_llm_calls_per_week`＝700；`admin recall-report` 只读，默认 14 天；#625 install 幂等、跨 nvm 升级。
+  - **审计规模更正**（只读副本实测）：整轮真实对数 739,608，约 24,654 次调用，按 700/周约 35 周一轮；命中率在余弦 0.70–0.90 基本持平 ⇒ 提阈值会按比例丢矛盾。人裁不提阈值，改「热的先审＋水位增量」（已在会话 `9dc99821` 实现，见上面那一节）。
+  - **付费教训**：子 agent 照 §0.3 的旧单文件配方误调 `claude -p` 15 次 ⇒ §0.3 已改。
 
 - **会话 `69b03fab`（2026-12-02）**（2026-12-03 会话 `c9926f89` 压入，原文取本次提交的父提交）：迁移 024（pi 归因，加列-拷贝-删列-改名，先删 FTS 触发器再按 `db.mjs` 重建）已在生产执行（9.8 s，回滚点备份 `global.db.bak.1796141089516`），之后 tasks 3,346,998 行失败任务与 3,345,550 行 `vec_backfill_error` 审计已清、VACUUM 1.67 GB→190 MB；#507 每日维护裁 tasks（失败 30 d／成功 90 d）与运维噪声审计（`retention.*`，不自动 VACUUM）；#567 去重候选＝最近 N ∪ FTS OR ∪ 余弦近邻，`save --replaces`；trust 改为 `base(source, tags)` 派生、反馈只记录（spec `2026-12-02-trust-and-expiry-design.md`）；time-bound 无日期按 `created_at + expiry.time_bound_default_days(30)` 到期、可撤回。登记未做：`tasks` 的 `skipped` 行不裁；`audit_log` 无 `ts/action` 索引；`retrieval-eval.mjs:167` 插入不带 `lastTouchedAt`。
 

@@ -37,3 +37,11 @@ const table = Object.fromEntries(Object.entries(perHookPath).map(([k, v]) => [k,
 const sm = served.map((r) => r.service_ms);
 console.log(JSON.stringify({ since: new Date(since).toISOString(), first: new Date(rows[0]?.ts).toISOString(), last: new Date(rows.at(-1)?.ts).toISOString(), n: rows.length, served: served.length, inline: inline.length, reasons, sessions: sessions.size, windowRefusals: refused.length, refusalsOverlappingAServedRequest: overl, refusalsWithNoServedOverlap: notOverl, byHook, servedWithAnotherHookInFlight: servedWithOther, serviceMs: { p50: Math.round(q(sm, .5)), p90: Math.round(q(sm, .9)), max: Math.round(Math.max(...sm)) }, table }, null, 1));
 for (const d of detail) console.log(JSON.stringify(d));
+// Optional third argument: a split time (epoch ms); prints window refusals / hook lines before and after it.
+const splitAt = Number(process.argv[4]);
+if (Number.isFinite(splitAt)) {
+  const isWindow = (r) => String(r.service_refused).startsWith('window');
+  const before = rows.filter((r) => r.ts < splitAt);
+  const after = rows.filter((r) => r.ts >= splitAt);
+  console.log(JSON.stringify({ split: new Date(splitAt).toISOString(), before: { hooks: before.length, window: before.filter(isWindow).length }, after: { hooks: after.length, window: after.filter(isWindow).length } }));
+}

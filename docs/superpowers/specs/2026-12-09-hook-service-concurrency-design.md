@@ -17,22 +17,29 @@ ruled "do it": Q3 after the resident lexical index, Q2 decided by an offline eva
    refusals overlapped a served request, **2 of 28** overlapped a daemon task on the main thread (base rate 4.9%), and
    there was one daemon generation. Across 7 days only **2.4%** of hooks start while another hook is in flight. What
    the refusals do follow is **time**: 26 of the first 60 hooks after the deploy were refused, 2 of the next 61. The
-   measurements point to the worker thread itself answering slowly under machine load: at load ≈ 120 an idle worker
-   answered a no-work request in p99 63 ms / max 322 ms, and a control process at the **same** scheduling priority
-   answered in p99 27 ms / max 100 ms (§1.3). The exact mechanism inside the daemon is **not** pinned down (§1.5).
-2. **The fix is still the one round seven named, for a different reason:** a thread that holds no large heap, runs no
-   synchronous SQLite and does nothing but accept, check and answer `ready`. It also closes the 2.4% concurrency gap
-   with an admission-controlled queue in place of a blind 100 ms timeout. Slice (a) carries its own load gate against
-   a control (§4.6), so the claim "the acceptor answers in time" is measured, not argued.
+   data shows clustering in time; it does **not** show that load is the driver (one of the two late refusals came at
+   load ≈ 120, and at that load only 2 of 61 were refused). Under load ≈ 120 an idle worker answered a no-work request
+   in p99 63 ms / max 322 ms; a control process at the **same** scheduling priority (PRI 20) answered in p99 27 / max
+   100 ms, and one at the shell's priority (PRI 31) in max 16 ms (§1.3). So both the worker and its priority clamp
+   matter for the tail the 100 ms window sees. The mechanism is **not** pinned down (§1.5); §4.5 adds `load1` and
+   the client's wait to the metrics line so the next pattern can be attributed.
+2. **Two candidate fixes, both measured before they ship:** (a) a thread that holds no large heap, runs no synchronous
+   SQLite and does nothing but accept, check and answer `ready`, with an admission-controlled queue in place of a
+   blind 100 ms timeout; and (p) the daemon's launchd `ProcessType`, because a thread inside a clamped process cannot
+   escape the clamp. (a)'s load gate (§4.6) runs the acceptor, a null thread, a same-priority control and an
+   unclamped control side by side, so the gate also says whether (p) is needed.
 3. **One compute worker is enough (K = 1).** Offered load is 0.0067 Erlang. A second worker would help about 2.4% of
    hooks by a few hundred ms and cost a second isolate plus, unless shared, a second 77 MB vector copy. Sharing the
    vectors through a `SharedArrayBuffer` is designed (§5.2) and deferred behind a measured trigger.
 4. **The largest lever found this round is not in the brief: ollama unloads the embedding model after 5 minutes.**
    Since the deploy, 22 of 81 prompts came more than 6 minutes after the previous one and paid embedding p50
-   **1,409 ms** against 309–383 ms for the rest. ccmem never sends `keep_alive`. Slice (g) sends it (default `30m`).
-5. Then, in this order: a stable-section cache (e), a resident lexical index that reproduces `likeSearch` row for row
-   (c), the `_`/`%` fix as its own commit (d), and last, a ranked CJK lexical channel that ships only if a
-   predeclared offline evaluation says it is not worse (f). **No slice needs a schema migration** (§10).
+   **1,409 ms** against 309–383 ms for the rest. ccmem never sends `keep_alive`. Slice (g) sends it (default `30m`)
+   and **ships first**: it is independent of the service.
+5. **The resident lexical index (c) and the stable-section cache (e) are closed, not built.** Their work already runs
+   while the embedding request is in flight (WHS §11 A2): on all 57 prompts since the deploy, `retrieval_ahead_ms`
+   (p50 53) was below `retrieval_embed_ms`, so neither would shorten a hook (§7, §8). Reopen conditions are written.
+6. Order: (g), (a), (p), (d) on the SQL query alone, then (f) — a ranked CJK lexical channel that ships only if a
+   predeclared offline evaluation says it is not worse. **No slice needs a schema migration** (§10).
 
 ## 1. Step 1 — measured before designing
 
@@ -44,7 +51,12 @@ are committed under `docs/research/` with this spec. Observed at `c22be5c`, betw
 
 ### 1.1 Where the refusals are, and where they are not
 
-`node docs/research/2026-12-09-hook-refusal-readout.mjs <copy of metrics.jsonl> 1796756218732` (exit 0), window
+Two copies of `metrics.jsonl` were taken: **copy 1** at 09:14 (last line 01:14:18Z; 114 hook lines with `hook_path`,
+27 `window`) and **copy 2** at 09:21, after the probes (last line 01:21:12Z; 121 lines, 28 `window` — the extra one
+is the 01:17:22Z stop). The table below is copy 1; the main-thread and time-split numbers are copy 2, which is why
+they say "of 28" and "60 + 61 = 121".
+
+`node docs/research/2026-12-09-hook-refusal-readout.mjs <copy 1> 1796756218732` (exit 0), window
 18:57:06Z–01:14:18Z:
 
 | measure | value |
@@ -71,10 +83,12 @@ the base rate, no correlation.
 **Against idle time** (`gap.mjs`, idle = time since the previous served request ended): refused/total 4/9 (< 5 s),
 6/32 (5–30 s), 3/19 (30–120 s), 7/31 (2–10 min), 7/23 (> 10 min). Flat, apart from the 0–5 s bucket.
 
-**Against time:** before 21:48Z, 26 of 60 hooks were refused. From 21:48Z to 01:21Z, **2 of 61** were (00:27:53Z and
-01:17:22Z, both stop). Round seven ran its benches before and during the first window at load averages of 80–190
-(WHS §11). At 01:17Z the load was ≈ 120 (`uptime` 09:16–09:17 local: 121.70 → 130.24). The metrics line records no
-load, which is why §4.5 adds it.
+**Against time** (`node docs/research/2026-12-09-hook-refusal-readout.mjs <copy 2> 1796756218732
+1796766480000`, the third argument splitting at 21:48:00Z): before 21:48Z, 26 of 60 hooks were refused. From 21:48Z to
+01:21Z, **2 of 61** were (00:27:53Z and 01:17:22Z, both stop). Round seven ran its benches before and during the
+first window at load averages of 80–190 (WHS §11). At 01:17Z the load was ≈ 120 (`uptime` 09:16–09:17 local: 121.70
+→ 130.24), yet in the same late period only 2 of 61 were refused. So the data shows clustering in time, not that load
+drives it. The metrics line records no load, which is why §4.5 adds it.
 
 **Against restarts:** one daemon generation in the whole window, so none.
 
@@ -141,35 +155,41 @@ the bulk of a served prompt.
 ### 1.5 What is and is not established
 
 Established: the refusals are not explained by concurrent hooks (1/27), main-thread tasks (base rate), restarts
-(none), or the code stamp (≤ 8 ms). They cluster in high-load periods. Under load, the idle live worker answers with
-a p99 2.4× and a max 3.2× that of a same-priority control, and it does exceed 100 ms.
+(none), or the code stamp (≤ 8 ms). They cluster in time (26/60, then 2/61). Under load, the idle live worker answers
+with a p99 2.4× and a max 3.2× that of a same-priority control, and it does exceed 100 ms. The priority clamp itself
+also costs tail latency: in probe A the PRI 20 control's p99/max was 50.5 ms against 15.9 ms at PRI 31 (≈ 3×), and the
+100 ms window is a tail measure.
 
-Not established: why the worker is slower than the control. Candidates are the worker isolate's GC after a request
-(its heap holds the handlers' allocations; the control's heap is tiny), process-wide effects of the daemon's other
-threads, and paging of a large idle process. Probe B's 7-in-2,159 rate is far below the 26-in-60 of the first window,
-so the first window had something more (higher load; real requests, not `{v:0}`). §4.6's gate is built to tell these
-apart before (a) ships: it puts the acceptor and a null thread in the same process as the compute worker and compares
-both against an outside control under the same load.
+Not established: why the worker is slower than the same-priority control, or whether load drives the clustering.
+Candidates are the worker isolate's GC after a request (its heap holds the handlers' allocations; the control's heap
+is tiny), process-wide effects of the daemon's other threads, and paging of a large idle process. Probe B's 7-in-2,159
+rate is far below the 26-in-60 of the first window, so the first window had something more (real requests, not
+`{v:0}`; something time-dependent). §4.6's gate is built to tell these apart before (a) ships, and §4.5's fields make
+the next live pattern attributable.
 
 ## 2. Decisions
 
 | slice | what | ships | human step |
 |---|---|---|---|
-| (a) | acceptor thread + admission-controlled queue; K = 1 compute worker | after its gates | none (code change; the daemon restarts onto it, #581) |
-| (b) | K and vector sharing | **decision only**: K = 1; `SharedArrayBuffer` design kept, with the trigger that reopens it | none |
-| (g) | ollama `keep_alive` on every embed request, config `embedding.ollama_keep_alive`, default `"30m"` | after (a) or on its own | none |
-| (e) | stable-section cache in the service, exact key | any time | none |
-| (c) | resident lexical index in the service, `likeSearch` row for row | after its equivalence gates | none |
-| (d) | `_` `%` `\` literal (`ESCAPE`), inline and index together | after (c), own commit | none |
-| (f) | ranked CJK lexical candidates (BM25 over the existing tokens) | **last**, only if §9's predeclared evaluation passes; config switch | the judge spend (§12 Q1) |
+| order | slice | what | ships | human step |
+|---|---|---|---|---|
+| 1 | (g) | ollama `keep_alive` on every embed request, config `embedding.ollama_keep_alive`, default `"30m"`, validated | first, independent of the service | none |
+| 2 | (a) | §4.5 metrics fields, then acceptor thread + admission-controlled queue; K = 1 compute worker | after its gates | none (code change; the daemon restarts onto it, #581) |
+| 3 | (p) | the daemon's launchd `ProcessType` (§4.7) | only if §4.6 says the clamp matters, and after its own A/B | none beyond `ccmem admin daemon restart` (regenerates the plist) |
+| 4 | (d) | `_` `%` `\` literal (`ESCAPE`) in `likeSearch` | own commit, SQL only | none |
+| 5 | (f) | ranked CJK lexical candidates (BM25 over the existing tokens) | **last**, only if §9's predeclared evaluation passes; config switch | none (paid judge run allowed this round, bounded, §9.3) |
+| — | (b) | K and vector sharing | **decision only**: K = 1; `SharedArrayBuffer` design kept, with the trigger that reopens it | — |
+| — | (e), (c) | stable-section cache; resident lexical index | **closed** with numbers and reopen conditions (§7, §8) | — |
 
 Rejected for this round:
 - **Raise the window.** Ruled out by the person. It would also move the cost onto the case where the service is dead.
 - **K > 1 now.** See §5.
-- **Give the daemon `ProcessType: Interactive` in the plist.** Probe B's control sat at the daemon's priority and still
-  answered 2.4× faster at p99, so priority does not explain the gap. A plist change also only takes effect through
-  `ccmem install`, which a person runs. Recorded as the next knob if §4.6 shows the gap is process-wide.
 - **A trigram path.** TFS §3 measured it; unchanged.
+
+Correction to the first draft: it said a plist change takes effect only through `ccmem install`. That is wrong.
+`ccmem admin daemon restart` → `restartDaemon` → `rewritePlistIfAllowed` (`scripts/lib/admin/daemon.mjs`) regenerates
+the plist from `renderDaemonPlist` when the template changed. Only the #581 self-restart keeps the old plist. So (p)
+reaches the live daemon at the next manual restart, with no install.
 
 ## 3. What does not change
 
@@ -199,17 +219,27 @@ acceptor ◄──MessageChannel──► compute
   takes `{type:'run', id, request}` and answers `{type:'done', id, outcome, stderr, indexRowsRead, msBusiness}`, one
   at a time, as `handle()` does after `go` today.
 - The **acceptor thread** listens only after `warm`, as the worker listens only after warming today. Per connection it
-  reads the request line and runs the refusal checks: `protocol`, `root`, `stopping`, `code-changed` (the stamp
-  walk, made asynchronous with `fs.promises`, re-read at most once a second), and `cwd` (`fs.promises.readdir`, so a
-  hung mount cannot stall the acceptor). Then admission (§4.2), then `ready`, then it waits for `go` (`GO_WAIT_MS`, the
-  same deferred verdict). On `go` it enqueues; when the compute thread is free it posts `run`, and on `done` it writes
-  the line and closes.
+  reads the request line and runs the refusal checks: `protocol`, `root`, `stopping`, `code-changed`, and `cwd`.
+  - `code-changed` reads a **cached** stamp. A 1 s background timer in the acceptor refreshes it with today's
+    synchronous `codeTreeStamp()` walk (p50 1.35 / max 7.92 ms, §1.1). That is the same ≤ 1 s staleness as
+    `hook-worker.mjs` today. It is not an `fs.promises` walk, which would take 166 round trips through the 4-thread
+    libuv pool.
+  - `cwd` uses `fs.promises.readdir`, so a hung mount cannot stall the acceptor.
+
+  Then admission (§4.2), then `ready`, then it waits for `go` (`GO_WAIT_MS`, the same deferred verdict). On `go` it
+  enqueues. When the compute thread is free it dequeues (§4.3's skip rule) and posts `run`; on `done` it writes the
+  line and closes.
 - `waitForGo` becomes per connection, not per queue head. So a slow client's `go` no longer delays the next client's
   `ready`. That is the serial-queue defect WHS §12 named. The data says it matters for about 2.4% of hooks, but it is
   real.
 - The protocol version goes to `2`: the request gains `deadlineMs` (the client's remaining harness budget, which
-  `hook.mjs` computes today and keeps to itself). A version mismatch is refused (`protocol`), and the code stamp
-  already makes client and service the same tree. Nothing else in the wire changes.
+  `hook.mjs` computes today and keeps to itself). A version mismatch is refused (`protocol`). The rollout is safe both
+  ways: a v1 client meets a v2 service → `protocol` → inline, and vice versa. The first draft said "the code stamp
+  already makes client and service the same tree". That is false: the stamp covers only the service's own tree, and
+  a client in another checkout is not detected by it. The version check is what protects the wire. Nothing else in
+  the wire changes.
+- **Acceptor death:** the host stops the compute thread (after its in-flight request, bounded by `STOP_DRAIN_MS`) and
+  disables the service for the process lifetime. With no socket, every hook runs inline.
 
 ### 4.2 Admission
 
@@ -218,29 +248,45 @@ per-mode prior is the p90 measured in §1.1's window: prompt 1,700, stop 410, se
 request:
 
 ```
-ahead      = (in-flight: max(0, p90(mode_inflight) − elapsed_inflight)) + Σ p90(mode) over the queued requests
-admit iff  ahead ≤ maxQueueWaitMs                                (hook_service.max_queue_wait_ms, default 250)
-       and ahead + p90(own mode) ≤ deadlineMs − 500
-       and queued < 4
+pending    = connections that got `ready` and have not yet sent `go` or closed   (they may commit any moment)
+           + committed connections waiting in the queue
+ahead      = (in-flight: max(0, p90(mode_inflight) − elapsed_inflight)) + Σ p90(mode) over `pending`
+admit iff  nothing in flight and pending is empty                     (an idle service always admits)
+        or ( ahead ≤ maxQueueWaitMs                                  (hook_service.max_queue_wait_ms, default 250)
+             and ahead ≤ deadlineMs                                  (the queue wait fits the client's budget)
+             and |pending| < 4 )
 otherwise  { refused: "busy" }  at once → the client runs inline immediately (no 100 ms wait)
 ```
 
+`deadlineMs` is already `HARNESS_TIMEOUT_MS[mode] − 500 − elapsed` (`scripts/hook.mjs`). The first draft subtracted
+another 500 ms and added the own-mode p90 to the deadline clause. Then a session_start (2,000 − 500 = 1,500 ms budget,
+prior p90 1,450) was refused `busy` even by an idle service, and since the ring learns only from served requests, it
+never stopped. Fixed: an idle service admits unconditionally, and the deadline clause bounds only the queue wait. The
+handler's own running time against the budget is `withHookSafety`'s job, as today.
+
 Why 250 ms: it is the measured gain of service over inline at p50 (bench WHS §10: 531 − 335 = 196; WHS §11 A4: stop
 506 − 323 = 183, session_start 455 − 252 = 203; live since the deploy: prompt 767 − 626 = 141). Waiting longer than
-the gain is slower than running inline. The deadline clause is the safety: a client is never committed to a queue
-that cannot finish inside its harness timeout, because after `go` the only outcomes left are `ok`, `lost` or
-`timeout`. Waits are estimated with the p90, so admission errs toward inline. `busy` is a new refusal reason, issued
-before `ready`, so it carries the same "nothing ran" guarantee as the others.
+the gain is slower than running inline. Waits are estimated with the p90, so admission errs toward inline. `busy` is
+a new refusal reason, issued before `ready`, so it carries the same "nothing ran" guarantee as the others.
 
 ### 4.3 Exactly once, restated for two threads
 
 The handler runs only after the acceptor has read `go` on that connection, and the compute thread runs only `run`
 messages. The acceptor posts `run` only for a connection that is in state `committed`. A connection whose `go` never
-comes is closed (as today). A connection that closes after `go` stays queued and runs; its client already reads
-`lost`, so a run nobody reads is still a run nobody else does. If the compute thread dies, the acceptor closes every
-committed connection (the clients read `lost`), refuses the rest with `stopping`, and the host disables the service
-for the process lifetime (WHS §9 item 10). On stop: refuse new connections and queued-but-uncommitted ones
-(`stopping`), let committed ones finish within `STOP_DRAIN_MS`, then terminate both threads.
+comes is closed (as today).
+
+**Dequeue skip.** At arrival the acceptor converts the client's `deadlineMs` into an absolute deadline on its own
+clock. When it dequeues a committed request, it **does not run it** if the socket is gone or that deadline has
+passed. It closes the connection instead, and the client reads `lost` or has already read `timeout`. Running it
+anyway would write `recent_injections` (`prompt-submit.mjs`) for context the agent never received. Not running is
+safe: the client committed, so it never runs inline, and the prompt gets the empty context, which is what `lost` and
+`timeout` already mean. A request already running when its client goes away finishes, as today.
+
+If the compute thread dies, the acceptor closes every committed connection (the clients read `lost`), refuses the
+rest with `stopping`, and the host disables the service for the process lifetime (WHS §9 item 10). **On stop:**
+refuse new and uncommitted connections (`stopping`), close the committed-but-queued ones (their clients read `lost`),
+and let only the in-flight request finish within `STOP_DRAIN_MS` (3,000 ms). Draining four queued prompts at a p90 of
+1,700 ms each would run into the terminate.
 
 ### 4.4 Cost
 
@@ -257,18 +303,52 @@ the next refusal pattern cannot be attributed. This commit also ships `docs/rese
 
 ### 4.6 Load gate (decides whether (a) fixes the refusals; runs before merge)
 
-New `docs/research/2026-12-10-acceptor-probe.mjs`. It starts the service on a `sqlite3 .backup` copy in a temporary
-data root, with the real config read-only and a fake embedding provider, plus a **null thread** in the same process
-(a worker that only answers pings) and an **outside control** at the same `taskpolicy -c utility` clamp. A request
-generator keeps the compute thread busy about 50% of the time with real prompts (the 110-case corpus). Every 100 ms
-for 5 minutes it measures time-to-`ready` (acceptor), to-pong (null thread) and to-refusal (control), and prints
-`uptime` at start and end.
+New `docs/research/2026-12-10-acceptor-probe.mjs`.
 
-Pass (exit 0): acceptor p99 ≤ max(20 ms, 2 × control p99), and 0 samples > 100 ms while the compute thread is busy.
-The run is valid only at load1 ≥ 40 at start (exit 2 otherwise: wait for real load, never synthesise it with
-CPU burners on a shared machine). Readout: if the null thread fails the same bound, the slowness is process-wide and
-§2's `ProcessType` knob is the next step, for a person (plist). If only the old compute thread fails it, the acceptor
-is the fix.
+**Setup.** It starts the service on a `sqlite3 .backup` copy in a temporary data root, with the real config
+read-only and a fake embedding provider. The service process runs under `taskpolicy -c utility`: the same PRI 20
+clamp the launchd daemon has, so it is tested in the clamp it lives in. Next to it:
+- a **null thread** in the same process (a worker that only answers pings);
+- a **clamped control** (an outside process at the same `taskpolicy -c utility`);
+- an **unclamped control** (an outside process at the shell's PRI 31).
+
+**Load.** A request generator keeps the compute thread busy about 50% of the time with the 110 corpus prompts.
+**Rule 17:** every replayed request has its `hookData.cwd` rewritten to a fresh temporary directory, because the
+handlers write `.ccmem/context-*.md` and `.git/info/exclude` under `cwd` (`context-file.mjs`), and the corpus's real
+cwds are the person's projects.
+
+**Measurement.** Every 100 ms for 5 minutes it measures time-to-`ready` (acceptor), to-pong (null thread) and
+to-refusal (both controls), and prints `uptime` and the daemon-equivalent RSS at start and end.
+
+**Pass (exit 0):** acceptor p99 ≤ max(20 ms, 2 × clamped-control p99), **and** count(acceptor > 100 ms) ≤
+count(clamped control > 100 ms) + 1 over the same instants. The first draft's "0 samples over 100 ms while busy" would
+fail an ideal acceptor about half the time, since the control itself crosses 100 ms (probe B: 1 in 2,159). The null
+thread is reported against the same bounds. The run is valid only at load1 ≥ 40 at start (exit 2 otherwise: wait for
+real load, never synthesise it with CPU burners on a shared machine).
+
+**Readout, which also decides (p):**
+- If the acceptor meets the bounds against the clamped control but not against the unclamped one, by a margin that
+  shows up as > 100 ms samples, the clamp is costing the window. That opens (p).
+- If the null thread also fails against the clamped control, the slowness is process-wide inside the daemon. That
+  is the same conclusion for (p), plus a note that (a) alone is not enough.
+
+### 4.7 Slice (p): the daemon's `ProcessType`
+
+`renderDaemonPlist` (`scripts/lib/admin/daemon.mjs`) emits no `ProcessType`, `Nice` or `LowPriorityIO`. launchd then
+applies its default light limits, which is the observed PRI 20. Candidates: `Standard` (= today), `Adaptive` (boosted
+while a client of the daemon's XPC/mach port is active — the hook socket is a Unix socket, so likely no boost; to be
+measured), `Interactive` (app-level limits).
+
+Weighed against it: the daemon's `claude -p` children (`summarize_pending` and 7 other callers) inherit the
+scheduling class. An `Interactive` daemon makes those background LLM jobs compete with the person's foreground work.
+If (p) ships, it ships with the children explicitly demoted (`taskpolicy -c utility` in the spawn wrapper, or
+`setpriority` before exec), and the A/B shows that summarize task timing (`daemon-cost.jsonl` `monotonic_ms`) does
+not regress.
+
+It is reversible: the template change reaches the daemon at the next `ccmem admin daemon restart`
+(`rewritePlistIfAllowed`), and reverting the commit plus a restart undoes it. Gate: the §4.6 probe run with the service
+process at the candidate class, against the clamped run, at load1 ≥ 40. Ship only if count(> 100 ms) drops and p99
+improves.
 
 ## 5. Slice (b): K, and sharing the vectors
 
@@ -300,84 +380,91 @@ agents) and K = 2 is worth its cost.
 - The id → slot map and the TEMP table stay with the owner. Readers get an `Int32Array` slot → id table in the same
   SAB, generation-checked in the same way.
 
-## 6. Slice (g): keep the embedding model loaded
+## 6. Slice (g): keep the embedding model loaded — ships first
 
-- `scripts/lib/embedding/ollama.mjs`: `/api/embed` bodies carry `keep_alive: config.embedding.ollama_keep_alive`
-  (default `"30m"` in `config.default.json`; `"5m"` restores ollama's own default; ollama also accepts a number of
-  seconds or `-1`). Applied in the hook, the service and the daemon's backfill alike: one request shape.
+- `scripts/lib/embedding/ollama.mjs`: every `/api/embed` body (all of them go through `embedBatch`: the prompt's
+  embedding, the `load()` dimension probe, the daemon's backfill) carries `keep_alive`. The value comes from
+  `config.embedding.ollama_keep_alive`, default `"30m"`, set in **both** `DEFAULT_CONFIG` (`scripts/lib/config.mjs`)
+  and `config.default.json` (the #436 drift rule; the parity tests pin it).
+- **Validation.** ollama answers 400 to an invalid `keep_alive`, and a 400 on every embed would open the circuit with
+  no visible cause. So a value is accepted only if it is:
+  - a finite number (seconds; negative = keep forever, 0 = unload at once), or
+  - a Go duration string (`^[-+]?((\d+(\.\d*)?|\.\d+)(ns|us|µs|μs|ms|s|m|h))+$`, or `"0"`).
+
+  Anything else falls back to `"30m"` with one stderr warning per process naming the key and the bad value. The
+  validator lives in `config.mjs` (`resolveOllamaKeepAlive`), next to the default.
 - Why 30 min: of the prompts that today fall past the 5-minute unload, 241 of 263 over 7 days (92%) follow gaps of
   ≤ 30 min. The cost is the model staying resident (ollama reports 301 MB) for up to 30 min after the last prompt. It
   is reversible in config, so the agent decides it (Orca Rule 1, step 2), not a person.
+- Limits, stated:
+  - ollama applies the `keep_alive` of the **last** request for a model, so another client on the same server can
+    shorten it.
+  - ollama may still evict the model under memory pressure or `OLLAMA_MAX_LOADED_MODELS`.
+  - With a remote `ollama_base_url`, the model stays resident on a shared server for 30 min. That server's owner can
+    cap it with `OLLAMA_KEEP_ALIVE`.
+  - The server-side alternative (`OLLAMA_KEEP_ALIVE` in the person's environment) needs a person and touches every
+    model, so the per-request field is preferred.
 - Not a retrieval change: same model, same vectors. The query-embedding cache and signatures are unaffected.
 
-## 7. Slice (e): stable-section cache
+## 7. Slice (e): stable-section cache — closed, with a reopen condition
 
-What the section depends on (`selectStableRows` + `buildStableSection`): the projectKey and
-`eval.disable_scope_isolation`; the `member_ids` text of the `injection_cache` rows for `global` and
-`project:<key>`; for each named id, whether it passes `INJECTABLE_WHERE` (status, decay, expiry against `now`, the
-retrieval-only tag); and the row's `scope`, `pinned` and `content`. The output is `{text, ids}` plus up to two kinds
-of stderr line ("stable row m… skipped", "stable section trimmed to …").
+**Why closed.** `selectStableRows` already runs while the embedding request is in flight (`whileEmbedding`,
+`prompt-submit.mjs`; WHS §11 A2), and so does `lexicalCandidates`. Measured on the 57 `prompt_submit` lines since the
+deploy (copy 2; `node docs/research/2026-12-09-ahead-vs-embed-readout.mjs <copy 2> 1796756218732`): every line carried `retrieval_ahead_ms` and an
+embedding. In **0 of 57** was `retrieval_ahead_ms` (p50 53 ms) larger than `retrieval_embed_ms`. A faster read hidden
+under a longer wait does not shorten the hook. What runs after the embedding, `buildStableSection` over the
+pre-read rows, is O(n) since WHS §10, and nothing here measured it as a visible share.
 
-`PRAGMA data_version` alone cannot key it: every prompt's own handler commits (recent_injections, feedback, query
-cache), and a long-lived connection sees each of those as another connection's commit. So the key is the exact
-inputs, read cheaply:
+**Reopen if** a profile of the served hook shows the post-embedding stable-section render above 20 ms at p50, or
+session_start (where no embedding hides it) shows the stable section above 20% of its handler time. The design to use
+then is kept here, with the review's corrections:
 
 ```
 key = projectKey, disableScopeIsolation,
       member_ids text of each cache row (string equality; 105,443 bytes in all on the live store, 37 rows),
       the ordered list of (id, updated_at, scope, pinned) of the member rows that pass INJECTABLE_WHERE now
-      -- one SQL over json_each(ids) reading no `content`
-hit  → replay the cached {text, ids} and stderr lines
-miss → today's code path; store its output under the key
+      -- one SQL over json_each(ids) reading no `content` (the saving over today's read must be measured first:
+         it still parses ~5k ids through json_each)
+hit  → replay the cached {text, ids} and stderr lines; miss → today's code path
 ```
 
-`content` is the only input taken through `updated_at`. A static scan of `scripts/` (`content-writes.mjs`, the
-regex of `tests/unit/vector-writes-bump-updated-at.test.mjs` widened to other columns) finds **0** `UPDATE memories
-… SET content` statements. Content is written only at insert, and the FTS trigger `AFTER UPDATE OF content` exists
-for completeness. The criterion makes that a rule: any future `SET content` without `updated_at` fails the build.
-Expiry needs no clock in the key, because eligibility is re-read by SQL every time. Service only: the inline process
-is new each time, so it keeps today's code.
+`content` is the only input taken through `updated_at`. The static scan found 0 `UPDATE memories … SET content`
+statements, but a regex cannot see dynamic SQL or a person's manual edit of the store. The equivalence test must change
+`pinned` and `scope` **without** bumping `updated_at` (they are read directly, so they must not depend on it).
 
-## 8. Slices (c) and (d): resident lexical index, then literal wildcards
+## 8. Slices (c) and (d)
 
-### 8.1 (c) What it must reproduce
+### 8.1 (c) Resident lexical index — closed, with a reopen condition
 
-TFS §2.2, exactly: tokens = `extractShortTokens(prompt, maxTerms)`; each row matches if `content LIKE '%tok%'` for any
-token, with SQLite's built-in LIKE (ASCII-only case folding; non-ASCII compared exactly; `_` = one character, `%` =
-any run; no `ESCAPE`); filter scope / status / decay / expiry; order `pinned DESC, last_touched_at DESC, id ASC`;
-`LIMIT`. Two more behaviours are to be pinned by test, not assumed: how SQLite's LIKE treats a NUL inside `content`,
-and what "one character" means for `_` (a code point, not a UTF-16 unit). The index reproduces whatever the test
-observes.
+Closed for the reason in §7: `likeSearch` runs inside `lexicalCandidates` while the embedding is in flight, and in
+0 of 57 prompts did that work outlast the embedding. With (g) the embedding shrinks to ~330 ms at p50, still well
+above the 53 ms p50 of the ahead work.
 
-### 8.2 Structure (compute thread, next to the vector index)
+**Reopen if:** path B (no embedding: provider off, circuit open) becomes common, or `retrieval_ahead_ms >
+retrieval_embed_ms` on more than 5% of prompts over 7 days. The structure to build then is recorded with the review's
+corrections:
+- folded contents plus code-point-bigram postings, with integer keys `cp1 * 0x110000 + cp2` and CSR/delta-encoded
+  postings;
+- one `(id, updated_at)` TEMP diff shared with the vector index (both refresh on every request, since the handler's
+  own commits move `data_version`);
+- tokens round-tripped through UTF-8 before matching (a lone surrogate binds as U+FFFD), with lone surrogates in the
+  test alphabet;
+- BLOB `content` (returned as `Uint8Array`) handled like SQLite does;
+- "row for row" holds within one read transaction, modulo commits by other connections between the two paths' reads;
+- the filter, the ordering columns and `LIMIT` always come from SQL;
+- the exact LIKE semantics of TFS §2.2, plus NUL and `_` = one code point pinned by test.
 
-- Per row with non-null content: the content folded with SQLite's own rule (A–Z → a–z only), kept as a JS string.
-  Plus a postings map from **code-point bigram** → sorted `Int32Array` of ids.
-- **Match a token:** with no `_`/`%`, it is a fixed string. With ≥ 2 code points, candidates = the intersection of its
-  bigrams' postings, then verified with `includes` on the folded content (for exactly 2 code points the posting *is*
-  the answer, and the verification is kept anyway). A 1-code-point token (an astral character, which `tokenize`
-  admits because it is 2 UTF-16 units) scans the folded strings. If any token holds `_` or `%`, the whole call goes
-  to today's SQL (until (d)).
-- **Filter, order, limit:** status, decay, expiry, scope, `pinned` and `last_touched_at` change without `updated_at`
-  (the static scan: `expires_at` 3 writers and `decay_status` 1 without it; `last_touched_at` 1 without it in
-  `repair-trust-expiry.mjs`). So they are never cached: the matched id set goes to one SQL statement,
-  `… WHERE id IN (SELECT value FROM json_each(?)) AND <today's filter> ORDER BY pinned DESC, last_touched_at DESC,
-  id ASC LIMIT ?`, on the index's own read connection, in the query's snapshot.
-- **Freshness:** like the vector index. On `data_version` movement, a TEMP-table diff on `(id, updated_at)` re-reads
-  new or changed rows, and gone rows are swept. Correct because content changes only with `updated_at` (§7's rule).
-- **Memory:** 6,762,894 bytes of content (TFS §2.4) as JS strings plus postings; estimated 30–60 MB, capped by
-  criterion C5.
-- On any internal error the call answers from today's SQL. An index fault costs time, never a different answer.
+### 8.2 (d) Literal `_`, `%`, `\` — own commit, on the SQL query alone
 
-### 8.3 (d) Literal `_`, `%`, `\` — its own commit, after (c)
-
-`likeSearch` escapes `\`, `%` and `_` in each token and adds `ESCAPE '\'`. The index matches them as plain
-characters and stops routing such tokens to SQL. This changes behaviour on both paths at once, so inline and service
-stay equal. The commit message and §13 of this spec record, on the 110 real prompts, how many tokens contain `_`, `%`
-or `\`, and on how many prompts the `likeSearch` id list (at the caller's limit and at ∞) changes. The number is
-recorded, not gated: the fix is ruled.
+`likeSearch` escapes `\`, `%` and `_` in each token (in that order: `\` first) and adds `ESCAPE '\'` to each `content
+LIKE ?`. Inline and service run the same function, so they stay equal. The commit and §15 record, on the 110 real
+prompts, how many tokens contain `_`, `%` or `\`, and on how many prompts the id list (at the caller's limit and at ∞)
+changes. The number is recorded, not gated: the fix is ruled. `legacySubstringSearch` (JS `includes`) already treats
+them literally, so (d) also removes a disagreement between the two lexical fallbacks.
 
 ## 9. Slice (f): a ranked CJK lexical channel — last, and only on evidence
+
+Depends on (d): its `df` and `tf` use literal token matching, the semantics (d) establishes.
 
 ### 9.1 The defect
 
@@ -389,38 +476,49 @@ On all 110 real prompts the AND-mode FTS returns fewer than 3 rows and `likeSear
 
 Both arms keep the same tokens (`extractShortTokens`, so no new tokenizer) and the same population and filter, and they
 replace only how the fallback picks its rows:
-- **C-order:** the fallback's rows are the top `limit` by BM25 (k1 = 1.2, b = 0.75) over the tokens, with
-  `tf` = non-overlapping occurrences of the token in the ASCII-folded content, `df` = rows of the eligible in-scope
-  population containing it, `N` = that population, and document length in code points. Ties go to today's order
-  (`pinned DESC, last_touched_at DESC, id ASC`). Fusion is unchanged: LIKE rows still get `ftsScore` 0.
-- **C-full:** C-order, plus the min-max-normalised BM25 as the `fts` component for those rows (weight 0.4, as for
-  FTS rows today).
+- **C-order:** the fallback's rows are the top `limit` by BM25 over the tokens. The formula is Lucene's: `Σ_t idf(t) ·
+  tf·(k1+1) / (tf + k1·(1 − b + b·dl/avgdl))`, with `idf(t) = ln(1 + (N − df + 0.5)/(df + 0.5))`, k1 = 1.2, b = 0.75.
+  The inputs:
+  - `tf` = non-overlapping occurrences of the token in the ASCII-folded content;
+  - `df` = rows of the eligible in-scope population containing the token, with `N` = that population;
+  - `dl` = document length in code points, and `avgdl` its mean over the population.
+
+  Ties go to today's order (`pinned DESC, last_touched_at DESC, id ASC`). Fusion is unchanged: LIKE rows still get
+  `ftsScore` 0.
+- **C-full:** C-order, plus the min-max-normalised BM25 as the `fts` component for those rows (weight 0.4, as for FTS
+  rows today). When max = min, every row gets 1, as `normalizeRank` does today.
 
 Rejected before measuring: character bigrams over raw prompt text. They add a bigram for every boundary between two
 words, and the segmenter already yields 2-character words for 71% of tokens.
 
-**The inline path computes the same numbers without a migration:** one SQL pass over the eligible in-scope rows gives
-`N`, `df` per token (`SUM(content LIKE ?)`) and, for matching rows, `tf` via
-`(length(lower(content)) − length(replace(lower(content), tok, ''))) / length(tok)` (ASCII-only `lower()`, the same
-fold as LIKE) and `length(content)`. Then the score is computed in JS by the **same function** the resident index
-uses, from the same integers, so the scores are bit-identical on both paths. The service computes them from its
-resident postings and folded strings. `replace` counts non-overlapping occurrences, and the index counts the same way.
+**Both paths compute it the same way, without a migration.** With (c) closed there is one implementation. One SQL pass
+over the eligible in-scope rows gives:
+- `N`, and `df` per token (`SUM(content LIKE ? ESCAPE '\')`);
+- for matching rows, `tf` via `(length(lower(content)) − length(replace(lower(content), tok, ''))) / length(tok)`.
+  `lower()` is ASCII-only, the same fold as LIKE, and `replace` counts non-overlapping occurrences;
+- `length(content)`.
+
+The score is then computed in JS. Two costs, stated: this reintroduces a per-row `lower()` that TFS removed from the
+filter (only on matching rows, but twice per token), so F1's run reports the query time against today's
+`likeSearch`. And SQLite's `length()` of TEXT stops at the first NUL, which F1 pins with a NUL-bearing row.
 
 ### 9.3 Evaluation (fixed before any run)
 
 - Bundle: `~/.claude/ccmem-eval/and-vs-or-2026-12-02/` (110 cases: 100 real, all CJK; 10 synthetic no-relevant),
-  frozen vectors, `scripts/analysis/eval-corpus.mjs replay`, k = 6, the relevance floor on. Each arm against A
-  (today) on the same snapshot copy.
+  frozen vectors, `scripts/analysis/eval-corpus.mjs replay`, k = 6, the relevance floor on. Each arm runs against A
+  (today with (d)) on the same snapshot copy.
 - Labels: the existing ones (`labels.jsonl`, rubric `22b7ba74…`, two seeds, self-agreement 0.887). Rows that enter
   either arm's top 6 without a label are judged with the same rubric, seeds and blind batches
-  (`2026-12-02-eval-corpus-pooled-model-labels-design.md` §4). `pool --count` prints the call count before any call,
-  and cost is reported from each result's `total_cost_usd` (§12 Q1).
+  (`2026-12-02-eval-corpus-pooled-model-labels-design.md` §4).
+- **Paid run, bounded.** The person allowed necessary paid real runs this round. `pool --count` prints the call count
+  before any call; the run refuses above `--max-calls 120`. Spend is reported only from each result's
+  `total_cost_usd`, and a missing value is reported as missing.
 - **Ship an arm iff, on the 100 real cases**: (1) mean paired Δ relevant-in-top-6 ≥ 0; (2) mean paired Δ
   irrelevant-in-top-6 ≤ 0; (3) on the 10 synthetic cases, injected judged-irrelevant rows do not rise; (4)
   self-agreement ≥ 0.7; (5) 0 unjudged rows among the differing pairs. If both arms pass, take the larger mean Δ
-  relevant; on a tie, C-order (smaller change). If none passes, nothing ships and the numbers are recorded. The
-  95% paired-bootstrap CI (10,000 resamples, seed 20261202) is reported, not gated: "not worse" is the bar the
-  brief set.
+  relevant; on a tie, C-order (smaller change). If none passes, nothing ships and the numbers are recorded. The 95%
+  paired-bootstrap CI (10,000 resamples, seed 20261202) is reported, not gated: "not worse" is the bar the brief
+  set.
 - The verdict is printed by code (the same `decide.mjs` pattern) with every number it used.
 
 ### 9.4 Rollout
@@ -433,10 +531,9 @@ verdict's numbers. `"recency"` is the rollback. No schema change.
 
 | slice | rollout | rollback | schema |
 |---|---|---|---|
+| (g) | config default `"30m"` (code: hook next session; daemon after its #581 self-restart) | `embedding.ollama_keep_alive: "5m"` | none |
 | (a) | code; the daemon restarts onto it (#581); hooks run inline meanwhile | `hook_service.enabled: false` (client at once; daemon stops the threads on restart) or revert | none |
-| (g) | config default `"30m"` | `embedding.ollama_keep_alive: "5m"` | none |
-| (e) | code, service only | revert (the inline path is untouched) | none |
-| (c) | code, service only; internal errors answer from SQL | revert | none (TEMP table only, as the vector index) |
+| (p) | plist template; reaches launchd at the next `ccmem admin daemon restart` | revert + `ccmem admin daemon restart` | none |
 | (d) | code, both paths | revert | none |
 | (f) | config flip after the verdict | `retrieval.lexical_ranking: "recency"` | none |
 
@@ -448,85 +545,126 @@ them go live. Nothing in any of them freezes the hooks.
 ## 11. Criteria
 
 Every command runs on temporary stores (`TMPDIR=/tmp sh scripts/run-tests.sh <file>`: isolated data root, `HOME`,
-claude stub), or on `.backup` copies. Never on `~/.claude/ccmem/**`. Exit 0 = pass. Each mutation is applied in a
-`git clone --local` copy and must be **seen red** before the criterion counts (Orca Rule 9). The "proof of restore"
-is the byte counts of `git diff` and `git diff --cached`.
+claude stub), or on `.backup` copies with temp cwds. Never on `~/.claude/ccmem/**`. Exit 0 = pass. Each mutation is
+applied in a `git clone --local` copy and must be **seen red** before the criterion counts (Orca Rule 9); proof of
+restore is the byte counts of `git diff` and `git diff --cached` in the main worktree.
 
 | # | criterion (command) | mutation that must be seen red |
 |---|---|---|
-| A1 | `run-tests.sh tests/integration/hook-service.test.mjs`: with the compute thread held in a synchronous handler for 800 ms (a test-only handler module, honoured only under `CCMEM_TEST_MODE=1`), a second client gets `ready` in < 50 ms and is served after the first | acceptor and compute merged back into one thread (`ready` sent from the drain loop) → the second client reads `window` |
-| A2 | same file: with the queue's estimate above `max_queue_wait_ms`, the client gets `refused:busy` in < 50 ms, runs inline, and the handler-run counter is unchanged | admission removed → the client is committed and waits |
-| A3 | same file: 200 randomized clients (random drop before or after `go`, random late `go`, random deadline): handler runs = clients that sent `go`; inline runs = clients that did not; the two sum to 200 | `run` posted on `ready` instead of on `go` → handler runs > committed |
+| G1 | `run-tests.sh tests/unit/ollama-keep-alive.test.mjs`: a fake ollama records `keep_alive` on every `/api/embed` (prompt embed and the `load()` dimension probe) = the configured value; the default is `"30m"`; an invalid value (`"forever"`, `{}`) sends `"30m"` and warns once on stderr naming the key | (i) drop the field from `embedBatch`; (ii) pass the raw config value through unvalidated |
+| G2 | `run-tests.sh tests/unit/v014-config-value-parity.test.mjs` (existing): `DEFAULT_CONFIG` and `config.default.json` agree, including `ollama_keep_alive` | remove the key from `DEFAULT_CONFIG` only |
+| A0 | `run-tests.sh tests/integration/hook-service.test.mjs`: the metrics line of a served and of a refused hook carries `service_wait_ms` (number) and `load1` (number) | stop recording `service_wait_ms` |
+| A1 | same file, with `hook_service.max_queue_wait_ms` set explicitly in the test config (e.g. 5,000) so the prior p90s do not refuse: with the compute thread held in a synchronous handler for 800 ms (a test-only handler module, honoured only under `CCMEM_TEST_MODE=1`), a second client gets `ready` in < 50 ms and is served after the first | acceptor and compute merged back into one thread (`ready` sent from the drain loop) → the second client reads `window` |
+| A2 | same file, default config: an **idle** service admits a session_start whose `deadlineMs` is 1,500 (prior p90 1,450); with an in-flight request whose estimate exceeds `max_queue_wait_ms`, the next client gets `refused:busy` in < 50 ms, runs inline, and the handler-run counter is unchanged | (i) restore the second `− 500` / own-p90 term in the deadline clause → the idle session_start reads `busy`; (ii) remove admission → the busy client is committed and waits |
+| A3 | same file: 200 randomized clients, arriving **simultaneously** in bursts, with a random drop before or after `go`, a random late `go`, and a random deadline. Handler runs = clients that sent `go` and were still connected and inside their deadline at dequeue; inline runs = clients that did not send `go`; no handler run for a client gone at dequeue | (i) `run` posted on `ready` instead of on `go`; (ii) the dequeue skip removed → runs for gone clients; (iii) `ready`-without-`go` connections not counted in admission → more than 4 pending admitted |
 | A4 | the existing refusal tests (protocol, root, code-changed, cwd, stopping, path too long, flag off, late ready, missing go) stay green against the acceptor | drop the `cwd` check from the acceptor → the cwd test runs the handler |
-| A5 | `node --test tests/unit/hook-acceptor-imports.test.mjs`: the acceptor's static import graph contains no `node:sqlite` and no `*Sync` fs call on the request path | import `db.mjs` into the acceptor |
-| A6 | `node docs/research/2026-12-10-acceptor-probe.mjs …` (§4.6) exits 0 at load1 ≥ 40 | run it against `main`'s single-thread service → exit 1 |
-| A7 | the same probe prints daemon RSS before and after; pass when the delta is ≤ 30 MB | — (a measured cap, not logic; reported) |
-| A8 | `run-tests.sh tests/unit/hook-service.test.mjs`: `HARNESS_TIMEOUT_MS` still equals `hooks.json`; `PROTOCOL_VERSION` is 2, and a v1 request gets `protocol` | keep v1 → a v1 client is served without `deadlineMs` |
-| G1 | `run-tests.sh tests/unit/ollama-keep-alive.test.mjs`: a fake ollama records `keep_alive` on `/api/embed` = config value, and the default is `"30m"` | drop the field |
-| E1 | `run-tests.sh tests/unit/stable-section-cache.test.mjs`: 500 random rounds of inserts, status/decay flips (without `updated_at`), rows expiring between rounds, cache rebuilds, `pinned`/`scope` changes and inserted content. Each round compares the cached `{text, ids, stderr}` with the uncached one, equal | (i) key without the eligibility re-read; (ii) stderr not replayed on a hit; (iii) `member_ids` compared by length only |
-| E2 | `run-tests.sh tests/unit/vector-writes-bump-updated-at.test.mjs`, extended: any `SET content` without `updated_at` fails | add `UPDATE memories SET content = ? WHERE id = ?` to a script |
-| E3 | `node docs/research/2026-12-09-warm-hook-bench.mjs … --baseline <main clone>` on a copy: 110/110 stdout and context files byte-identical across inline, service and `main` | — (equality gate; red if (e) changes any byte) |
-| C1 | `run-tests.sh tests/unit/lexical-index-equivalence.test.mjs`: the TFS §6.1 token table plus NUL-in-content, astral characters and a 1-code-point token; and 2,000 random rounds (adversarial alphabet, tokens drawn from substrings of contents, eligibility, `pinned` and `last_touched_at` flips without `updated_at`, inserts, deletes). Index vs `likeSearch` at limits 1, 3, 18, ∞: identical id lists | (i) Unicode `toLowerCase` instead of the ASCII fold (red on `ÉTÉ`, Kelvin); (ii) `last_touched_at` cached in the index; (iii) `_` tokens served by the index; (iv) new rows not refreshed; (v) the NUL behaviour ignored |
-| C2 | `node docs/research/2026-12-09-like-lower-bench.mjs --index --store <copy> --cases <cases.jsonl>`: 110/110 identical at the caller's limit and ∞ (exit 1 on any difference); also prints SQL vs index p50 | — (equality on real data) |
-| C3 | the same run: index p50 ≤ 0.5 × SQL p50 in the same rotation | — (performance gate; red if slower) |
-| C4 | `run-tests.sh tests/integration/hook-service.test.mjs`: a CJK prompt through the service with the index equals inline, byte for byte | serve from the index without the SQL filter |
-| C5 | the index exposes `bytes()`; C2's run prints it; ≤ 64 MB on the live copy | — (measured cap) |
-| D1 | `run-tests.sh tests/unit/like-search-lower.test.mjs`, updated: `foo_bar` does not match `fooXbar` and does match `foo_bar`; the same for `%` and `\`; index = SQL | (i) drop `ESCAPE`; (ii) the index still treats `_` as a wildcard |
-| D2 | C2's script with `--save-baseline` before (d) and `--report-diff` after: prints the count of changed prompts (recorded, not gated) | — |
-| F1 | `run-tests.sh tests/unit/lexical-bm25-paths.test.mjs`: inline SQL BM25 and resident BM25 give bit-identical scores and the same order on random stores | inline `df` counted under `LIMIT` |
+| A5 | `node --test tests/unit/hook-acceptor-imports.test.mjs`: the acceptor's static import graph contains no `node:sqlite`; its request path calls no `*Sync` fs function (the stamp walk runs only in its timer) | import `db.mjs` into the acceptor; call `codeTreeStamp()` on the request path |
+| A6 | `node docs/research/2026-12-10-acceptor-probe.mjs …` (§4.6) exits 0 at load1 ≥ 40 (exit 2 below it: not a pass) | run it against `main`'s single-thread service → exit 1 |
+| A7 | the same probe prints the service process's RSS before and after; pass when the delta from `main`'s service is ≤ 30 MB | — (a measured cap, reported) |
+| A8 | `run-tests.sh tests/unit/hook-service.test.mjs`: `HARNESS_TIMEOUT_MS` still equals `hooks.json`; `PROTOCOL_VERSION` is 2 and a v1 request gets `protocol` | keep v1 → a v1 client is served without `deadlineMs` |
+| A9 | `hook-service.test.mjs`: on stop with one in flight and two committed-but-queued, the in-flight one finishes, the queued two read `lost` within 100 ms, and stop resolves before `STOP_DRAIN_MS` | drain the queue on stop |
+| P1 | (only if (p) opens) `renderDaemonPlist` emits the chosen `ProcessType`; `tests/unit/` plist test pins it; the §4.6 probe at that class vs clamped shows fewer > 100 ms samples and a lower p99; the `claude -p` spawn is demoted (a test reads the spawn's argv/QoS wrapper) | remove the key from the template; remove the child demotion |
+| D1 | `run-tests.sh tests/unit/like-search-lower.test.mjs`, updated: `foo_bar` does not match `fooXbar` and does match `foo_bar`; the same for `%` and `\`; ASCII case is still ignored | (i) drop `ESCAPE`; (ii) escape `_`/`%` but not `\` first (red on a `\_` token) |
+| D2 | `node docs/research/2026-12-09-like-lower-bench.mjs --store <copy> --cases <cases.jsonl> --save-baseline f` before (d), `--baseline f` after: prints the count of changed prompts (recorded in §15, not gated) | — |
+| F1 | `run-tests.sh tests/unit/lexical-bm25.test.mjs`: the SQL-derived `N`/`df`/`tf`/`dl` equal a JS reference count on random stores (incl. a NUL-bearing row, ASCII case, CJK, literal `_`); the order is BM25 desc with today's tie order; the run prints query p50 vs `likeSearch` | (i) `df` counted under the `LIMIT`; (ii) Unicode `toLowerCase` in the reference vs ASCII in SQL (red on `ÉTÉ`) |
 | F2 | `CCMEM_EVAL_DIR=… node scripts/analysis/eval-corpus.mjs decide --arm lexical-bm25 …` prints the verdict and exits 0 (ship) or 3 (keep); unit-tested on a synthetic bundle where one arm must pass and one must fail | flip the sign of clause (2) |
 | M | every slice: `git diff --quiet main...HEAD -- scripts/migrations` and `latestMigrationVersion()` equal to `main`'s | add an empty `025_x.sql` |
-| T | every slice: `npm test` (changed parts, Orca Rule 18) green, with its selected-file count copied into the report | — |
+| T | every slice: `npm test` (scripts/run-tests.sh) green on the branch, logged to a file, with its counts copied into the report | — |
+
+Criteria for the closed slices (E1–E3, C1–C5 of the first draft) move with their designs: if (e) or (c) reopens,
+the equivalence criteria are reinstated, and their performance criteria must measure **hook end-to-end wall time**
+(the warm-hook bench), not the query alone.
 
 **Live readouts after each deploy** (not gates; run by whoever deploys; read-only):
-- (a): `hook-refusal-readout.mjs` over 24 h: `window` share (was 23.7%, 27 of 114), `busy` share, both bucketed by `load1`.
-- (g): `embed-idle.mjs` over 24 h: embedding p50 after > 6 min idle within 1.5× the ≤ 5 min p50 (was 1,409 vs ~330 ms).
+- (g): `embed-idle.mjs` over 24 h: embedding p50 after > 6 min idle within 1.5× the ≤ 5 min p50 (was 1,409 vs
+  ~330 ms).
+- (a): `hook-refusal-readout.mjs` over 24 h: `window` share (was 23.7%, 27 of 114), `busy` share, both bucketed by
+  `load1`.
 
 ## 12. Questions for a person
 
-1. **(f) judge spend.** The evaluation judges the rows that enter either arm's top 6 without a label, with `claude -p`
-   as in the 12-02 design. The call count is printed by `pool --count` before any call; cost is not estimated. The
-   12-02 approval covered building that bundle. Does it cover judging a new arm on the same bundle? If not, the person
-   runs the judge command, or says "go".
+None open. The judge spend for (f), the only one in the first draft, is covered by the person's permission for
+necessary paid runs this round (controller, 2026-12-09), bounded by `--max-calls 120` and reported from the tool's own
+numbers.
 
-Everything else is decided above, with its evidence: K = 1, 250 ms, 30 min, the arms and the gate.
-
-## 13. As built (to be filled by the implementing session)
-
-(d)'s counts on the real corpus; (a)'s probe result and RSS delta; (c)'s memory and p50; (f)'s verdict.
-
-## 14. Out of scope
+## 13. Out of scope
 
 - The project-key `git` spawn (~21 ms), connection reuse in the worker, incremental `scanTranscript` (WHS §10/§11,
   reasons unchanged).
-- The embedding itself. **Performance ceiling, stated honestly:** after every slice here, a served prompt is roughly
-  node start (~30) + client (~15) + embedding + vector (~30) + `git` (~21) + writes and the rest (~30–50 ms). The
+- **The inline `load()` round trips.** An inline prompt calls `/api/tags` (`probe`) and, in a fresh process, a
+  `"dimension probe"` embed (`ollama.mjs` `load`), because `probedDim` lives in module state. That is an extra request
+  before the real one, on every inline prompt. A candidate slice if cheap: cache the dimension per `(base_url, model)`
+  in the store. It needs its own exactness argument, since a model swapped under the same name changes the dimension.
+- The embedding itself. **Performance ceiling, stated honestly:** after (g) and (a), a served prompt is roughly node
+  start (~30) + client (~15) + embedding + vector (~30) + `git` (~21) + writes and the rest (~30–50 ms). The
   embedding is ollama's: 309–383 ms p50 on live 2,000-character prompts with the model loaded, 62 ms on the bench's
   ≤ 600-character ones. So expect a live p50 of about 450–550 ms, down from 626 today, with the long tail (1.4–2.6 s
   after idle) mostly gone through (g). Below that, the levers are a shorter embedding input or another model. Both
   change what is retrieved and need their own evaluation.
 - OR mode's `discriminativeTerms` scan (TFS §8).
-- `ProcessType` in the plist (only if §4.6 says process-wide; a person's `ccmem install`).
+
+## 14. Independent review disposition (2026-12-09, review of `89ae8d1`; dispositions by session `20e64d09`)
+
+Verdict: approve with fixes. The controller's decisions: order (g) → (a) → (p) → (d) on SQL alone → (f); build (c)/(e)
+only if a measurement shows an end-to-end gain, otherwise close them with numbers and a reopen condition; the (f)
+judge run is covered by the person's permission for necessary paid runs. This spec was unpublished, so every fix
+was edited in place. Each finding was taken:
+
+1. *(Critical) admission subtracted 500 ms twice; an idle service refused session_start forever.* §4.2 rewritten:
+   an idle service admits unconditionally, and the deadline clause bounds the queue wait only. A2(i) is the mutation.
+   A1 sets `max_queue_wait_ms` explicitly.
+2. *(Important) priority matters for the tail; a plist change does not need install.* §0, §1.5 and §2 corrected
+   (`rewritePlistIfAllowed` on `ccmem admin daemon restart`). The unclamped control was added to §4.6, and (p) became
+   a candidate slice (§4.7), weighing that `claude -p` children inherit the class. "Load drives it" was weakened to
+   "clusters in time" (2 of 61 at load ≈ 120).
+3. *(Important) (c)/(e) are already overlapped with the embedding.* Measured: 0 of 57 prompts had
+   `retrieval_ahead_ms > retrieval_embed_ms` (`2026-12-09-ahead-vs-embed-readout.mjs`). (c) and (e) are closed with
+   reopen conditions (§7, §8.1). A reopened slice's performance criterion must be hook end-to-end.
+4. *(Important) queued requests ran after the client left.* The dequeue skip was added (§4.3), with A3(ii).
+5. *(Important) admission ignored `ready`-without-`go`.* They count as pending (§4.2), with A3(iii) and simultaneous
+   arrivals.
+6. *(Important) the async stamp walk hops the libuv pool.* The stamp is now refreshed on a 1 s timer and read from
+   cache (§4.1), with A5.
+7. *(Important) A6's zero-over-100 bar; Rule 17.* The bar is now relative to the clamped control (§4.6), and the
+   replayed `cwd` is rewritten to a temp dir.
+8. *(Important) (g) details.* Validation, the dual default, and the limits (last request wins, eviction, remote
+   server, `OLLAMA_KEEP_ALIVE`) are in §6; G1 covers an invalid value and G2 the parity.
+9. *(Minor) (e) key.* The regex's blind spots are stated; `pinned`/`scope` change without `updated_at` in the test;
+   the `json_each` saving is to be measured first (§7, closed).
+10. *(Minor) (c) details.* Recorded in §8.1's reopen design.
+11. *(Minor) (f) details.* IDF formula, max = min, per-row `lower()` cost, the `length()`/NUL pin, and the dependency on
+    (d) are in §9.
+12. *(Minor) the "same tree" sentence.* Corrected in §4.1: the version check protects the wire, the stamp does not.
+13. *(Minor) acceptor death and stop drain.* §4.1 and §4.3: only the in-flight request drains; queued ones read
+    `lost`. A9 added.
+14. *(Minor) data hygiene.* Both copies are named in §1.1, and the split command is committed (third argument of the
+    refusal readout).
+15. *(Minor) the as-built placeholder.* Removed. As-built numbers go into a new section appended when implementing
+    (§15 onward).
+16. *(Minor) inline `load()` round trips.* Added to §13 as a candidate.
 
 ## Appendix A — measurement scripts
 
-In the session scratchpad `/private/tmp/claude-501/s/957305457100/scratchpad/` (the two readouts also committed under
-`docs/research/`). Every run's output was redirected to a file and read back whole. All ran with
+In the session scratchpad `/private/tmp/claude-501/s/957305457100/scratchpad/`. The three readouts are also committed
+under `docs/research/`. Every run's output was redirected to a file and read back whole. All ran with
 `/usr/local/bin/node` v24.13.0.
 
-- `overlap.mjs` → committed as `docs/research/2026-12-09-hook-refusal-readout.mjs`: rows with `hook_path` since a
-  timestamp; per window refusal, served intervals `[ts − service_ms, ts]` overlapping its window
-  `[ts − ms_business − 100, ts − ms_business]`, any hook in flight, and the nearest served gap.
+- `overlap.mjs` → `docs/research/2026-12-09-hook-refusal-readout.mjs`. For rows with `hook_path` since a timestamp,
+  per window refusal: the served intervals `[ts − service_ms, ts]` overlapping its window `[ts − ms_business − 100,
+  ts − ms_business]`, any hook in flight, and the nearest served gap. An optional split time adds the before/after
+  counts.
+- `concur.mjs` → `docs/research/2026-12-09-hook-concurrency-readout.mjs`: the intervals `[ts − ms_total, ts]` of all
+  hooks over N days; the in-flight-at-start histogram, peak and offered load.
+- `ahead.mjs` → `docs/research/2026-12-09-ahead-vs-embed-readout.mjs`: `prompt_submit` lines since a timestamp;
+  the count with `retrieval_ahead_ms > retrieval_embed_ms` or no embedding.
 - `gap.mjs`: refusal rate by idle time since the previous served request.
 - `task-corr.mjs`: daemon `tasks` rows (read with `sqlite3 -json "file:…?mode=ro"`) running at each window start vs
-  each served start.
-- `concur.mjs` → committed as `docs/research/2026-12-09-hook-concurrency-readout.mjs`: intervals
-  `[ts − ms_total, ts]` of all hooks over N days; in-flight-at-start histogram, peak, offered load.
+  at each served start.
 - `probe/echo-server.mjs` (control), `probe/probe.mjs` (A), `probe/probe2.mjs` (B), `probe/fresh-client.mjs` +
   `fresh-run.sh` (C): §1.3. Live socket request `{"v":0}` only.
 - `stamp-cost.mjs`: `codeTreeStamp()` imported from the main checkout, 60 × 1 s.
-- `embed-idle.mjs`, the `slow-prompts.txt` one-liner: §1.4.
+- `embed-idle.mjs`, and the one-liner behind `slow-prompts.txt`: §1.4.
 - `content-writes.mjs`: per memories column, the `UPDATE memories … SET` clauses (the regex of
-  `vector-writes-bump-updated-at.test.mjs`) that write it without `updated_at`. Result: content 0/0, pinned 1/0,
-  scope 2/0, project_key 3/0, tags 0/0, last_touched_at 3/1, status 7/0, decay_status 19/1, expires_at 3/3 (total /
-  without `updated_at`).
+  `vector-writes-bump-updated-at.test.mjs`) that write it without `updated_at`. Result (total / without
+  `updated_at`): content 0/0, pinned 1/0, scope 2/0, project_key 3/0, tags 0/0, last_touched_at 3/1, status 7/0,
+  decay_status 19/1, expires_at 3/3.

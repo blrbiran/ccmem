@@ -30,6 +30,7 @@
     "openai_dim": null,
     "ollama_base_url": "http://localhost:11434",
     "ollama_timeout_ms": 30000,
+    "ollama_keep_alive": "30m",
     "remote_host": null,
     "remote_path_template": null,
     "ollama_model": null,

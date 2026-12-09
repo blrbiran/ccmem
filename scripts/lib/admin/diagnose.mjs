@@ -1119,16 +1119,24 @@ export function readMetricsLines(days) {
   return out;
 }
 
-function aggregateRetrievalTiming(days) {
+export function aggregateRetrievalTiming(days) {
   const rows = readMetricsLines(days).filter((row) => row.hook === 'prompt_submit');
 
   if (!rows.length) {
     return null;
   }
 
-  const embed = rows.map((row) => Number(row.retrieval_embed_ms)).filter(Number.isFinite).sort((a, b) => a - b);
-  const dbRead = rows.map((row) => Number(row.retrieval_db_ms)).filter(Number.isFinite).sort((a, b) => a - b);
-  const cosine = rows.map((row) => Number(row.retrieval_cosine_ms)).filter(Number.isFinite).sort((a, b) => a - b);
+  // Concurrency spec §17 (round nine, review): a prompt whose index listing ran while the embedding was in flight
+  // (retrieval_vector_ahead) reports only the scoring as cosine and ~0 as db read. Mixed into one percentile with the
+  // older lines, that would read as a speedup of the reads themselves; so db/cosine cover the other prompts, and the
+  // ahead ones are reported apart, with the listing time they moved.
+  const sorted = (list, key) => list.map((row) => Number(row[key])).filter(Number.isFinite).sort((a, b) => a - b);
+  const p = (values) => ({ p50: round(percentile(values, 0.5) ?? 0, 1), p95: round(percentile(values, 0.95) ?? 0, 1) });
+  const aheadRows = rows.filter((row) => row.retrieval_vector_ahead === true);
+  const otherRows = rows.filter((row) => row.retrieval_vector_ahead !== true);
+  const embed = sorted(rows, 'retrieval_embed_ms');
+  const dbRead = sorted(otherRows, 'retrieval_db_ms');
+  const cosine = sorted(otherRows, 'retrieval_cosine_ms');
   const pools = rows.map((row) => Number(row.retrieval_pool)).filter(Number.isFinite);
 
   if (!embed.length && !dbRead.length && !cosine.length) {
@@ -1148,7 +1156,10 @@ function aggregateRetrievalTiming(days) {
       p50: round(percentile(cosine, 0.5) ?? 0, 1),
       p95: round(percentile(cosine, 0.95) ?? 0, 1)
     },
-    avgPool: round(average(pools) ?? 0, 1)
+    avgPool: round(average(pools) ?? 0, 1),
+    ahead: aheadRows.length
+      ? { n: aheadRows.length, list: p(sorted(aheadRows, 'retrieval_list_ms')), db: p(sorted(aheadRows, 'retrieval_db_ms')), cosine: p(sorted(aheadRows, 'retrieval_cosine_ms')) }
+      : null
   };
 }
 

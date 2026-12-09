@@ -196,7 +196,13 @@ function normalizeRank(rank, allRows) {
   return (max - Number(rank ?? 0)) / (max - min);
 }
 
-function loadRowsByIds(db, ids) {
+/**
+ * The candidates' rows, re-checked for eligibility at this read. Review of round nine (R9-11): and for scope -- the ids
+ * come from reads made up to an embedding's latency earlier (the lexical candidates since warm-hook spec §11 A2, the
+ * vector listing since R9-11), so a row re-keyed to another project in between must not be injected under this one.
+ * `scopeSql`/`scopeParams` are retrieveMemories' vector scope clause and values (the clause every candidate read uses).
+ */
+function loadRowsByIds(db, ids, scopeSql = '', scopeParams = []) {
   if (!ids.length) {
     return [];
   }
@@ -207,8 +213,9 @@ function loadRowsByIds(db, ids) {
      WHERE id IN (${ids.map(() => '?').join(',')})
        AND status = 'active'
        AND decay_status IN ('active', 'probation')
-       AND (expires_at IS NULL OR expires_at > (strftime('%s','now') * 1000))`
-  ).all(...ids);
+       AND (expires_at IS NULL OR expires_at > (strftime('%s','now') * 1000))
+       ${scopeSql}`
+  ).all(...ids, ...scopeParams);
 }
 
 export function ftsSearch(db, ftsQuery, projectKey, limit, disableScopeIsolation = false) {
@@ -515,6 +522,10 @@ const yieldToIo = () => new Promise((resolve) => setImmediate(resolve));
  * all-words one, and the cosine-only gate. Only ids, counts, cosines and timings come back -- never prompt or memory
  * text -- and nothing here writes or changes the rows the caller injects. A failure is recorded, never thrown.
  */
+function shadowScope(projectKey, disableScopeIsolation) {
+  return disableScopeIsolation ? ['', []] : ["AND (scope = 'global' OR project_key = ?)", [projectKey]];
+}
+
 function shadowOrSelection(db, ctx) {
   const { promptText, promptTokens, projectKey, config, limit, useFts, disableScopeIsolation, cosineScores, cosineTopIds,
     andScored, andSelected, floor, weights } = ctx;
@@ -538,7 +549,7 @@ function shadowOrSelection(db, ctx) {
     const ids = new Set([...lexicalRows.map((row) => row.id), ...cosineTopIds]);
     const known = new Map(andScored.map((row) => [row.id, row]));
     const rows = [...ids].filter((id) => known.has(id)).map((id) => known.get(id))
-      .concat(loadRowsByIds(db, [...ids].filter((id) => !known.has(id))));
+      .concat(loadRowsByIds(db, [...ids].filter((id) => !known.has(id)), ...shadowScope(projectKey, disableScopeIsolation)));
     const scored = rows.map((row) => {
       const ftsRow = ftsRows.find((candidate) => candidate.id === row.id);
       const ftsScore = ftsRow ? normalizeRank(ftsRow.rank, ftsRows) : 0;
@@ -706,7 +717,9 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
     // listing (`prepare`; the inline scan reads and scores in one pass and has none) -- and the stale count. Same terms
     // as the reads above: nothing between here and their old place writes `memories`, and each is replayed there, its
     // error included.
-    if (vectors.prepare) vectorAhead = computeAhead(() => vectors.prepare(db, { sig, scopeSql: vecScopeClause, scopeParams: vecScopeParams }));
+    // Only when vectors are held for this signature: otherwise the listing is a full rebuild, which the query makes as
+    // before (and a fast-failing embedding never pays for).
+    if (vectors.prepare && vectors.holds?.(sig)) vectorAhead = computeAhead(() => vectors.prepare(db, { sig, scopeSql: vecScopeClause, scopeParams: vecScopeParams }));
     staleAhead = computeAhead(() => countStaleVecs(db, sig));
     aheadMs = Date.now() - tAhead;
   }
@@ -770,7 +783,7 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
     : lexicalCandidates(db, promptText, projectKey, config, limit, useFts, ftsQuery);
 
   const tDbRead = Date.now();
-  const { cosineScores, topIds: cosineTopIds, pool: candidatePool, cosineMs } = vectors.query(db, {
+  const { cosineScores, topIds: cosineTopIds, pool: candidatePool, cosineMs, listMs, listedAhead } = vectors.query(db, {
     sig, queryVec, scopeSql: vecScopeClause, scopeParams: vecScopeParams, k: limit * 2,
     ...(vectorAhead ? { prepared: replayAhead(vectorAhead) } : {})
   });
@@ -783,7 +796,7 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
     candidateIds.add(id);
   }
 
-  const candidates = loadRowsByIds(db, [...candidateIds]);
+  const candidates = loadRowsByIds(db, [...candidateIds], vecScopeClause, vecScopeParams);
   const weights = config?.retrieval?.weights ?? { fts: 0.4, jaccard: 0.2, semantic: 0.4 };
   const scored = candidates.map((row) => {
     const ftsRow = ftsRows.find((candidate) => candidate.id === row.id);
@@ -852,6 +865,9 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
       aheadMs,
       dbReadMs,
       cosineMs,
+      // Review of round nine: the resident index's listing time, and whether it was made while the embedding was in
+      // flight (then cosineMs is the scoring alone and dbReadMs ~0). Absent on the inline scan.
+      ...(Number.isFinite(listMs) ? { listMs, vectorAhead: listedAhead === true } : {}),
       candidatePool,
       retrieval_stale_vecs: staleVecs
     }

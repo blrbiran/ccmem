@@ -287,6 +287,8 @@ test('a listing prepared for another scope or signature is not scored in place o
     for (let i = 0; i < 6; i += 1) insert(db, { sig: OTHER_SIG });
     const scoped = { sig: SIG, queryVec: vec(), scopeSql: "AND (scope = 'global' OR project_key = ?)", scopeParams: [PROJECT], k: 500 };
     const variants = [
+      // Review of round nine: the same values under another clause.
+      { ...scoped, scopeSql: "AND (scope = 'project' AND project_key = ?)" },
       { ...scoped, scopeSql: '', scopeParams: [] },
       { ...scoped, scopeParams: ['other/repo'] },
       { ...scoped, sig: OTHER_SIG, scopeSql: '', scopeParams: [] }
@@ -298,6 +300,43 @@ test('a listing prepared for another scope or signature is not scored in place o
       assert.deepEqual(got.topIds, want.topIds, `top ids for ${args.sig} ${JSON.stringify(args.scopeParams)}`);
       assert.equal(got.pool, want.pool, `pool for ${args.sig} ${JSON.stringify(args.scopeParams)}`);
     }
+  } finally {
+    index.close();
+    db.close();
+  }
+});
+
+/**
+ * Review of round nine (R9-11). A handler whose budget expired keeps running in the compute thread after its answer
+ * was sent (runWithBudget answers at the deadline; the acceptor hands the thread the next request), so another
+ * request's prepare -- a rebuild for another signature, or a refresh after a write -- can come between an orphan's
+ * prepare and its query. The orphan's listing must not be scored against vectors that changed under it.
+ */
+test('a listing made before another prepare changed the held vectors is listed again, not scored stale (review of round nine)', () => {
+  const db = openDb();
+  const index = createVectorIndex({ open: () => new DatabaseSync(getDbPath(), { readOnly: true }) });
+  try {
+    for (let i = 0; i < 10; i += 1) insert(db);
+    for (let i = 0; i < 10; i += 1) insert(db, { sig: OTHER_SIG, v: Float32Array.from({ length: DIM * 2 }, () => rand()) });
+    const args = { sig: SIG, queryVec: vec(), scopeSql: '', scopeParams: [], k: 6 };
+    const same = (got, want, label) => {
+      assert.deepEqual(got.topIds, want.topIds, `top ids ${label}`);
+      assert.equal(got.pool, want.pool, `pool ${label}`);
+      for (const id of want.topIds) assert.ok(Object.is(got.cosineScores.get(id), want.cosineScores.get(id)), `cosine of ${id} ${label}`);
+    };
+
+    // Another signature rebuilt the index in between.
+    let prepared = index.prepare(db, args);
+    index.prepare(db, { sig: OTHER_SIG, scopeSql: '', scopeParams: [] });
+    same(index.query(db, { ...args, prepared }), SCAN_VECTORS.query(db, args), 'after a rebuild for another signature');
+
+    // A re-embed, then another request's refresh under the same signature, in between.
+    prepared = index.prepare(db, args);
+    const target = SCAN_VECTORS.query(db, args).topIds[0];
+    clock += 1;
+    db.prepare('UPDATE memories SET embedding = ?, updated_at = ? WHERE id = ?').run(blob(Float32Array.from({ length: DIM }, () => -1)), clock, target);
+    index.prepare(db, args);
+    same(index.query(db, { ...args, prepared }), SCAN_VECTORS.query(db, args), 'after a re-embed seen by another refresh');
   } finally {
     index.close();
     db.close();

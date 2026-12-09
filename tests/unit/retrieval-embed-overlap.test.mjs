@@ -166,10 +166,26 @@ test('a lexical read made while the request was in flight fails where it used to
  * only the scoring waits for the vector. A recording index wraps the real one: prepare must run after the request left
  * (marker) and before its answer (second marker), and the query must score that listing rather than list again.
  */
-function recordingIndex(calls, { failPrepare = false } = {}) {
+function recordingIndex(calls, { failPrepare = false, config = null } = {}) {
   const real = createVectorIndex({ open: () => new DatabaseSync(getDbPath(), { readOnly: true }) });
+  // Review of round nine: the listing is made ahead only when vectors are held for the signature (`holds`), as in the
+  // service, whose index is built before it listens. One stored vector under the fake provider's signature, warmed.
+  if (config) {
+    const sig = currentEmbeddingSig(getProvider(config), config);
+    const db = openDb();
+    if (!db.prepare('SELECT 1 FROM memories WHERE embedding_sig = ?').get(sig)) {
+      const v = Float32Array.from([0.4, 0.3, 0.2, 0.1]);
+      db.prepare(
+        `INSERT INTO memories (scope, type, content, source, status, decay_status, embedding, embedding_sig, last_touched_at, created_at, updated_at)
+         VALUES ('global', 'fact', 'a stored vector for the overlap tests', 'user_explicit', 'active', 'active', ?, ?, 1, 1, 1)`
+      ).run(Buffer.from(v.buffer), sig);
+    }
+    db.close();
+    real.warm(sig);
+  }
   return {
     real,
+    holds: (sig) => real.holds(sig),
     prepare(db, args) {
       calls.push({ prepare: args });
       if (failPrepare) throw new Error('SQLITE_IOERR on the vector listing (injected)');
@@ -187,6 +203,8 @@ function recordingIndex(calls, { failPrepare = false } = {}) {
 const { DatabaseSync } = await import('node:sqlite');
 const { getDbPath } = await import('../../scripts/lib/db.mjs');
 const { createVectorIndex } = await import('../../scripts/lib/vector-index.mjs');
+const { getProvider } = await import('../../scripts/lib/embedding/provider.mjs');
+const { currentEmbeddingSig } = await import('../../scripts/lib/embedding/signature.mjs');
 const OLLAMA = (port) => ({ embedding: { enabled: true, provider: 'ollama', ollama_base_url: `http://127.0.0.1:${port}`, ollama_model: 'fake', ollama_dim: 4 } });
 
 test('the resident index lists while the embedding is in flight and scores that listing after it (round nine)', async (t) => {
@@ -196,9 +214,10 @@ test('the resident index lists while the embedding is in flight and scores that 
   const db = openDb();
   t.after(() => db.close());
   const calls = [];
-  const index = recordingIndex(calls);
+  const index = recordingIndex(calls, { config: OLLAMA(port) });
   t.after(() => index.real.close());
   const vectorIndex = {
+    holds: (sig) => index.holds(sig),
     prepare(callerDb, args) {
       const listing = index.prepare(callerDb, args);
       calls.at(-1).requestOut = existsSync(fake.marker);
@@ -224,7 +243,7 @@ test('a vector listing made ahead fails where the vector read used to: after the
   const db = openDb();
   t.after(() => db.close());
   const calls = [];
-  const index = recordingIndex(calls, { failPrepare: true });
+  const index = recordingIndex(calls, { failPrepare: true, config: OLLAMA(port) });
   t.after(() => index.real.close());
   const cached = () => db.prepare('SELECT COUNT(*) AS n FROM query_embedding_cache').get().n;
   const before = cached();
@@ -269,7 +288,7 @@ test('when the embedding fails, a listing error made ahead is never surfaced: th
   const db = openDb();
   t.after(() => db.close());
   const calls = [];
-  const index = recordingIndex(calls, { failPrepare: true });
+  const index = recordingIndex(calls, { failPrepare: true, config: OLLAMA(port) });
   t.after(() => index.real.close());
   const stderr = [];
   const write = process.stderr.write;
@@ -286,4 +305,69 @@ test('when the embedding fails, a listing error made ahead is never surfaced: th
   assert.equal(result.retrievalPath, 'B-fail');
   assert.equal(calls.filter((call) => call.prepare).length, 1, 'the listing was attempted while the request was in flight');
   assert.match(stderr.join(''), /embedding API failed/);
+});
+
+test('with no vectors held for the signature the listing is not made ahead: the query builds it as before (review of round nine)', async (t) => {
+  const fake = startFakeOllama(t);
+  const port = await fake.port;
+  const db = openDb();
+  t.after(() => db.close());
+  const calls = [];
+  const index = recordingIndex(calls); // never warmed: a listing now would be the full build
+  t.after(() => index.real.close());
+  const result = await retrieveMemories(db, 'what do quokkaflux cold indexes hold', 'github.com/acme/widgets', OLLAMA(port), { vectorIndex: index });
+  assert.equal(result.retrievalPath, 'A');
+  assert.equal(calls.filter((call) => call.prepare).length, 0, 'no listing ahead');
+  const queries = calls.filter((call) => call.query);
+  assert.equal(queries.length, 1);
+  assert.equal(queries[0].query.prepared, undefined, 'the query listed for itself');
+  assert.equal(result.timing.vectorAhead, false);
+});
+
+test('the stale-vector count is made while the embedding is in flight (review of round nine)', async (t) => {
+  const fake = startFakeOllama(t, { delayMs: 1500 });
+  const port = await fake.port;
+  const real = openDb();
+  t.after(() => real.close());
+  const seen = [];
+  const watching = new Proxy(real, {
+    get(target, prop) {
+      if (prop === 'prepare') {
+        return (sql) => {
+          if (/embedding_sig IS NULL OR embedding_sig <> \?/.test(sql)) {
+            seen.push({ requestOut: existsSync(fake.marker), answered: existsSync(`${fake.marker}.replied`) });
+          }
+          return target.prepare(sql);
+        };
+      }
+      const value = target[prop];
+      return typeof value === 'function' ? value.bind(target) : value;
+    }
+  });
+  const result = await retrieveMemories(watching, 'how often do quokkaflux stale counts run', 'github.com/acme/widgets', OLLAMA(port), {});
+  assert.equal(result.retrievalPath, 'A');
+  assert.equal(seen.length, 1, 'one stale count');
+  assert.ok(seen[0].requestOut, 'counted after the request reached the provider');
+  assert.equal(seen[0].answered, false, 'counted before the provider answered');
+});
+
+test('a candidate re-keyed to another project while the embedding was in flight is not injected under this one (review of round nine)', async (t) => {
+  // The lexical candidates are read ahead (warm-hook spec §11 A2), the rows themselves after the embedding: the row
+  // load must apply the scope the candidate reads applied, or a row moved to another project in between is injected.
+  const fake = startFakeOllama(t);
+  const port = await fake.port;
+  const db = openDb();
+  t.after(() => db.close());
+  const id = Number(db.prepare(
+    `INSERT INTO memories (scope, project_key, type, content, source, status, decay_status, last_touched_at, created_at, updated_at)
+     VALUES ('project', 'github.com/acme/widgets', 'fact', 'quokkaflux zebrawing rekey procedure', 'user_explicit', 'active', 'active', 1, 1, 1)
+     RETURNING id`
+  ).get().id);
+  const kept = await retrieveMemories(db, 'quokkaflux zebrawing rekey procedure', 'github.com/acme/widgets', OLLAMA(port), {});
+  assert.ok(kept.rows.some((row) => row.id === id), 'the row is a candidate when nothing moves it (the criterion is live)');
+  const moved = await retrieveMemories(db, 'zebrawing rekey procedure for quokkaflux', 'github.com/acme/widgets', OLLAMA(port), {
+    whileEmbedding: () => db.prepare("UPDATE memories SET project_key = 'github.com/acme/other' WHERE id = ?").run(id)
+  });
+  assert.equal(moved.retrievalPath, 'A');
+  assert.ok(!moved.rows.some((row) => row.id === id), 'the re-keyed row is not injected');
 });

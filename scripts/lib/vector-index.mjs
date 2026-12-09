@@ -48,6 +48,10 @@ export function createVectorIndex({ open, now = Date.now }) {
   // Rows whose vector this index has read from the store, ever: what a request's delta of it says is whether that
   // request paid for building the index (spec 2026-12-09 §11 A1).
   let rowsRead = 0;
+  // Review of round nine (R9-11): moves whenever the held vectors or their slots change (reset, hold, forget). A listing
+  // from `prepare` is scored only while this is unchanged: a handler whose budget expired keeps running in the compute
+  // thread, so the next request's prepare/refresh can run between an orphan's prepare and its query.
+  let epoch = 0;
 
   function connect() {
     if (conn) return conn;
@@ -62,6 +66,7 @@ export function createVectorIndex({ open, now = Date.now }) {
   }
 
   function forget(id) {
+    epoch += 1;
     const slot = slotOf.get(id);
     if (slot !== undefined) {
       slotOf.delete(id);
@@ -88,6 +93,7 @@ export function createVectorIndex({ open, now = Date.now }) {
   }
 
   function hold(id, vec) {
+    epoch += 1;
     if (dim === 0 && vec.length > 0) dim = vec.length;
     if (vec.length === 0 || vec.length !== dim) {
       forget(id);
@@ -121,6 +127,7 @@ export function createVectorIndex({ open, now = Date.now }) {
    * send every other vector to `odd`), and the arrays hold every such row from the start.
    */
   function reset(db = null, currentSig = null) {
+    epoch += 1;
     dim = 0;
     let rowsExpected = 0;
     if (db && currentSig) {
@@ -217,8 +224,8 @@ export function createVectorIndex({ open, now = Date.now }) {
    */
   function query(callerDb, { sig: currentSig, queryVec, scopeSql, scopeParams, k, prepared = null }) {
     // Round nine (#644 R9-11): a listing `prepare` made earlier in this request (while the embedding was in flight) is
-    // scored as is; one made for another signature or scope is not used.
-    const usable = prepared !== null && prepared.sig === currentSig && prepared.scopeSql === scopeSql
+    // scored as is; one made for another signature or scope, or before the held vectors changed (epoch), is not used.
+    const usable = prepared !== null && prepared.epoch === epoch && prepared.sig === currentSig && prepared.scopeSql === scopeSql
       && prepared.scopeParams.length === scopeParams.length && prepared.scopeParams.every((value, i) => value === scopeParams[i]);
     const listing = usable ? prepared : prepare(callerDb, { sig: currentSig, scopeSql, scopeParams });
     const { ids, liveAt } = listing;
@@ -244,15 +251,17 @@ export function createVectorIndex({ open, now = Date.now }) {
         return i === undefined ? undefined : scores[i];
       }
     };
-    return { cosineScores, topIds, pool: live.length, cosineMs };
+    return { cosineScores, topIds, pool: live.length, cosineMs, listMs: listing.listMs, listedAhead: usable };
   }
 
   /**
    * Round nine (#644 R9-11): the part of `query` that does not need the query vector, in one snapshot of this index's
    * connection -- refresh, the listing of the cheap superset with each row's expiry verdict (one `now`), and a load of
    * any listed vector not held. The prompt hook calls it while the embedding request is in flight (warm-hook spec §11
-   * A2's pattern), then passes the result to `query`, which only scores; `query` without one calls it itself. Nothing
-   * touches the index between the two: the compute thread runs one request at a time.
+   * A2's pattern), then passes the result to `query`, which only scores; `query` without one calls it itself. The
+   * compute thread runs one request at a time, but a request whose budget expired keeps running after its answer was
+   * sent, so another request's prepare or refresh can come between this and the `query`: the listing carries the
+   * epoch it was made at, and `query` lists again when the held vectors changed since.
    */
   function prepare(_callerDb, { sig: currentSig, scopeSql, scopeParams }) {
     const db = connect();
@@ -276,7 +285,7 @@ export function createVectorIndex({ open, now = Date.now }) {
       }
       const listMs = Date.now() - tList;
       db.exec('COMMIT');
-      return { sig: currentSig, scopeSql, scopeParams: [...scopeParams], ids, liveAt, listMs };
+      return { sig: currentSig, scopeSql, scopeParams: [...scopeParams], ids, liveAt, listMs, epoch };
     } catch (error) {
       try { db.exec('ROLLBACK'); } catch {}
       throw error;
@@ -309,7 +318,14 @@ export function createVectorIndex({ open, now = Date.now }) {
   }
 
   return {
-    query, prepare, warm, close, size: () => slotOf.size + odd.size, rowsRead: () => rowsRead,
+    query, prepare, warm, close,
+    /**
+     * Review of round nine: whether a prepare ahead is worth making -- vectors are held for `currentSig`. When not (empty,
+     * a failed refresh forgot the signature, or another signature), the listing would be a full rebuild, paid even when the
+     * embedding then fails fast; the query builds it as before.
+     */
+    holds: (currentSig) => currentSig != null && currentSig === sig && slotOf.size + odd.size > 0,
+    size: () => slotOf.size + odd.size, rowsRead: () => rowsRead,
     /** The slot width and how many vectors are scored apart from the slots (for tests and diagnosis). */
     shape: () => ({ dim, odd: odd.size })
   };

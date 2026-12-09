@@ -1778,6 +1778,11 @@ try {
         process.stdout.write(`    embed:     p50=${inj.perf.embed.p50}ms  p95=${inj.perf.embed.p95}ms\n`);
         process.stdout.write(`    db read:   p50=${inj.perf.db.p50}ms  p95=${inj.perf.db.p95}ms  pool=${inj.perf.avgPool} mems\n`);
         process.stdout.write(`    cosine:    p50=${inj.perf.cosine.p50}ms  p95=${inj.perf.cosine.p95}ms\n`);
+        if (inj.perf.ahead) {
+          // Prompts whose vector listing ran during the embedding: db/cosine above exclude them.
+          const a = inj.perf.ahead;
+          process.stdout.write(`    listed during the embedding (${a.n} prompts, not in db/cosine above): list p50=${a.list.p50}ms p95=${a.list.p95}ms; after it: db p50=${a.db.p50}ms, cosine (scoring) p50=${a.cosine.p50}ms p95=${a.cosine.p95}ms\n`);
+        }
       }
       process.stdout.write('\n  Cache efficiency (v0.10 file-based injection)\n');
       process.stdout.write('    injection mode:         file-based\n');

@@ -5,16 +5,20 @@ import path from 'node:path';
  * The warm hook service's wire (spec 2026-12-09-warm-hook-service-design.md §9 item 1). One request per connection,
  * newline-delimited JSON:
  *
- *   client → { v, mode, argv, hookData, env, root }
- *   worker → { ready: true }  |  { refused: <reason> }        when the worker picks the request up
+ *   client → { v, mode, argv, hookData, env, root, deadlineMs }
+ *   worker → { ready: true }  |  { refused: <reason> }        when the acceptor admits or refuses the request
  *   client → { go: true }                                       only inside its pre-accept window
- *   worker → { done: <outcome>, stderr: [..], msBusiness, indexRowsRead }   after the handler ran (indexRowsRead: the
- *                                                                          vectors the request read from the store)
+ *   worker → { done: <outcome>, stderr: [..], msBusiness, indexRowsRead, queueMs }   after the handler ran
+ *            (indexRowsRead: the vectors the request read from the store; queueMs: accept to the compute thread)
+ *
+ * Version 2 (concurrency spec 2026-12-09-hook-service-concurrency-design.md §4.1) adds `deadlineMs`, the client's
+ * remaining budget, which admission and the dequeue skip use; `busy` is a refusal like the others. A version mismatch
+ * is refused (`protocol`) both ways, so a client from another checkout runs inline rather than being half-understood.
  *
  * The handler runs only after `go`. So the client may run the hook inline itself exactly when it has not sent `go` --
  * the prompt is then handled once, by the client. After `go` the client never runs inline.
  */
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 const SOCKET_NAME = 'hook.sock';
 // macOS sun_path is 104 bytes with the terminator; leave room rather than fail at listen time.
 const MAX_SOCKET_PATH = 100;
@@ -56,18 +60,25 @@ export function lineReader(onLine, onError) {
 /**
  * Asks the service to run one hook. Resolves (never rejects) to one of:
  *   { status: 'absent' | 'refused' | 'window' | 'unavailable', reason }   nothing ran: the caller runs inline
- *   { status: 'ok', outcome, stderr, msBusiness, indexRowsRead }
+ *   { status: 'ok', outcome, stderr, msBusiness, indexRowsRead, queueMs }
  *   { status: 'lost' | 'timeout' }                                          may have run: the caller must NOT run inline
+ *
+ * `timing`, when given, gets `waitMs`: from the call to the verdict (`ready`, a refusal, the window, or a connection
+ * failure before `ready`) -- concurrency spec §4.5, so a refusal can be told apart from a slow service.
  */
-export function callHookService({ socketPath, request, deadlineMs, windowMs = PRE_ACCEPT_WINDOW_MS, connect = createConnection }) {
+export function callHookService({ socketPath, request, deadlineMs, windowMs = PRE_ACCEPT_WINDOW_MS, connect = createConnection, timing = null }) {
   return new Promise((resolve) => {
     const startedAt = performance.now();
     let committed = false;
     let settled = false;
     let socket;
+    const verdict = () => {
+      if (timing && timing.waitMs === undefined) timing.waitMs = performance.now() - startedAt;
+    };
     const finish = (answer) => {
       if (settled) return;
       settled = true;
+      verdict();
       clearTimeout(windowTimer);
       clearTimeout(deadlineTimer);
       socket?.destroy();
@@ -109,13 +120,14 @@ export function callHookService({ socketPath, request, deadlineMs, windowMs = PR
             return;
           }
           committed = true;
+          verdict();
           clearTimeout(windowTimer);
           deadlineTimer = setTimeout(() => finish({ status: 'timeout' }), Math.max(0, deadlineMs));
           socket.write(`${JSON.stringify({ go: true })}\n`);
         }
         return;
       }
-      if (message.done) finish({ status: 'ok', outcome: message.done, stderr: message.stderr ?? [], msBusiness: message.msBusiness, indexRowsRead: message.indexRowsRead });
+      if (message.done) finish({ status: 'ok', outcome: message.done, stderr: message.stderr ?? [], msBusiness: message.msBusiness, indexRowsRead: message.indexRowsRead, queueMs: message.queueMs });
     }, () => finish(committed ? { status: 'lost', reason: 'malformed reply' } : { status: 'unavailable', reason: 'malformed reply' })));
     socket.on('connect', () => socket.write(`${JSON.stringify(request)}\n`));
   });

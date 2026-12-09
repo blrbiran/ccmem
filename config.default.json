@@ -30,6 +30,7 @@
     "openai_dim": null,
     "ollama_base_url": "http://localhost:11434",
     "ollama_timeout_ms": 30000,
+    "ollama_keep_alive": "30m",
     "remote_host": null,
     "remote_path_template": null,
     "ollama_model": null,
@@ -282,7 +283,8 @@
     "self_restart_check_interval_ms": 20000
   },
   "hook_service": {
-    "enabled": true
+    "enabled": true,
+    "max_queue_wait_ms": 250
   },
   "migration_backup": {
     "max_keep": 5

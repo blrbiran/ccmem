@@ -29,6 +29,10 @@ export const DEFAULT_CONFIG = {
     // Tester #436: read by ollama.mjs and transformers-local.mjs, but undeclared here, so
     // `admin diagnose --config` listed them as unknown keys and config.default.json drifted.
     ollama_timeout_ms: 30000,
+    // Spec 2026-12-09-hook-service-concurrency-design.md §6: sent on every /api/embed. ollama's own default unloads the
+    // model 5 minutes after the last request; the next prompt then waits ~1 s for the reload. Validated by
+    // resolveOllamaKeepAlive -- an invalid value would make ollama answer 400 to every embed.
+    ollama_keep_alive: '30m',
     remote_host: null,
     remote_path_template: null,
     latency_probe: {
@@ -311,7 +315,9 @@ export const DEFAULT_CONFIG = {
   },
   // Spec 2026-12-09-warm-hook-service-design.md §6 step 3: the daemon runs the hooks in a warm worker (on since the
   // real-store equivalence gate, 110/110 prompts byte-identical); `false` = every hook inline, the daemon starts no worker.
-  hook_service: { enabled: true },
+  // Concurrency spec 2026-12-09-hook-service-concurrency-design.md §4.2: a request that would wait longer than this in
+  // the service's queue is refused `busy` at once and runs inline (250 = the measured gain of service over inline).
+  hook_service: { enabled: true, max_queue_wait_ms: 250 },
   migration_backup: {
     max_keep: 5
   },
@@ -399,6 +405,26 @@ function applyV08Compatibility(config) {
     next.consolidation.cluster_loose_threshold = next.consolidation.cluster_threshold;
   }
   return next;
+}
+
+const OLLAMA_KEEP_ALIVE_DEFAULT = '30m';
+// Go's time.ParseDuration, which ollama applies to a string keep_alive ("0" needs no unit).
+const GO_DURATION = /^[-+]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:ns|us|\u00b5s|\u03bcs|ms|s|m|h))+$/;
+
+/**
+ * The keep_alive ollama will accept: a finite number of seconds (negative keeps the model loaded, 0 unloads it) or a
+ * Go duration string. Anything else would be a 400 on every embed -- the circuit opening with no visible cause -- so it
+ * is replaced by the default, with a warning naming the key.
+ */
+export function resolveOllamaKeepAlive(value) {
+  if (value === undefined || value === null) return { value: OLLAMA_KEEP_ALIVE_DEFAULT, warning: null };
+  if ((typeof value === 'number' && Number.isFinite(value)) || (typeof value === 'string' && (value === '0' || GO_DURATION.test(value)))) {
+    return { value, warning: null };
+  }
+  return {
+    value: OLLAMA_KEEP_ALIVE_DEFAULT,
+    warning: `ccmem: embedding.ollama_keep_alive ${JSON.stringify(value) ?? String(value)} is not a number of seconds or a duration like "30m"; using "${OLLAMA_KEEP_ALIVE_DEFAULT}"\n`
+  };
 }
 
 /** Thrown only for a config file the operator has to go fix by hand. */

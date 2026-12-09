@@ -45,7 +45,7 @@ const HOOK_NAMES = { 'session-start': 'session_start', 'prompt-submit': 'prompt_
  */
 async function viaService() {
   if (!HOOK_NAMES[mode] || process.env.CCMEM_INTERNAL === '1') return { ran: false, reason: null };
-  const { HARNESS_TIMEOUT_MS, callHookService, socketPathFor } = await import('./lib/hook-service.mjs');
+  const { HARNESS_TIMEOUT_MS, PROTOCOL_VERSION, callHookService, socketPathFor } = await import('./lib/hook-service.mjs');
   const { loadConfig } = await import('./lib/config.mjs');
   const { getDataRoot } = await import('./lib/paths.mjs');
   let enabled;
@@ -61,15 +61,22 @@ async function viaService() {
   if (socketPath === null) return { ran: false, reason: 'socket-path-too-long' };
   const elapsed = Number(process.hrtime.bigint() - T_ENTRY) / 1e6;
   const started = process.hrtime.bigint();
+  const timing = {};
+  const deadlineMs = HARNESS_TIMEOUT_MS[mode] - 500 - elapsed;
   const answer = await callHookService({
     socketPath,
-    deadlineMs: HARNESS_TIMEOUT_MS[mode] - 500 - elapsed,
-    request: { v: 1, mode, argv, hookData, env: { ...process.env }, root }
+    deadlineMs,
+    request: { v: PROTOCOL_VERSION, mode, argv, hookData, env: { ...process.env }, root, deadlineMs },
+    timing
   });
   const msService = Number(process.hrtime.bigint() - started) / 1e6;
+  // Concurrency spec §4.5: how long the verdict took and how loaded the machine was, on every hook that tried.
+  const { loadavg } = await import('node:os');
+  const tried = { service_wait_ms: timing.waitMs ?? msService, load1: loadavg()[0] };
   if (answer.status === 'ok') {
     for (const chunk of answer.stderr) process.stderr.write(chunk);
-    return { ran: true, outcome: answer.outcome, msService, indexRowsRead: answer.indexRowsRead };
+    if (Number.isFinite(answer.queueMs)) tried.service_queue_ms = answer.queueMs;
+    return { ran: true, outcome: answer.outcome, msService, indexRowsRead: answer.indexRowsRead, tried };
   }
   if (answer.status === 'lost' || answer.status === 'timeout') {
     // The handler may have run: running it again here would handle the prompt twice. The empty answer is what a
@@ -77,17 +84,18 @@ async function viaService() {
     return {
       ran: true,
       msService,
+      tried,
       outcome: { kind: 'result', hookName: HOOK_NAMES[mode], msBusiness: msService, result: { additionalContext: '', _error: `service_${answer.status}` } }
     };
   }
-  return { ran: false, reason: `${answer.status}:${answer.reason}` };
+  return { ran: false, reason: `${answer.status}:${answer.reason}`, tried };
 }
 
 const service = await viaService();
 const outcome = service.ran ? service.outcome : await hookOutcome(mode, argv, hookData);
 const pathFields = service.ran
-  ? { hook_path: 'service', service_ms: service.msService, ...(Number.isInteger(service.indexRowsRead) ? { service_index_rows_read: service.indexRowsRead } : {}) }
-  : { hook_path: 'inline', ...(service.reason ? { service_refused: service.reason } : {}) };
+  ? { hook_path: 'service', service_ms: service.msService, ...(Number.isInteger(service.indexRowsRead) ? { service_index_rows_read: service.indexRowsRead } : {}), ...service.tried }
+  : { hook_path: 'inline', ...(service.reason ? { service_refused: service.reason } : {}), ...(service.tried ?? {}) };
 
 if (outcome.kind === 'silent') {
   await writePayload(buildHookOutput(mode, ''));

@@ -710,3 +710,141 @@ Gate results added after the section above was committed:
   The second `npm test` gave 1578/1578, exit 0 (load 59.6 → 64.2). Nothing the change adds runs before the verdict.
   The two-tree difference is not attributed: the baseline's later runs fell at loads of 43–87, so tree and load are
   confounded. The new `service_wait_ms` field is the measurement that will settle it.
+
+## 16. As built, continued (session `20e64d09`, 2026-12-09, after §15)
+
+Appended; §15 is unchanged. Every run below was redirected to a file under the session scratchpad
+`/private/tmp/claude-501/s/957305457100/scratchpad/r8/` and read back whole. `npm test` ran with PATH starting
+`$HOME/.nvm/versions/node/v22.23.4/bin` (the runner itself picks `/usr/local/bin/node` v24.13.0).
+
+### 16.1 The `hook-service.test.mjs` flake: not the change; a test race, fixed
+
+Interleaved A/B (`ab.sh`): A = `62c1e81` (a part 1), B = `c22be5c` (its parent), 30 pairs, order alternating per
+pair, `uptime` before and after every run, 1-min load 29.6–143.0 across the runs:
+
+| tree | runs | failed |
+|---|---:|---:|
+| A, `62c1e81` | 30 | 0 |
+| B, `c22be5c` | 30 | 2 (pair 15 at load 125.8, pair 30 at 62.5) |
+
+Fisher exact, two-sided: p = 0.49 on these runs; pooled with §15's 3/14 vs 0/10, A 3/44 vs B 2/40, p = 1.0. No
+difference. Both B failures were `connect ECONNREFUSED …/hook.sock` in the test client right after `startService`
+returned. Mechanism: `startService` waited for the socket **file**, which appears at `bind`, before `listen`; a connect
+in between is refused, and a hook then runs inline (`absent:ECONNREFUSED`) — the "should have been served, went
+inline" failure of §15. Fixed in the test only (`660eae8`): the test host marks itself ready after a connect succeeds.
+Production: a hook in that gap at a daemon start runs inline, which is correct and once per start.
+
+### 16.2 (a) part 2: acceptor + admission (`7d5b949`, `660eae8`)
+
+Shape as §4.1: `hook-acceptor.mjs` (thread entry: listen, unlink, 1 s stamp timer), `hook-acceptor-core.mjs` (the
+request path: refusals, admission, per-connection `go`, queue, dequeue skip, stop), `hook-worker.mjs` (compute
+only), `code-stamp.mjs`, host starts both joined by a `MessageChannel`. Protocol 2 (`deadlineMs`); the done line adds
+`queueMs` → `service_queue_ms`. `hook_service.max_queue_wait_ms` default 250 in both defaults. The code was written
+before the tests in this slice (not test-first); every criterion below was seen red by its mutation instead.
+
+| criterion | test | mutation (in a `git clone --local` copy) | seen red |
+|---|---|---|---|
+| A1 | integration `A1:` | `ready` only once the compute thread is idle | window: `no ready within the pre-accept window` |
+| A2 | integration `A2:` | (i) first-draft admission (no idle shortcut, `ahead + p90(own) ≤ deadline − 500`) | idle session_start `busy` |
+| | | (ii) admission removed | busy client not refused |
+| A3 | integration `A3:` | (i) `run` posted on `ready` | `no go, no run` |
+| | | (ii) dequeue skip removed | `w4-0 (dropAfterGo) ran 508 ms after its client left` |
+| | | (iii) `ready`-without-`go` not counted | `four pending at most` |
+| A4 | unit `refuses root, code-changed, an unlistable cwd and stopping` | cwd check dropped | `cwd:ENOENT` missing |
+| A5 | unit `hook-acceptor-imports` | (i) `import '../lib/db.mjs'` in the acceptor | node:sqlite reached |
+| | | (ii) `codeTreeStamp()` on the request path | request-path offender |
+| A8 | unit `the wire is version 2…` | `PROTOCOL_VERSION = 1`, no `deadlineMs` check | red (2 tests) |
+| A9 | integration `A9:` | queue drained on stop | `a queued request did not run` |
+| M | `mcheck.sh` | empty `025_x.sql` | red |
+
+Restore proof: worktree `git diff` / `git diff --cached` 0 / 0 bytes before and after. `npm test` on `660eae8`:
+1586/1586, exit 0 (load 33.9 → 41.0). The existing tests that cover the A4 list are code-changed, late ready, missing
+`go`; protocol/root/cwd/stopping had no test before and got the unit test above. Path-too-long and flag-off are
+client-side and unchanged.
+
+### 16.3 A6/A7: the load gate (`docs/research/2026-12-10-acceptor-probe.mjs`)
+
+Store: `sqlite3 -readonly ~/.claude/ccmem/global.db ".backup …"` at 10:23 (261,996,544 bytes); config copied read-only
+with the embedding provider replaced by the test-mode stub; HOME and every replayed cwd temporary. 300 s per arm,
+one 100 ms sampling tick to all four targets. Load includes this session's own concurrent work (eval replay, tests);
+no load was synthesised. Each arm waited (exit 2) until load1 ≥ 40.
+
+| arm (`--code`, service class) | load start → end | service p50 / p99 / max, > 100 ms | null thread p99, > 100 | clamped control p99, > 100 | unclamped control p99, > 100 | exit |
+|---|---|---|---|---|---|---|
+| acceptor (`7d5b949`+), `taskpolicy -c utility` | 47.6 → 73.2 | 1.0 / 131.8 / 371.5, **40** | 107.9, 36 | 124.5, **41** | 10.2, **0** | **0** |
+| main's single worker (`c22be5c`), utility | 73.2 → 81.2 | 69.6 / 2,570.9 / 4,194.3, **1,367** | 288.9, 130 | 291.6, 127 | 10.4, 0 | **1** (A6 mutation red) |
+| acceptor, unclamped (shell priority) | 81.2 → 38.2 | 0.6 / 8.2 / 19.5, **0** | 8.1, 0 | 67.0, 12 | 7.8, 0 | **0** |
+
+n = 2,940 / 2,936 / 2,955 samples. A7, the service process's RSS: after warm-up 114,496 KB (acceptor) vs
+102,560 KB (main), **+11.9 MB** (cap 30 MB: pass); at the end 138,352 vs 143,520 KB.
+
+Readout (§4.6): the acceptor meets the bounds against the clamped control and is indistinguishable from it (40 vs 41
+samples over 100 ms; the null thread 36) — so inside the clamp the acceptor adds nothing, and the single worker's
+1,367 are gone. Against the unclamped control it fails by exactly the clamp's margin (41 vs 0). That opens (p).
+
+Commit `09c7cd0`; then `main` (`d3e7770`, with (g) and (d)) was merged into the branch (`38e98b7`, no conflicts).
+
+### 16.4 (p): ProcessType Interactive, children demoted (branch `perf/644-r8-processtype`, `0c0a373`, off `d3e7770`)
+
+Opened by §16.3. Gate (§4.7) against the clamped run: > 100 ms samples 40 → 0, p99 131.8 → 8.2 ms; in the unclamped
+run's own controls the clamp still cost 12 vs 0. The candidate class was measured as "the shell's priority" (PRI 31,
+`ps` of the service process); launchd's Interactive is the class with no resource limits, but its exact PRI under
+launchd was not measured here (it needs the real launchd job). `renderDaemonPlist` emits
+`<key>ProcessType</key><string>Interactive</string>`; `claude-p.mjs` spawns every LLM child under
+`/usr/sbin/taskpolicy -c utility` on macOS (PRI 20, the class the whole daemon had before), except a command that
+cannot be resolved to an executable, which is spawned as is so its ENOENT/EACCES still marks the backend unavailable
+(#445). The daemon's own main-thread work (task loop, backfill requests) runs at the new class; its CPU share is small
+(tasks 4.9% of wall time, §1.1) and the embeddings themselves run in ollama, whose class does not change.
+
+P1: `daemon-hardening.test.mjs` "runs the daemon as an Interactive process" — mutation (i) key removed → red;
+`claude-p-demoted.test.mjs` measures the child's `ps -o pri=` (20 demoted vs 31 plain) — mutation (ii) demotion
+removed → red (2 tests). `npm test`: first run 1585/1587, exit 1 (load 65.7 → 93.3): `llm-failover` A10 and
+`v015-timeout-cost-visibility` "a killed call records the output" — both drive a stub child against a 700–1,000 ms
+budget, and the stub now starts at PRI 20 instead of the test runner's 31. Rerun of those two files: 43/43 (load 48.7).
+This is the demotion working as designed on a loaded machine; the tests' budgets assume an unclamped stub. Second full run:
+1587/1587 (§16.6).
+
+**To deploy (p), a person runs `ccmem admin daemon restart`** after the merge: `restartDaemon` →
+`rewritePlistIfAllowed` regenerates the plist. The #581 self-restart does not (it keeps the old plist), so until that
+restart the daemon stays at PRI 20. Check: `ps -o pid,pri,nice -p <daemon pid>`. Rollback: revert, then the same
+restart.
+
+### 16.5 (f): BM25 CJK ranking — verdict **keep "recency"** (branch `feat/644-r8-lexical-bm25`, `994fa75`, off `310853d`)
+
+`bm25Search` (C-order) and the C-full weighting are behind `retrieval.lexical_ranking` (default `"recency"`) and
+`retrieval.lexical_ranking_fts_weight` (default `false`): nothing changes unless switched. F1 (20 random stores with a
+NUL row, ASCII case, accented upper case, CJK, literal `_`/`%`; limits 3/18/1000): SQL counts equal the JS reference;
+mutations (i) `df` over the LIMIT'd rows → red (`seed 1 id 100: 8.81 vs 3.23`), (ii) Unicode fold in the reference →
+red (2 tests). Query time on the bundle's snapshot, 110 prompts, limit 18 (load 69.8 → 71.4): `likeSearch` p50 29.6 /
+p90 115.8 / max 325.8 ms, `bm25Search` p50 79.5 / p90 277.7 / max 740.5 ms (it runs under the embedding, §7). F2
+(`eval-corpus-decide-lexical.test.mjs`, 6 tests): mutation "flip clause (2)" → red.
+
+Evaluation on a copy of the bundle (`CCMEM_EVAL_DIR=<scratchpad>/evaldir`; the original bundle untouched), frozen
+vectors, k = 6, floor on:
+
+| arm | differing cases | rows to judge | judge calls (printed before) | tool-reported cost |
+|---|---:|---:|---:|---:|
+| C-order | 12 | 30 | 22 | $0.139446 |
+| C-full | 58 | 287 | 110 | $1.100315 |
+
+Total 132 calls, **$1.239761** (`total_cost_usd` summed by `judgeAll`; 0 missing), model `claude-sonnet-5-5`, 0 failed
+batches, 0 writes into the judge's data root. `decide --arm lexical-bm25` (exit 3):
+
+| arm | Δ relevant (real) | 95% CI | Δ irrelevant (real) | Δ irrelevant (synthetic) | self-agreement | unjudged | verdict |
+|---|---:|---|---:|---:|---:|---:|---|
+| C-order | −0.04 | [−0.10, 0.01] | −0.01 | 0 | 0.8764 | 0 | keep (clause 1) |
+| C-full | −0.27 | [−0.48, −0.08] | +0.11 | 0 | 0.8764 | 0 | keep (clauses 1, 2) |
+
+Neither arm is "not worse": nothing flips. Recency ordering of the LIKE fallback holds against BM25 over the same
+tokens on these 100 real prompts. The new labels live only in the scratchpad copy's `labels.jsonl`.
+
+### 16.6 Gates
+
+| branch | head | `npm test` | log |
+|---|---|---|---|
+| `perf/644-r8-acceptor` | `660eae8` | 1586/1586, exit 0 | `npmtest-a2.log` |
+| | `38e98b7` (main merged) | 1592/1592, exit 0 (load 35.8 → 37.3) | `npmtest-a-merged.log` |
+| `perf/644-r8-processtype` | `0c0a373` | 1585/1587 (above), rerun 1587/1587, exit 0 (load 37.9 → 41.1) | `npmtest-p.log`, `npmtest-p2.log` |
+| `feat/644-r8-lexical-bm25` | `994fa75` | 1588/1588, exit 0 | `npmtest-f.log` |
+
+M on each: no file under `scripts/migrations/` differs from main, `latestMigrationVersion()` 24 = main's.

@@ -28,3 +28,15 @@ Per slice, in this order:
 Stop rules: if a slice's gate cannot be met, report the numbers and do not start the slices after it that depend on
 it ((p) depends on step 4; (f) on (d)). If the session nears the token budget (Rule 6), commit, write the handoff
 state into the report, and stop.
+
+## State after session `20e64d09` (2026-12-09, 11:00 +08:00)
+
+Steps 2–5 and 7 are built; numbers are in the spec's §16. For the controller, each branch merges on its own:
+
+| step | branch | head | gate | merge note |
+|---|---|---|---|---|
+| 2–4 | `perf/644-r8-acceptor` | `38e98b7` (main `d3e7770` merged in) | A0–A9, M, T 1592/1592; A6 exit 0, A7 +11.9 MB | deploys through the #581 self-restart; protocol 2 means an older client meets `protocol` and runs inline until its next session |
+| 5 | `perf/644-r8-processtype` | `0c0a373` (off `d3e7770`) | P1, M, T 1587/1587 (a first run 1585/1587 under load, §16.4) | live only after a person runs `ccmem admin daemon restart` |
+| 7 | `feat/644-r8-lexical-bm25` | `994fa75` (off `310853d`) | F1, F2, M, T 1588/1588; **verdict keep** | default stays `"recency"`; the code is the reproducible arm, nothing changes live |
+
+Open: none of this plan's steps. Not done: the live readouts of §11 (after deploy, by whoever deploys).

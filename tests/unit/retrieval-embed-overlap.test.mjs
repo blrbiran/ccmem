@@ -22,7 +22,7 @@ const { handlePromptSubmit } = await import('../../scripts/handlers/prompt-submi
  * marker file when the prompt's request arrives, and the in-flight work -- the thread busy, its event loop stopped --
  * must see that file appear. No clocks are compared.
  */
-function startFakeOllama(t) {
+function startFakeOllama(t, { delayMs = 300 } = {}) {
   const marker = path.join(mkdtempSync(path.join(tmpdir(), 'ccmem-embed-marker-')), 'arrived');
   t.after(() => rmSync(path.dirname(marker), { recursive: true, force: true }));
   const child = spawn(process.execPath, ['-e', `
@@ -37,11 +37,21 @@ function startFakeOllama(t) {
         }, delay);
         if (req.url === '/api/tags') return reply({ models: [{ name: 'fake:latest' }] });
         const input = JSON.parse(body).input;
-        if (input.some((text) => text.includes('quokkaflux'))) {
+        if (input.some((text) => text.includes('failflux'))) {
+          res.writeHead(500);
+          return res.end('injected failure');
+        }
+        const watched = input.some((text) => text.includes('quokkaflux'));
+        if (watched) {
           require('node:fs').writeFileSync(${JSON.stringify(marker)}, '');
           process.stdout.write('arrived ' + Date.now() + '\\n');
         }
-        reply({ embeddings: input.map(() => [0.1, 0.2, 0.3, 0.4]) }, 300);
+        // Round nine: a second marker, written just before the answer leaves, so a test can tell "in flight" from
+        // "answered" without comparing clocks.
+        setTimeout(() => {
+          if (watched) require('node:fs').writeFileSync(${JSON.stringify(marker)} + '.replied', '');
+          reply({ embeddings: input.map(() => [0.1, 0.2, 0.3, 0.4]) });
+        }, ${delayMs});
       });
     });
     server.listen(0, '127.0.0.1', () => process.stdout.write('port ' + server.address().port + '\\n'));
@@ -148,4 +158,132 @@ test('a lexical read made while the request was in flight fails where it used to
   );
   assert.ok(await fake.arrived(), 'the prompt was sent, so the LIKE read was made while it was in flight');
   assert.equal(cached(), before + 1, 'the vector was cached before the error surfaced, as when the read came after it');
+});
+
+/**
+ * Round nine (#644 R9-11). With the resident index, the vector reads that do not need the query vector -- refresh and
+ * the eligible listing (`prepare`) -- and the stale-vector count are made while the embedding request is in flight, and
+ * only the scoring waits for the vector. A recording index wraps the real one: prepare must run after the request left
+ * (marker) and before its answer (second marker), and the query must score that listing rather than list again.
+ */
+function recordingIndex(calls, { failPrepare = false } = {}) {
+  const real = createVectorIndex({ open: () => new DatabaseSync(getDbPath(), { readOnly: true }) });
+  return {
+    real,
+    prepare(db, args) {
+      calls.push({ prepare: args });
+      if (failPrepare) throw new Error('SQLITE_IOERR on the vector listing (injected)');
+      const listing = real.prepare(db, args);
+      calls.at(-1).listing = listing;
+      return listing;
+    },
+    query(db, args) {
+      calls.push({ query: args });
+      return real.query(db, args);
+    }
+  };
+}
+
+const { DatabaseSync } = await import('node:sqlite');
+const { getDbPath } = await import('../../scripts/lib/db.mjs');
+const { createVectorIndex } = await import('../../scripts/lib/vector-index.mjs');
+const OLLAMA = (port) => ({ embedding: { enabled: true, provider: 'ollama', ollama_base_url: `http://127.0.0.1:${port}`, ollama_model: 'fake', ollama_dim: 4 } });
+
+test('the resident index lists while the embedding is in flight and scores that listing after it (round nine)', async (t) => {
+  // 1.5 s before the answer: the in-flight window the listing must fall into, with room for a loaded machine.
+  const fake = startFakeOllama(t, { delayMs: 1500 });
+  const port = await fake.port;
+  const db = openDb();
+  t.after(() => db.close());
+  const calls = [];
+  const index = recordingIndex(calls);
+  t.after(() => index.real.close());
+  const vectorIndex = {
+    prepare(callerDb, args) {
+      const listing = index.prepare(callerDb, args);
+      calls.at(-1).requestOut = existsSync(fake.marker);
+      calls.at(-1).answered = existsSync(`${fake.marker}.replied`);
+      return listing;
+    },
+    query: (callerDb, args) => index.query(callerDb, args)
+  };
+  const result = await retrieveMemories(db, 'where are quokkaflux listings kept', 'github.com/acme/widgets', OLLAMA(port), { vectorIndex });
+  assert.equal(result.retrievalPath, 'A', 'the prompt was embedded');
+  const prepares = calls.filter((call) => call.prepare);
+  const queries = calls.filter((call) => call.query);
+  assert.equal(prepares.length, 1, 'one listing per prompt');
+  assert.ok(prepares[0].requestOut, 'the listing was made after the request reached the provider');
+  assert.equal(prepares[0].answered, false, 'the listing was made before the provider answered');
+  assert.equal(queries.length, 1);
+  assert.equal(queries[0].query.prepared, prepares[0].listing, 'the query scored the listing made ahead');
+});
+
+test('a vector listing made ahead fails where the vector read used to: after the vector is cached (round nine)', async (t) => {
+  const fake = startFakeOllama(t);
+  const port = await fake.port;
+  const db = openDb();
+  t.after(() => db.close());
+  const calls = [];
+  const index = recordingIndex(calls, { failPrepare: true });
+  t.after(() => index.real.close());
+  const cached = () => db.prepare('SELECT COUNT(*) AS n FROM query_embedding_cache').get().n;
+  const before = cached();
+  await assert.rejects(
+    retrieveMemories(db, 'which quokkaflux shards are listed', 'github.com/acme/widgets', OLLAMA(port), { vectorIndex: index }),
+    /vector listing \(injected\)/
+  );
+  assert.ok(await fake.arrived(), 'the prompt was sent, so the listing was made while it was in flight');
+  assert.equal(cached(), before + 1, 'the vector was cached before the error surfaced, as when the read came after it');
+});
+
+test('a stale-vector count made ahead fails where it used to: after the vector is cached (round nine)', async (t) => {
+  const fake = startFakeOllama(t);
+  const port = await fake.port;
+  const real = openDb();
+  t.after(() => real.close());
+  const failing = new Proxy(real, {
+    get(target, prop) {
+      if (prop === 'prepare') {
+        return (sql) => {
+          if (/embedding_sig IS NULL OR embedding_sig <> \?/.test(sql)) throw new Error('SQLITE_IOERR on the stale count (injected)');
+          return target.prepare(sql);
+        };
+      }
+      const value = target[prop];
+      return typeof value === 'function' ? value.bind(target) : value;
+    }
+  });
+  const cached = () => real.prepare('SELECT COUNT(*) AS n FROM query_embedding_cache').get().n;
+  const before = cached();
+  await assert.rejects(
+    retrieveMemories(failing, 'how are quokkaflux stale counts kept', 'github.com/acme/widgets', OLLAMA(port), {}),
+    /stale count \(injected\)/
+  );
+  assert.ok(await fake.arrived());
+  assert.equal(cached(), before + 1, 'the vector was cached before the error surfaced, as when the count came after it');
+});
+
+test('when the embedding fails, a listing error made ahead is never surfaced: the vector read never ran before either (round nine)', async (t) => {
+  const fake = startFakeOllama(t);
+  const port = await fake.port;
+  const db = openDb();
+  t.after(() => db.close());
+  const calls = [];
+  const index = recordingIndex(calls, { failPrepare: true });
+  t.after(() => index.real.close());
+  const stderr = [];
+  const write = process.stderr.write;
+  process.stderr.write = (chunk) => {
+    stderr.push(String(chunk));
+    return true;
+  };
+  let result;
+  try {
+    result = await retrieveMemories(db, 'failflux listing during an outage', 'github.com/acme/widgets', OLLAMA(port), { vectorIndex: index });
+  } finally {
+    process.stderr.write = write;
+  }
+  assert.equal(result.retrievalPath, 'B-fail');
+  assert.equal(calls.filter((call) => call.prepare).length, 1, 'the listing was attempted while the request was in flight');
+  assert.match(stderr.join(''), /embedding API failed/);
 });

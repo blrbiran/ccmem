@@ -595,6 +595,19 @@ export const SCAN_VECTORS = {
   }
 };
 
+// Same population vec_backfill will actually touch (status/decay_status
+// predicate matches its candidate query verbatim) — otherwise archived,
+// deleted, or quarantined rows inflate this count with vectors that will
+// never be re-embedded, and diagnose's "will be re-embedded" claim is false.
+function countStaleVecs(db, sig) {
+  return db.prepare(
+    `SELECT COUNT(*) n FROM memories
+     WHERE embedding IS NOT NULL AND (embedding_sig IS NULL OR embedding_sig <> ?)
+       AND status = 'active'
+       AND decay_status IN ('active', 'probation')`
+  ).get(sig).n;
+}
+
 export async function retrieveMemories(db, prompt, projectKey, config, options = {}) {
   // Computed once and shared by every query below (including the copy of the
   // lexical block further down and the vector-candidate query) — this is the
@@ -665,8 +678,13 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
   // run while it is in flight -- the lexical candidates here, and the caller's `whileEmbedding` (the prompt hook's stable
   // rows). They are reads of tables nothing between here and their original place writes, and an error from one is
   // thrown where the read used to be, so the answer, the writes and their order are unchanged.
+  const vecScopeClause = disableScopeIsolation ? '' : "AND (scope = 'global' OR project_key = ?)";
+  const vecScopeParams = disableScopeIsolation ? [] : [projectKey];
+  const vectors = options?.vectorIndex ?? SCAN_VECTORS;
   let embedding = null;
   let lexicalAhead = null;
+  let vectorAhead = null;
+  let staleAhead = null;
   let aheadMs = null;
   if (useEmbedding && !queryVec) {
     const tEmbed = Date.now();
@@ -684,6 +702,12 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
     const tAhead = Date.now();
     lexicalAhead = computeAhead(() => lexicalCandidates(db, promptText, projectKey, config, limit, useFts, ftsQuery));
     options?.whileEmbedding?.();
+    // Round nine (#644 R9-11): the vector reads that do not need the query vector -- the resident index's refresh and
+    // listing (`prepare`; the inline scan reads and scores in one pass and has none) -- and the stale count. Same terms
+    // as the reads above: nothing between here and their old place writes `memories`, and each is replayed there, its
+    // error included.
+    if (vectors.prepare) vectorAhead = computeAhead(() => vectors.prepare(db, { sig, scopeSql: vecScopeClause, scopeParams: vecScopeParams }));
+    staleAhead = computeAhead(() => countStaleVecs(db, sig));
     aheadMs = Date.now() - tAhead;
   }
 
@@ -746,21 +770,12 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
     : lexicalCandidates(db, promptText, projectKey, config, limit, useFts, ftsQuery);
 
   const tDbRead = Date.now();
-  const vecScopeClause = disableScopeIsolation ? '' : "AND (scope = 'global' OR project_key = ?)";
-  const vecScopeParams = disableScopeIsolation ? [] : [projectKey];
-  const vectors = options?.vectorIndex ?? SCAN_VECTORS;
-  const { cosineScores, topIds: cosineTopIds, pool: candidatePool, cosineMs } =
-    vectors.query(db, { sig, queryVec, scopeSql: vecScopeClause, scopeParams: vecScopeParams, k: limit * 2 });
-  // Same population vec_backfill will actually touch (status/decay_status
-  // predicate matches its candidate query verbatim) — otherwise archived,
-  // deleted, or quarantined rows inflate this count with vectors that will
-  // never be re-embedded, and diagnose's "will be re-embedded" claim is false.
-  const staleVecs = db.prepare(
-    `SELECT COUNT(*) n FROM memories
-     WHERE embedding IS NOT NULL AND (embedding_sig IS NULL OR embedding_sig <> ?)
-       AND status = 'active'
-       AND decay_status IN ('active', 'probation')`
-  ).get(sig).n;
+  const { cosineScores, topIds: cosineTopIds, pool: candidatePool, cosineMs } = vectors.query(db, {
+    sig, queryVec, scopeSql: vecScopeClause, scopeParams: vecScopeParams, k: limit * 2,
+    ...(vectorAhead ? { prepared: replayAhead(vectorAhead) } : {})
+  });
+  const staleVecs = staleAhead ? replayAhead(staleAhead) : countStaleVecs(db, sig);
+  // Round nine: with the reads made ahead, what is left here is the scoring (cosineMs) and the replays.
   const dbReadMs = Date.now() - tDbRead - cosineMs;
 
   const candidateIds = new Set(candidateRows.map((row) => row.id));

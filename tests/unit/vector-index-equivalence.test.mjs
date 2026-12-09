@@ -56,14 +56,18 @@ function assertSame(db, index, label) {
       for (const k of [1, 4, 12, 500]) {
         const args = { sig: SIG, queryVec, scopeSql, scopeParams, k };
         const want = SCAN_VECTORS.query(db, args);
-        const got = index.query(db, args);
-        const where = `${label} (scope ${disableScope ? 'off' : 'on'}, query ${q}, k ${k})`;
-        assert.deepEqual(got.topIds, want.topIds, `top ids ${where}`);
-        assert.equal(got.pool, want.pool, `pool ${where}`);
-        const allIds = db.prepare('SELECT id FROM memories').all().map((row) => row.id);
-        for (const id of [...allIds, 999_999]) {
-          // Object.is: bit-identical, not merely close.
-          assert.ok(Object.is(got.cosineScores.get(id), want.cosineScores.get(id)), `cosine of ${id} ${where}: ${got.cosineScores.get(id)} vs ${want.cosineScores.get(id)}`);
+        // Round nine (#644 R9-11): the prompt hook lists ahead (`prepare`, while the embedding is in flight) and scores
+        // later; both routes must be the scan's answer.
+        for (const route of ['query', 'prepared']) {
+          const got = route === 'query' ? index.query(db, args) : index.query(db, { ...args, prepared: index.prepare(db, args) });
+          const where = `${label} (${route}, scope ${disableScope ? 'off' : 'on'}, query ${q}, k ${k})`;
+          assert.deepEqual(got.topIds, want.topIds, `top ids ${where}`);
+          assert.equal(got.pool, want.pool, `pool ${where}`);
+          const allIds = db.prepare('SELECT id FROM memories').all().map((row) => row.id);
+          for (const id of [...allIds, 999_999]) {
+            // Object.is: bit-identical, not merely close.
+            assert.ok(Object.is(got.cosineScores.get(id), want.cosineScores.get(id)), `cosine of ${id} ${where}: ${got.cosineScores.get(id)} vs ${want.cosineScores.get(id)}`);
+          }
         }
       }
     }
@@ -269,6 +273,31 @@ test('one malformed vector stored first does not set the slot width for all the 
     assert.deepEqual(index.shape(), { dim: DIM, odd: 1 }, 'the common width is the slot width; only the bad row is apart');
     const args = { sig: SIG3, queryVec: vec(), scopeSql: '', scopeParams: [], k: 500 };
     assert.deepEqual(index.query(db, args).topIds, SCAN_VECTORS.query(db, args).topIds);
+  } finally {
+    index.close();
+    db.close();
+  }
+});
+
+test('a listing prepared for another scope or signature is not scored in place of the query\'s own (round nine)', () => {
+  const db = openDb();
+  const index = createVectorIndex({ open: () => new DatabaseSync(getDbPath(), { readOnly: true }) });
+  try {
+    for (let i = 0; i < 12; i += 1) insert(db, { scope: 'project', projectKey: i % 2 ? PROJECT : 'other/repo' });
+    for (let i = 0; i < 6; i += 1) insert(db, { sig: OTHER_SIG });
+    const scoped = { sig: SIG, queryVec: vec(), scopeSql: "AND (scope = 'global' OR project_key = ?)", scopeParams: [PROJECT], k: 500 };
+    const variants = [
+      { ...scoped, scopeSql: '', scopeParams: [] },
+      { ...scoped, scopeParams: ['other/repo'] },
+      { ...scoped, sig: OTHER_SIG, scopeSql: '', scopeParams: [] }
+    ];
+    for (const args of variants) {
+      const stale = index.prepare(db, scoped);
+      const got = index.query(db, { ...args, prepared: stale });
+      const want = SCAN_VECTORS.query(db, args);
+      assert.deepEqual(got.topIds, want.topIds, `top ids for ${args.sig} ${JSON.stringify(args.scopeParams)}`);
+      assert.equal(got.pool, want.pool, `pool for ${args.sig} ${JSON.stringify(args.scopeParams)}`);
+    }
   } finally {
     index.close();
     db.close();

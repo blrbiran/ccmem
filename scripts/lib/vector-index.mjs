@@ -215,45 +215,68 @@ export function createVectorIndex({ open, now = Date.now }) {
    * `get` read eligibility from it -- the scan's predicate split in two, evaluated with one `now` in one snapshot, as
    * the scan's single statement does -- instead of a COUNT over the store plus a primary-key lookup per candidate.
    */
-  function query(_callerDb, { sig: currentSig, queryVec, scopeSql, scopeParams, k }) {
+  function query(callerDb, { sig: currentSig, queryVec, scopeSql, scopeParams, k, prepared = null }) {
+    // Round nine (#644 R9-11): a listing `prepare` made earlier in this request (while the embedding was in flight) is
+    // scored as is; one made for another signature or scope is not used.
+    const usable = prepared !== null && prepared.sig === currentSig && prepared.scopeSql === scopeSql
+      && prepared.scopeParams.length === scopeParams.length && prepared.scopeParams.every((value, i) => value === scopeParams[i]);
+    const listing = usable ? prepared : prepare(callerDb, { sig: currentSig, scopeSql, scopeParams });
+    const { ids, liveAt } = listing;
+    const n = ids.length;
+    const tScore = Date.now();
+    // Built after every vector is held: a load in prepare may be the one that sets `dim`.
+    const score = scorer(queryVec);
+    const scores = new Float64Array(n);
+    const live = [];
+    for (let i = 0; i < n; i += 1) {
+      scores[i] = score(ids[i]);
+      if (liveAt[i] === 1) live.push(i);
+    }
+    // As before: the listing and the scoring -- of which only the scoring when the listing was made ahead.
+    const cosineMs = (usable ? 0 : listing.listMs) + (Date.now() - tScore);
+    const compare = (a, b) => (scores[b] - scores[a]) || (ids[a] - ids[b]);
+    const topIds = selectHead(live, Math.min(k, live.length), compare).sort(compare).map((i) => ids[i]);
+    let eligibleAt = null;
+    const cosineScores = {
+      get(id) {
+        if (eligibleAt === null) eligibleAt = new Map(live.map((i) => [ids[i], i]));
+        const i = eligibleAt.get(id);
+        return i === undefined ? undefined : scores[i];
+      }
+    };
+    return { cosineScores, topIds, pool: live.length, cosineMs };
+  }
+
+  /**
+   * Round nine (#644 R9-11): the part of `query` that does not need the query vector, in one snapshot of this index's
+   * connection -- refresh, the listing of the cheap superset with each row's expiry verdict (one `now`), and a load of
+   * any listed vector not held. The prompt hook calls it while the embedding request is in flight (warm-hook spec §11
+   * A2's pattern), then passes the result to `query`, which only scores; `query` without one calls it itself. Nothing
+   * touches the index between the two: the compute thread runs one request at a time.
+   */
+  function prepare(_callerDb, { sig: currentSig, scopeSql, scopeParams }) {
     const db = connect();
     db.exec('BEGIN');
     try {
       refresh(db, currentSig);
       // One `now` for the whole query: the scan is one statement, so it reads one.
       const nowMs = Number(db.prepare(`SELECT strftime('%s','now') * 1000 AS t`).get().t);
-      const tCosine = Date.now();
+      const tList = Date.now();
       const listed = db.prepare(
         `SELECT id, (expires_at IS NULL OR expires_at > ?) AS live FROM memories WHERE ${CHEAP_ELIGIBLE} ${scopeSql}`
       ).all(nowMs, currentSig, ...scopeParams);
       const n = listed.length;
       const ids = new Array(n);
+      const liveAt = new Uint8Array(n);
       for (let i = 0; i < n; i += 1) {
         ids[i] = listed[i].id;
+        liveAt[i] = listed[i].live === 1 ? 1 : 0;
         // Inside this snapshot refresh has loaded every current-signature vector; read rather than guess.
         if (!held(ids[i])) load(db, ids[i]);
       }
-      // Built after every vector is held: a load above may be the one that sets `dim`.
-      const score = scorer(queryVec);
-      const scores = new Float64Array(n);
-      const live = [];
-      for (let i = 0; i < n; i += 1) {
-        scores[i] = score(ids[i]);
-        if (listed[i].live === 1) live.push(i);
-      }
-      const cosineMs = Date.now() - tCosine;
+      const listMs = Date.now() - tList;
       db.exec('COMMIT');
-      const compare = (a, b) => (scores[b] - scores[a]) || (ids[a] - ids[b]);
-      const topIds = selectHead(live, Math.min(k, live.length), compare).sort(compare).map((i) => ids[i]);
-      let eligibleAt = null;
-      const cosineScores = {
-        get(id) {
-          if (eligibleAt === null) eligibleAt = new Map(live.map((i) => [ids[i], i]));
-          const i = eligibleAt.get(id);
-          return i === undefined ? undefined : scores[i];
-        }
-      };
-      return { cosineScores, topIds, pool: live.length, cosineMs };
+      return { sig: currentSig, scopeSql, scopeParams: [...scopeParams], ids, liveAt, listMs };
     } catch (error) {
       try { db.exec('ROLLBACK'); } catch {}
       throw error;
@@ -286,7 +309,7 @@ export function createVectorIndex({ open, now = Date.now }) {
   }
 
   return {
-    query, warm, close, size: () => slotOf.size + odd.size, rowsRead: () => rowsRead,
+    query, prepare, warm, close, size: () => slotOf.size + odd.size, rowsRead: () => rowsRead,
     /** The slot width and how many vectors are scored apart from the slots (for tests and diagnosis). */
     shape: () => ({ dim, odd: odd.size })
   };

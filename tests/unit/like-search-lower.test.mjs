@@ -38,6 +38,9 @@ for (const [content, opts] of [
   ['fooXbar wildcard target', {}],
   ['foo_bar literal underscore', {}],
   ['a%b and 100%b', {}],
+  ['aXXb has no percent', {}],
+  ['a\\_b backslash then underscore', {}],
+  ['a\\Xb backslash then X', {}],
   ['数据迁移完成了', {}],
   ['迁移脚本', {}],
   ['数据库', { pinned: 1 }],
@@ -60,7 +63,9 @@ for (const [content, opts] of [
 for (let i = 1000; i < 3000; i += 1) row(i, 'filler zzz', { status: i % 3 ? 'archived' : 'active' });
 db.exec('CREATE INDEX test_decay_status ON memories(decay_status)');
 
-// The query likeSearch replaced, with the explicit tie-break. Equality with it is the whole criterion.
+// The query likeSearch replaced, with the explicit tie-break and (spec 2026-12-09-hook-service-concurrency-design.md §8.2)
+// literal `\` `%` `_`. Equality with it pins the LOWER() drop; the literal-matching test below pins the escaping itself.
+const literal = (token) => token.replace(/[\\%_]/g, (c) => `\\${c}`);
 function oracle(prompt, limit) {
   const tokens = extractShortTokens(prompt, 10);
   if (!tokens.length || limit <= 0) return [];
@@ -68,9 +73,9 @@ function oracle(prompt, limit) {
     `SELECT id FROM memories
      WHERE (scope = 'global' OR project_key = ?) AND status = 'active' AND decay_status IN ('active', 'probation')
        AND (expires_at IS NULL OR expires_at > (strftime('%s','now') * 1000))
-       AND (${tokens.map(() => 'LOWER(content) LIKE ?').join(' OR ')})
+       AND (${tokens.map(() => "LOWER(content) LIKE ? ESCAPE '\\'").join(' OR ')})
      ORDER BY pinned DESC, last_touched_at DESC, id ASC LIMIT ?`
-  ).all(PROJECT, ...tokens.map((token) => `%${token}%`), limit).map((r) => r.id);
+  ).all(PROJECT, ...tokens.map((token) => `%${literal(token)}%`), limit).map((r) => r.id);
 }
 const ids = (prompt, limit) => likeSearch(db, prompt, PROJECT, limit).map((r) => r.id);
 
@@ -80,7 +85,7 @@ test('tied rows come back in id order, whatever plan the store gets', () => {
 });
 
 const PROMPTS = [
-  'hello', 'HELLO world', 'foo_bar', 'a%b', '数据迁移', '数据', '迁移', 'été', 'ÉTÉ', 'straße', 'strasse', '😀x', 'σοφια',
+  'hello', 'HELLO world', 'foo_bar', 'a%b', 'a\\_b', 'a\\xb', '数据迁移', '数据', '迁移', 'été', 'ÉTÉ', 'straße', 'strasse', '😀x', 'σοφια',
   'İstanbul', 'kelvin', 'x́y', 'tiekey hello 数据', 'nothing-matches-this'
 ];
 
@@ -91,10 +96,18 @@ test('likeSearch returns exactly the LOWER(content) LIKE rows, in order, at ever
     }
   }
   // The non-ASCII cases are where a Unicode-folding substitute (FTS MATCH, ICU) would differ: LIKE compares them exactly.
-  assert.deepEqual(ids('été', 1e9), [19]);
-  assert.deepEqual(ids('σοφια', 1e9), [23]);
-  // `_` and `%` stay wildcards (no ESCAPE), as before.
-  assert.deepEqual(ids('foo_bar', 1e9).sort((a, b) => a - b), [12, 13]);
+  assert.deepEqual(ids('été', 1e9), [22]);
+  assert.deepEqual(ids('σοφια', 1e9), [26]);
+});
+
+// Spec 2026-12-09-hook-service-concurrency-design.md §8.2 (TFS §10 Q3, ruled): a prompt word is text, so `_`, `%` and `\`
+// in it match themselves -- as legacySubstringSearch's includes() already did -- not one character / any run / an escape.
+test('`_`, `%` and `\\` in a prompt word match only themselves', () => {
+  const byContent = (prompt) => ids(prompt, 1e9).map((rowId) => db.prepare('SELECT content FROM memories WHERE id = ?').get(rowId).content).sort();
+  assert.deepEqual(byContent('foo_bar'), ['foo_bar literal underscore'], '`_` is not one-character wildcard (fooXbar must not match)');
+  assert.deepEqual(byContent('a%b'), ['a%b and 100%b'], '`%` is not an any-run wildcard (aXXb must not match)');
+  assert.deepEqual(byContent('a\\_b'), ['a\\_b backslash then underscore'], '`\\` is a character, not the escape of what follows');
+  assert.deepEqual(byContent('FOO_BAR'), ['foo_bar literal underscore'], 'ASCII case is still ignored');
 });
 
 // Runtime canary for the premise the change rests on (spec §2.2): with no ICU and no `case_sensitive_like`,

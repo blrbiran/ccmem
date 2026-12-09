@@ -473,3 +473,11 @@ transcript. Load at the end of the window was 16.9 (1 min) / 26.1 (15 min).
 - A longer window only moves the cost onto the case where the service is dead. The real fix is a `ready` that does not
   wait on the running request: an acceptor separate from the worker's synchronous SQLite work. That is a design change
   for a later round. The 100 ms value stays until a person decides.
+
+## 13. Correction (round eight, Orca #644, 2026-12-09, on `c22be5c`)
+
+§12's "likely cause is the serial request queue" is not supported by the data. 1 of the 27 window refusals since the
+deploy overlapped a served request; 2 of 28 overlapped a daemon task (base rate 4.9%); 26 of the first 60 hooks were
+refused and 2 of the next 61, which follows machine load, not concurrency (2.4% of hooks over 7 days start while
+another is in flight). Measurements, the remaining unknown and the redesign:
+`2026-12-09-hook-service-concurrency-design.md` §1 and §4. The text of §12 above is kept as written.

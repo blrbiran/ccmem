@@ -848,3 +848,149 @@ tokens on these 100 real prompts. The new labels live only in the scratchpad cop
 | `feat/644-r8-lexical-bm25` | `994fa75` | 1588/1588, exit 0 | `npmtest-f.log` |
 
 M on each: no file under `scripts/migrations/` differs from main, `latestMigrationVersion()` 24 = main's.
+
+## 17. Round nine, R9-11: the prompt hook's serial tail (Orca #644 master spec §9.14; Orca session of 2026-12-09, branch `perf/644-r9-prompt-tail`)
+
+Base: ccmem `main` at `753fab5`. Code commits `fc16816` (stable section) and `c098bf0` (vector reads ahead). **The hook
+protocol, the failure semantics (frozen mode, error surfacing points, `lost`/`timeout`) and what is injected do not
+change.** One concurrency statement changes, of the kind §11 A2 of the warm-hook spec already accepted (§17.3).
+
+### 17.1 Where the time went (measured first)
+
+Input from the controller: 188 live service-path prompts since the acceptor deploy, `ms_business − max(retrieval_embed_ms,
+retrieval_ahead_ms)` p50 182 / p90 339 ms, of which `retrieval_db_ms` p50 32 and `retrieval_cosine_ms` p50 33, and
+~109 ms p50 under no timer.
+
+Profile: every stage of a prompt-submit request marked (`docs/research/2026-12-09-prompt-tail-profile.mjs instrument
+<clone> --before`, a `git clone --local` of `753fab5`), the 110-prompt bench on a `sqlite3 .backup` copy of the live
+store (taken read-only, `file:…?mode=ro`, 2026-12-09 21:00 +08:00), real ollama, `R9_PROF_OUT` collecting one line per
+request; `aggregate … service`. Service path, 86 prompts that made an embedding request, load 37 → 61 (10 cores).
+A row grouping several marks gives the sum of their p50s and of their p90s (not the p90 of the sum):
+
+| stage | p50 ms | p90 ms | where |
+|---|---:|---:|---|
+| blacklist check, `openDb`, mode, config | 2.0 | 5.3 | before the embedding starts |
+| project key (`git` spawn) | 38.9 | 82.3 | before the embedding starts |
+| session upsert, signature, circuit, provider `load` | 10.4 | 26.8 | before the embedding starts |
+| lexical candidates (ahead) | 43.1 | 77.3 | overlaps the embedding |
+| stable rows (ahead) | 30.7 | 56.2 | overlaps the embedding |
+| embedding bookkeeping (circuit, query cache) | 2.5 | 7.7 | after |
+| **vector query** (resident index) | **62.5** | 139.4 | after |
+| stale-vector count | 4.1 | 15.6 | after |
+| candidate rows, scoring, sort | 1.9 | 4.9 | after |
+| feedback inference (`inferPrevTurnOutcome` + `inferPositiveFeedback`) | 0.3 | 0.4 | after |
+| **stable section build** (`writeContextFile` before its file read) | **39.5** | 137.2 | after |
+| file write, context history, `recent_injections`, `memory_feedback` | 0.3 | 14.5 | after |
+
+The same breakdown in process: the index query on the store copy (60 queries, a writer committing between them, scope
+of the largest project, pool 11,348): refresh 8.5, listing 12.5, loading listed vectors 1.2, scoring 23.7 ms (p50,
+load ≈ 57). The stable section build: 31.3 / 16.7 / 14.4 ms p50 (projects with 11,347 / 6,250 / 5,061 cached rows,
+3.7 / 2.2 / 1.7 MB of content, of which 10–12 rows fit).
+
+**Attribution of the live numbers.** The ~109 ms under no timer is the project-key `git` spawn (~39), the stable
+section build (~40, p90 137) and ~10–15 ms of small steps (provider `load`, signature, circuit, blacklist, opens).
+`retrieval_db_ms` (32) is the index's refresh + listing + the stale count; `retrieval_cosine_ms` (33) is listing +
+scoring as that timer was defined (it started before the listing).
+
+### 17.2 Deferring the bookkeeping writes until after the reply: not done
+
+The work that only records state for later — `inferPrevTurnOutcome`, `inferPositiveFeedback`, `getNextPromptIdx` +
+`writeRecentInjection`, the `memory_feedback` INSERT, the context-history rows — sums to **≈ 0.6 ms** (the
+stages' p50s; their p90s sum to 10.8 ms; profile of §17.1). What deferring would cost:
+
+- Ordering among served requests would hold: the compute thread is single (K = 1) and these writes are synchronous,
+  so work run right after posting `done` finishes before the thread reads its next `run`.
+- Ordering against an **inline** hook of the same session would not: a refused (`code-changed`, `cwd:*`, `busy`,
+  `window`) or service-absent hook runs in its own process at once and could read `memory_feedback` /
+  `recent_injections` before the previous prompt's rows land. Today the reply is sent only after they are committed.
+- A daemon crash or stop between the reply and the writes would lose rows that today are committed before the reply.
+
+So: a change to failure semantics and to cross-path ordering, for under 1 ms at the median. Not done. **Reopen** if the
+live p50 of these writes exceeds 20 ms (measure with the profile script's `inferPos` + `writeRecentInjection` +
+`feedbackInsert` + `cf.history` stages).
+
+### 17.3 What changed
+
+1. **Stable section, each line measured once** (`fc16816`, `scripts/lib/context-file.mjs`). `buildStableSection`
+   rebuilt each candidate's line and measured it several times (share check, fit check — with two more passes for
+   the trailing whitespace —, and the solo-size check), a full pass over every cached row's content per check.
+   Now each row's line bytes and trailing-whitespace bytes are computed once per build, split at the ASCII prefix and
+   at the trimmed end; no surrogate pair can straddle either split (the prefix is ASCII, whitespace is BMP), so the sums
+   are the render's bytes exactly. In process: 31.3 → 15.5, 16.7 → 6.6, 14.4 → 5.3 ms (same three projects, p50 of 30).
+   The rows, text and stderr messages are pinned to the old re-rendering implementation (§17.4).
+2. **Vector reads that do not need the query vector run while the embedding is in flight** (`c098bf0`,
+   `scripts/lib/vector-index.mjs`, `scripts/lib/retrieval.mjs`). The index's query is split: `prepare` (refresh, the
+   cheap-superset listing with each row's expiry verdict under one `now`, loading any listed vector not held — one
+   snapshot of the index's own connection) and the scoring. `retrieveMemories` calls `prepare`, and the stale-vector
+   `COUNT`, inside the §11 A2 window after the lexical and stable reads, holds each as `{value}`/`{error}` and replays
+   it where the read used to be: a failure surfaces after the embedding's bookkeeping, as before; on the `B-fail` path
+   (embedding failed) a listing error is never surfaced, as the vector read never ran there. `query` scores a prepared
+   listing only if its signature, scope clause and scope values equal the query's; otherwise it prepares itself. The
+   inline scan (`SCAN_VECTORS`) has no `prepare`: inline, its vector read stays where it was and only the stale count
+   moves.
+   **Concurrency, stated exactly** (same terms as WHS §11 A2): nothing between the new place and the old one writes
+   `memories` (only `config_kv` and `query_embedding_cache`), so with no concurrent writer the answer is identical.
+   A commit by another connection (the daemon's main thread, e.g. a re-embed) inside the embedding's latency is now
+   invisible to the vector listing, as it already was to the lexical and stable reads; before, the vector query saw it.
+   No reader ever saw one instant before either; this widens a gap of the same kind.
+   **Metric meaning:** with the listing made ahead, `retrieval_cosine_ms` is the scoring alone and `retrieval_db_ms`
+   ≈ 0 (the replays); the moved reads are inside `retrieval_ahead_ms`. Without an embedding request (query-cache hit)
+   or inline, the fields mean what they meant.
+
+Not done, with the reason:
+- **Project-key `git` spawn** (~39 ms, before the embedding starts): WHS §10's reason stands (an exact cache must track
+  every config file git reads); overlapping it with the embedding reorders the session upsert and the query-cache
+  write (WHS §11 A2).
+- **The dot product** (scoring 11,348 × 1,024 ≈ 24 ms under load): bit-identity fixes the summation order, so the loop is
+  one dependent chain of adds. Measured in isolation (`node`, 11,348 × 1,024, each result checked `===` against the
+  current loop): current 11.4, query copied to `Float64Array` 11.4, unrolled ×4 with one accumulator 11.5, both 11.5 ms.
+  Nothing to gain without changing the order (= the cosines).
+- **The listing's `expires_at` read** (after the blob, overflow pages): only a cached `expires_at` avoids it, which WHS
+  §11 A3 rejected (it changes without `updated_at`). It now overlaps the embedding instead.
+- **Selecting the stable rows** (~31–42 ms): already overlapped since WHS §11 A2.
+
+### 17.4 Criteria (each seen red by a named mutation in a `git clone --local` copy; restore proven by `git diff` and `git diff --cached` = 0 bytes)
+
+| criterion (file) | mutation | red |
+|---|---|---|
+| old-oracle fill, 400 random rounds (`stable-section-bytes.test.mjs`, existing) | all-whitespace trailing without the prefix's space (`+ 1` dropped) | yes |
+| edge-content oracle: empty, lone surrogates, U+3000/U+00A0/U+FEFF/U+2028 (same file, new) | pinned prefix 10 bytes instead of 11; trailing always 0 | yes, both tests |
+| every equivalence scenario also through `prepare` → `query(prepared)`, bit-identical to the scan (`vector-index-equivalence.test.mjs`, extended) | — (route added to an existing criterion) | — |
+| a listing for another scope or signature is not scored (same file, new) | guard reduced to `prepared !== null` | yes |
+| the listing is made after the request reached the fake provider and before it answered — two file markers, no clocks — and the query scores that very listing (`retrieval-embed-overlap.test.mjs`, new) | `prepare` not called ahead; `prepare` called at the old place | yes, yes |
+| a listing error surfaces after the vector is cached (same file, new) | error thrown in the ahead window; error swallowed | yes, yes |
+| a stale-count error surfaces after the vector is cached (same file, new) | error swallowed | yes |
+| embedding failed ⇒ a listing error is never surfaced (same file, new) | listing replayed on the `B-fail` path | yes |
+
+Bench equality (the real-data criterion): **110 of 110 prompts, stdout and context file byte-identical across all four
+paths** (branch inline/service, `main` inline/service) in both runs of §17.5; 110/110 served by each service.
+
+### 17.5 Bench, before and after (same rotation, same load)
+
+`node docs/research/2026-12-09-warm-hook-bench.mjs --store <.backup copy> --config ~/.claude/ccmem/config.json --cases
+~/.claude/ccmem-eval/and-vs-or-2026-12-02/cases.jsonl --out <dir> --baseline <clone of main 753fab5>`, branch at
+`c098bf0`; serial part via `node docs/research/2026-12-09-prompt-tail-readout.mjs <dir>` (85 prompts with an
+embedding request). Load 46 → 46 (1 min), the machine shared with other sessions' test runs.
+
+| path | wall p50 | p90 | `ms_business` p50 | p90 | serial (`ms_business − max(embed, ahead)`) p50 | p90 |
+|---|---:|---:|---:|---:|---:|---:|
+| service, branch | 430 | 723 | 342 | 605 | **125** | **226** |
+| service, `main` | 453 | 807 | 352 | 704 | 201 | 319 |
+| inline, branch | 866 | 1,574 | 762 | 1,449 | 556 | 899 |
+| inline, `main` | 891 | 1,496 | 793 | 1,366 | 578 | 1,007 |
+
+Instrumented, both versions in one rotation (`instrument --after` on a clone of `c098bf0`, `--before` on `753fab5`,
+load 31 → 35), service path, 86 prompts each, p50 / p90 ms: after-the-embedding work 163.6 / 298.3 → 86.9 / 173.5;
+vector query 68.9 / 114.7 → 16.6 / 52.9 (scoring only; the listing is 34.6 / 73.1 inside the ahead window); stale count
+4.6 → 0 (4.9 ahead); stable section build 38.5 / 88.2 → 16.5 / 58.6; `ms_business − max(embed, ahead)` 275.8 / 410.0 →
+193.1 / 299.9.
+
+Reading: the serial part drops ≈ 75 ms at p50 and ≈ 95 ms at p90. On the bench the wall-clock gain is smaller (p50
+−23 ms) because its prompts are ≤ 600 characters: the embedding returns in ~150–220 ms and the ahead window, now
+longer by the listing, is close to it. Live prompts are 2,000 characters at p50 with the embedding at p50 372 ms against
+`retrieval_ahead_ms` p50 53 (§1.4), so the moved reads fit inside the embedding there; the live readout after a deploy
+(`retrieval_ahead_ms`, `ms_business`, the serial part) is what confirms it.
+
+Gate: `npm test` on `c098bf0` (load 48.7 → 32.8): `ℹ tests 1601`, `ℹ pass 1599`, `ℹ fail 2`, exit 1 — the two
+load-sensitive daemon tests §1.最新 of the handoff names (`llm-failover` A10, `v015-timeout-cost-visibility` "a killed
+call records the output"). Their two files re-run on the same head (re-run, not a gate): 43/43, exit 0.

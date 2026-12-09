@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { raceLoop } from '../helpers/loop-timeout.mjs';
+import { fixedDateClass, insertQueuedTask, insertSessionContext, installFixedDate, latestQueuedTask, resetClaudeBridgeEnv, setClaudeBridgeEnv, useClaudeBridgeScript } from '../helpers/daemon-test-builders.mjs';
 
 process.env.CCMEM_TEST_MODE = '1';
 process.env.CCMEM_DATA_ROOT = mkdtempSync(path.join(tmpdir(), 'ccmem-loop-'));
@@ -47,16 +48,6 @@ function resetRuntimeTables(db) {
   db.prepare(`DELETE FROM config_kv WHERE key = 'mode'`).run();
 }
 
-function setClaudeBridgeEnv(vars) {
-  for (const [key, value] of Object.entries(vars)) {
-    if (value == null) {
-      delete process.env[key];
-    } else {
-      process.env[key] = value;
-    }
-  }
-}
-
 function setRuntimeConfig(name, config) {
   const configPath = path.join(process.env.CCMEM_DATA_ROOT, `${name}-config.json`);
   const originalConfigPath = process.env.CCMEM_CONFIG_PATH;
@@ -84,6 +75,18 @@ function setTaskTimeoutConfig(taskType, timeoutMs, name) {
       }
     }
   });
+}
+
+// Runs the daemon loop until it has dispatched one task, then stops it.
+function runUntilFirstDispatch(db) {
+  let stop = false;
+
+  return raceLoop(
+    mainLoop(db, () => stop, async (loopDb, task) => {
+      stop = true;
+      await dispatchTask(loopDb, task);
+    })
+  );
 }
 
 test('mainLoop dispatches queued tasks and marks them completed', async () => {
@@ -172,28 +175,9 @@ test('mainLoop in off mode does not enqueue cron tasks or leases before sleeping
   let sleptMs = null;
   const fixedNow = '2026-06-07T03:18:00.000Z';
   const fixedNowMs = new Date(fixedNow).getTime();
-  const OriginalDate = global.Date;
   const originalSetTimeout = global.setTimeout;
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
   global.setTimeout = ((fn, ms, ...args) => {
     sleptMs = ms;
     return originalSetTimeout(() => {
@@ -211,7 +195,7 @@ test('mainLoop in off mode does not enqueue cron tasks or leases before sleeping
       }, { wake: { pollMs: Infinity } })
     );
   } finally {
-    global.Date = OriginalDate;
+    restoreDate();
     global.setTimeout = originalSetTimeout;
   }
 
@@ -572,26 +556,15 @@ test('dispatchTask can use configured claude bridge command', async () => {
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge', 'demo/repo', 1, 3, 0, 2, now);
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 1000, now - 1000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   let stop = false;
 
@@ -603,11 +576,7 @@ test('dispatchTask can use configured claude bridge command', async () => {
       })
     );
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const memory = db.prepare(
@@ -653,16 +622,9 @@ test('dispatchTask supersedes a stale summarize_pending bridge result when a new
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-stale', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-stale', 'demo/repo', 1, 3, 0, 2, now);
 
-  const inserted = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const inserted = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-stale',
     transcript_path: transcript,
     last_message_seq: 2
@@ -694,10 +656,7 @@ test('dispatchTask supersedes a stale summarize_pending bridge result when a new
     }, 10);
   });
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-stale',
     transcript_path: transcript,
     last_message_seq: 3,
@@ -718,11 +677,7 @@ test('dispatchTask supersedes a stale summarize_pending bridge result when a new
     ).get();
     await runTask(db, freshTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const rows = db.prepare(
@@ -791,16 +746,9 @@ test('dispatchTask re-applies the same summarize_pending seq after a prior bridg
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-completed-retry', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-completed-retry', 'demo/repo', 1, 3, 0, 2, now);
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const first = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-completed-retry',
     transcript_path: transcript,
     last_message_seq: 2,
@@ -810,10 +758,7 @@ test('dispatchTask re-applies the same summarize_pending seq after a prior bridg
   const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
   await runTask(db, firstTask, dispatchTask);
 
-  const second = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const second = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-completed-retry',
     transcript_path: transcript,
     last_message_seq: 2,
@@ -881,26 +826,15 @@ test('dispatchTask registers generated child session ids in blacklist for summar
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-child-blacklist', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-child-blacklist', 'demo/repo', 1, 3, 0, 2, now);
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-child-blacklist',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 1000, now - 1000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   let stop = false;
 
@@ -912,11 +846,7 @@ test('dispatchTask registers generated child session ids in blacklist for summar
       })
     );
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const memory = db.prepare(
@@ -955,42 +885,20 @@ test('dispatchTask marks task failed when configured claude bridge exits non-zer
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-fail', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-fail', 'demo/repo', 1, 3, 0, 2, now);
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-fail',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 1000, now - 1000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
-
-  let stop = false;
+  useClaudeBridgeScript(script);
 
   try {
-    await raceLoop(
-      mainLoop(db, () => stop, async (loopDb, task) => {
-        stop = true;
-        await dispatchTask(loopDb, task);
-      })
-    );
+    await runUntilFirstDispatch(db);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const task = db.prepare(
@@ -1025,42 +933,24 @@ test('dispatchTask re-applies the same summarize_pending seq after a prior bridg
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-fail-retry', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-fail-retry', 'demo/repo', 1, 3, 0, 2, now);
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const first = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-fail-retry',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 2000, now - 2000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([failScript])
-  });
+  useClaudeBridgeScript(failScript);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
-  const second = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const second = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-fail-retry',
     transcript_path: transcript,
     last_message_seq: 2,
@@ -1120,42 +1010,20 @@ test('dispatchTask schedules retry when configured claude bridge is rate limited
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-rate', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-rate', 'demo/repo', 1, 3, 0, 2, now);
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-rate',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 1000, now - 1000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
-
-  let stop = false;
+  useClaudeBridgeScript(script);
 
   try {
-    await raceLoop(
-      mainLoop(db, () => stop, async (loopDb, task) => {
-        stop = true;
-        await dispatchTask(loopDb, task);
-      })
-    );
+    await runUntilFirstDispatch(db);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -1197,47 +1065,28 @@ test('dispatchTask applies summarize_pending after a rate-limit-scheduled retry 
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-rate-retry', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-rate-retry', 'demo/repo', 1, 3, 0, 2, now);
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const first = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-rate-retry',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 2000, now - 2000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   writeFileSync(
     script,
     "process.stdout.write(JSON.stringify([{content:'rate limit retry result',type:'rule',scope:'project',tags:['rate-limit-retry']}]))"
   );
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const retryTask = db.prepare(
@@ -1251,11 +1100,7 @@ test('dispatchTask applies summarize_pending after a rate-limit-scheduled retry 
     ).get();
     await runTask(db, retryTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -1311,36 +1156,21 @@ test('dispatchTask supersedes a stale summarize_pending retry when a newer seq a
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-stale-retry', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-stale-retry', 'demo/repo', 1, 3, 0, 2, now);
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const first = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-stale-retry',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 2000, now - 2000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const retryTask = db.prepare(
@@ -1362,10 +1192,7 @@ test('dispatchTask supersedes a stale summarize_pending retry when a newer seq a
       '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
   );
 
-  const newer = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const newer = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-stale-retry',
     transcript_path: transcript,
     last_message_seq: 3
@@ -1375,11 +1202,7 @@ test('dispatchTask supersedes a stale summarize_pending retry when a newer seq a
     script,
     "process.stdout.write(JSON.stringify([{content:'stale retry result',type:'rule',scope:'project',tags:['stale-retry']}]))"
   );
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     await runTask(db, retryTask, dispatchTask);
@@ -1392,11 +1215,7 @@ test('dispatchTask supersedes a stale summarize_pending retry when a newer seq a
     const newerTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(newer.lastInsertRowid));
     await runTask(db, newerTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -1469,42 +1288,20 @@ test('dispatchTask defaults rate-limit retry delay to 60 seconds when retry-afte
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-rate-default', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-rate-default', 'demo/repo', 1, 3, 0, 2, now);
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-rate-default',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 1000, now - 1000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
-
-  let stop = false;
+  useClaudeBridgeScript(script);
 
   try {
-    await raceLoop(
-      mainLoop(db, () => stop, async (loopDb, task) => {
-        stop = true;
-        await dispatchTask(loopDb, task);
-      })
-    );
+    await runUntilFirstDispatch(db);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -1546,47 +1343,28 @@ test('dispatchTask applies summarize_pending after a default-rate-limit retry la
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-rate-default-retry', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-rate-default-retry', 'demo/repo', 1, 3, 0, 2, now);
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const first = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-rate-default-retry',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 2000, now - 2000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   writeFileSync(
     script,
     "process.stdout.write(JSON.stringify([{content:'default rate limit retry result',type:'rule',scope:'project',tags:['rate-limit-default-retry']}]))"
   );
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const retryTask = db.prepare(
@@ -1600,11 +1378,7 @@ test('dispatchTask applies summarize_pending after a default-rate-limit retry la
     ).get();
     await runTask(db, retryTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -1660,36 +1434,21 @@ test('dispatchTask supersedes a stale default-rate-limit summarize_pending retry
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-rate-default-stale-retry', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-rate-default-stale-retry', 'demo/repo', 1, 3, 0, 2, now);
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const first = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-rate-default-stale-retry',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 2000, now - 2000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const retryTask = db.prepare(
@@ -1711,10 +1470,7 @@ test('dispatchTask supersedes a stale default-rate-limit summarize_pending retry
       '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
   );
 
-  const newer = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const newer = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-rate-default-stale-retry',
     transcript_path: transcript,
     last_message_seq: 3
@@ -1724,11 +1480,7 @@ test('dispatchTask supersedes a stale default-rate-limit summarize_pending retry
     script,
     "process.stdout.write(JSON.stringify([{content:'default stale retry result',type:'rule',scope:'project',tags:['rate-limit-default-stale']}]))"
   );
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     await runTask(db, retryTask, dispatchTask);
@@ -1741,11 +1493,7 @@ test('dispatchTask supersedes a stale default-rate-limit summarize_pending retry
     const newerTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(newer.lastInsertRowid));
     await runTask(db, newerTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -1820,42 +1568,20 @@ test('dispatchTask defaults too-many-requests retry delay to 60 seconds', async 
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-too-many-requests-default', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-too-many-requests-default', 'demo/repo', 1, 3, 0, 2, now);
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-too-many-requests-default',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 1000, now - 1000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
-
-  let stop = false;
+  useClaudeBridgeScript(script);
 
   try {
-    await raceLoop(
-      mainLoop(db, () => stop, async (loopDb, task) => {
-        stop = true;
-        await dispatchTask(loopDb, task);
-      })
-    );
+    await runUntilFirstDispatch(db);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -1897,47 +1623,28 @@ test('dispatchTask applies summarize_pending after a too-many-requests retry lat
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-too-many-requests-retry', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-too-many-requests-retry', 'demo/repo', 1, 3, 0, 2, now);
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const first = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-too-many-requests-retry',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 2000, now - 2000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   writeFileSync(
     script,
     "process.stdout.write(JSON.stringify([{content:'too many requests retry result',type:'rule',scope:'project',tags:['too-many-requests-retry']}]))"
   );
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const retryTask = db.prepare(
@@ -1951,11 +1658,7 @@ test('dispatchTask applies summarize_pending after a too-many-requests retry lat
     ).get();
     await runTask(db, retryTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -2011,36 +1714,21 @@ test('dispatchTask supersedes a stale too-many-requests summarize_pending retry 
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-too-many-requests-stale-retry', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-too-many-requests-stale-retry', 'demo/repo', 1, 3, 0, 2, now);
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const first = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-too-many-requests-stale-retry',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 2000, now - 2000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const retryTask = db.prepare(
@@ -2062,10 +1750,7 @@ test('dispatchTask supersedes a stale too-many-requests summarize_pending retry 
       '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
   );
 
-  const newer = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const newer = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-too-many-requests-stale-retry',
     transcript_path: transcript,
     last_message_seq: 3
@@ -2075,11 +1760,7 @@ test('dispatchTask supersedes a stale too-many-requests summarize_pending retry 
     script,
     "process.stdout.write(JSON.stringify([{content:'too many requests stale retry result',type:'rule',scope:'project',tags:['too-many-requests-stale']}]))"
   );
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     await runTask(db, retryTask, dispatchTask);
@@ -2092,11 +1773,7 @@ test('dispatchTask supersedes a stale too-many-requests summarize_pending retry 
     const newerTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(newer.lastInsertRowid));
     await runTask(db, newerTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -2171,42 +1848,20 @@ test('dispatchTask converts second-based retry-after into milliseconds', async (
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-rate-seconds', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-rate-seconds', 'demo/repo', 1, 3, 0, 2, now);
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-rate-seconds',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 1000, now - 1000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
-
-  let stop = false;
+  useClaudeBridgeScript(script);
 
   try {
-    await raceLoop(
-      mainLoop(db, () => stop, async (loopDb, task) => {
-        stop = true;
-        await dispatchTask(loopDb, task);
-      })
-    );
+    await runUntilFirstDispatch(db);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -2248,47 +1903,28 @@ test('dispatchTask applies summarize_pending after a second-based retry-after re
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-rate-seconds-retry', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-rate-seconds-retry', 'demo/repo', 1, 3, 0, 2, now);
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const first = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-rate-seconds-retry',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 2000, now - 2000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   writeFileSync(
     script,
     "process.stdout.write(JSON.stringify([{content:'second-based retry result',type:'rule',scope:'project',tags:['rate-limit-seconds-retry']}]))"
   );
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const retryTask = db.prepare(
@@ -2302,11 +1938,7 @@ test('dispatchTask applies summarize_pending after a second-based retry-after re
     ).get();
     await runTask(db, retryTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -2362,36 +1994,21 @@ test('dispatchTask supersedes a stale second-based summarize_pending retry when 
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-rate-seconds-stale-retry', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-rate-seconds-stale-retry', 'demo/repo', 1, 3, 0, 2, now);
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const first = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-rate-seconds-stale-retry',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 2000, now - 2000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const retryTask = db.prepare(
@@ -2413,10 +2030,7 @@ test('dispatchTask supersedes a stale second-based summarize_pending retry when 
       '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
   );
 
-  const newer = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const newer = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-rate-seconds-stale-retry',
     transcript_path: transcript,
     last_message_seq: 3
@@ -2426,11 +2040,7 @@ test('dispatchTask supersedes a stale second-based summarize_pending retry when 
     script,
     "process.stdout.write(JSON.stringify([{content:'seconds stale retry result',type:'rule',scope:'project',tags:['rate-limit-seconds-stale']}]))"
   );
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     await runTask(db, retryTask, dispatchTask);
@@ -2443,11 +2053,7 @@ test('dispatchTask supersedes a stale second-based summarize_pending retry when 
     const newerTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(newer.lastInsertRowid));
     await runTask(db, newerTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -2522,42 +2128,20 @@ test('dispatchTask converts minute-based retry-after into milliseconds', async (
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-rate-minutes', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-rate-minutes', 'demo/repo', 1, 3, 0, 2, now);
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-rate-minutes',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 1000, now - 1000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
-
-  let stop = false;
+  useClaudeBridgeScript(script);
 
   try {
-    await raceLoop(
-      mainLoop(db, () => stop, async (loopDb, task) => {
-        stop = true;
-        await dispatchTask(loopDb, task);
-      })
-    );
+    await runUntilFirstDispatch(db);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -2599,47 +2183,28 @@ test('dispatchTask applies summarize_pending after a minute-based retry-after re
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-rate-minutes-retry', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-rate-minutes-retry', 'demo/repo', 1, 3, 0, 2, now);
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const first = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-rate-minutes-retry',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 2000, now - 2000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   writeFileSync(
     script,
     "process.stdout.write(JSON.stringify([{content:'minute-based retry result',type:'rule',scope:'project',tags:['rate-limit-minutes-retry']}]))"
   );
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const retryTask = db.prepare(
@@ -2653,11 +2218,7 @@ test('dispatchTask applies summarize_pending after a minute-based retry-after re
     ).get();
     await runTask(db, retryTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -2713,36 +2274,21 @@ test('dispatchTask supersedes a stale minute-based summarize_pending retry when 
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-rate-minutes-stale-retry', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-rate-minutes-stale-retry', 'demo/repo', 1, 3, 0, 2, now);
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const first = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-rate-minutes-stale-retry',
     transcript_path: transcript,
     last_message_seq: 2
   }), now - 2000, now - 2000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const retryTask = db.prepare(
@@ -2764,10 +2310,7 @@ test('dispatchTask supersedes a stale minute-based summarize_pending retry when 
       '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
   );
 
-  const newer = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const newer = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-rate-minutes-stale-retry',
     transcript_path: transcript,
     last_message_seq: 3
@@ -2777,11 +2320,7 @@ test('dispatchTask supersedes a stale minute-based summarize_pending retry when 
     script,
     "process.stdout.write(JSON.stringify([{content:'minutes stale retry result',type:'rule',scope:'project',tags:['rate-limit-minutes-stale']}]))"
   );
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     await runTask(db, retryTask, dispatchTask);
@@ -2794,11 +2333,7 @@ test('dispatchTask supersedes a stale minute-based summarize_pending retry when 
     const newerTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(newer.lastInsertRowid));
     await runTask(db, newerTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -2873,16 +2408,9 @@ test('dispatchTask marks task failed when configured claude bridge times out', a
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-timeout', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-timeout', 'demo/repo', 1, 3, 0, 2, now);
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-timeout',
     transcript_path: transcript,
     last_message_seq: 2
@@ -2890,28 +2418,13 @@ test('dispatchTask marks task failed when configured claude bridge times out', a
 
   const restoreTimeoutConfig = setTaskTimeoutConfig('summarize_pending', 50, 'claude-task-timeout');
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
-
-  let stop = false;
+  useClaudeBridgeScript(script);
 
   try {
-    await raceLoop(
-      mainLoop(db, () => stop, async (loopDb, task) => {
-        stop = true;
-        await dispatchTask(loopDb, task);
-      })
-    );
+    await runUntilFirstDispatch(db);
   } finally {
     restoreTimeoutConfig();
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -2953,16 +2466,9 @@ test('dispatchTask applies summarize_pending after a timeout-scheduled retry lat
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-timeout-retry', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-timeout-retry', 'demo/repo', 1, 3, 0, 2, now);
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const first = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-timeout-retry',
     transcript_path: transcript,
     last_message_seq: 2
@@ -2970,33 +2476,21 @@ test('dispatchTask applies summarize_pending after a timeout-scheduled retry lat
 
   const restoreTimeoutConfig = setTaskTimeoutConfig('summarize_pending', 50, 'claude-task-timeout-retry');
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
     restoreTimeoutConfig();
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   writeFileSync(
     script,
     "process.stdout.write(JSON.stringify([{content:'timeout retry result',type:'rule',scope:'project',tags:['timeout-retry']}]))"
   );
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const retryTask = db.prepare(
@@ -3010,11 +2504,7 @@ test('dispatchTask applies summarize_pending after a timeout-scheduled retry lat
     ).get();
     await runTask(db, retryTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -3070,16 +2560,9 @@ test('dispatchTask supersedes a stale timeout-scheduled summarize_pending retry 
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-bridge-timeout-stale-retry', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-bridge-timeout-stale-retry', 'demo/repo', 1, 3, 0, 2, now);
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const first = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-timeout-stale-retry',
     transcript_path: transcript,
     last_message_seq: 2
@@ -3087,22 +2570,14 @@ test('dispatchTask supersedes a stale timeout-scheduled summarize_pending retry 
 
   const restoreTimeoutConfig = setTaskTimeoutConfig('summarize_pending', 50, 'claude-task-timeout-stale-retry');
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
     restoreTimeoutConfig();
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const retryTask = db.prepare(
@@ -3124,10 +2599,7 @@ test('dispatchTask supersedes a stale timeout-scheduled summarize_pending retry 
       '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
   );
 
-  const newer = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  const newer = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-bridge-timeout-stale-retry',
     transcript_path: transcript,
     last_message_seq: 3
@@ -3137,11 +2609,7 @@ test('dispatchTask supersedes a stale timeout-scheduled summarize_pending retry 
     script,
     "process.stdout.write(JSON.stringify([{content:'stale timeout retry result',type:'rule',scope:'project',tags:['timeout-stale-retry']}]))"
   );
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     await runTask(db, retryTask, dispatchTask);
@@ -3154,11 +2622,7 @@ test('dispatchTask supersedes a stale timeout-scheduled summarize_pending retry 
     const newerTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(newer.lastInsertRowid));
     await runTask(db, newerTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -3231,21 +2695,11 @@ test('dispatchTask routes summarize_pending and keeps superseded status', async 
       '{"type":"assistant","message":{"content":[{"type":"text","text":"I will remember that."}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s1', 'demo/repo', 1, 3, 0, 3, now);
+  insertSessionContext(db, 's1', 'demo/repo', 1, 3, 0, 3, now);
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({ session_id: 's1', transcript_path: transcript, last_message_seq: 1 }), now - 2000, now - 2000);
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({ session_id: 's1', transcript_path: transcript, last_message_seq: 1 }), now - 2000, now - 2000);
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({ session_id: 's1', transcript_path: transcript, last_message_seq: 2 }), now - 1000, now - 1000);
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({ session_id: 's1', transcript_path: transcript, last_message_seq: 2 }), now - 1000, now - 1000);
 
   let stop = false;
 
@@ -3293,16 +2747,9 @@ test('dispatchTask skips summarize_pending when transcript excerpt is empty', as
     '{"type":"user","message":{"content":[{"type":"image","source":"ignored"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-empty', 'demo/repo', 0, 3, 0, 1, now);
+  insertSessionContext(db, 's-empty', 'demo/repo', 0, 3, 0, 1, now);
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({ session_id: 's-empty', transcript_path: transcript, last_message_seq: 1 }), now - 1000, now - 1000);
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({ session_id: 's-empty', transcript_path: transcript, last_message_seq: 1 }), now - 1000, now - 1000);
 
   let stop = false;
 
@@ -3355,16 +2802,9 @@ test('dispatchTask skips summarize_pending when session is too short', async () 
     '{"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-short', 'demo/repo', 0, 1, 0, 1, now);
+  insertSessionContext(db, 's-short', 'demo/repo', 0, 1, 0, 1, now);
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({ session_id: 's-short', transcript_path: transcript, last_message_seq: 1 }), now - 1000, now - 1000);
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({ session_id: 's-short', transcript_path: transcript, last_message_seq: 1 }), now - 1000, now - 1000);
 
   let stop = false;
 
@@ -3411,10 +2851,7 @@ test('dispatchTask marks bad summarize payload via audit', async () => {
   resetRuntimeTables(db);
   const now = Date.now();
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({ session_id: 's-bad' }), now - 1000, now - 1000);
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({ session_id: 's-bad' }), now - 1000, now - 1000);
 
   let stop = false;
 
@@ -3456,15 +2893,8 @@ test('dispatchTask settles an incomplete-snapshot summarize_pending as skipped (
     transcript,
     `${JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: 'remember my preference' }] } })}\n`
   );
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-incomplete', 'demo/repo', 0, 3, 0, 1, now);
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  insertSessionContext(db, 's-incomplete', 'demo/repo', 0, 3, 0, 1, now);
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-incomplete',
     transcript_path: transcript,
     last_message_seq: 1,
@@ -3505,15 +2935,8 @@ test('dispatchTask settles an excerpt the cleaner leaves too short as skipped, n
     transcript,
     `${JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: 'a short note' }] } })}\n`
   );
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-clean', 'demo/repo', 0, 3, 0, 1, now);
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({ session_id: 's-clean', transcript_path: transcript, last_message_seq: 1 }), now - 1000, now - 1000);
+  insertSessionContext(db, 's-clean', 'demo/repo', 0, 3, 0, 1, now);
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({ session_id: 's-clean', transcript_path: transcript, last_message_seq: 1 }), now - 1000, now - 1000);
 
   // The excerpt exists but is shorter than the post-clean floor, so the task
   // stops before any model call. This is the path that used to return 'success'.
@@ -3565,15 +2988,8 @@ test('dispatchTask keeps a zero-item model output as a benign success (#496)', a
     '{"type":"user","message":{"content":[{"type":"text","text":"remember my preference"}]}}\n' +
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-no-new', 'demo/repo', 1, 3, 0, 2, now);
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  insertSessionContext(db, 's-no-new', 'demo/repo', 1, 3, 0, 2, now);
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-no-new',
     transcript_path: transcript,
     last_message_seq: 2,
@@ -3649,19 +3065,9 @@ test('dispatchTask runs weekly_synthesis stub route', async () => {
 
   assert.equal(claimed, true);
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('weekly_synthesis', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({ llm_output: llmOutput }), now - 1000, now - 1000);
+  insertQueuedTask(db, 'weekly_synthesis', JSON.stringify({ llm_output: llmOutput }), now - 1000, now - 1000);
 
-  let stop = false;
-
-  await raceLoop(
-    mainLoop(db, () => stop, async (loopDb, task) => {
-      stop = true;
-      await dispatchTask(loopDb, task);
-    })
-  );
+  await runUntilFirstDispatch(db);
 
   const task = db.prepare(
     `SELECT status
@@ -3704,7 +3110,6 @@ test('dispatchTask completes the anchored Sunday weekly lease across ISO week ro
   resetRuntimeTables(db);
   const fixedNow = new Date(2021, 0, 5, 3, 18, 0, 0);
   const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
   const llmOutput = JSON.stringify({
     synthesized: [
       {
@@ -3716,25 +3121,7 @@ test('dispatchTask completes the anchored Sunday weekly lease across ISO week ro
     ]
   });
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
 
   try {
     const leaseKey = weeklyLeaseKey(new Date());
@@ -3743,19 +3130,9 @@ test('dispatchTask completes the anchored Sunday weekly lease across ISO week ro
     assert.equal(claimed, true);
     assert.notEqual(weekKey(new Date()), leaseKey);
 
-    db.prepare(
-      `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-       VALUES ('weekly_synthesis', ?, ?, ?, 'queued')`
-    ).run(JSON.stringify({ llm_output: llmOutput }), fixedNowMs - 1000, fixedNowMs - 1000);
+    insertQueuedTask(db, 'weekly_synthesis', JSON.stringify({ llm_output: llmOutput }), fixedNowMs - 1000, fixedNowMs - 1000);
 
-    let stop = false;
-
-    await raceLoop(
-      mainLoop(db, () => stop, async (loopDb, task) => {
-        stop = true;
-        await dispatchTask(loopDb, task);
-      })
-    );
+    await runUntilFirstDispatch(db);
 
     const task = db.prepare(
       `SELECT status
@@ -3772,7 +3149,7 @@ test('dispatchTask completes the anchored Sunday weekly lease across ISO week ro
     assert.equal(lease.status, 'completed');
     assert.equal(typeof lease.completed_at, 'number');
   } finally {
-    global.Date = OriginalDate;
+    restoreDate();
     db.close();
   }
 });
@@ -3796,41 +3173,9 @@ test('dispatchTask keeps weekly completion on the originally claimed lease even 
     ]
   });
 
-  class ClaimDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [claimTime]));
-    }
+  const ClaimDate = fixedDateClass(claimTime, OriginalDate);
 
-    static now() {
-      return claimMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  class FinishDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [finishTime]));
-    }
-
-    static now() {
-      return finishMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
+  const FinishDate = fixedDateClass(finishTime, OriginalDate);
 
   global.Date = ClaimDate;
 
@@ -3842,10 +3187,7 @@ test('dispatchTask keeps weekly completion on the originally claimed lease even 
     assert.equal(claimed, true);
     assert.notEqual(leaseKey, finishLeaseKey);
 
-    db.prepare(
-      `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-       VALUES ('weekly_synthesis', ?, ?, ?, 'queued')`
-    ).run(JSON.stringify({ llm_output: llmOutput }), claimMs - 1000, claimMs - 1000);
+    insertQueuedTask(db, 'weekly_synthesis', JSON.stringify({ llm_output: llmOutput }), claimMs - 1000, claimMs - 1000);
 
     global.Date = FinishDate;
 
@@ -3899,10 +3241,7 @@ test('dispatchTask can use configured claude bridge command for weekly_synthesis
     "process.stdin.setEncoding('utf8');let input='';process.stdin.on('data',(chunk)=>{input+=chunk;});process.stdin.on('end',()=>{process.stdout.write(JSON.stringify({synthesized:[{content: input.includes('memory synthesis assistant') ? 'Weekly bridge rule' : 'Wrong prompt', type: 'fact', scope: 'project', output_type: 'rule'}]}));});"
   );
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('weekly_synthesis', ?, ?, ?, 'queued')`
-  ).run('{}', now - 1000, now - 1000);
+  insertQueuedTask(db, 'weekly_synthesis', '{}', now - 1000, now - 1000);
 
   setClaudeBridgeEnv({
     CCMEM_ENABLE_REAL_CLAUDE_P: null,
@@ -3910,21 +3249,10 @@ test('dispatchTask can use configured claude bridge command for weekly_synthesis
     CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
   });
 
-  let stop = false;
-
   try {
-    await raceLoop(
-      mainLoop(db, () => stop, async (loopDb, task) => {
-        stop = true;
-        await dispatchTask(loopDb, task);
-      })
-    );
+    await runUntilFirstDispatch(db);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const task = db.prepare(
@@ -3971,32 +3299,14 @@ test('dispatchTask registers generated child session ids in blacklist for weekly
     "import { writeFileSync } from 'node:fs';import path from 'node:path';const sessionId=process.env.CLAUDE_CODE_SESSION_ID||'missing';writeFileSync(path.join(process.env.CCMEM_DATA_ROOT,'weekly-child-session.txt'),sessionId);process.stdout.write(JSON.stringify({synthesized:[{content:'Weekly bridge child session captured',type:'fact',scope:'project',output_type:'rule'}]}));"
   );
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('weekly_synthesis', ?, ?, ?, 'queued')`
-  ).run('{}', now - 1000, now - 1000);
+  insertQueuedTask(db, 'weekly_synthesis', '{}', now - 1000, now - 1000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
-
-  let stop = false;
+  useClaudeBridgeScript(script);
 
   try {
-    await raceLoop(
-      mainLoop(db, () => stop, async (loopDb, task) => {
-        stop = true;
-        await dispatchTask(loopDb, task);
-      })
-    );
+    await runUntilFirstDispatch(db);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const childSessionId = readFileSync(sessionFile, 'utf8').trim();
@@ -4027,32 +3337,14 @@ test('dispatchTask marks weekly_synthesis failed when configured claude bridge e
 
   writeFileSync(script, "process.stderr.write('weekly bridge failed');process.exit(11);");
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('weekly_synthesis', ?, ?, ?, 'queued')`
-  ).run('{}', now - 1000, now - 1000);
+  insertQueuedTask(db, 'weekly_synthesis', '{}', now - 1000, now - 1000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
-
-  let stop = false;
+  useClaudeBridgeScript(script);
 
   try {
-    await raceLoop(
-      mainLoop(db, () => stop, async (loopDb, task) => {
-        stop = true;
-        await dispatchTask(loopDb, task);
-      })
-    );
+    await runUntilFirstDispatch(db);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const task = db.prepare(
@@ -4091,35 +3383,17 @@ test('dispatchTask marks weekly_synthesis failed when configured claude bridge t
 
   writeFileSync(script, "process.stdin.resume();setTimeout(() => {}, 1000);");
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('weekly_synthesis', ?, ?, ?, 'queued')`
-  ).run('{}', now - 1000, now - 1000);
+  insertQueuedTask(db, 'weekly_synthesis', '{}', now - 1000, now - 1000);
 
   const restoreTimeoutConfig = setTaskTimeoutConfig('weekly_synthesis', 50, 'claude-weekly-timeout');
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
-
-  let stop = false;
+  useClaudeBridgeScript(script);
 
   try {
-    await raceLoop(
-      mainLoop(db, () => stop, async (loopDb, task) => {
-        stop = true;
-        await dispatchTask(loopDb, task);
-      })
-    );
+    await runUntilFirstDispatch(db);
   } finally {
     restoreTimeoutConfig();
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -4165,57 +3439,31 @@ test('dispatchTask applies weekly_synthesis after a timeout-scheduled retry late
 
   writeFileSync(script, "process.stdin.resume();setTimeout(() => {}, 1000);");
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('weekly_synthesis', ?, ?, ?, 'queued')`
-  ).run('{}', now - 2000, now - 2000);
+  const first = insertQueuedTask(db, 'weekly_synthesis', '{}', now - 2000, now - 2000);
 
   const restoreTimeoutConfig = setTaskTimeoutConfig('weekly_synthesis', 50, 'claude-weekly-timeout-retry');
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
     restoreTimeoutConfig();
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   writeFileSync(
     script,
     "process.stdout.write(JSON.stringify({synthesized:[{content:'Weekly timeout retry rule',type:'fact',scope:'project',output_type:'rule'}]}));"
   );
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
-    const retryTask = db.prepare(
-      `SELECT *
-       FROM tasks
-       WHERE type = 'weekly_synthesis'
-         AND status = 'queued'
-       ORDER BY id DESC
-       LIMIT 1`
-    ).get();
+    const retryTask = latestQueuedTask(db, 'weekly_synthesis');
     await runTask(db, retryTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -4265,32 +3513,14 @@ test('dispatchTask schedules weekly_synthesis retry when configured claude bridg
 
   writeFileSync(script, "process.stderr.write('429 rate limit; retry-after: 1234ms');process.exit(29);");
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('weekly_synthesis', ?, ?, ?, 'queued')`
-  ).run('{}', now - 1000, now - 1000);
+  insertQueuedTask(db, 'weekly_synthesis', '{}', now - 1000, now - 1000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
-
-  let stop = false;
+  useClaudeBridgeScript(script);
 
   try {
-    await raceLoop(
-      mainLoop(db, () => stop, async (loopDb, task) => {
-        stop = true;
-        await dispatchTask(loopDb, task);
-      })
-    );
+    await runUntilFirstDispatch(db);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -4336,54 +3566,28 @@ test('dispatchTask applies weekly_synthesis after an explicit retry-after retry 
 
   writeFileSync(script, "process.stderr.write('429 rate limit; retry-after: 1234ms');process.exit(29);");
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('weekly_synthesis', ?, ?, ?, 'queued')`
-  ).run('{}', now - 2000, now - 2000);
+  const first = insertQueuedTask(db, 'weekly_synthesis', '{}', now - 2000, now - 2000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   writeFileSync(
     script,
     "process.stdout.write(JSON.stringify({synthesized:[{content:'Weekly explicit retry rule',type:'fact',scope:'project',output_type:'rule'}]}));"
   );
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
-    const retryTask = db.prepare(
-      `SELECT *
-       FROM tasks
-       WHERE type = 'weekly_synthesis'
-         AND status = 'queued'
-       ORDER BY id DESC
-       LIMIT 1`
-    ).get();
+    const retryTask = latestQueuedTask(db, 'weekly_synthesis');
     await runTask(db, retryTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -4433,32 +3637,14 @@ test('dispatchTask defaults weekly_synthesis rate-limit retry delay to 60 second
 
   writeFileSync(script, "process.stderr.write('429 rate limit');process.exit(29);");
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('weekly_synthesis', ?, ?, ?, 'queued')`
-  ).run('{}', now - 1000, now - 1000);
+  insertQueuedTask(db, 'weekly_synthesis', '{}', now - 1000, now - 1000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
-
-  let stop = false;
+  useClaudeBridgeScript(script);
 
   try {
-    await raceLoop(
-      mainLoop(db, () => stop, async (loopDb, task) => {
-        stop = true;
-        await dispatchTask(loopDb, task);
-      })
-    );
+    await runUntilFirstDispatch(db);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -4504,54 +3690,28 @@ test('dispatchTask applies weekly_synthesis after a default-rate-limit retry lat
 
   writeFileSync(script, "process.stderr.write('429 rate limit');process.exit(29);");
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('weekly_synthesis', ?, ?, ?, 'queued')`
-  ).run('{}', now - 2000, now - 2000);
+  const first = insertQueuedTask(db, 'weekly_synthesis', '{}', now - 2000, now - 2000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   writeFileSync(
     script,
     "process.stdout.write(JSON.stringify({synthesized:[{content:'Weekly default retry rule',type:'fact',scope:'project',output_type:'rule'}]}));"
   );
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
-    const retryTask = db.prepare(
-      `SELECT *
-       FROM tasks
-       WHERE type = 'weekly_synthesis'
-         AND status = 'queued'
-       ORDER BY id DESC
-       LIMIT 1`
-    ).get();
+    const retryTask = latestQueuedTask(db, 'weekly_synthesis');
     await runTask(db, retryTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -4601,32 +3761,14 @@ test('dispatchTask defaults weekly_synthesis too-many-requests retry delay to 60
 
   writeFileSync(script, "process.stderr.write('too many requests');process.exit(29);");
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('weekly_synthesis', ?, ?, ?, 'queued')`
-  ).run('{}', now - 1000, now - 1000);
+  insertQueuedTask(db, 'weekly_synthesis', '{}', now - 1000, now - 1000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
-
-  let stop = false;
+  useClaudeBridgeScript(script);
 
   try {
-    await raceLoop(
-      mainLoop(db, () => stop, async (loopDb, task) => {
-        stop = true;
-        await dispatchTask(loopDb, task);
-      })
-    );
+    await runUntilFirstDispatch(db);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -4672,54 +3814,28 @@ test('dispatchTask applies weekly_synthesis after a too-many-requests retry late
 
   writeFileSync(script, "process.stderr.write('too many requests');process.exit(29);");
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('weekly_synthesis', ?, ?, ?, 'queued')`
-  ).run('{}', now - 2000, now - 2000);
+  const first = insertQueuedTask(db, 'weekly_synthesis', '{}', now - 2000, now - 2000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   writeFileSync(
     script,
     "process.stdout.write(JSON.stringify({synthesized:[{content:'Weekly too many retry rule',type:'fact',scope:'project',output_type:'rule'}]}));"
   );
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
-    const retryTask = db.prepare(
-      `SELECT *
-       FROM tasks
-       WHERE type = 'weekly_synthesis'
-         AND status = 'queued'
-       ORDER BY id DESC
-       LIMIT 1`
-    ).get();
+    const retryTask = latestQueuedTask(db, 'weekly_synthesis');
     await runTask(db, retryTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -4769,32 +3885,14 @@ test('dispatchTask converts weekly_synthesis second-based retry-after into milli
 
   writeFileSync(script, "process.stderr.write('429 rate limit; retry-after: 2s');process.exit(29);");
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('weekly_synthesis', ?, ?, ?, 'queued')`
-  ).run('{}', now - 1000, now - 1000);
+  insertQueuedTask(db, 'weekly_synthesis', '{}', now - 1000, now - 1000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
-
-  let stop = false;
+  useClaudeBridgeScript(script);
 
   try {
-    await raceLoop(
-      mainLoop(db, () => stop, async (loopDb, task) => {
-        stop = true;
-        await dispatchTask(loopDb, task);
-      })
-    );
+    await runUntilFirstDispatch(db);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -4840,54 +3938,28 @@ test('dispatchTask applies weekly_synthesis after a second-based retry-after ret
 
   writeFileSync(script, "process.stderr.write('429 rate limit; retry-after: 2s');process.exit(29);");
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('weekly_synthesis', ?, ?, ?, 'queued')`
-  ).run('{}', now - 2000, now - 2000);
+  const first = insertQueuedTask(db, 'weekly_synthesis', '{}', now - 2000, now - 2000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   writeFileSync(
     script,
     "process.stdout.write(JSON.stringify({synthesized:[{content:'Weekly second retry rule',type:'fact',scope:'project',output_type:'rule'}]}));"
   );
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
-    const retryTask = db.prepare(
-      `SELECT *
-       FROM tasks
-       WHERE type = 'weekly_synthesis'
-         AND status = 'queued'
-       ORDER BY id DESC
-       LIMIT 1`
-    ).get();
+    const retryTask = latestQueuedTask(db, 'weekly_synthesis');
     await runTask(db, retryTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -4937,32 +4009,14 @@ test('dispatchTask converts weekly_synthesis minute-based retry-after into milli
 
   writeFileSync(script, "process.stderr.write('429 rate limit; retry-after: 2m');process.exit(29);");
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('weekly_synthesis', ?, ?, ?, 'queued')`
-  ).run('{}', now - 1000, now - 1000);
+  insertQueuedTask(db, 'weekly_synthesis', '{}', now - 1000, now - 1000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
-
-  let stop = false;
+  useClaudeBridgeScript(script);
 
   try {
-    await raceLoop(
-      mainLoop(db, () => stop, async (loopDb, task) => {
-        stop = true;
-        await dispatchTask(loopDb, task);
-      })
-    );
+    await runUntilFirstDispatch(db);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -5008,54 +4062,28 @@ test('dispatchTask applies weekly_synthesis after a minute-based retry-after ret
 
   writeFileSync(script, "process.stderr.write('429 rate limit; retry-after: 2m');process.exit(29);");
 
-  const first = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('weekly_synthesis', ?, ?, ?, 'queued')`
-  ).run('{}', now - 2000, now - 2000);
+  const first = insertQueuedTask(db, 'weekly_synthesis', '{}', now - 2000, now - 2000);
 
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
     await runTask(db, firstTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   writeFileSync(
     script,
     "process.stdout.write(JSON.stringify({synthesized:[{content:'Weekly minute retry rule',type:'fact',scope:'project',output_type:'rule'}]}));"
   );
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
-    const retryTask = db.prepare(
-      `SELECT *
-       FROM tasks
-       WHERE type = 'weekly_synthesis'
-         AND status = 'queued'
-       ORDER BY id DESC
-       LIMIT 1`
-    ).get();
+    const retryTask = latestQueuedTask(db, 'weekly_synthesis');
     await runTask(db, retryTask, dispatchTask);
   } finally {
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: null,
-      CCMEM_CLAUDE_P_COMMAND: null,
-      CCMEM_CLAUDE_P_ARGS_JSON: null
-    });
+    resetClaudeBridgeEnv();
   }
 
   const tasks = db.prepare(
@@ -5103,14 +4131,7 @@ test('dispatchTask fails unknown task types and preserves error excerpt', async 
      VALUES ('unknown_task', '{}', ?, ?, 'queued')`
   ).run(now - 1000, now - 1000);
 
-  let stop = false;
-
-  await raceLoop(
-    mainLoop(db, () => stop, async (loopDb, task) => {
-      stop = true;
-      await dispatchTask(loopDb, task);
-    })
-  );
+  await runUntilFirstDispatch(db);
 
   const task = db.prepare(
     `SELECT status, error_excerpt, attempts
@@ -5171,14 +4192,7 @@ test('dispatchTask runs daily_maintenance maintenance SQL', async () => {
      VALUES ('daily_maintenance', '{}', ?, ?, 'queued')`
   ).run(now - 1000, now - 1000);
 
-  let stop = false;
-
-  await raceLoop(
-    mainLoop(db, () => stop, async (loopDb, task) => {
-      stop = true;
-      await dispatchTask(loopDb, task);
-    })
-  );
+  await runUntilFirstDispatch(db);
 
   const memory = db.prepare(
     `SELECT decay_status
@@ -5237,41 +4251,9 @@ test('dispatchTask keeps daily completion on the originally claimed lease even i
   const finishMs = finishTime.getTime();
   const OriginalDate = global.Date;
 
-  class ClaimDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [claimTime]));
-    }
+  const ClaimDate = fixedDateClass(claimTime, OriginalDate);
 
-    static now() {
-      return claimMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  class FinishDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [finishTime]));
-    }
-
-    static now() {
-      return finishMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
+  const FinishDate = fixedDateClass(finishTime, OriginalDate);
 
   global.Date = ClaimDate;
 
@@ -5861,16 +4843,9 @@ test('dispatchTask applies parsed llm output into memories', async () => {
       '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run('s-apply', 'demo/repo', 1, 3, 0, 2, now);
+  insertSessionContext(db, 's-apply', 'demo/repo', 1, 3, 0, 2, now);
 
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
+  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
     session_id: 's-apply',
     transcript_path: transcript,
     last_message_seq: 2,

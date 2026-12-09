@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { raceLoop } from '../helpers/loop-timeout.mjs';
+import { setClaudeBridgeEnv, useClaudeBridgeScript } from '../helpers/daemon-test-builders.mjs';
 
 process.env.CCMEM_TEST_MODE = '1';
 process.env.CCMEM_DATA_ROOT = mkdtempSync(path.join(tmpdir(), 'ccmem-daemon-'));
@@ -35,16 +36,6 @@ function resetStopDaemonState(db) {
   db.prepare(`DELETE FROM memories`).run();
   db.prepare(`DELETE FROM daemon_lock`).run();
   rmSync(wakePath, { force: true });
-}
-
-function setClaudeBridgeEnv(vars) {
-  for (const [key, value] of Object.entries(vars)) {
-    if (value == null) {
-      delete process.env[key];
-    } else {
-      process.env[key] = value;
-    }
-  }
 }
 
 function clearClaudeBridgeEnv() {
@@ -89,7 +80,9 @@ function buildBridgeScriptSuccess(outputText) {
   return "process.stdin.setEncoding('utf8');let input='';process.stdin.on('data',(chunk)=>{input+=chunk;});process.stdin.on('end',()=>{process.stdout.write(JSON.stringify([{content: input.includes('remember my preference') ? '" + outputText + "' : 'Wrong prompt', type: 'rule', scope: 'project', tags: ['stop-bridge']}]))});";
 }
 
-function buildBridgeScriptSchemaOnly(outputText) {
+// The structured-output stand-in for `claude`: it answers only when called with --output-format json and an
+// object --json-schema, then runs `writeStatement` (which sees `input`, the prompt on stdin).
+function buildBridgeScriptSchemaGate(writeStatement) {
   return [
     "process.stdin.setEncoding('utf8');",
     "let input='';",
@@ -102,45 +95,27 @@ function buildBridgeScriptSchemaOnly(outputText) {
     "if(!hasStructuredOutput){process.stdout.write('Saved 1 new memories.');return;}",
     "const schema=JSON.parse(args[schemaIndex+1]);",
     "if(schema?.type!=='object'||schema?.properties?.synthesized?.type!=='array'){process.stdout.write('Wrong schema');return;}",
-    `process.stdout.write(JSON.stringify({synthesized:[{content: input.includes('remember my preference') ? ${JSON.stringify(outputText)} : 'Wrong prompt', type: 'rule', scope: 'project', tags: ['stop-bridge']}]}));`,
+    writeStatement,
     '});'
   ].join('');
+}
+
+function buildBridgeScriptSchemaOnly(outputText) {
+  return buildBridgeScriptSchemaGate(
+    `process.stdout.write(JSON.stringify({synthesized:[{content: input.includes('remember my preference') ? ${JSON.stringify(outputText)} : 'Wrong prompt', type: 'rule', scope: 'project', tags: ['stop-bridge']}]}));`
+  );
 }
 
 function buildBridgeScriptSchemaEnvelopeOnly(outputText) {
-  return [
-    "process.stdin.setEncoding('utf8');",
-    "let input='';",
-    "process.stdin.on('data',(chunk)=>{input+=chunk;});",
-    "process.stdin.on('end',()=>{",
-    "const args=process.argv.slice(2);",
-    "const outputFormatIndex=args.indexOf('--output-format');",
-    "const schemaIndex=args.indexOf('--json-schema');",
-    "const hasStructuredOutput=outputFormatIndex!==-1&&args[outputFormatIndex+1]==='json'&&schemaIndex!==-1&&args[schemaIndex+1];",
-    "if(!hasStructuredOutput){process.stdout.write('Saved 1 new memories.');return;}",
-    "const schema=JSON.parse(args[schemaIndex+1]);",
-    "if(schema?.type!=='object'||schema?.properties?.synthesized?.type!=='array'){process.stdout.write('Wrong schema');return;}",
-    `process.stdout.write(JSON.stringify({type:'result',subtype:'success',is_error:false,result:JSON.stringify({synthesized:[{content: input.includes('remember my preference') ? ${JSON.stringify(outputText)} : 'Wrong prompt', type: 'rule', scope: 'project', tags: ['stop-bridge']}]})}));`,
-    '});'
-  ].join('');
+  return buildBridgeScriptSchemaGate(
+    `process.stdout.write(JSON.stringify({type:'result',subtype:'success',is_error:false,result:JSON.stringify({synthesized:[{content: input.includes('remember my preference') ? ${JSON.stringify(outputText)} : 'Wrong prompt', type: 'rule', scope: 'project', tags: ['stop-bridge']}]})}));`
+  );
 }
 
 function buildBridgeScriptSchemaTailOnly(outputText) {
-  return [
-    "process.stdin.setEncoding('utf8');",
-    "let input='';",
-    "process.stdin.on('data',(chunk)=>{input+=chunk;});",
-    "process.stdin.on('end',()=>{",
-    "const args=process.argv.slice(2);",
-    "const outputFormatIndex=args.indexOf('--output-format');",
-    "const schemaIndex=args.indexOf('--json-schema');",
-    "const hasStructuredOutput=outputFormatIndex!==-1&&args[outputFormatIndex+1]==='json'&&schemaIndex!==-1&&args[schemaIndex+1];",
-    "if(!hasStructuredOutput){process.stdout.write('Saved 1 new memories.');return;}",
-    "const schema=JSON.parse(args[schemaIndex+1]);",
-    "if(schema?.type!=='object'||schema?.properties?.synthesized?.type!=='array'){process.stdout.write('Wrong schema');return;}",
-    `process.stdout.write(JSON.stringify({synthesized: input.includes('remember my preference') ? [{content: ${JSON.stringify(outputText)}, type: 'rule', scope: 'project', tags: ['stop-bridge']}] : []}));`,
-    '});'
-  ].join('');
+  return buildBridgeScriptSchemaGate(
+    `process.stdout.write(JSON.stringify({synthesized: input.includes('remember my preference') ? [{content: ${JSON.stringify(outputText)}, type: 'rule', scope: 'project', tags: ['stop-bridge']}] : []}));`
+  );
 }
 
 function buildBridgeScriptFailure(stderrText, exitCode) {
@@ -156,11 +131,7 @@ function writeTranscript(filePath, userText, assistantText) {
 }
 
 function setBridgeCommand(scriptPath) {
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([scriptPath])
-  });
+  useClaudeBridgeScript(scriptPath);
 }
 
 function setBridgeCommandWithoutEnable(scriptPath) {
@@ -1442,11 +1413,7 @@ test('stop hook wake preserves task failure when configured claude bridge times 
   });
 
   const restoreTimeoutConfig = setTaskTimeoutConfig('summarize_pending', 50, 'stop-bridge-timeout');
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     await runUntilFailure(db);
@@ -1495,22 +1462,14 @@ test('stop hook wake applies summarize_pending after a timeout-scheduled retry l
   });
 
   const restoreTimeoutConfig = setTaskTimeoutConfig('summarize_pending', 50, 'stop-bridge-timeout-retry');
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     await runUntilFailure(db);
 
     writeFileSync(script, buildBridgeScriptSuccess('Bridge remembered after timeout retry'));
     restoreTimeoutConfig();
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-      CCMEM_CLAUDE_P_COMMAND: process.execPath,
-      CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-    });
+    useClaudeBridgeScript(script);
 
     db.prepare(
       `UPDATE tasks
@@ -1582,11 +1541,7 @@ test('stop hook wake supersedes a stale timeout-scheduled retry when a newer sto
   });
 
   const restoreTimeoutConfig = setTaskTimeoutConfig('summarize_pending', 50, 'stop-bridge-timeout-stale-retry');
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-  });
+  useClaudeBridgeScript(script);
 
   try {
     await runUntilFailure(db);
@@ -1632,11 +1587,7 @@ test('stop hook wake supersedes a stale timeout-scheduled retry when a newer sto
 
     writeFileSync(script, buildBridgeScriptSuccess('Bridge stale timeout retry result'));
     restoreTimeoutConfig();
-    setClaudeBridgeEnv({
-      CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-      CCMEM_CLAUDE_P_COMMAND: process.execPath,
-      CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script])
-    });
+    useClaudeBridgeScript(script);
 
     let stop = false;
     await raceLoop(

@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { insertQueuedTask, installFixedDate, latestQueuedTask, snapshotEnv, useClaudeBridgeScript } from '../helpers/daemon-test-builders.mjs';
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url)).replace(/\/$/, '');
 
 const dataRoot = mkdtempSync(path.join(tmpdir(), 'ccmem-admin-cron-'));
@@ -110,27 +111,8 @@ test('cmdAdminCron run enqueues daily maintenance with a manual local-day lease 
   resetCronTables(db);
   const fixedNow = new Date(2026, 5, 8, 2, 17, 0, 0);
   const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
 
   try {
     const result = await cmdAdminCron(db, { verb: 'run', taskType: 'daily_maintenance' });
@@ -156,7 +138,7 @@ test('cmdAdminCron run enqueues daily maintenance with a manual local-day lease 
     assert.equal(lease.ran_by, 'manual');
     assert.equal(lease.status, 'running');
   } finally {
-    global.Date = OriginalDate;
+    restoreDate();
     db.close();
   }
 });
@@ -166,27 +148,8 @@ test('cmdAdminCron run enqueues weekly synthesis with the anchored manual week l
   resetCronTables(db);
   const fixedNow = new Date(2026, 5, 8, 3, 18, 0, 0);
   const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
 
   try {
     const result = await cmdAdminCron(db, { verb: 'run', taskType: 'weekly_synthesis' });
@@ -212,7 +175,7 @@ test('cmdAdminCron run enqueues weekly synthesis with the anchored manual week l
     assert.equal(lease.ran_by, 'manual');
     assert.equal(lease.status, 'running');
   } finally {
-    global.Date = OriginalDate;
+    restoreDate();
     db.close();
   }
 });
@@ -221,28 +184,8 @@ test('cmdAdminCron run skips a duplicate daily manual lease', async () => {
   const db = openDb();
   resetCronTables(db);
   const fixedNow = new Date(2026, 5, 8, 2, 17, 0, 0);
-  const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
 
   try {
     const first = await cmdAdminCron(db, { verb: 'run', taskType: 'daily_maintenance' });
@@ -265,7 +208,7 @@ test('cmdAdminCron run skips a duplicate daily manual lease', async () => {
     assert.equal(queued.n, 1);
     assert.equal(leases.n, 1);
   } finally {
-    global.Date = OriginalDate;
+    restoreDate();
     db.close();
   }
 });
@@ -274,28 +217,8 @@ test('manual daily admin cron run completes the claimed lease after dispatch', a
   const db = openDb();
   resetCronTables(db);
   const fixedNow = new Date(2026, 5, 8, 2, 17, 0, 0);
-  const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
 
   try {
     const result = await cmdAdminCron(db, { verb: 'run', taskType: 'daily_maintenance' });
@@ -323,7 +246,7 @@ test('manual daily admin cron run completes the claimed lease after dispatch', a
     assert.equal(lease.status, 'completed');
     assert.equal(typeof lease.completed_at, 'number');
   } finally {
-    global.Date = OriginalDate;
+    restoreDate();
     db.close();
   }
 });
@@ -332,28 +255,8 @@ test('manual weekly admin cron run completes the claimed lease after dispatch', 
   const db = openDb();
   resetCronTables(db);
   const fixedNow = new Date(2026, 5, 8, 3, 18, 0, 0);
-  const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
 
   try {
     const result = await cmdAdminCron(db, { verb: 'run', taskType: 'weekly_synthesis' });
@@ -381,7 +284,7 @@ test('manual weekly admin cron run completes the claimed lease after dispatch', 
     assert.equal(lease.status, 'completed');
     assert.equal(typeof lease.completed_at, 'number');
   } finally {
-    global.Date = OriginalDate;
+    restoreDate();
     db.close();
   }
 });
@@ -437,8 +340,6 @@ test('manual weekly admin cron run completes the claimed lease after a timeout-s
   const db = openDb();
   resetCronTables(db);
   const fixedNow = new Date(2026, 5, 8, 3, 18, 0, 0);
-  const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
   const script = path.join(process.env.CCMEM_DATA_ROOT, 'admin-cron-weekly-timeout-retry.mjs');
   const configPath = path.join(process.env.CCMEM_DATA_ROOT, 'admin-cron-weekly-timeout-retry-config.json');
   const originalEnable = process.env.CCMEM_ENABLE_REAL_CLAUDE_P;
@@ -446,25 +347,7 @@ test('manual weekly admin cron run completes the claimed lease after a timeout-s
   const originalArgs = process.env.CCMEM_CLAUDE_P_ARGS_JSON;
   const originalConfigPath = process.env.CCMEM_CONFIG_PATH;
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
   writeFileSync(script, "process.stdin.resume();setTimeout(() => {}, 1000);");
   writeFileSync(
     configPath,
@@ -476,9 +359,7 @@ test('manual weekly admin cron run completes the claimed lease after a timeout-s
       }
     })
   );
-  process.env.CCMEM_ENABLE_REAL_CLAUDE_P = '1';
-  process.env.CCMEM_CLAUDE_P_COMMAND = process.execPath;
-  process.env.CCMEM_CLAUDE_P_ARGS_JSON = JSON.stringify([script]);
+  useClaudeBridgeScript(script);
   process.env.CCMEM_CONFIG_PATH = configPath;
 
   try {
@@ -497,14 +378,7 @@ test('manual weekly admin cron run completes the claimed lease after a timeout-s
       process.env.CCMEM_CONFIG_PATH = originalConfigPath;
     }
 
-    const retryTask = db.prepare(
-      `SELECT *
-       FROM tasks
-       WHERE type = 'weekly_synthesis'
-         AND status = 'queued'
-       ORDER BY id DESC
-       LIMIT 1`
-    ).get();
+    const retryTask = latestQueuedTask(db, 'weekly_synthesis');
     await runTask(db, retryTask, dispatchTask);
 
     const tasks = db.prepare(
@@ -543,7 +417,7 @@ test('manual weekly admin cron run completes the claimed lease after a timeout-s
     assert.equal(details.item_count, 1);
     assert.equal(details.first_output_type, 'rule');
   } finally {
-    global.Date = OriginalDate;
+    restoreDate();
     if (originalEnable === undefined) {
       delete process.env.CCMEM_ENABLE_REAL_CLAUDE_P;
     } else {
@@ -572,37 +446,12 @@ test('manual weekly admin cron run completes the claimed lease after an explicit
   const db = openDb();
   resetCronTables(db);
   const fixedNow = new Date(2026, 5, 8, 3, 18, 0, 0);
-  const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
   const script = path.join(process.env.CCMEM_DATA_ROOT, 'admin-cron-weekly-rate-limit-retry.mjs');
-  const originalEnable = process.env.CCMEM_ENABLE_REAL_CLAUDE_P;
-  const originalCommand = process.env.CCMEM_CLAUDE_P_COMMAND;
-  const originalArgs = process.env.CCMEM_CLAUDE_P_ARGS_JSON;
-  const originalTimeout = process.env.CCMEM_CLAUDE_P_TIMEOUT_MS;
+  const restoreEnv = snapshotEnv(['CCMEM_ENABLE_REAL_CLAUDE_P', 'CCMEM_CLAUDE_P_COMMAND', 'CCMEM_CLAUDE_P_ARGS_JSON', 'CCMEM_CLAUDE_P_TIMEOUT_MS']);
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
   writeFileSync(script, "process.stderr.write('429 rate limit; retry-after: 1234ms');process.exit(29);");
-  process.env.CCMEM_ENABLE_REAL_CLAUDE_P = '1';
-  process.env.CCMEM_CLAUDE_P_COMMAND = process.execPath;
-  process.env.CCMEM_CLAUDE_P_ARGS_JSON = JSON.stringify([script]);
+  useClaudeBridgeScript(script);
   delete process.env.CCMEM_CLAUDE_P_TIMEOUT_MS;
 
   try {
@@ -616,14 +465,7 @@ test('manual weekly admin cron run completes the claimed lease after an explicit
       "process.stdout.write(JSON.stringify({synthesized:[{content:'Manual weekly explicit retry rule',type:'fact',scope:'project',output_type:'rule'}]}));"
     );
 
-    const retryTask = db.prepare(
-      `SELECT *
-       FROM tasks
-       WHERE type = 'weekly_synthesis'
-         AND status = 'queued'
-       ORDER BY id DESC
-       LIMIT 1`
-    ).get();
+    const retryTask = latestQueuedTask(db, 'weekly_synthesis');
     await runTask(db, retryTask, dispatchTask);
 
     const tasks = db.prepare(
@@ -662,27 +504,8 @@ test('manual weekly admin cron run completes the claimed lease after an explicit
     assert.equal(details.item_count, 1);
     assert.equal(details.first_output_type, 'rule');
   } finally {
-    global.Date = OriginalDate;
-    if (originalEnable === undefined) {
-      delete process.env.CCMEM_ENABLE_REAL_CLAUDE_P;
-    } else {
-      process.env.CCMEM_ENABLE_REAL_CLAUDE_P = originalEnable;
-    }
-    if (originalCommand === undefined) {
-      delete process.env.CCMEM_CLAUDE_P_COMMAND;
-    } else {
-      process.env.CCMEM_CLAUDE_P_COMMAND = originalCommand;
-    }
-    if (originalArgs === undefined) {
-      delete process.env.CCMEM_CLAUDE_P_ARGS_JSON;
-    } else {
-      process.env.CCMEM_CLAUDE_P_ARGS_JSON = originalArgs;
-    }
-    if (originalTimeout === undefined) {
-      delete process.env.CCMEM_CLAUDE_P_TIMEOUT_MS;
-    } else {
-      process.env.CCMEM_CLAUDE_P_TIMEOUT_MS = originalTimeout;
-    }
+    restoreDate();
+    restoreEnv();
     db.close();
   }
 });
@@ -691,37 +514,12 @@ test('manual weekly admin cron run completes the claimed lease after a default r
   const db = openDb();
   resetCronTables(db);
   const fixedNow = new Date(2026, 5, 8, 3, 18, 0, 0);
-  const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
   const script = path.join(process.env.CCMEM_DATA_ROOT, 'admin-cron-weekly-rate-limit-default-retry.mjs');
-  const originalEnable = process.env.CCMEM_ENABLE_REAL_CLAUDE_P;
-  const originalCommand = process.env.CCMEM_CLAUDE_P_COMMAND;
-  const originalArgs = process.env.CCMEM_CLAUDE_P_ARGS_JSON;
-  const originalTimeout = process.env.CCMEM_CLAUDE_P_TIMEOUT_MS;
+  const restoreEnv = snapshotEnv(['CCMEM_ENABLE_REAL_CLAUDE_P', 'CCMEM_CLAUDE_P_COMMAND', 'CCMEM_CLAUDE_P_ARGS_JSON', 'CCMEM_CLAUDE_P_TIMEOUT_MS']);
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
   writeFileSync(script, "process.stderr.write('429 rate limit');process.exit(29);");
-  process.env.CCMEM_ENABLE_REAL_CLAUDE_P = '1';
-  process.env.CCMEM_CLAUDE_P_COMMAND = process.execPath;
-  process.env.CCMEM_CLAUDE_P_ARGS_JSON = JSON.stringify([script]);
+  useClaudeBridgeScript(script);
   delete process.env.CCMEM_CLAUDE_P_TIMEOUT_MS;
 
   try {
@@ -735,14 +533,7 @@ test('manual weekly admin cron run completes the claimed lease after a default r
       "process.stdout.write(JSON.stringify({synthesized:[{content:'Manual weekly default retry rule',type:'fact',scope:'project',output_type:'rule'}]}));"
     );
 
-    const retryTask = db.prepare(
-      `SELECT *
-       FROM tasks
-       WHERE type = 'weekly_synthesis'
-         AND status = 'queued'
-       ORDER BY id DESC
-       LIMIT 1`
-    ).get();
+    const retryTask = latestQueuedTask(db, 'weekly_synthesis');
     await runTask(db, retryTask, dispatchTask);
 
     const tasks = db.prepare(
@@ -781,27 +572,8 @@ test('manual weekly admin cron run completes the claimed lease after a default r
     assert.equal(details.item_count, 1);
     assert.equal(details.first_output_type, 'rule');
   } finally {
-    global.Date = OriginalDate;
-    if (originalEnable === undefined) {
-      delete process.env.CCMEM_ENABLE_REAL_CLAUDE_P;
-    } else {
-      process.env.CCMEM_ENABLE_REAL_CLAUDE_P = originalEnable;
-    }
-    if (originalCommand === undefined) {
-      delete process.env.CCMEM_CLAUDE_P_COMMAND;
-    } else {
-      process.env.CCMEM_CLAUDE_P_COMMAND = originalCommand;
-    }
-    if (originalArgs === undefined) {
-      delete process.env.CCMEM_CLAUDE_P_ARGS_JSON;
-    } else {
-      process.env.CCMEM_CLAUDE_P_ARGS_JSON = originalArgs;
-    }
-    if (originalTimeout === undefined) {
-      delete process.env.CCMEM_CLAUDE_P_TIMEOUT_MS;
-    } else {
-      process.env.CCMEM_CLAUDE_P_TIMEOUT_MS = originalTimeout;
-    }
+    restoreDate();
+    restoreEnv();
     db.close();
   }
 });
@@ -810,37 +582,12 @@ test('manual weekly admin cron run completes the claimed lease after a too-many-
   const db = openDb();
   resetCronTables(db);
   const fixedNow = new Date(2026, 5, 8, 3, 18, 0, 0);
-  const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
   const script = path.join(process.env.CCMEM_DATA_ROOT, 'admin-cron-weekly-too-many-requests-retry.mjs');
-  const originalEnable = process.env.CCMEM_ENABLE_REAL_CLAUDE_P;
-  const originalCommand = process.env.CCMEM_CLAUDE_P_COMMAND;
-  const originalArgs = process.env.CCMEM_CLAUDE_P_ARGS_JSON;
-  const originalTimeout = process.env.CCMEM_CLAUDE_P_TIMEOUT_MS;
+  const restoreEnv = snapshotEnv(['CCMEM_ENABLE_REAL_CLAUDE_P', 'CCMEM_CLAUDE_P_COMMAND', 'CCMEM_CLAUDE_P_ARGS_JSON', 'CCMEM_CLAUDE_P_TIMEOUT_MS']);
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
   writeFileSync(script, "process.stderr.write('too many requests');process.exit(29);");
-  process.env.CCMEM_ENABLE_REAL_CLAUDE_P = '1';
-  process.env.CCMEM_CLAUDE_P_COMMAND = process.execPath;
-  process.env.CCMEM_CLAUDE_P_ARGS_JSON = JSON.stringify([script]);
+  useClaudeBridgeScript(script);
   delete process.env.CCMEM_CLAUDE_P_TIMEOUT_MS;
 
   try {
@@ -854,14 +601,7 @@ test('manual weekly admin cron run completes the claimed lease after a too-many-
       "process.stdout.write(JSON.stringify({synthesized:[{content:'Manual weekly too many retry rule',type:'fact',scope:'project',output_type:'rule'}]}));"
     );
 
-    const retryTask = db.prepare(
-      `SELECT *
-       FROM tasks
-       WHERE type = 'weekly_synthesis'
-         AND status = 'queued'
-       ORDER BY id DESC
-       LIMIT 1`
-    ).get();
+    const retryTask = latestQueuedTask(db, 'weekly_synthesis');
     await runTask(db, retryTask, dispatchTask);
 
     const tasks = db.prepare(
@@ -900,27 +640,8 @@ test('manual weekly admin cron run completes the claimed lease after a too-many-
     assert.equal(details.item_count, 1);
     assert.equal(details.first_output_type, 'rule');
   } finally {
-    global.Date = OriginalDate;
-    if (originalEnable === undefined) {
-      delete process.env.CCMEM_ENABLE_REAL_CLAUDE_P;
-    } else {
-      process.env.CCMEM_ENABLE_REAL_CLAUDE_P = originalEnable;
-    }
-    if (originalCommand === undefined) {
-      delete process.env.CCMEM_CLAUDE_P_COMMAND;
-    } else {
-      process.env.CCMEM_CLAUDE_P_COMMAND = originalCommand;
-    }
-    if (originalArgs === undefined) {
-      delete process.env.CCMEM_CLAUDE_P_ARGS_JSON;
-    } else {
-      process.env.CCMEM_CLAUDE_P_ARGS_JSON = originalArgs;
-    }
-    if (originalTimeout === undefined) {
-      delete process.env.CCMEM_CLAUDE_P_TIMEOUT_MS;
-    } else {
-      process.env.CCMEM_CLAUDE_P_TIMEOUT_MS = originalTimeout;
-    }
+    restoreDate();
+    restoreEnv();
     db.close();
   }
 });
@@ -929,37 +650,12 @@ test('manual weekly admin cron run completes the claimed lease after a seconds r
   const db = openDb();
   resetCronTables(db);
   const fixedNow = new Date(2026, 5, 8, 3, 18, 0, 0);
-  const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
   const script = path.join(process.env.CCMEM_DATA_ROOT, 'admin-cron-weekly-seconds-retry-after-retry.mjs');
-  const originalEnable = process.env.CCMEM_ENABLE_REAL_CLAUDE_P;
-  const originalCommand = process.env.CCMEM_CLAUDE_P_COMMAND;
-  const originalArgs = process.env.CCMEM_CLAUDE_P_ARGS_JSON;
-  const originalTimeout = process.env.CCMEM_CLAUDE_P_TIMEOUT_MS;
+  const restoreEnv = snapshotEnv(['CCMEM_ENABLE_REAL_CLAUDE_P', 'CCMEM_CLAUDE_P_COMMAND', 'CCMEM_CLAUDE_P_ARGS_JSON', 'CCMEM_CLAUDE_P_TIMEOUT_MS']);
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
   writeFileSync(script, "process.stderr.write('429 rate limit; retry-after: 2s');process.exit(29);");
-  process.env.CCMEM_ENABLE_REAL_CLAUDE_P = '1';
-  process.env.CCMEM_CLAUDE_P_COMMAND = process.execPath;
-  process.env.CCMEM_CLAUDE_P_ARGS_JSON = JSON.stringify([script]);
+  useClaudeBridgeScript(script);
   delete process.env.CCMEM_CLAUDE_P_TIMEOUT_MS;
 
   try {
@@ -968,14 +664,7 @@ test('manual weekly admin cron run completes the claimed lease after a seconds r
 
     await runTask(db, firstTask, dispatchTask);
 
-    const retryTask = db.prepare(
-      `SELECT *
-       FROM tasks
-       WHERE type = 'weekly_synthesis'
-         AND status = 'queued'
-       ORDER BY id DESC
-       LIMIT 1`
-    ).get();
+    const retryTask = latestQueuedTask(db, 'weekly_synthesis');
 
     assert.equal(retryTask.scheduled_for - retryTask.enqueued_at, 2000);
 
@@ -1021,27 +710,8 @@ test('manual weekly admin cron run completes the claimed lease after a seconds r
     assert.equal(details.item_count, 1);
     assert.equal(details.first_output_type, 'rule');
   } finally {
-    global.Date = OriginalDate;
-    if (originalEnable === undefined) {
-      delete process.env.CCMEM_ENABLE_REAL_CLAUDE_P;
-    } else {
-      process.env.CCMEM_ENABLE_REAL_CLAUDE_P = originalEnable;
-    }
-    if (originalCommand === undefined) {
-      delete process.env.CCMEM_CLAUDE_P_COMMAND;
-    } else {
-      process.env.CCMEM_CLAUDE_P_COMMAND = originalCommand;
-    }
-    if (originalArgs === undefined) {
-      delete process.env.CCMEM_CLAUDE_P_ARGS_JSON;
-    } else {
-      process.env.CCMEM_CLAUDE_P_ARGS_JSON = originalArgs;
-    }
-    if (originalTimeout === undefined) {
-      delete process.env.CCMEM_CLAUDE_P_TIMEOUT_MS;
-    } else {
-      process.env.CCMEM_CLAUDE_P_TIMEOUT_MS = originalTimeout;
-    }
+    restoreDate();
+    restoreEnv();
     db.close();
   }
 });
@@ -1050,37 +720,12 @@ test('manual weekly admin cron run completes the claimed lease after a minutes r
   const db = openDb();
   resetCronTables(db);
   const fixedNow = new Date(2026, 5, 8, 3, 18, 0, 0);
-  const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
   const script = path.join(process.env.CCMEM_DATA_ROOT, 'admin-cron-weekly-minutes-retry-after-retry.mjs');
-  const originalEnable = process.env.CCMEM_ENABLE_REAL_CLAUDE_P;
-  const originalCommand = process.env.CCMEM_CLAUDE_P_COMMAND;
-  const originalArgs = process.env.CCMEM_CLAUDE_P_ARGS_JSON;
-  const originalTimeout = process.env.CCMEM_CLAUDE_P_TIMEOUT_MS;
+  const restoreEnv = snapshotEnv(['CCMEM_ENABLE_REAL_CLAUDE_P', 'CCMEM_CLAUDE_P_COMMAND', 'CCMEM_CLAUDE_P_ARGS_JSON', 'CCMEM_CLAUDE_P_TIMEOUT_MS']);
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
   writeFileSync(script, "process.stderr.write('429 rate limit; retry-after: 2m');process.exit(29);");
-  process.env.CCMEM_ENABLE_REAL_CLAUDE_P = '1';
-  process.env.CCMEM_CLAUDE_P_COMMAND = process.execPath;
-  process.env.CCMEM_CLAUDE_P_ARGS_JSON = JSON.stringify([script]);
+  useClaudeBridgeScript(script);
   delete process.env.CCMEM_CLAUDE_P_TIMEOUT_MS;
 
   try {
@@ -1089,14 +734,7 @@ test('manual weekly admin cron run completes the claimed lease after a minutes r
 
     await runTask(db, firstTask, dispatchTask);
 
-    const retryTask = db.prepare(
-      `SELECT *
-       FROM tasks
-       WHERE type = 'weekly_synthesis'
-         AND status = 'queued'
-       ORDER BY id DESC
-       LIMIT 1`
-    ).get();
+    const retryTask = latestQueuedTask(db, 'weekly_synthesis');
 
     assert.equal(retryTask.scheduled_for - retryTask.enqueued_at, 120000);
 
@@ -1142,27 +780,8 @@ test('manual weekly admin cron run completes the claimed lease after a minutes r
     assert.equal(details.item_count, 1);
     assert.equal(details.first_output_type, 'rule');
   } finally {
-    global.Date = OriginalDate;
-    if (originalEnable === undefined) {
-      delete process.env.CCMEM_ENABLE_REAL_CLAUDE_P;
-    } else {
-      process.env.CCMEM_ENABLE_REAL_CLAUDE_P = originalEnable;
-    }
-    if (originalCommand === undefined) {
-      delete process.env.CCMEM_CLAUDE_P_COMMAND;
-    } else {
-      process.env.CCMEM_CLAUDE_P_COMMAND = originalCommand;
-    }
-    if (originalArgs === undefined) {
-      delete process.env.CCMEM_CLAUDE_P_ARGS_JSON;
-    } else {
-      process.env.CCMEM_CLAUDE_P_ARGS_JSON = originalArgs;
-    }
-    if (originalTimeout === undefined) {
-      delete process.env.CCMEM_CLAUDE_P_TIMEOUT_MS;
-    } else {
-      process.env.CCMEM_CLAUDE_P_TIMEOUT_MS = originalTimeout;
-    }
+    restoreDate();
+    restoreEnv();
     db.close();
   }
 });
@@ -1203,27 +822,8 @@ test('cmdAdminCron run skips daily maintenance when the day lease already exists
   resetCronTables(db);
   const fixedNow = new Date(2026, 5, 8, 2, 17, 0, 0);
   const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
 
   try {
     db.prepare(
@@ -1243,7 +843,7 @@ test('cmdAdminCron run skips daily maintenance when the day lease already exists
     assert.equal(result.reason, 'lease already claimed');
     assert.equal(tasks.n, 0);
   } finally {
-    global.Date = OriginalDate;
+    restoreDate();
     db.close();
   }
 });
@@ -1253,27 +853,8 @@ test('cmdAdminCron run skips weekly synthesis when the week lease already exists
   resetCronTables(db);
   const fixedNow = new Date(2026, 5, 8, 3, 18, 0, 0);
   const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
 
   try {
     db.prepare(
@@ -1293,7 +874,7 @@ test('cmdAdminCron run skips weekly synthesis when the week lease already exists
     assert.equal(result.reason, 'lease already claimed');
     assert.equal(tasks.n, 0);
   } finally {
-    global.Date = OriginalDate;
+    restoreDate();
     db.close();
   }
 });
@@ -1592,27 +1173,8 @@ test('cmdAdminCron run enqueues security_audit with the anchored manual week lea
   resetCronTables(db);
   const fixedNow = new Date(2026, 5, 8, 3, 18, 0, 0);
   const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
 
   try {
     const result = await cmdAdminCron(db, { verb: 'run', taskType: 'security_audit' });
@@ -1638,7 +1200,7 @@ test('cmdAdminCron run enqueues security_audit with the anchored manual week lea
     assert.equal(lease.ran_by, 'manual');
     assert.equal(lease.status, 'running');
   } finally {
-    global.Date = OriginalDate;
+    restoreDate();
     db.close();
   }
 });
@@ -1648,27 +1210,8 @@ test('cmdAdminCron run enqueues cross_project_patterns with the anchored manual 
   resetCronTables(db);
   const fixedNow = new Date(2026, 5, 7, 4, 48, 0, 0);
   const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
 
   try {
     const result = await cmdAdminCron(db, { verb: 'run', taskType: 'cross_project_patterns' });
@@ -1694,7 +1237,7 @@ test('cmdAdminCron run enqueues cross_project_patterns with the anchored manual 
     assert.equal(lease.ran_by, 'manual');
     assert.equal(lease.status, 'running');
   } finally {
-    global.Date = OriginalDate;
+    restoreDate();
     db.close();
   }
 });
@@ -1762,27 +1305,8 @@ test('cmdAdminCron run enqueues contradiction_audit with the anchored manual wee
   resetCronTables(db);
   const fixedNow = new Date(2026, 5, 8, 4, 18, 0, 0);
   const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
 
   try {
     const result = await cmdAdminCron(db, { verb: 'run', taskType: 'contradiction_audit' });
@@ -1808,7 +1332,7 @@ test('cmdAdminCron run enqueues contradiction_audit with the anchored manual wee
     assert.equal(lease.ran_by, 'manual');
     assert.equal(lease.status, 'running');
   } finally {
-    global.Date = OriginalDate;
+    restoreDate();
     db.close();
   }
 });
@@ -1840,10 +1364,7 @@ test('dispatchTask runs contradiction_audit and records alerts', async () => {
     contradictions: [{ id_a: memAId, id_b: memBId, reason: 'indentation conflict' }],
     compatible: []
   });
-  const taskInsert = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('contradiction_audit', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({ lease_key: leaseKey, llm_output: llmOutput }), now - 1000, now - 1000);
+  const taskInsert = insertQueuedTask(db, 'contradiction_audit', JSON.stringify({ lease_key: leaseKey, llm_output: llmOutput }), now - 1000, now - 1000);
   const task = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(taskInsert.lastInsertRowid));
 
   await runTask(db, task, dispatchTask);
@@ -1933,10 +1454,7 @@ test('dispatchTask runs monthly_meta_synthesis and supersedes source consolidate
         { content: 'Project rules converge on explicit interface contracts', source_ids: [first.id, second.id] }
       ]
     });
-    const taskInsert = db.prepare(
-      `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-       VALUES ('monthly_meta_synthesis', ?, ?, ?, 'queued')`
-    ).run(JSON.stringify({ scope: 'demo/repo', lease_key: leaseKey, llm_output: llmOutput }), Date.now(), Date.now());
+    const taskInsert = insertQueuedTask(db, 'monthly_meta_synthesis', JSON.stringify({ scope: 'demo/repo', lease_key: leaseKey, llm_output: llmOutput }), Date.now(), Date.now());
     const task = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(taskInsert.lastInsertRowid));
 
     await runTask(db, task, dispatchTask);
@@ -1990,32 +1508,12 @@ test('daily maintenance on day one enqueues monthly_meta_synthesis when threshol
   const db = openDb();
   resetCronTables(db);
   const fixedNow = new Date(2026, 6, 1, 2, 17, 0, 0);
-  const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
   const configPath = path.join(dataRoot, 'monthly-meta-day1-config.json');
   const previousConfigPath = process.env.CCMEM_CONFIG_PATH;
   writeFileSync(configPath, JSON.stringify({ consolidation: { monthly: { enabled: true, min_consolidated: 2 } } }));
   process.env.CCMEM_CONFIG_PATH = configPath;
 
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
+  const restoreDate = installFixedDate(fixedNow);
 
   try {
     await insertMemory(db, {
@@ -2053,7 +1551,7 @@ test('daily maintenance on day one enqueues monthly_meta_synthesis when threshol
     assert.equal(monthlyTask.status, 'queued');
     assert.equal(JSON.parse(monthlyTask.payload).scope, 'demo/repo');
   } finally {
-    global.Date = OriginalDate;
+    restoreDate();
     if (previousConfigPath === undefined) {
       delete process.env.CCMEM_CONFIG_PATH;
     } else {

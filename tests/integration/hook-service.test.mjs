@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -22,12 +22,12 @@ const SESSION = '4a3f9e2c-1b7d-4c55-8f0a-6d2e9b1c7a40';
 const WORDS = ['quokkaflux', 'marbleton', 'zinnober', 'plinth', 'ostrava', 'kelvinrig'];
 
 /** A real store (schema from the real code), memories embedded with test-mode vectors under the real signature. */
-function buildStore(t, code, { serviceOn }) {
+function buildStore(t, code, { serviceOn, hookService = {} }) {
   const root = mkdtempSync(path.join(tmpdir(), 'ccmem-hs-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(path.join(root, 'config.json'), JSON.stringify({
     embedding: { enabled: true, provider: 'transformers-local' },
-    hook_service: { enabled: serviceOn }
+    hook_service: { enabled: serviceOn, ...hookService }
   }));
   const built = spawnSync(process.execPath, ['--no-warnings', path.join(code, 'scripts', 'cli.mjs'), 'stats'], { encoding: 'utf8', env: isolatedEnv(root), timeout: 20_000 });
   assert.equal(built.status, 0, built.stderr);
@@ -57,16 +57,27 @@ function buildStore(t, code, { serviceOn }) {
   return root;
 }
 
-/** The daemon's host, without the rest of the daemon: starts the worker on `root` and stops it on SIGTERM. */
-function startService(t, code, root) {
+/**
+ * The daemon's host, without the rest of the daemon: starts the service on `root` and stops it on SIGTERM, printing
+ * how long the stop took (`stopped <ms>`) on stdout.
+ */
+function startService(t, code, root, extraEnv = {}) {
   const child = spawn(process.execPath, ['--no-warnings', '--input-type=module', '-e', `
     const { startHookService } = await import(${JSON.stringify(path.join(code, 'scripts', 'daemon', 'hook-service-host.mjs'))});
     const host = startHookService({ root: process.env.CCMEM_DATA_ROOT, dbPath: process.env.CCMEM_DATA_ROOT + '/global.db' });
     const keep = setInterval(() => {}, 1000);
-    process.on('SIGTERM', async () => { await host?.stop(); clearInterval(keep); process.exit(0); });
-  `], { env: isolatedEnv(root), stdio: ['ignore', 'ignore', 'pipe'] });
+    process.on('SIGTERM', async () => {
+      const started = performance.now();
+      await host?.stop();
+      process.stdout.write('stopped ' + (performance.now() - started) + '\\n');
+      clearInterval(keep);
+      process.exit(0);
+    });
+  `], { env: isolatedEnv(root, extraEnv), stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
+  let stdout = '';
   child.stderr.on('data', (chunk) => { stderr += chunk; });
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
   t.after(() => child.kill('SIGTERM'));
   const socket = path.join(root, 'hook.sock');
   const until = Date.now() + 10_000;
@@ -74,7 +85,7 @@ function startService(t, code, root) {
     assert.ok(Date.now() < until, `the service never listened: ${stderr}`);
     spawnSync('sleep', ['0.05']);
   }
-  return { child, stderr: () => stderr };
+  return { child, socketPath: socket, stderr: () => stderr, stdout: () => stdout };
 }
 
 function hook(code, root, mode, input) {
@@ -143,6 +154,7 @@ test('the service answers every hook exactly as the inline hook does, and the cl
     assert.equal(typeof line.service_wait_ms, 'number', `${line.hook} service_wait_ms`);
     assert.ok(line.service_wait_ms >= 0 && line.service_wait_ms <= line.service_ms, `${line.hook} waited ${line.service_wait_ms} of ${line.service_ms} ms`);
     assert.equal(typeof line.load1, 'number', `${line.hook} load1`);
+    assert.ok(line.service_queue_ms >= 0 && line.service_queue_ms <= line.service_ms, `${line.hook} queued ${line.service_queue_ms} ms`);
   }
   assert.ok(inlineLines.every((line) => !('load1' in line) && !('service_wait_ms' in line)), 'a hook that never tried the service adds neither');
   assert.deepEqual(servedLines.map(strip), inlineLines.map(strip), 'metrics lines equal apart from timings and the path');
@@ -391,7 +403,7 @@ test('the worker closes a connection whose `go` never came, and serves the next 
   const closed = new Promise((resolve) => socket.on('close', resolve));
   const project = mkdtempSync(path.join(tmpdir(), 'ccmem-hs-project-'));
   t.after(() => rmSync(project, { recursive: true, force: true }));
-  socket.write(`${JSON.stringify({ v: 1, mode: 'session-start', argv: [], hookData: { session_id: SESSION, cwd: project }, env: isolatedEnv(root), root })}\n`);
+  socket.write(`${JSON.stringify({ v: 2, mode: 'session-start', argv: [], hookData: { session_id: SESSION, cwd: project }, env: isolatedEnv(root), root, deadlineMs: 1500 })}\n`);
   const started = Date.now();
   const outcome = await Promise.race([closed.then(() => 'closed'), new Promise((resolve) => setTimeout(() => resolve('still open'), GO_WAIT_MS + 3000))]);
   socket.destroy();
@@ -400,4 +412,185 @@ test('the worker closes a connection whose `go` never came, and serves the next 
   // The next client is served: the worker is not stuck on the abandoned one.
   assert.equal(hook(REPO, root, 'prompt-submit', { session_id: SESSION, cwd: project, prompt: 'how do quokkaflux deploys run' }).status, 0);
   assert.equal(metricsLines(root).at(-1).hook_path, 'service');
+});
+
+// ---- Concurrency spec 2026-12-09-hook-service-concurrency-design.md §4: the acceptor ----------------------------------
+
+const HOLD_MODULE = fileURLToPath(new URL('../helpers/hold-hook.mjs', import.meta.url));
+
+/** A service whose compute thread runs tests/helpers/hold-hook.mjs instead of the real handlers. */
+function holdService(t, hookService) {
+  const root = buildStore(t, REPO, { serviceOn: true, hookService });
+  const runsFile = path.join(root, 'runs.jsonl');
+  const service = startService(t, REPO, root, { CCMEM_TEST_HOOK_MODULE: HOLD_MODULE });
+  const runs = () => (existsSync(runsFile) ? readFileSync(runsFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
+  const request = (id, extra = {}) => ({
+    v: 2, mode: 'stop', argv: [], env: {}, root, deadlineMs: 60_000,
+    ...extra,
+    hookData: { id, runsFile, holdMs: 0, ...(extra.hookData ?? {}) }
+  });
+  return { root, service, runs, request };
+}
+
+async function until(check, what, ms = 10_000) {
+  const end = Date.now() + ms;
+  while (!check()) {
+    assert.ok(Date.now() < end, `timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+/**
+ * A client that speaks the wire itself, so a test can withhold `go`, send it late, or drop the connection. Every event
+ * gets a wall-clock time (Date.now(): the same clock the hold handler records its start with).
+ */
+function rawClient(socketPath, request, { goAfterMs = 0, sendGo = true, dropAfterGoMs = null, dropBeforeGo = false } = {}) {
+  const log = { ready: false, refused: null, done: false, closed: false, sentGoAt: null, droppedAt: null, readyAt: null, closedAt: null, startedAt: Date.now() };
+  const socket = createConnection(socketPath);
+  socket.setEncoding('utf8');
+  socket.on('error', () => {});
+  const closed = new Promise((resolve) => socket.on('close', () => {
+    log.closed = true;
+    log.closedAt = Date.now();
+    resolve(log);
+  }));
+  const drop = () => {
+    if (log.droppedAt === null && !log.closed) log.droppedAt = Date.now();
+    socket.destroy();
+  };
+  socket.on('data', lineReader((message) => {
+    if (message.refused) log.refused = message.refused;
+    if (message.done) log.done = true;
+    if (message.ready === true) {
+      log.ready = true;
+      log.readyAt = Date.now();
+      if (dropBeforeGo) {
+        drop();
+        return;
+      }
+      if (!sendGo) return;
+      setTimeout(() => {
+        if (socket.destroyed) return;
+        log.sentGoAt = Date.now();
+        socket.write(`${JSON.stringify({ go: true })}\n`);
+        if (dropAfterGoMs !== null) setTimeout(drop, dropAfterGoMs);
+      }, goAfterMs);
+    }
+  }, () => {}));
+  socket.on('connect', () => socket.write(`${JSON.stringify(request)}\n`));
+  return { log, closed, socket };
+}
+
+test('A1: while the compute thread is held in a handler, the next client still gets `ready` at once and is served after it', async (t) => {
+  // The serial worker sent `ready` only from its drain loop: a hook arriving behind an 800 ms handler waited past the
+  // 100 ms window and ran inline. The acceptor answers from its own thread.
+  const { service, runs, request } = holdService(t, { max_queue_wait_ms: 5000 });
+  const first = callHookService({ socketPath: service.socketPath, request: request(1, { mode: 'prompt-submit', hookData: { holdMs: 800 } }), deadlineMs: 4000 });
+  await until(() => runs().length === 1, 'the first handler to start');
+  const timing = {};
+  const second = await callHookService({ socketPath: service.socketPath, request: request(2, { mode: 'prompt-submit' }), deadlineMs: 4000, timing });
+  assert.equal(second.status, 'ok', JSON.stringify(second));
+  assert.ok(timing.waitMs < 50, `the second client waited ${timing.waitMs} ms for ready`);
+  assert.equal((await first).status, 'ok');
+  assert.deepEqual(runs().map((run) => run.id), [1, 2], 'served in arrival order, each once');
+  assert.ok(second.queueMs >= 500, `the second request queued ${second.queueMs} ms behind the first`);
+});
+
+test('A2: an idle service admits a tight session_start; behind a long request the next client is refused `busy` at once', async (t) => {
+  const { service, runs, request } = holdService(t, {});
+  // Idle: a session_start with 1,500 ms left (prior p90 1,450 ms) is admitted. The first draft refused it forever.
+  const idle = await callHookService({ socketPath: service.socketPath, request: request(1, { mode: 'session-start', deadlineMs: 1500 }), deadlineMs: 1500 });
+  assert.equal(idle.status, 'ok', JSON.stringify(idle));
+  // In flight: a prompt (prior p90 1,700 ms > max_queue_wait_ms 250). Waiting behind it is slower than running inline.
+  const long = callHookService({ socketPath: service.socketPath, request: request(2, { mode: 'prompt-submit', hookData: { holdMs: 1500 } }), deadlineMs: 4000 });
+  await until(() => runs().length === 2, 'the long handler to start');
+  const timing = {};
+  const busy = await callHookService({ socketPath: service.socketPath, request: request(3, { mode: 'prompt-submit' }), deadlineMs: 4000, timing });
+  assert.deepEqual(busy, { status: 'refused', reason: 'busy' }, 'refused: the caller runs inline');
+  assert.ok(timing.waitMs < 50, `refused after ${timing.waitMs} ms`);
+  assert.equal((await long).status, 'ok');
+  assert.deepEqual(runs().map((run) => run.id), [1, 2], 'the busy client never ran in the service');
+});
+
+test('A3: 200 clients in simultaneous bursts, dropping, late and early: a handler runs exactly for the clients that committed and are still there', async (t) => {
+  const { service, runs, request } = holdService(t, { max_queue_wait_ms: 100_000 });
+  // (iii) Admission counts a `ready` whose `go` has not come: ten clients arriving at once at an idle service, none
+  // sending `go` yet, are four admitted and six refused -- not ten queued behind each other.
+  const burst = Array.from({ length: 10 }, (_, i) => rawClient(service.socketPath, request(`b${i}`), { sendGo: false }));
+  await Promise.all(burst.map(({ log }) => until(() => log.ready || log.refused, 'a verdict')));
+  assert.equal(burst.filter(({ log }) => log.ready).length, 4, 'four pending at most');
+  assert.ok(burst.filter(({ log }) => !log.ready).every(({ log }) => log.refused === 'busy'));
+  await Promise.all(burst.map(({ closed }) => closed));
+  assert.deepEqual(runs(), [], 'no `go`, no run');
+
+  // A seeded generator, so a red run can be replayed.
+  let seed = 20261210;
+  const random = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+  const clients = [];
+  for (let wave = 0; wave < 20; wave += 1) {
+    const wave_ = [];
+    for (let i = 0; i < 10; i += 1) {
+      const id = `w${wave}-${i}`;
+      const kind = ['go', 'go', 'go', 'nogo', 'dropBeforeGo', 'dropAfterGo', 'lateGo', 'tight'][Math.floor(random() * 8)];
+      const options = {
+        go: {},
+        nogo: { sendGo: false },
+        dropBeforeGo: { dropBeforeGo: true },
+        dropAfterGo: { dropAfterGoMs: Math.floor(random() * 300) },
+        lateGo: { goAfterMs: 200 + Math.floor(random() * 1200) },
+        tight: {}
+      }[kind];
+      const deadlineMs = kind === 'tight' ? 50 + Math.floor(random() * 400) : 60_000;
+      const holdMs = 50 + Math.floor(random() * 150);
+      wave_.push({ id, kind, deadlineMs, ...rawClient(service.socketPath, request(id, { deadlineMs, hookData: { holdMs } }), options) });
+    }
+    // The nogo clients hang up after a while, as a client whose window expired does.
+    setTimeout(() => wave_.filter((c) => c.kind === 'nogo').forEach((c) => c.socket.destroy()), 300);
+    clients.push(...wave_);
+    await new Promise((resolve) => setTimeout(resolve, Math.floor(random() * 400)));
+  }
+  await Promise.all(clients.map(({ closed }) => closed));
+  const ran = runs();
+  const ranIds = ran.map((run) => run.id).filter((id) => String(id).startsWith('w'));
+  const byId = new Map(clients.map((c) => [c.id, c]));
+  assert.equal(new Set(ranIds).size, ranIds.length, 'no request ran twice');
+  const SLACK_MS = 250;
+  for (const run of ran.filter((r) => String(r.id).startsWith('w'))) {
+    const { log, kind, deadlineMs } = byId.get(run.id);
+    assert.ok(log.sentGoAt !== null && log.sentGoAt <= run.at, `${run.id} (${kind}) ran without having sent go`);
+    if (log.droppedAt !== null) assert.ok(run.at - log.droppedAt < SLACK_MS, `${run.id} (${kind}) ran ${run.at - log.droppedAt} ms after its client left`);
+    assert.ok(run.at - (log.startedAt + deadlineMs) < SLACK_MS, `${run.id} (${kind}) ran ${run.at - log.startedAt} ms after arrival, past its ${deadlineMs} ms deadline`);
+  }
+  for (const c of clients) {
+    // Inline runs = the clients that did not commit: every one of them is free to run the hook itself, and none ran here.
+    if (c.log.sentGoAt === null) assert.ok(!ranIds.includes(c.id), `${c.id} (${c.kind}) never sent go but ran`);
+    // A committed client that stayed, with time to spare, is served exactly once.
+    if (c.kind === 'go' && c.log.ready) assert.ok(c.log.done && ranIds.includes(c.id), `${c.id} committed and stayed but was not served`);
+  }
+  const committed = clients.filter((c) => c.log.sentGoAt !== null).length;
+  const servedGo = clients.filter((c) => c.kind === 'go' && c.log.done).length;
+  assert.ok(servedGo > 20 && committed > servedGo / 2, `the run exercised the queue (${servedGo} served, ${committed} committed, ${ranIds.length} ran)`);
+  assert.ok(clients.some((c) => c.log.refused === 'busy'), 'admission refused some');
+});
+
+test('A9: on stop the request in flight finishes, the queued ones are closed at once, and stop does not wait for them', async (t) => {
+  const { service, runs, request } = holdService(t, { max_queue_wait_ms: 100_000 });
+  const first = rawClient(service.socketPath, request('in-flight', { hookData: { holdMs: 1500 } }));
+  await until(() => runs().length === 1, 'the first handler to start');
+  const queued = [rawClient(service.socketPath, request('queued-1')), rawClient(service.socketPath, request('queued-2'))];
+  await until(() => queued.every(({ log }) => log.sentGoAt !== null), 'both queued clients to commit');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const stopAt = Date.now();
+  service.child.kill('SIGTERM');
+  const [one, two] = await Promise.all(queued.map(({ closed }) => closed));
+  for (const log of [one, two]) {
+    assert.equal(log.done, false, 'a queued request did not run');
+    assert.ok(log.closedAt - stopAt < 100, `a queued client read lost ${log.closedAt - stopAt} ms after the stop`);
+  }
+  const inFlight = await first.closed;
+  assert.equal(inFlight.done, true, 'the request in flight finished and answered');
+  await until(() => /stopped /.test(service.stdout()), 'the stop to resolve');
+  const stopMs = Number(service.stdout().match(/stopped ([\d.]+)/)[1]);
+  assert.ok(stopMs < 3000, `stop took ${stopMs} ms`);
+  assert.deepEqual(runs().map((run) => run.id), ['in-flight']);
 });

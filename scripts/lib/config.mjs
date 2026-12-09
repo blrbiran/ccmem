@@ -311,7 +311,9 @@ export const DEFAULT_CONFIG = {
   },
   // Spec 2026-12-09-warm-hook-service-design.md §6 step 3: the daemon runs the hooks in a warm worker (on since the
   // real-store equivalence gate, 110/110 prompts byte-identical); `false` = every hook inline, the daemon starts no worker.
-  hook_service: { enabled: true },
+  // Concurrency spec 2026-12-09-hook-service-concurrency-design.md §4.2: a request that would wait longer than this in
+  // the service's queue is refused `busy` at once and runs inline (250 = the measured gain of service over inline).
+  hook_service: { enabled: true, max_queue_wait_ms: 250 },
   migration_backup: {
     max_keep: 5
   },

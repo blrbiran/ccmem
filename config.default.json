@@ -282,7 +282,8 @@
     "self_restart_check_interval_ms": 20000
   },
   "hook_service": {
-    "enabled": true
+    "enabled": true,
+    "max_queue_wait_ms": 250
   },
   "migration_backup": {
     "max_keep": 5

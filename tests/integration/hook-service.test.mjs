@@ -136,7 +136,15 @@ test('the service answers every hook exactly as the inline hook does, and the cl
   const servedLines = metricsLines(serviceRoot);
   assert.deepEqual(servedLines.map((line) => line.hook_path), SCRIPT.map(() => 'service'), 'every hook was served');
   assert.deepEqual(inlineLines.map((line) => line.hook_path), SCRIPT.map(() => 'inline'));
-  const strip = (line) => Object.fromEntries(Object.entries(line).filter(([key]) => !/^(ts|ms_|retrieval_.*_ms|hook_path|service_)/.test(key) && !key.endsWith('_ms')));
+  const strip = (line) => Object.fromEntries(Object.entries(line).filter(([key]) => !/^(ts|ms_|retrieval_.*_ms|hook_path|service_|load1$)/.test(key) && !key.endsWith('_ms')));
+  // Concurrency spec §4.5: a hook that tried the service says how long it waited for the verdict and how loaded the
+  // machine was, so the next refusal pattern can be attributed (round eight could not: the line had neither).
+  for (const line of servedLines) {
+    assert.equal(typeof line.service_wait_ms, 'number', `${line.hook} service_wait_ms`);
+    assert.ok(line.service_wait_ms >= 0 && line.service_wait_ms <= line.service_ms, `${line.hook} waited ${line.service_wait_ms} of ${line.service_ms} ms`);
+    assert.equal(typeof line.load1, 'number', `${line.hook} load1`);
+  }
+  assert.ok(inlineLines.every((line) => !('load1' in line) && !('service_wait_ms' in line)), 'a hook that never tried the service adds neither');
   assert.deepEqual(servedLines.map(strip), inlineLines.map(strip), 'metrics lines equal apart from timings and the path');
   assert.ok(servedLines.filter((line) => line.hook === 'prompt_submit').every((line) => line.matched > 0), 'the prompts did retrieve memories');
 });
@@ -160,6 +168,8 @@ test('changed code on disk: the service refuses before running anything, the hoo
   const lines = metricsLines(root).filter((line) => line.hook === 'prompt_submit');
   assert.deepEqual(lines.map((line) => line.hook_path), ['service', 'inline']);
   assert.equal(lines[1].service_refused, 'refused:code-changed');
+  assert.equal(typeof lines[1].service_wait_ms, 'number', 'a refused hook records its wait for the verdict too');
+  assert.equal(typeof lines[1].load1, 'number');
   assert.equal(rowsOf(root).injections.length, 2, 'two prompts, two injections: nothing ran twice');
 });
 

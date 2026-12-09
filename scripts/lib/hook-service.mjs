@@ -58,16 +58,23 @@ export function lineReader(onLine, onError) {
  *   { status: 'absent' | 'refused' | 'window' | 'unavailable', reason }   nothing ran: the caller runs inline
  *   { status: 'ok', outcome, stderr, msBusiness, indexRowsRead }
  *   { status: 'lost' | 'timeout' }                                          may have run: the caller must NOT run inline
+ *
+ * `timing`, when given, gets `waitMs`: from the call to the verdict (`ready`, a refusal, the window, or a connection
+ * failure before `ready`) -- concurrency spec §4.5, so a refusal can be told apart from a slow service.
  */
-export function callHookService({ socketPath, request, deadlineMs, windowMs = PRE_ACCEPT_WINDOW_MS, connect = createConnection }) {
+export function callHookService({ socketPath, request, deadlineMs, windowMs = PRE_ACCEPT_WINDOW_MS, connect = createConnection, timing = null }) {
   return new Promise((resolve) => {
     const startedAt = performance.now();
     let committed = false;
     let settled = false;
     let socket;
+    const verdict = () => {
+      if (timing && timing.waitMs === undefined) timing.waitMs = performance.now() - startedAt;
+    };
     const finish = (answer) => {
       if (settled) return;
       settled = true;
+      verdict();
       clearTimeout(windowTimer);
       clearTimeout(deadlineTimer);
       socket?.destroy();
@@ -109,6 +116,7 @@ export function callHookService({ socketPath, request, deadlineMs, windowMs = PR
             return;
           }
           committed = true;
+          verdict();
           clearTimeout(windowTimer);
           deadlineTimer = setTimeout(() => finish({ status: 'timeout' }), Math.max(0, deadlineMs));
           socket.write(`${JSON.stringify({ go: true })}\n`);

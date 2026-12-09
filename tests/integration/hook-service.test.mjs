@@ -66,6 +66,20 @@ function startService(t, code, root, extraEnv = {}) {
     const { startHookService } = await import(${JSON.stringify(path.join(code, 'scripts', 'daemon', 'hook-service-host.mjs'))});
     const host = startHookService({ root: process.env.CCMEM_DATA_ROOT, dbPath: process.env.CCMEM_DATA_ROOT + '/global.db' });
     const keep = setInterval(() => {}, 1000);
+    // The socket file appears at bind, before listen: a connect in between is refused. Ready = a connect succeeded.
+    const { connect } = await import('node:net');
+    const { writeFileSync } = await import('node:fs');
+    const sock = process.env.CCMEM_DATA_ROOT + '/hook.sock';
+    for (;;) {
+      const ok = await new Promise((resolve) => {
+        const s = connect(sock);
+        s.on('connect', () => { s.destroy(); resolve(true); });
+        s.on('error', () => resolve(false));
+      });
+      if (ok) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    writeFileSync(process.env.CCMEM_DATA_ROOT + '/service.ready', '');
     process.on('SIGTERM', async () => {
       const started = performance.now();
       await host?.stop();
@@ -81,7 +95,7 @@ function startService(t, code, root, extraEnv = {}) {
   t.after(() => child.kill('SIGTERM'));
   const socket = path.join(root, 'hook.sock');
   const until = Date.now() + 10_000;
-  while (!existsSync(socket)) {
+  while (!existsSync(path.join(root, 'service.ready'))) {
     assert.ok(Date.now() < until, `the service never listened: ${stderr}`);
     spawnSync('sleep', ['0.05']);
   }
@@ -517,11 +531,11 @@ test('A3: 200 clients in simultaneous bursts, dropping, late and early: a handle
   // (iii) Admission counts a `ready` whose `go` has not come: ten clients arriving at once at an idle service, none
   // sending `go` yet, are four admitted and six refused -- not ten queued behind each other.
   const burst = Array.from({ length: 10 }, (_, i) => rawClient(service.socketPath, request(`b${i}`), { sendGo: false }));
-  await Promise.all(burst.map(({ log }) => until(() => log.ready || log.refused, 'a verdict')));
-  assert.equal(burst.filter(({ log }) => log.ready).length, 4, 'four pending at most');
-  assert.ok(burst.filter(({ log }) => !log.ready).every(({ log }) => log.refused === 'busy'));
+  await Promise.all(burst.map(({ log }) => until(() => log.ready || log.refused || log.closed, 'a verdict')));
   await Promise.all(burst.map(({ closed }) => closed));
   assert.deepEqual(runs(), [], 'no `go`, no run');
+  assert.equal(burst.filter(({ log }) => log.ready).length, 4, 'four pending at most');
+  assert.ok(burst.filter(({ log }) => !log.ready).every(({ log }) => log.refused === 'busy'), JSON.stringify(burst.map(({ log }) => log)));
 
   // A seeded generator, so a red run can be replayed.
   let seed = 20261210;

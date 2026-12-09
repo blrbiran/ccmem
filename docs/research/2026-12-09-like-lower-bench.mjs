@@ -28,7 +28,7 @@ const db = new DatabaseSync(args.store, { readOnly: true });
 const cases = readFileSync(args.cases, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
 const uptime = () => execFileSync('uptime', { encoding: 'utf8' }).trim();
 
-// Today's query before this work, with the explicit tie-break: the oracle.
+// Today's query before this work, with the explicit tie-break and literal `\` `%` `_` (concurrency spec §8.2): the oracle.
 function oracle(prompt, projectKey, limit) {
   const tokens = extractShortTokens(prompt, 10);
   if (!tokens.length || limit <= 0) return [];
@@ -36,9 +36,9 @@ function oracle(prompt, projectKey, limit) {
     `SELECT id FROM memories
      WHERE (scope = 'global' OR project_key = ?) AND status = 'active' AND decay_status IN ('active', 'probation')
        AND (expires_at IS NULL OR expires_at > (strftime('%s','now') * 1000))
-       AND (${tokens.map(() => 'LOWER(content) LIKE ?').join(' OR ')})
+       AND (${tokens.map(() => "LOWER(content) LIKE ? ESCAPE '\\'").join(' OR ')})
      ORDER BY pinned DESC, last_touched_at DESC, id ASC LIMIT ?`
-  ).all(projectKey, ...tokens.map((token) => `%${token}%`), limit);
+  ).all(projectKey, ...tokens.map((token) => `%${token.replace(/[\\%_]/g, (c) => `\\${c}`)}%`), limit);
 }
 const ids = (rows) => rows.map((row) => row.id);
 const median = (fn) => { fn(); const ts = []; for (let i = 0; i < reps; i += 1) { const t = performance.now(); fn(); ts.push(performance.now() - t); } ts.sort((a, b) => a - b); return ts[Math.floor(ts.length / 2)]; };

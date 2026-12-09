@@ -1,4 +1,4 @@
-import { loadConfig } from '../config.mjs';
+import { loadConfig, resolveOllamaKeepAlive } from '../config.mjs';
 
 let loaded = false;
 let baseUrl = 'http://localhost:11434';
@@ -7,12 +7,19 @@ let dim = 0;
 let probedDim = 0;
 let probedKey = null;
 let timeoutMs = 30000;
+let keepAlive = '30m';
+let keepAliveWarned = false;
 
 function configFrom(override = null) {
   const embedding = override?.embedding ?? loadConfig().embedding ?? {};
   const configured = String(embedding.ollama_base_url ?? 'http://localhost:11434').trim();
   const timeout = Number(embedding.ollama_timeout_ms ?? embedding.api_timeout_ms ?? 30000);
   const configuredDim = Number(embedding.ollama_dim ?? 0);
+  const keep = resolveOllamaKeepAlive(embedding.ollama_keep_alive);
+  if (keep.warning && !keepAliveWarned) {
+    keepAliveWarned = true;
+    process.stderr.write(keep.warning);
+  }
   return {
     // Trailing slashes turn `/api/embed` into `//api/embed` on some proxies.
     baseUrl: configured.replace(/\/+$/, '') || 'http://localhost:11434',
@@ -20,7 +27,8 @@ function configFrom(override = null) {
       ? null
       : String(embedding.ollama_model).trim(),
     dim: Number.isFinite(configuredDim) && configuredDim > 0 ? configuredDim : 0,
-    timeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 30000
+    timeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 30000,
+    keepAlive: keep.value
   };
 }
 
@@ -62,7 +70,9 @@ async function request(path, body = null) {
 }
 
 async function embedBatch(texts) {
-  const data = await request('/api/embed', { model: modelId, input: texts });
+  // Spec 2026-12-09-hook-service-concurrency-design.md §6: every request, the dimension probe included, keeps the model
+  // loaded for keep_alive (ollama applies the last request's value).
+  const data = await request('/api/embed', { model: modelId, input: texts, keep_alive: keepAlive });
   const embeddings = Array.isArray(data.embeddings) ? data.embeddings : [];
   if (embeddings.length !== texts.length) {
     throw new Error(`Ollama /api/embed returned ${embeddings.length} embeddings for ${texts.length} inputs`);
@@ -103,6 +113,7 @@ export const ollamaEmbedding = {
     // keep that answer across later applyConfig calls (embed re-applies config).
     dim = probedDim || cfg.dim;
     timeoutMs = cfg.timeoutMs;
+    keepAlive = cfg.keepAlive;
     this.modelId = modelId;
     this.dim = dim;
     return cfg;
@@ -168,5 +179,6 @@ export const ollamaEmbedding = {
     probedDim = 0;
     probedKey = null;
     timeoutMs = 30000;
+    keepAlive = '30m';
   }
 };

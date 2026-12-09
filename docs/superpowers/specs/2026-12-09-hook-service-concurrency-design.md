@@ -889,8 +889,9 @@ load ≈ 57). The stable section build: 31.3 / 16.7 / 14.4 ms p50 (projects with
 
 **Attribution of the live numbers.** The ~109 ms under no timer is the project-key `git` spawn (~39), the stable
 section build (~40, p90 137) and ~10–15 ms of small steps (provider `load`, signature, circuit, blacklist, opens).
-`retrieval_db_ms` (32) is the index's refresh + listing + the stale count; `retrieval_cosine_ms` (33) is listing +
-scoring as that timer was defined (it started before the listing).
+`retrieval_db_ms` (32) is the index's refresh (with its `BEGIN`, `now` and `COMMIT`) + the stale count; `retrieval_cosine_ms`
+(33) is listing + loading listed vectors + scoring, as that timer was defined (it started before the listing) — the
+listing is in the cosine figure only (corrected after review, §17.6 item 2; the first text counted it in both).
 
 ### 17.2 Deferring the bookkeeping writes until after the reply: not done
 
@@ -925,7 +926,14 @@ live p50 of these writes exceeds 20 ms (measure with the profile script's `infer
    `COUNT`, inside the §11 A2 window after the lexical and stable reads, holds each as `{value}`/`{error}` and replays
    it where the read used to be: a failure surfaces after the embedding's bookkeeping, as before; on the `B-fail` path
    (embedding failed) a listing error is never surfaced, as the vector read never ran there. `query` scores a prepared
-   listing only if its signature, scope clause and scope values equal the query's; otherwise it prepares itself. The
+   listing only if its signature, scope clause and scope values equal the query's **and the held vectors have not
+   changed since it was made** (the index's epoch, moved by every reset/hold/forget); otherwise it lists again. The
+   compute thread runs one request at a time, but a handler whose budget expired (`runWithBudget` answers at the
+   deadline) keeps running after the acceptor has handed the thread the next request, so another request's prepare or
+   refresh can come between an orphan's prepare and its query (§17.6 item 1). The listing is made ahead only when the
+   index already holds vectors for the signature (`holds`); otherwise the query builds it as before, and an embedding
+   that fails fast pays nothing (§17.6 item 4). The candidates' rows are loaded with the candidate reads' scope clause,
+   so a row re-keyed to another project during the wait is not injected (§17.6 item 3). The
    inline scan (`SCAN_VECTORS`) has no `prepare`: inline, its vector read stays where it was and only the stale count
    moves.
    **Concurrency, stated exactly** (same terms as WHS §11 A2): nothing between the new place and the old one writes
@@ -933,6 +941,9 @@ live p50 of these writes exceeds 20 ms (measure with the profile script's `infer
    A commit by another connection (the daemon's main thread, e.g. a re-embed) inside the embedding's latency is now
    invisible to the vector listing, as it already was to the lexical and stable reads; before, the vector query saw it.
    No reader ever saw one instant before either; this widens a gap of the same kind.
+   **Metrics** (added after review, §17.6 item 2): the line carries `retrieval_list_ms` (the index listing's time) and
+   `service_vector_ahead` (`true` when the query scored a listing made during the embedding; `false` when it listed
+   itself; `null` on the inline scan).
    **Metric meaning:** with the listing made ahead, `retrieval_cosine_ms` is the scoring alone and `retrieval_db_ms`
    ≈ 0 (the replays); the moved reads are inside `retrieval_ahead_ms`. Without an embedding request (query-cache hit)
    or inline, the fields mean what they meant.
@@ -994,3 +1005,49 @@ longer by the listing, is close to it. Live prompts are 2,000 characters at p50 
 Gate: `npm test` on `c098bf0` (load 48.7 → 32.8): `ℹ tests 1601`, `ℹ pass 1599`, `ℹ fail 2`, exit 1 — the two
 load-sensitive daemon tests §1.最新 of the handoff names (`llm-failover` A10, `v015-timeout-cost-visibility` "a killed
 call records the output"). Their two files re-run on the same head (re-run, not a gate): 43/43, exit 0.
+
+### 17.6 Independent review disposition (same day; fixes `519e6b7`, `202cf5d`, `5de6b8d`)
+
+§17.1 and §17.3 above were corrected in place where this section says so (the branch was unmerged; the first text is
+in `4ec67e2`).
+
+1. **MEDIUM, taken — a budget-expired handler shares the index between prepare and query.** `runWithBudget` answers
+   at the deadline while the handler keeps running; the compute thread posts `done` and the acceptor hands it the next
+   request, whose prepare can rebuild (another signature) or refresh (after a write) the index before the orphan's
+   query. Reviewer's repro (`prepare(A)`, `prepare(B)`, `query(A, prepared)`): all-zero scores, top ids in id order.
+   Fix: an epoch in `createVectorIndex`, moved by `reset`/`hold`/`forget`; `prepare` returns it; `query` scores a
+   listing only at the same epoch, else lists again. The repro now gives the scan's ids and scores. Criterion
+   (`vector-index-equivalence.test.mjs`): a rebuild for another signature, and a re-embed seen by another request's
+   refresh, each between prepare and query — both must equal `SCAN_VECTORS`; red with the epoch check removed.
+2. **LOW, taken — metrics.** The line carries `retrieval_list_ms` and the ahead flag. The flag is named
+   **`service_vector_ahead`**, not `retrieval_vector_ahead` as asked: it differs by path by construction, and the
+   existing criterion "metrics lines equal apart from timings and the path" (`hook-service.test.mjs`) strips path
+   fields by the `service_` prefix — under the asked name it went red (gate on `202cf5d`: 1605/1606). Renaming kept
+   that criterion untouched. `ccmem admin diagnose --injections`: db/cosine percentiles now cover only prompts without
+   the flag; the flagged ones are a separate line (count, listing p50/p95, db, scoring). Criterion
+   (`diagnose-retrieval-timing-ahead.test.mjs`, 3 old + 7 flagged lines): red when db mixes both populations.
+   `2026-12-09-ahead-vs-embed-readout.mjs` notes that `retrieval_ahead_ms` now holds the listing and the stale count.
+   §17.1's double counting of the listing corrected.
+3. **Taken — scoped row load.** `loadRowsByIds` takes the candidate reads' scope clause (same text, `(scope =
+   'global' OR project_key = ?)`, omitted with `disable_scope_isolation`), in the main path and in the #583 shadow.
+   Closes the re-key window for the lexical candidates (open since WHS §11 A2) and the vector listing. Criterion
+   (`retrieval-embed-overlap.test.mjs`): a project row matched lexically, re-keyed to another project inside
+   `whileEmbedding`, is not returned (and is returned when not moved); red with the scope dropped at the call.
+4. **LOW, taken — no full rebuild ahead.** `prepare` runs ahead only when `holds(sig)` (vectors held for that
+   signature); otherwise the query builds as before and a fast-failing embedding pays nothing. Criterion: an index
+   never warmed gets no listing ahead and the query lists itself; red without the check.
+5. **NIT, taken.** Same scope values under another clause is a variant of the guard test (red when the `scopeSql`
+   comparison is dropped). The stale count is pinned to the window by the two file markers (red when it is not made
+   ahead). Both marker tests now hold the thread until the request is seen at the provider (2 s cap), as the first
+   overlap test does: once, under an unrelated mutation, the stale count ran before the request had left.
+
+Mutations (clone at `519e6b7`/`202cf5d`; restore 0/0 bytes each): epoch check removed → red; `scopeSql` comparison
+removed → red; `holds` check removed → red; stale count not ahead → red; row load unscoped → red; diagnose mixed
+populations → red (after the 3/7 data change; 5/5 had stayed green); listing never ahead → red (3 tests); listing at
+the old place → red.
+
+Bench equality on `202cf5d` (code equal to the final head but for the flag's name): **110 of 110 prompts, stdout and
+context file byte-identical across all four paths**; 110/110 served by each service. Load 28 → 34. Service p50 / p90:
+wall 361 / 657 vs `main` 375 / 654; `ms_business` 277 / 567 vs 315 / 569; serial part 97 / 189 vs 153 / 261.
+
+Gate on `5de6b8d` (load 34.8 → 31.2): `npm test` `ℹ tests 1606`, `ℹ pass 1606`, `ℹ fail 0`, exit 0.

@@ -7,6 +7,7 @@ import { cmdAdminDiagnose, cmdDiagnoseCost, cmdDiagnoseFeedback } from './lib/ad
 import { cmdAdminLlm, formatLlmStatus } from './lib/admin/llm.mjs';
 import { cmdRecallReport, formatRecallReport, RECALL_REPORT_USAGE } from './lib/admin/recall-report.mjs';
 import { cmdDbStats, DB_STATS_USAGE, formatDbStats } from './lib/admin/db-stats.mjs';
+import { cmdAdminReleaseBuild, cmdAdminReleaseList, cmdAdminReleaseShow, cmdAdminStoreBackup, RELEASE_USAGE } from './lib/admin/release.mjs';
 import { cmdRetrievalCheck } from './lib/admin/retrieval-check.mjs';
 import { candidateLine, lexicalLine, shadowOrLine } from './lib/admin/retrievalReadouts.mjs';
 import { cmdAdminSemantic } from './lib/admin/semantic.mjs';
@@ -115,6 +116,8 @@ function printHelp() {
     '  admin retrieval-check [--corpus <path>] [--k 1,3,5]\n' +
     `  ${RECALL_REPORT_USAGE.slice('ccmem '.length)}   injected vs referenced per memory (#570; read-only)\n` +
     `  ${DB_STATS_USAGE.slice('ccmem '.length)}   rows and size per table, file and WAL size (#507; read-only)\n` +
+    `  ${RELEASE_USAGE.slice('ccmem '.length)}   snapshot the runnable tree for rollback; list/show with --verify\n` +
+    '  admin store backup      VACUUM INTO global.db.bak.<ms> beside the store (never overwrites)\n' +
     '  admin diagnose [--json] [--retrieval] [--embedding-circuit <open|close|status>] [--migrations|--key|--sessions|--security|--tuning|--metrics|--synthesis|--restart-history|--injections|--context-history|--feedback|--cost|--config] [--session ID] [--hash HASH] [--days N]\n' +
     '  admin alias <old-project-key> <new-project-key>\n' +
     '  stats [--json|--buckets]\n' +
@@ -290,7 +293,7 @@ if (verb === 'admin' && args[0] == null) {
   process.exit(0);
 }
 
-const ADMIN_VERBS = ['daemon', 'migrate', 'tasks-prune', 'cron', 'llm', 'semantic', 'retrieval-check', 'recall-report', 'db-stats', 'diagnose', 'alias'];
+const ADMIN_VERBS = ['daemon', 'migrate', 'tasks-prune', 'cron', 'llm', 'semantic', 'retrieval-check', 'recall-report', 'db-stats', 'diagnose', 'alias', 'release', 'store'];
 if (verb === 'admin' && !ADMIN_VERBS.includes(args[0])) {
   process.stderr.write(`ccmem: unknown admin verb: ${args[0]}\n`);
   process.stderr.write(`usage: ccmem admin <${ADMIN_VERBS.join('|')}>\n`);
@@ -327,6 +330,25 @@ if (verb === 'admin' && args[0] === 'daemon' && DAEMON_VERBS.includes(args[1]) &
     process.stderr.write('usage: ccmem admin daemon <status [--json]|start|stop|restart|install|uninstall|rotate-log [--keep-bytes N]>\n');
     process.exit(64);
   }
+}
+
+// #644 S11-2: admin release <build|list|show> and admin store backup. An unknown subverb is an input error, not a crash.
+const RELEASE_VERBS = ['build', 'list', 'show'];
+if (verb === 'admin' && args[0] === 'release' && (args[1] == null || args[1] === '--help' || args[1] === '-h')) {
+  process.stdout.write(`usage: ${RELEASE_USAGE}\n`);
+  process.exit(args[1] == null ? 0 : 0);
+}
+if (verb === 'admin' && args[0] === 'release' && !RELEASE_VERBS.includes(args[1])) {
+  process.stderr.write(`ccmem: unknown admin release verb: ${args[1]}\nusage: ${RELEASE_USAGE}\n`);
+  process.exit(64);
+}
+if (verb === 'admin' && args[0] === 'release' && args[1] === 'show' && args[2] == null) {
+  process.stderr.write(`ccmem: admin release show needs an id\nusage: ${RELEASE_USAGE}\n`);
+  process.exit(64);
+}
+if (verb === 'admin' && args[0] === 'store' && args[1] !== 'backup') {
+  process.stderr.write(`ccmem: unknown admin store verb: ${args[1] ?? '(none)'}\nusage: ccmem admin store backup\n`);
+  process.exit(64);
 }
 
 if (verb === 'admin' && args[0] === 'cron' && args[1] == null) {
@@ -1528,6 +1550,27 @@ try {
     }
     const stats = cmdDbStats();
     process.stdout.write(args.includes('--json') ? `${JSON.stringify(stats, null, 2)}\n` : formatDbStats(stats));
+  } else if (verb === 'admin' && args[0] === 'release') {
+    if (args[1] === 'build') {
+      const result = await cmdAdminReleaseBuild({ label: getOptionValue('--label') ?? null });
+      process.stdout.write(`ccmem: release ${result.id} built at ${result.dir} (${result.files} files${result.missing.length ? `, missing ${result.missing.join(',')}` : ''})\n`);
+    } else if (args[1] === 'list') {
+      const rows = await cmdAdminReleaseList();
+      if (args.includes('--json')) process.stdout.write(`${JSON.stringify(rows, null, 2)}\n`);
+      else if (rows.length === 0) process.stdout.write('ccmem: no releases; run `ccmem admin release build`\n');
+      else for (const row of rows) process.stdout.write(`ccmem: ${row.id}  ${row.builtAt ?? '?'}  ${row.commit ?? '?'}  ${row.files} files\n`);
+    } else {
+      const result = await cmdAdminReleaseShow(args[2], { verify: args.includes('--verify') });
+      if (args.includes('--json')) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      else {
+        process.stdout.write(`ccmem: release ${result.id} at ${result.dir} (${result.files} files, built ${result.builtAt}, commit ${result.commit})\n`);
+        if (result.mismatched !== undefined) process.stdout.write(result.mismatched.length === 0 ? 'ccmem: manifest verified\n' : `ccmem: MISMATCHED ${result.mismatched.join(', ')}\n`);
+      }
+      if (result.mismatched !== undefined && result.mismatched.length !== 0) process.exitCode = 1;
+    }
+  } else if (verb === 'admin' && args[0] === 'store' && args[1] === 'backup') {
+    const result = await cmdAdminStoreBackup(getDb(), { dbPath: getDbPath() });
+    process.stdout.write(`ccmem: store backup ${result.path} (${result.bytes} bytes)\n`);
   } else if (verb === 'admin' && args[0] === 'recall-report') {
     const positiveInt = (flag, fallback) => {
       const raw = getOptionValue(flag);

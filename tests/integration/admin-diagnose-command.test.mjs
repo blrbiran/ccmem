@@ -43,7 +43,7 @@ test('unknown top-level admin verb is rejected before opening the database', () 
 
   assert.equal(result.status, 64);
   assert.ok(result.stderr.endsWith(
-    'ccmem: unknown admin verb: bogus\nusage: ccmem admin <daemon|migrate|tasks-prune|cron|llm|semantic|retrieval-check|recall-report|db-stats|diagnose|alias>\n'
+    'ccmem: unknown admin verb: bogus\nusage: ccmem admin <daemon|migrate|tasks-prune|cron|llm|semantic|retrieval-check|recall-report|db-stats|diagnose|alias|release|store>\n'
   ));
   assert.equal(existsSync(path.join(dataRoot, 'global.db')), false, 'rejecting bad input must not create/open the database');
 });

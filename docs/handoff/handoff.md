@@ -430,7 +430,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-10，Orca 会话 `940dc1de`（第十二轮，Oracle 与命令见 Orca 第十二轮候选分支 `docs/research/2026-12-10-r12-collect-and-exclusion-qualification.md`）：接口 `ccmem export --json`、`orca-correction`、`work.memory` 未变；生产库、daemon、plist、链接都未碰。`admin release build/list/show --verify/use/rollback` 和 `admin store backup` 已落地，代码、重定向和假 launchctl 演练见第十一轮 `2026-12-10-release-use-design.md`，真 daemon A→B→A 仍待人。#656 在私有根复刻旧 hook 绕过 epoch 的正控，并见证同库只读 view 拒旧会话写和旧 connection 的两条已 prepare 的 DELETE，逆切换后旧写恢复。**这不是 activation gate 绿**：旧 CLI 的信号／launchd 路径与跨 session 同 hash 的可重放顺序尚未证明；`recordWriteHistory` intake 未实现，`consumeOwnedWrite` 无生产调用方，`memory_feedback`／`session_context`／Stop／CLI 未迁。#661 非加法迁移需单独评审、#662 只读盘点结论仍成立。
+- 2026-12-10，Orca 会话 `c06c9c13`（第十三轮；Orca 候选 `refactor/644-r13-domain` 的 `docs/research/2026-12-10-r13-boundary-qualification.md`）：接口 `ccmem export --json`、`orca-correction`、`work.memory` 未变；本仓零产品改动，不触生产库、daemon、plist 或链接。第十二轮的同库只读 view 只证旧 hook 写与两个预编译 DELETE 被拒；第十三轮在 `2026-12-10-ccmem-supervisor-qualification-design.md` 独立评审后，用实际 release 函数和假 supervisor 证明 desired A 不等于 loaded A：带重载才切换，带重载回滚才复原；提前重载变异红。**仍不是 activation gate 绿**，真实 A→B→A、旧管理入口排他、跨会话同 hash 持久顺序与闭闸排空均未证。`recordWriteHistory` intake 未实现，`consumeOwnedWrite` 无生产调用方；其他 hook/CLI 写路径保持同步。#661 非加法迁移需单独评审、#662 只读盘点结论仍成立。
 
 - 2026-12-08，Orca 会话 `fe168f21`（第二轮）：本仓**产品零改动、不触生产**，Orca 对 ccmem 的接口未变（`ccmem export --json`、`orca-correction`、`work.memory`）。Orca 侧：membership 索引接上了生产泵/读者/health 但**默认关**，Web 默认未切；S5 旧 round 已退役；两条开放切片由实测裁定（ccloop writer 不切、S4 后半不单独做）。本仓入选的下一步仍是 **#656 slice 2**（spool intake、同事务收据、去重、顺序）——`consumeOwnedWrite` 至今无生产调用方。`#656` 的混写阻断、`#661` 非加法迁移需单独审、`#662` 只读盘点的结论**仍成立**。
 

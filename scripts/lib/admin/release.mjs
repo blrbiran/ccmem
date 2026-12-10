@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
-import { cp, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, readFile, readdir, readlink, rename, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { getDataRoot } from '../paths.mjs';
 
@@ -16,7 +18,7 @@ import { getDataRoot } from '../paths.mjs';
  * The artifact is a tree snapshot plus the dependency identity (`package-lock.json` hash); node_modules is not bundled
  * because ccmem's core runs on node built-ins and its optional embedding providers are not the daemon's critical path.
  */
-export const RELEASE_USAGE = 'ccmem admin release <build [--label <name>]|list [--json]|show <id> [--verify] [--json]>';
+export const RELEASE_USAGE = 'ccmem admin release <build [--label <name>]|list [--json]|show <id> [--verify] [--json]|use <id> [--restart]|rollback [--restart]>';
 
 /** The runnable entries a release must contain; everything else in a checkout is tests, docs or data. */
 const SOURCE_ENTRIES = ['scripts', 'bin', 'hooks', 'commands', 'package.json', 'package-lock.json', 'config.default.json'];
@@ -157,4 +159,158 @@ export async function cmdAdminStoreBackup(db, { dbPath, now = Date.now() } = {})
   db.exec(`VACUUM INTO '${target.replaceAll("'", "''")}'`);
   const info = await stat(target);
   return { path: target, bytes: info.size };
+}
+
+// --- release use / rollback (spec 2026-12-10-release-use-design.md) -----------------------------------------------
+
+const STATE_SCHEMA = 'ccmem-release-state-v1';
+const LAUNCHD_LABEL = 'com.ccmem.daemon';
+
+function statePath() {
+  return path.join(getDataRoot(), 'release-state.json');
+}
+function pluginLinkPath() {
+  return process.env.CCMEM_PLUGIN_LINK ?? path.join(os.homedir(), '.claude', 'plugins', 'ccmem');
+}
+function binLinkPath() {
+  return process.env.CCMEM_BIN_LINK ?? '/usr/local/bin/ccmem';
+}
+function launchAgentPath() {
+  return path.join(process.env.CCMEM_LAUNCHAGENT_DIR ?? path.join(os.homedir(), 'Library', 'LaunchAgents'), `${LAUNCHD_LABEL}.plist`);
+}
+function launchCtlBin() {
+  return process.env.CCMEM_LAUNCHCTL_BIN ?? 'launchctl';
+}
+
+async function linkTargetOrNull(linkPath) {
+  try {
+    return await readlink(linkPath);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null; // absent
+    if (error?.code === 'EINVAL') throw new Error(`release-link-not-symlink:${linkPath}`);
+    throw error;
+  }
+}
+
+function escapeXml(value) {
+  return String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+}
+
+/** Replace exactly the one daemon-main string a generated plist names; zero or several matches refuse. */
+function rewritePlistMain(text, newMain) {
+  const pattern = /<string>([^<]*scripts\/daemon\/main\.mjs)<\/string>/g;
+  const matches = [...text.matchAll(pattern)];
+  if (matches.length !== 1) throw new Error(`release-plist-ambiguous:${matches.length}`);
+  return text.replace(pattern, `<string>${escapeXml(newMain)}</string>`);
+}
+
+async function writeFileAtomic(target, text, mode = 0o644) {
+  const temp = `${target}.tmp-${randomUUID().slice(0, 8)}`;
+  await writeFile(temp, text, { mode });
+  await rename(temp, target);
+}
+
+async function switchLink(linkPath, target) {
+  const parent = path.dirname(linkPath);
+  if (!existsSync(parent)) throw new Error(`release-link-parent-missing:${parent}`);
+  const temp = `${linkPath}.tmp-${randomUUID().slice(0, 8)}`;
+  await symlink(target, temp);
+  try {
+    await rename(temp, linkPath);
+  } catch (error) {
+    await unlink(temp).catch(() => {});
+    throw error;
+  }
+}
+
+function kickstart() {
+  execFileSync(launchCtlBin(), ['kickstart', '-k', `gui/${process.getuid()}/${LAUNCHD_LABEL}`], { stdio: 'pipe' });
+}
+
+/**
+ * `release use <id>`: verify the release, record the current deployment, back up and rewrite the plist, switch the two
+ * symlinks, and (only with `--restart`) kickstart the daemon. A failure after the first mutation restores what it
+ * changed; the state file is written before any mutation so a crash still leaves a rollback target.
+ */
+export async function cmdAdminReleaseUse(id, { restart = false, now = Date.now() } = {}) {
+  const { dir, info } = await readBuild(id);
+  const mismatched = verifyRelease(dir, info);
+  if (mismatched.length !== 0) throw new Error(`release-invalid:${id}:${mismatched.slice(0, 3).join(',')}`);
+  const releaseMain = path.join(dir, 'scripts', 'daemon', 'main.mjs');
+  const releaseBin = path.join(dir, 'bin', 'ccmem');
+  if (!existsSync(releaseMain)) throw new Error(`release-incomplete:${id}:no-daemon`);
+  if (!existsSync(releaseBin)) throw new Error(`release-incomplete:${id}:no-bin`);
+
+  const plugin = pluginLinkPath();
+  const bin = binLinkPath();
+  const plist = launchAgentPath();
+  if (!existsSync(plist)) throw new Error(`release-plist-missing:${plist}`);
+  const pluginTarget = await linkTargetOrNull(plugin);
+  const binTarget = await linkTargetOrNull(bin);
+
+  const backups = path.join(getDataRoot(), 'release-backups');
+  await mkdir(backups, { recursive: true, mode: 0o700 });
+  const plistBackup = path.join(backups, `${now}.plist`);
+  const state = {
+    schema: STATE_SCHEMA,
+    at: new Date(now).toISOString(),
+    current: id,
+    previous: {
+      plugin: { path: plugin, target: pluginTarget },
+      bin: { path: bin, target: binTarget },
+      plist: { path: plist, backup: plistBackup }
+    }
+  };
+  await writeFile(statePath(), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+
+  const newText = rewritePlistMain(readFileSync(plist, 'utf8'), releaseMain);
+  try {
+    await copyFile(plist, plistBackup);
+    await writeFileAtomic(plist, newText);
+  } catch (error) {
+    await unlink(statePath()).catch(() => {});
+    throw error;
+  }
+
+  const switched = [];
+  try {
+    for (const [linkPath, target] of [[plugin, dir], [bin, releaseBin]]) {
+      await switchLink(linkPath, target);
+      switched.push([linkPath, target]);
+    }
+  } catch (error) {
+    // Put the plist and any already-switched link back before rethrowing.
+    await copyFile(plistBackup, plist).catch(() => {});
+    for (const [linkPath] of switched.reverse()) {
+      const previousTarget = linkPath === plugin ? pluginTarget : binTarget;
+      if (previousTarget === null) await unlink(linkPath).catch(() => {});
+      else await switchLink(linkPath, previousTarget).catch(() => {});
+    }
+    await unlink(statePath()).catch(() => {});
+    throw error;
+  }
+
+  if (restart) kickstart();
+  return { id, dir, plugin, bin, plist, restarted: restart };
+}
+
+/** `release rollback`: restore the deployment the last `use` recorded, then forget it (one step). */
+export async function cmdAdminReleaseRollback({ restart = false } = {}) {
+  if (!existsSync(statePath())) throw new Error('release-no-previous');
+  const state = JSON.parse(await readFile(statePath(), 'utf8'));
+  if (state?.schema !== STATE_SCHEMA || !state.previous) throw new Error('release-no-previous');
+  const { plugin, bin, plist } = state.previous;
+
+  for (const entry of [plugin, bin]) {
+    if (entry.target === null) {
+      await unlink(entry.path).catch((error) => { if (error?.code !== 'ENOENT') throw error; });
+    } else {
+      await switchLink(entry.path, entry.target);
+    }
+  }
+  if (!existsSync(plist.backup)) throw new Error(`release-backup-missing:${plist.backup}`);
+  await copyFile(plist.backup, plist.path);
+  await unlink(statePath());
+  if (restart) kickstart();
+  return { restored: { plugin: plugin.target, bin: bin.target, plist: plist.path }, restarted: restart };
 }

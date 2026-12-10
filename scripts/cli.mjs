@@ -1574,11 +1574,11 @@ try {
     if (args[1] === 'use') {
       const result = await cmdAdminReleaseUse(args[2], { restart });
       process.stdout.write(`ccmem: release ${result.id} in use (plugin -> ${result.plugin}, bin -> ${result.bin}, plist ${result.plist}${result.restarted ? ', restarted' : ''})\n`);
-      if (!result.restarted) process.stdout.write(`ccmem: restart the daemon with: launchctl kickstart -k gui/$(id -u)/com.ccmem.daemon\n`);
+      if (!result.restarted) process.stdout.write(`ccmem: reload the daemon with: launchctl bootout gui/$(id -u) ${result.plist} && launchctl bootstrap gui/$(id -u) ${result.plist}\n`);
     } else {
       const result = await cmdAdminReleaseRollback({ restart });
       process.stdout.write(`ccmem: previous deployment restored (plugin -> ${result.restored.plugin ?? 'absent'}, bin -> ${result.restored.bin ?? 'absent'}${result.restarted ? ', restarted' : ''})\n`);
-      if (!result.restarted) process.stdout.write('ccmem: restart the daemon with: launchctl kickstart -k gui/$(id -u)/com.ccmem.daemon\n');
+      if (!result.restarted) process.stdout.write(`ccmem: reload the daemon with: launchctl bootout gui/$(id -u) ${result.restored.plist} && launchctl bootstrap gui/$(id -u) ${result.restored.plist}\n`);
     }
   } else if (verb === 'admin' && args[0] === 'store' && args[1] === 'backup') {
     const result = await cmdAdminStoreBackup(getDb(), { dbPath: getDbPath() });

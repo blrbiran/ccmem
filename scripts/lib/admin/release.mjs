@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { copyFile, cp, mkdir, readFile, readdir, readlink, rename, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { accessSync, constants, closeSync, lstatSync, openSync, readFileSync as readFileSyncSync } from 'node:fs';
+import { copyFile, cp, lstat, mkdir, readFile, readdir, readlink, rename, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -7,6 +8,28 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { getDataRoot } from '../paths.mjs';
+
+/** Read a plist without following a symlink; a symlinked plist is refused (writing through it would replace the link). */
+function readPlistText(plist) {
+  if (lstatSync(plist).isSymbolicLink()) throw new Error(`release-plist-symlink:${plist}`);
+  const fd = openSync(plist, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    return readFileSyncSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Under test mode, never act on the default installation paths. A criterion that forgot an override must fail loudly. */
+function assertRedirected(plugin, bin, plist) {
+  if (process.env.CCMEM_TEST_MODE !== '1') return;
+  const realPlugin = path.join(os.homedir(), '.claude', 'plugins', 'ccmem');
+  const realBin = '/usr/local/bin/ccmem';
+  const realLaunchAgentDir = path.join(os.homedir(), 'Library', 'LaunchAgents');
+  if (plugin === realPlugin || bin === realBin || path.dirname(plist) === realLaunchAgentDir) {
+    throw new Error('release-use-real-path-refused');
+  }
+}
 
 /**
  * Issue #644 round eleven (master spec 2026-12-07 §9.16.D, S11-2): ccmem has no `dist` and is loaded from a working-tree
@@ -21,7 +44,7 @@ import { getDataRoot } from '../paths.mjs';
 export const RELEASE_USAGE = 'ccmem admin release <build [--label <name>]|list [--json]|show <id> [--verify] [--json]|use <id> [--restart]|rollback [--restart]>';
 
 /** The runnable entries a release must contain; everything else in a checkout is tests, docs or data. */
-const SOURCE_ENTRIES = ['scripts', 'bin', 'hooks', 'commands', 'package.json', 'package-lock.json', 'config.default.json'];
+const SOURCE_ENTRIES = ['scripts', 'bin', 'hooks', 'commands', '.claude-plugin', 'package.json', 'package-lock.json', 'config.default.json'];
 const BUILD_INFO = 'build-info.json';
 const BUILD_SCHEMA = 'ccmem-build-info-v1';
 
@@ -96,7 +119,10 @@ export async function cmdAdminReleaseBuild({ repoRoot = repoRootFromModule(), la
 }
 
 async function readBuild(id) {
+  // An id is a directory name under releases/; traversal or a separator is refused before any path is joined.
+  if (typeof id !== 'string' || !/^[A-Za-z0-9._-]+$/.test(id) || id === '.' || id === '..') throw new Error(`release-build-info-invalid:${id}`);
   const dir = path.join(releasesDir(), id);
+  if (path.dirname(dir) !== releasesDir()) throw new Error(`release-build-info-invalid:${id}`);
   const info = JSON.parse(await readFile(path.join(dir, BUILD_INFO), 'utf8'));
   if (info.schema !== BUILD_SCHEMA || info.id !== id) throw new Error(`release-build-info-invalid:${id}`);
   return { dir, info };
@@ -223,34 +249,71 @@ async function switchLink(linkPath, target) {
   }
 }
 
-function kickstart() {
-  execFileSync(launchCtlBin(), ['kickstart', '-k', `gui/${process.getuid()}/${LAUNCHD_LABEL}`], { stdio: 'pipe' });
+/**
+ * The plist on disk changed, so the loaded job must be re-read: `kickstart` restarts the job with the arguments launchd
+ * already has, which is the old daemon. Boot out (ignore "not loaded") and bootstrap the plist, as `admin daemon install`
+ * does; a bootstrap failure puts the caller's fallback plist back and loads it before rethrowing, so a failed switch does
+ * not leave the daemon down on the new plist.
+ */
+async function reloadDaemon(plistPath, fallbackPlist) {
+  const domain = `gui/${process.getuid()}`;
+  const launchctl = launchCtlBin();
+  try {
+    execFileSync(launchctl, ['bootout', domain, plistPath], { stdio: 'pipe' });
+  } catch {
+    // Not loaded (launchctl exit 3) is fine: bootstrap loads it either way.
+  }
+  try {
+    execFileSync(launchctl, ['bootstrap', domain, plistPath], { stdio: 'pipe' });
+  } catch (error) {
+    if (fallbackPlist && existsSync(fallbackPlist)) {
+      await copyFile(fallbackPlist, plistPath);
+      try {
+        execFileSync(launchctl, ['bootstrap', domain, plistPath], { stdio: 'pipe' });
+      } catch {
+        // The original error is the one worth reporting; the daemon may need `admin daemon install`.
+      }
+    }
+    throw error;
+  }
 }
 
 /**
- * `release use <id>`: verify the release, record the current deployment, back up and rewrite the plist, switch the two
- * symlinks, and (only with `--restart`) kickstart the daemon. A failure after the first mutation restores what it
- * changed; the state file is written before any mutation so a crash still leaves a rollback target.
+ * `release use <id>`: verify the release, back up and rewrite the plist, switch the two symlinks, then commit the state
+ * atomically. A refusal or a failure before the state commit leaves the previous deployment (and the old state) intact; a
+ * failure during the switch restores what it changed, or keeps the state so `rollback` can still reach the previous
+ * deployment.
  */
 export async function cmdAdminReleaseUse(id, { restart = false, now = Date.now() } = {}) {
   const { dir, info } = await readBuild(id);
   const mismatched = verifyRelease(dir, info);
   if (mismatched.length !== 0) throw new Error(`release-invalid:${id}:${mismatched.slice(0, 3).join(',')}`);
+  if ((info.missing ?? []).length !== 0) throw new Error(`release-incomplete:${id}:${(info.missing ?? []).join(',')}`);
   const releaseMain = path.join(dir, 'scripts', 'daemon', 'main.mjs');
   const releaseBin = path.join(dir, 'bin', 'ccmem');
   if (!existsSync(releaseMain)) throw new Error(`release-incomplete:${id}:no-daemon`);
-  if (!existsSync(releaseBin)) throw new Error(`release-incomplete:${id}:no-bin`);
+  try {
+    accessSync(releaseBin, constants.X_OK);
+  } catch {
+    throw new Error(`release-incomplete:${id}:bin-not-executable`);
+  }
 
   const plugin = pluginLinkPath();
   const bin = binLinkPath();
   const plist = launchAgentPath();
+  assertRedirected(plugin, bin, plist);
   if (!existsSync(plist)) throw new Error(`release-plist-missing:${plist}`);
   const pluginTarget = await linkTargetOrNull(plugin);
   const binTarget = await linkTargetOrNull(bin);
 
+  // Everything that can refuse runs before the first mutation.
+  const plistMode = lstatSync(plist).mode & 0o777;
+  const newText = rewritePlistMain(readPlistText(plist), releaseMain);
+
   const backups = path.join(getDataRoot(), 'release-backups');
   await mkdir(backups, { recursive: true, mode: 0o700 });
   const plistBackup = path.join(backups, `${now}.plist`);
+  await copyFile(plist, plistBackup);
   const state = {
     schema: STATE_SCHEMA,
     at: new Date(now).toISOString(),
@@ -261,14 +324,13 @@ export async function cmdAdminReleaseUse(id, { restart = false, now = Date.now()
       plist: { path: plist, backup: plistBackup }
     }
   };
-  await writeFile(statePath(), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+  const nextState = `${statePath()}.next`;
+  await writeFile(nextState, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
 
-  const newText = rewritePlistMain(readFileSync(plist, 'utf8'), releaseMain);
   try {
-    await copyFile(plist, plistBackup);
-    await writeFileAtomic(plist, newText);
+    await writeFileAtomic(plist, newText, plistMode);
   } catch (error) {
-    await unlink(statePath()).catch(() => {});
+    await unlink(nextState).catch(() => {});
     throw error;
   }
 
@@ -276,21 +338,25 @@ export async function cmdAdminReleaseUse(id, { restart = false, now = Date.now()
   try {
     for (const [linkPath, target] of [[plugin, dir], [bin, releaseBin]]) {
       await switchLink(linkPath, target);
-      switched.push([linkPath, target]);
+      switched.push(linkPath);
     }
   } catch (error) {
-    // Put the plist and any already-switched link back before rethrowing.
-    await copyFile(plistBackup, plist).catch(() => {});
-    for (const [linkPath] of switched.reverse()) {
+    let restored = true;
+    try { await copyFile(plistBackup, plist); } catch { restored = false; }
+    for (const linkPath of switched.reverse()) {
       const previousTarget = linkPath === plugin ? pluginTarget : binTarget;
-      if (previousTarget === null) await unlink(linkPath).catch(() => {});
-      else await switchLink(linkPath, previousTarget).catch(() => {});
+      try {
+        if (previousTarget === null) await unlink(linkPath);
+        else await switchLink(linkPath, previousTarget);
+      } catch { restored = false; }
     }
-    await unlink(statePath()).catch(() => {});
+    if (restored) await unlink(nextState).catch(() => {});
+    else await rename(nextState, statePath()).catch(() => {});
     throw error;
   }
 
-  if (restart) kickstart();
+  await rename(nextState, statePath());
+  if (restart) await reloadDaemon(plist, plistBackup);
   return { id, dir, plugin, bin, plist, restarted: restart };
 }
 
@@ -301,16 +367,20 @@ export async function cmdAdminReleaseRollback({ restart = false } = {}) {
   if (state?.schema !== STATE_SCHEMA || !state.previous) throw new Error('release-no-previous');
   const { plugin, bin, plist } = state.previous;
 
-  for (const entry of [plugin, bin]) {
-    if (entry.target === null) {
-      await unlink(entry.path).catch((error) => { if (error?.code !== 'ENOENT') throw error; });
-    } else {
-      await switchLink(entry.path, entry.target);
-    }
-  }
+  // Verify everything before the first mutation: a rollback must not half-restore.
   if (!existsSync(plist.backup)) throw new Error(`release-backup-missing:${plist.backup}`);
+  for (const entry of [plugin, bin]) {
+    if (entry.target === null) continue;
+    const target = await lstat(entry.target).catch(() => null);
+    if (!target) throw new Error(`release-target-missing:${entry.target}`);
+  }
+
   await copyFile(plist.backup, plist.path);
+  for (const entry of [plugin, bin]) {
+    if (entry.target === null) await unlink(entry.path).catch((error) => { if (error?.code !== 'ENOENT') throw error; });
+    else await switchLink(entry.path, entry.target);
+  }
   await unlink(statePath());
-  if (restart) kickstart();
+  if (restart) await reloadDaemon(plist.path, null);
   return { restored: { plugin: plugin.target, bin: bin.target, plist: plist.path }, restarted: restart };
 }

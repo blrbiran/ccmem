@@ -27,12 +27,15 @@ function sourceTree(marker) {
   mkdirSync(path.join(root, 'bin'), { recursive: true });
   mkdirSync(path.join(root, 'hooks'), { recursive: true });
   mkdirSync(path.join(root, 'commands'), { recursive: true });
+  mkdirSync(path.join(root, '.claude-plugin'), { recursive: true });
   writeFileSync(path.join(root, 'scripts', 'cli.mjs'), `// cli ${marker}\n`);
   writeFileSync(path.join(root, 'scripts', 'daemon', 'main.mjs'), `// daemon ${marker}\n`);
-  writeFileSync(path.join(root, 'bin', 'ccmem'), '#!/bin/sh\n');
+  writeFileSync(path.join(root, 'bin', 'ccmem'), '#!/bin/sh\n', { mode: 0o755 });
   writeFileSync(path.join(root, 'hooks', 'hook.json'), '{}\n');
   writeFileSync(path.join(root, 'commands', 'save.md'), '# save\n');
+  writeFileSync(path.join(root, '.claude-plugin', 'plugin.json'), '{"name":"ccmem"}\n');
   writeFileSync(path.join(root, 'package.json'), '{"name":"ccmem"}\n');
+  writeFileSync(path.join(root, 'package-lock.json'), '{}\n');
   writeFileSync(path.join(root, 'config.default.json'), '{}\n');
   return root;
 }
@@ -101,14 +104,19 @@ test('use B then rollback returns plugin, bin and plist to A (A->B->A drill)', a
   const inUse = readFileSync(w.plist, 'utf8');
   assert.match(inUse, new RegExp(`<string>${b.dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/scripts/daemon/main\\.mjs</string>`));
   assert.doesNotMatch(inUse, new RegExp(w.checkout.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-  assert.equal(readFileSync(w.log, 'utf8').trim().split('\n').length, 1);
+  // A plist change needs bootout + bootstrap (kickstart would restart the job with the old arguments).
+  const reloadLines = readFileSync(w.log, 'utf8').trim().split('\n');
+  assert.equal(reloadLines.length, 2);
+  assert.match(reloadLines[0], /^bootout gui\/\d+ /);
+  assert.match(reloadLines[1], /^bootstrap gui\/\d+ /);
+  assert.match(reloadLines[1], new RegExp(w.plist.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 
   const rolled = w.run('rollback', '--restart');
   assert.equal(rolled.status, 0, rolled.stderr);
   assert.equal(readlinkSync(w.pluginLink), w.checkout);
   assert.equal(readlinkSync(w.binLink), path.join(w.checkout, 'bin', 'ccmem'));
   assert.match(readFileSync(w.plist, 'utf8'), new RegExp(w.checkout.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-  assert.equal(readFileSync(w.log, 'utf8').trim().split('\n').length, 2);
+  assert.equal(readFileSync(w.log, 'utf8').trim().split('\n').length, 4);
   // One-step rollback: a second rollback has nothing recorded.
   const twice = w.run('rollback');
   assert.notEqual(twice.status, 0);
@@ -144,7 +152,29 @@ test('use refuses a plist that names zero or two daemon mains', async () => {
   assert.equal(readlinkSync(w.pluginLink), w.checkout);
 });
 
-test('use refuses a link path that is a real directory, not a symlink', async () => {
+test('use refuses a release built without the plugin manifest', async () => {
+  const w = world();
+  const src = sourceTree('C');
+  rmSync(path.join(src, '.claude-plugin'), { recursive: true, force: true });
+  const c = await cmdAdminReleaseBuild({ repoRoot: src, now: 1_900_000_005_000, label: 'c' });
+  const r = w.run('use', c.id);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /release-incomplete/);
+  assert.equal(readlinkSync(w.pluginLink), w.checkout);
+});
+
+test('test mode refuses the default installation paths before touching anything', async () => {
+  const b = await cmdAdminReleaseBuild({ repoRoot: sourceTree('D'), now: 1_900_000_006_000, label: 'd' });
+  const home = mkdtempSync(path.join(tmpdir(), 'ccmem-fake-home-'));
+  const env = { ...process.env, CCMEM_TEST_MODE: '1', CCMEM_DATA_ROOT: dataRoot, HOME: home };
+  delete env.CCMEM_PLUGIN_LINK;
+  delete env.CCMEM_BIN_LINK;
+  delete env.CCMEM_LAUNCHAGENT_DIR;
+  const r = spawnSync(process.execPath, ['--no-warnings', '--experimental-sqlite', CLI, 'admin', 'release', 'use', b.id], { cwd: dataRoot, env, encoding: 'utf8' });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /release-use-real-path-refused/);
+});
+  test('use refuses a link path that is a real directory, not a symlink', async () => {
   const w = world();
   const b = await cmdAdminReleaseBuild({ repoRoot: sourceTree('B'), now: 1_900_000_004_000, label: 'b' });
   const realDir = mkdtempSync(path.join(tmpdir(), 'ccmem-real-dir-'));

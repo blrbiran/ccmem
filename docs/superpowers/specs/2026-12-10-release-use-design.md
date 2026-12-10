@@ -31,9 +31,12 @@ A switch, in order:
    changed yet, because the rewrite is the first mutation after the backup).
 5. **Switch the two symlinks atomically**: create a sibling `.<name>.tmp-<uuid>` symlink and `rename` it over the
    link, so no reader sees a missing link. A link path that does not exist is created.
-6. **`--restart` only**: run `launchctl kickstart -k gui/<uid>/com.ccmem.daemon` through `CCMEM_LAUNCHCTL_BIN`. Without
-   the flag nothing is restarted and the command prints the exact restart command. `release use` never calls the
+6. **`--restart` only**: `launchctl bootout gui/<uid> <plist>` (ignoring "not loaded") then
+   `launchctl bootstrap gui/<uid> <plist>`, through `CCMEM_LAUNCHCTL_BIN`. A bootstrap failure restores the previous
+   plist and loads that one before rethrowing, so a failed switch does not leave the daemon down on the new plist.
+   Without the flag nothing is restarted and the command prints the exact two commands. `release use` never calls the
    daemon CLI's `restart`: that path re-renders the plist from the current checkout and would undo the switch.
+   `kickstart -k` is not enough: launchd restarts the job with the arguments it already loaded, which is the old daemon.
 
 `release rollback` restores the state recorded by the last `use`: the two links return to their recorded targets (or
 are removed if they did not exist) and the plist is restored from its backup; `--restart` behaves as above. Rollback
@@ -45,9 +48,9 @@ refuses when there is no recorded previous state (`release-no-previous`).
   a failure in step 5 restores the already-rewritten plist before rethrowing.
 - The current release is never deleted by a switch; rollback points at a previous recorded deployment, not a guess.
 - A→B→A drill (temp dirs, fake `launchctl`): build A, build B with a marker file, `use B --restart`, assert the plugin
-  link, the bin link and the plist all name B and the fake launchctl was invoked once; `rollback --restart`, assert all
-  three name A again and the launchctl count is two. Mutation: skip the plist rewrite → the drill's plist assertion is
-  red; skip the state write → rollback refuses, red.
+  link, the bin link and the plist all name B and the fake launchctl saw `bootout` then `bootstrap` naming the plist;
+  `rollback --restart`, assert all three name A again and the launchctl sequence repeats. Mutation: skip the plist
+  rewrite → the drill's plist assertion is red; skip the state write → rollback refuses, red.
 - A stale `release use` after someone else switched: `release-state.json` holds the *current* previous, so a rollback
   goes to the deployment the state records, not to an older one. A concurrent switch is outside this design (ccmem's
   daemon lock is the system's single-writer mechanism and `release use` is a human action).

@@ -430,7 +430,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-11，Orca 会话 `f0c32a3b`：Orca S14-1 目录按需读已合入并复测，跨仓顺序仍以 master spec §9.17.H 为准。`ccmem export --json`／`orca-correction`／`work.memory` 边界照旧。本轮未改本仓产品、生产库、daemon、plist 或链接。只读 view 与假 supervisor 仅覆盖 SQL 子集和发布顺序。S14-3 保持同步写，首条持久接纳之前先证旧 CLI、wrapper、已加载 job 的排他，并以真实 A→B→A 分别核 desired、loaded、process、build。`recordWriteHistory` intake 仍未实现，`consumeOwnedWrite` 无生产调用方。跨会话同 hash 顺序、提交收据和关闸排空仍待验。#661 非加法迁移需独立评审，#662 只读结论照旧。
+- 2026-12-11，Orca 会话 `ee3ad0ac`：S14-1 已合入并复测；跨仓顺序见 Orca master spec §9.17.H 与其 handoff。本轮本仓只有只读入口核对和本条更新；未触碰生产库、daemon、plist 或链接。旧入口排他清单不能漏同标签 `daemon install/uninstall`、`release rollback --restart`、fallback wrapper 隐式重拉（`scripts/lib/admin/{daemon,release}.mjs`、`scripts/lib/tier15.mjs`）；SQL view 和假 supervisor 不证真机排他。用确切旧构建在私有夹具先做接触 B 的正控及拒绝判据，再由独立真环境 A→B→A 分别核 desired、loaded、process、build。S14-3 保持同步写；`recordWriteHistory` intake 未实现，`consumeOwnedWrite` 无生产调用方；同 hash 顺序、收据与关闸排空未验。`export --json`／`orca-correction`／`work.memory` 边界、#661／#662 结论照旧。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

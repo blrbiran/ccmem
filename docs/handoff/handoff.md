@@ -430,7 +430,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-11，Orca 会话 `ee3ad0ac`：S14-1、S14-2 报告绑定与 opt-in 证据读会话均在 Orca 本地 main；本仓仍无产品改动，未动生产库、daemon、plist 或链接。**排他已有一条可执行反例**：Orca `docs/research/2026-12-11-ccmem-legacy-stop-exclusion.mjs` 在私有 SQLite＋mock signal 下，旧 `6ebaecf` 的 unmanaged `stop` 读到 A 后在 ESRCH 窗口删掉后继 B 的锁行、留下悬空 epoch；当前版拒绝并保留 B 行与 epoch。**仍未验**：旧/当前 `install`／`uninstall` 都缺 stop/restart 的同数据根拒绝门，可 bootout 同标签别的数据根；wrapper 隐式重拉、release rollback、已加载 job 与真 launchd A→B→A 也开放。先给当前 install/uninstall 补同根拒绝（防御性、仍是产品决定）或走独立服务身份；两件都需下一轮裁决。`recordWriteHistory` 保持同步，intake 未激活；同 hash 顺序、收据与关闸排空未验。`export --json`／`orca-correction`／`work.memory` 边界、#661／#662 结论照旧。
+- 2026-12-11，Orca 会话 `ee3ad0ac`：S14-1 与 S14-2 opt-in 客户端已合入 Orca `main`；配对与 repin 状态见 Orca handoff §3.最新。本仓只改交接，未动生产库、daemon、plist 或链接。Orca `docs/research/2026-12-11-ccmem-legacy-stop-exclusion.mjs` 的私有 SQLite＋mock-signal 对照：旧 unmanaged `stop` 在 ESRCH 后丢掉后继锁行，当前版拒绝并保留锁行与 epoch。这不是旧入口排他证明；`install`／`uninstall` 缺同数据根拒绝的发现来自源码核对，wrapper 隐式重拉、release rollback、已加载 job 和真 launchd A→B→A 仍待证。先按 Orca `docs/superpowers/specs/2026-12-10-ccmem-supervisor-qualification-design.md` 盘齐并验证保留入口，不能排除旧管理入口就不激活 intake；`recordWriteHistory` 保持同步，同 hash 顺序、收据与关闸排空未验。`export --json`／`orca-correction`／`work.memory` 边界及 #661／#662 结论照旧。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

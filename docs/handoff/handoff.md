@@ -430,7 +430,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-11，Orca 会话 `cf39e14b`：#644／#656 发布恢复候选 `fix/644-release-recovery` 只做隔离见证和设计，当前产品未改。真实 `release use`／`rollback` 子进程在假 supervisor 的 bootout／bootstrap 停点的观察：`use` 先发布 v1，bootout 后重发把 previous 从 B 改成 A；`rollback` 先删 v1，bootout 后重发 `release-no-previous`。它不证明已实现恢复。fixture 自身另有安全评审，未过不合。旧 unmanaged `stop` 的 mock 对照仍成立；旧 `install`／`uninstall`、wrapper、loaded job、真 launchd A→B→A 与 writer exclusion 未证。**仍保同步 `recordWriteHistory`，未碰真实数据根、daemon、plist 或链接。** Orca 的 S14 只读端和总方案见其 §3.最新／master §9.18；`export --json`／`orca-correction`／`work.memory` 边界及 #661／#662 不变。
+- 2026-12-12，Orca 会话 `48287286`：#685 经复审的完整暂存补丁在 `ccmem-wt/685-release-publication-20261211`（独占 claim、完整暂存后发布、精确文件集；保留安全的旧 v1 读路径）；A10 测试时钟修复在 `ccmem-wt/a10-timeout-test-20261212`，两补丁的私有组合克隆门 1,648 过、0 跳，命令见 Orca §3.最新。**没提交或合入**：Qoder `post-commit` 已重现，运行去向不明，隔离 hook 的尝试被拒，留人处理。#686 的 `fix/644-release-recovery` 仍只证 fake supervisor 中断：重发 use 会改掉 previous，重发 rollback 报 `release-no-previous`；未实现恢复，真实加载身份、旧 install/uninstall/wrapper 排他未验。#656 保同步 `recordWriteHistory`，未动真数据根、daemon、plist、安装链接或对外接口。S14 见 Orca §3.最新；#661/#662 口径不变。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

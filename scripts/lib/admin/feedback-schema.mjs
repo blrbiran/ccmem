@@ -1,10 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
 import { ensureSchema, getSchemaVersion, latestMigrationVersion } from '../db.mjs';
 
-function normalize(sql) {
+export function normalizeSchemaSql(sql) {
   // Keep quoted bytes intact and skip only SQLite layout and comments. JavaScript's \s would also skip U+00A0,
   // which SQLite accepts inside a column name.
-  return sql.match(/--[^\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|\w+|[^ \t\n\f\r]/g)
+  return (sql.match(/--[^\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|\w+|[^ \t\n\f\r]/g) ?? [])
     .filter((token) => !token.startsWith('--') && !token.startsWith('/*'))
     .map((token) => /^\w/.test(token) ? token.toLowerCase() : token)
     .join(' ');
@@ -48,8 +48,8 @@ const SHIPPED_TASKS_WITH_STATUS_CHECK = `CREATE TABLE tasks (
 )`;
 
 const KNOWN_LEGACY_SHAPES = {
-  memory_feedback: [normalize(DESIGN_DOC_FEEDBACK_WITH_AGENT)],
-  tasks: [normalize(SHIPPED_TASKS_WITH_STATUS_CHECK)]
+  memory_feedback: [normalizeSchemaSql(DESIGN_DOC_FEEDBACK_WITH_AGENT)],
+  tasks: [normalizeSchemaSql(SHIPPED_TASKS_WITH_STATUS_CHECK)]
 };
 
 const LEGACY_MESSAGES = {
@@ -63,24 +63,19 @@ const LEGACY_MESSAGES = {
 };
 
 function tableDefinition(db, table) {
-  const sql = db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table)?.sql;
-  return sql ? normalize(sql) : null;
+  const sql = db.prepare("SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = ?").get(table)?.sql;
+  return sql ? normalizeSchemaSql(sql) : null;
 }
 
-/** One in-memory reference for both tables: the shipped migrations are the "expected" side for each comparison. */
-function shippedDefinitions() {
+/** Build one migrated reference for both tables. The caller owns the open connection. */
+export function buildMigrationSchemaReference() {
   const reference = new DatabaseSync(':memory:');
   try {
     ensureSchema(reference);
-    const expected = {};
-    for (const table of Object.keys(KNOWN_LEGACY_SHAPES)) {
-      const sql = tableDefinition(reference, table);
-      if (!sql) throw new Error(`migrations did not create ${table}`);
-      expected[table] = sql;
-    }
-    return expected;
-  } finally {
+    return reference;
+  } catch (error) {
     reference.close();
+    throw error;
   }
 }
 
@@ -104,11 +99,16 @@ function describeShape(db, table, expected, pending) {
 }
 
 /** Both `memory_feedback` and `tasks` shape verdicts for `admin diagnose --migrations`. */
-export function describeMigrationSchemas(db) {
+export function describeMigrationSchemas(db, reference) {
   const pending = getSchemaVersion(db) !== latestMigrationVersion();
-  const expected = pending ? {} : shippedDefinitions();
-  return {
-    memory_feedback_schema: describeShape(db, 'memory_feedback', expected.memory_feedback, pending),
-    tasks_schema: describeShape(db, 'tasks', expected.tasks, pending)
-  };
+  const ownedReference = !pending && !reference ? buildMigrationSchemaReference() : null;
+  try {
+    return Object.fromEntries(Object.keys(KNOWN_LEGACY_SHAPES).map((table) => {
+      const expected = pending ? null : tableDefinition(reference ?? ownedReference, table);
+      if (!pending && !expected) throw new Error(`migrations did not create ${table}`);
+      return [`${table}_schema`, describeShape(db, table, expected, pending)];
+    }));
+  } finally {
+    ownedReference?.close();
+  }
 }

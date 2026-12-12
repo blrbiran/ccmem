@@ -12,11 +12,11 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATIONS_DIR = path.resolve(HERE, '../migrations');
 const require = createRequire(import.meta.url);
 const BACKUP_DEDUPE_WINDOW_MS = 60_000;
-const FTS_TRIGGER_SQL = {
+export const FTS_TRIGGER_SQL = Object.freeze({
   memories_ai: 'CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN INSERT INTO memories_fts(rowid, content) VALUES (new.id, new.content); END',
   memories_ad: 'CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN DELETE FROM memories_fts WHERE rowid = old.id; END',
   memories_au: 'CREATE TRIGGER memories_au AFTER UPDATE OF content ON memories BEGIN DELETE FROM memories_fts WHERE rowid = old.id; INSERT INTO memories_fts(rowid, content) VALUES (new.id, new.content); END'
-};
+});
 const FTS_TRIGGER_NAMES = Object.keys(FTS_TRIGGER_SQL);
 // These are the complete trigger bodies shipped in the early ccmem designs.
 const LEGACY_FTS_TRIGGER_SQL = {

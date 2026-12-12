@@ -430,7 +430,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-12，Orca 会话 `3c05d44a`：#685 的已评审补丁现核仍在 `ccmem-wt/685-release-publication-20261211` 的暂存区；A10 在 `ccmem-wt/a10-timeout-test-20261212`，是未暂存的 `llm-failover.test.mjs` 改动。前轮组合克隆门（1,648 过、0 跳）见 Orca §3.上一轮 `48287286`，本轮未重跑、未合入。Qoder `post-commit` 现核仍在，不运行或绕过，留人处理。#686 仍只证 fake supervisor 中断（重发 use 可覆盖 previous；rollback 可报 `release-no-previous`），真实加载身份／旧入口排他未验；#656 保同步 `recordWriteHistory`。#661/#635 先识别旧库的非标准 CHECK，不普迁；#662 先只读盘点，手工备份不清理。#684 当前仍是 Node 24 夹具问题。其余复核及 S14 见 Orca §3.最新。未触真库、daemon、plist 或安装入口。
+- 2026-12-12，Orca 会话 `1c853cf1`：#635/#661 的**未合入**只读诊断补丁在 `/tmp/ccmem-635-661-20261212094633-71950/task-1.patch`（同目录 clone 的 `docs/superpowers/specs/2026-12-12-legacy-feedback-check-diagnostics-design.md` §9 与 `.superpowers/sdd/2026-12-12-legacy-check-diagnostics/task-1-report.md`）。`admin diagnose --migrations` 候选区分标准、待迁移、具名旧 `CHECK` 和未知漂移；不普迁、不改历史数据，缺任务表／列时不伪报超时计数。独立设计与代码复核通过；在 `update handoff` 基线的隔离 clone 上，`TMPDIR=/tmp env -u CCMEM_CONFIG_PATH -u CCMEM_CLAUDE_P_COMMAND -u ANTHROPIC_API_KEY -u OPENAI_API_KEY npm test -- --test-concurrency=2` exit 0、1,623 过／0 跳，先红及九个变异在报告中。Qoder `post-commit` 仍在，未运行或绕过，候选、本交接均未提交到本仓。#685 与 A10 仍各在 `ccmem-wt/685-release-publication-20261211`（暂存）／`ccmem-wt/a10-timeout-test-20261212`（未暂存），前轮组合 1,648 过未重跑。#686 只见假 supervisor 中断（重发 use 可覆盖 previous；rollback 可报 `release-no-previous`），旧入口排他与实际加载身份未证；#656 保同步 `recordWriteHistory`。#662 只盘点，#684 仍是 Node 24 夹具问题。未触真库、daemon、plist、安装或真模型。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

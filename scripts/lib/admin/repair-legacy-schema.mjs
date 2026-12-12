@@ -117,7 +117,8 @@ function hasValidMigrationLedger(db) {
       AND typeof(applied_at) = 'integer' AND typeof(description) = 'text'
       AND applied_by IN ('ccmem-cli', 'manual', 'upgrade-script') AS valid
     FROM main.schema_migrations
-    WHERE to_version >= 24 OR typeof(to_version) <> 'integer'
+    WHERE to_version >= 24 OR from_version > 24
+      OR typeof(to_version) <> 'integer' OR typeof(from_version) <> 'integer'
     LIMIT 2
   `).all();
   return entries.length === 1 && entries[0].valid === 1;

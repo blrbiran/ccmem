@@ -430,7 +430,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-12，Orca 会话 `48287286`：#685 经复审的完整暂存补丁在 `ccmem-wt/685-release-publication-20261211`（独占 claim、完整暂存后发布、精确文件集；保留安全的旧 v1 读路径）；A10 测试时钟修复在 `ccmem-wt/a10-timeout-test-20261212`，两补丁的私有组合克隆门 1,648 过、0 跳，命令见 Orca §3.最新。**没提交或合入**：Qoder `post-commit` 已重现，运行去向不明，隔离 hook 的尝试被拒，留人处理。#686 的 `fix/644-release-recovery` 仍只证 fake supervisor 中断：重发 use 会改掉 previous，重发 rollback 报 `release-no-previous`；未实现恢复，真实加载身份、旧 install/uninstall/wrapper 排他未验。#656 保同步 `recordWriteHistory`，未动真数据根、daemon、plist、安装链接或对外接口。S14 见 Orca §3.最新；#661/#662 口径不变。
+- 2026-12-12，Orca 会话 `3c05d44a`：#685 的已评审补丁现核仍在 `ccmem-wt/685-release-publication-20261211` 的暂存区；A10 在 `ccmem-wt/a10-timeout-test-20261212`，是未暂存的 `llm-failover.test.mjs` 改动。前轮组合克隆门（1,648 过、0 跳）见 Orca §3.上一轮 `48287286`，本轮未重跑、未合入。Qoder `post-commit` 现核仍在，不运行或绕过，留人处理。#686 仍只证 fake supervisor 中断（重发 use 可覆盖 previous；rollback 可报 `release-no-previous`），真实加载身份／旧入口排他未验；#656 保同步 `recordWriteHistory`。#661/#635 先识别旧库的非标准 CHECK，不普迁；#662 先只读盘点，手工备份不清理。#684 当前仍是 Node 24 夹具问题。其余复核及 S14 见 Orca §3.最新。未触真库、daemon、plist 或安装入口。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

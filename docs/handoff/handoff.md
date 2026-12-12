@@ -432,7 +432,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-12，Orca 会话 `44622c44`：#635/#661 的**未应用**只读候选仍在 `/tmp/ccmem-635-661-20261212094633-71950/task-1.patch`，报告见同目录 clone 的 `.superpowers/sdd/2026-12-12-legacy-check-diagnostics/task-1-report.md`。在 `docs(readme): cover source install, agent support and failover` 基线，`git apply --check` 通过；私有 `/private/tmp/ccmem-1212-recheck.afkbjb97/repo` 应用后，以 Node `/usr/local/bin/node` 通过 `sh scripts/run-tests.sh --test-concurrency=2 tests/integration/judgment-write-schema-drift-635.test.mjs` 定向 11 过／0 跳（同目录 `targeted.log`），上一轮全门 1,623 过另见报告。未做普迁或动真库。README 提交前漏核 Qoder：默认路径的 `post-commit` 可执行，该次钩子实际去向未确认；此后不再提交或绕过，本交接留工作区。#685/A10 仍在原候选，前轮组合 1,648 过未重跑。#686 的真实加载与旧入口排他仍缺，#656 保同步 `recordWriteHistory`。SyncSkill #687 制品摘要已快进本地 main，已装 CLI 未换。Orca 状态看其 §3.最新。
+- 2026-12-12，Orca 会话 `b64adddc`：#635/#661 只读诊断已合入 `fix(diagnose): identify known legacy table constraints (#635 #661)`，本机 `admin diagnose --migrations --json` 两表均 `match`，未修表或普迁；显式修复计划与未合候选见 Orca §3 最新。#684 Node 24 夹具、#525 排障、#507 不猜改历史计数一同合入，Node 24.22.3 `sh scripts/run-tests.sh --test-concurrency=2 --test-reporter=tap tests/unit/*.test.mjs tests/integration/*.test.mjs` 合后 1,623 过／0 跳（`/tmp/ccmem-small-batch.zwiqBB/main-exact-full.log`）；Node 22 定点 #684 1/1。原 launchd job 缺失，`admin store backup` 后快照 0600 且 `quick_check` ok，再用原安装 `admin daemon start`；新抽取成功且到期队列归零，失联根因未证，未用 `release use`。经人授权备份并移除 `post-commit`，`post-checkout` 未动。#685/A10 未合；#686 排他门仍缺，#656 保同步 `recordWriteHistory`。SyncSkill CLI 已换装、Orca 已部署；见 Orca §3 最新。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

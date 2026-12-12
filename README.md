@@ -1,49 +1,29 @@
 # ccmem
 
-Cross-session memory for Claude Code, Codex CLI, and oh-my-pi (OMP), backed by SQLite.
-
-ccmem stores reusable facts, rules, and episodes, injects relevant context into future sessions, and optionally runs a background daemon for heavier maintenance and synthesis tasks.
+Cross-session memory for Claude Code, Codex CLI, oh-my-pi (OMP), and pi. ccmem keeps reusable facts, rules and
+episodes in a local SQLite database and brings relevant context into later sessions. An optional daemon can extract
+memories from session transcripts and run maintenance in the background.
 
 ## Requirements
 
-- Claude Code (primary), and optionally Codex CLI or OMP (see below)
-- Node.js 22.5+
-- macOS if you want `ccmem admin daemon install` (the current daemon installer targets `launchd`)
+- At least one supported agent. Claude Code loads the plugin, and Codex, OMP and pi use the [agent installers](#codex-cli-omp-and-pi).
+- Node.js 22.5+ with `node:sqlite`. FTS5 enables full-text search. Builds without it use a simpler text search.
+- macOS for `ccmem admin daemon install`, which uses `launchd`.
 
-ccmem uses Node's built-in `node:sqlite`. The required Node flags are handled by the launcher, hooks, and daemon startup paths.
-
-## Installation
-
-### Official Claude Code marketplace
-
-If `ccmem` is listed in the official Claude Code marketplace, install it from Claude Code with `/plugin install` and select the marketplace entry for `ccmem`.
-
-The exact slug is controlled by Claude Code's marketplace listing UI, so use the install target shown there.
-
-### Community marketplace
-
-If you are testing a community listing instead:
-
-```text
-/plugin marketplace add anthropics/claude-plugins-community
-/plugin install @claude-community/ccmem
-```
-
-### Temporary local debugging
-
-To load the plugin directly from a local checkout for development:
+## Install from source
 
 ```bash
-claude --plugin-dir /absolute/path/to/ccmem
+git clone https://github.com/blrbiran/ccmem.git
+cd ccmem
+export PATH="$PWD/bin:$PATH"
+ccmem --help
 ```
 
-If you also want to run the `ccmem` CLI directly from your shell while iterating, add the launcher to a directory on your `PATH`:
+The `PATH` change above applies to the current shell. To load the Claude Code plugin from this checkout, run
+`claude --plugin-dir "$PWD"` while in the `ccmem` directory. For Codex, OMP or pi, run the matching `ccmem install`
+command below and start a new agent session.
 
-```bash
-ln -sf /absolute/path/to/ccmem/bin/ccmem /usr/local/bin/ccmem
-```
-
-The launcher supports symlink-based installs.
+For OpenAI embeddings or local Transformers, run `npm ci` in the checkout to install the optional provider packages.
 
 ## What gets installed
 
@@ -152,14 +132,15 @@ embedding call fails, retrieval falls back to lexical and says so on stderr.
 `ollama` talks to a local Ollama server (`ollama pull bge-m3`, then `embedding.provider: "ollama"` with
 `embedding.ollama_model`). Its keys are `ollama_base_url` (default `http://localhost:11434`), `ollama_model`
 (required: there is no pinned default, so the model you pull is the model used) and `ollama_dim` (a guess only; the
-dimension the server reports on the first embed wins). `ollama_timeout_ms` bounds each call. `remote_host` is read
-by the `transformers-local` provider when its model lives behind a remote inference server; both keys are declared in
-`config.default.json` now, so `admin diagnose --config` does not report them as unknown.
+dimension the server reports on the first embed wins). `ollama_timeout_ms` bounds each call, and `ollama_keep_alive`
+(default `"30m"`) controls how long Ollama keeps the model loaded after a call. `remote_host` is for the
+`transformers-local` provider when its model lives behind a remote inference server.
 
 ### Scheduled maintenance
 
 ```bash
-ccmem admin cron list [--issues] [--history <task>] [--limit N]
+ccmem admin cron list --issues
+ccmem admin cron list --history 10 --task summarize_pending
 ccmem admin cron run daily_maintenance   # queue one task now
 ccmem admin retrieval-check [--corpus <path>] [--k 1,3,5]
 ccmem admin recall-report [--days N] [--top N] [--by-agent] [--json]
@@ -175,11 +156,9 @@ subcommand is refused with exit 64 and a usage line rather than exiting 0 in sil
 
 `contradiction_audit` sends candidate pairs to the model in batches and spends at most
 `contradiction.audit.max_llm_calls_per_week` calls (default 700) per week, retries and manual runs included; the next
-run continues from where the last one stopped (a cursor in `config_kv`), so a large store is covered over several weeks
-instead of re-paying the same first batches. A batch that fails is skipped and counted; three failures in a row, or a
-backend that cannot run, stop the pass. The fact-supersession resolver runs over the stored alerts either way. A run
-with any failed batch ends `failed` (`cron list --issues` names it) and its `contradiction_audit_run` audit carries
-`failed_batches` and `stopped`.
+run puts recently injected memories first and tracks which pairs it has already sent. A failed batch is retried once
+on a later run and counted if it fails again. The fact-supersession resolver runs over the stored alerts either way.
+The audit row `contradiction_audit_run` records failures and whether the pass stopped.
 
 Prune old task rows with explicit age limits. The command previews by default; `--apply` makes a database backup before deleting eligible rows:
 
@@ -230,7 +209,9 @@ writes); `--json` prints the whole result.
 
 Claude Code uses the plugin. Codex, OMP and pi are wired in with an explicit install command; the data root stays `~/.claude/ccmem/` (or `CCMEM_DATA_ROOT`).
 
-The `node` binary recorded in the installed hooks/extension is the one that ran `ccmem install` (`process.execPath`), so run it with the Node you want them to use.
+The installer uses `CCMEM_INSTALL_NODE_PATH` when it names an existing binary. Otherwise it looks for a usable
+stable Node path before falling back to the Node that runs `ccmem install`. If an upgrade removes the recorded path,
+`ccmem admin diagnose` reports the affected agent so you can reinstall its hooks.
 
 ### Codex
 
@@ -284,7 +265,12 @@ ccmem admin llm approve        # in a terminal; a script must add --yes
 ccmem admin llm reject
 ```
 
-- When a backend is exhausted (usage limit or a long retry-after), ccmem opens a failover proposal and shows a notice in the context file and at session start. The notice tells the agent to pass the question to you and not to approve it itself. It never switches backend without `ccmem admin llm approve`; returning to the preferred backend after its reset time is automatic. Short claude 429s are plain rate limits, not exhaustion.
+- When a backend reaches its usage limit, ccmem proposes a switch and shows a notice in the context file and at
+  session start. A quota-driven switch requires `ccmem admin llm approve`. The daemon returns to its preferred backend
+  after the reset time. A short HTTP 429 response is handled as a rate limit.
+- If the preferred backend repeatedly fails for reasons other than quota, the daemon can temporarily switch to an
+  available backend in `llm.backend_order` and retry the preferred one later. `ccmem admin llm status` shows that
+  failover. Set `llm.failover_on_unhealthy` to `false` to disable it.
 - `ccmem admin llm approve` refuses (exit 77) when stdin is not a terminal, so an agent's shell call cannot approve a possibly paid backend; pass `--yes` to approve from a script. Approving also runs at once the queued tasks that were waiting for the exhausted backend's reset.
 - After changing `llm.backend`, re-run `ccmem admin daemon install`; until then `daemon status` reports PATH as `benign_changed`.
 - Known gap: the Codex summarizer still loads `$CODEX_HOME/AGENTS.md`.
@@ -371,5 +357,7 @@ none).
 ## Notes
 
 - `ccmem admin daemon install` currently writes a user `launchd` agent on macOS.
-- The daemon status command reports the currently running task if one exists; otherwise it reports `running=none`.
+- The daemon can restart itself after a code change once the files have settled and no schema migration is pending.
+  `ccmem admin daemon status` shows code and schema freshness. Set `daemon.self_restart_on_code_change` to `false` to
+  manage code reloads yourself.
 - The launcher suppresses Node's `ExperimentalWarning` output for normal ccmem CLI, hook, and daemon usage.

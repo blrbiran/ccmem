@@ -198,6 +198,8 @@ writes); `--json` prints the whole result.
 | No memories are injected | `ccmem admin diagnose` | the mode (`off`/`shadow` inject nothing), hook reach per agent, `migration pending` |
 | Memory is read-only or off after an update | `ccmem admin diagnose`, `ccmem admin daemon status` | `migration pending` or `schema STALE`. See [Database upgrades](#database-upgrades) for when hooks can still inject and how to finish the upgrade. |
 | New memories stop appearing | `ccmem admin daemon status` | `memory extraction last_success`, `failed_24h`, `last_error`, `newest extracted memory` |
+| Saving a memory reports an error involving `memories_fts`, the full-text search index | `ccmem admin diagnose` | `FTS triggers: repair-needed` means the triggers that keep the index in sync need attention. See [Database upgrades](#database-upgrades) for how to stop the daemon and run `ccmem admin migrate` to repair recognized FTS artifacts. Ask a maintainer if the diagnosis lists unrecognized triggers. |
+| SQLite reports a `CHECK constraint failed` error on `memory_feedback.injection_source` or `tasks.status` | `ccmem admin diagnose --migrations` | If the report names a known legacy CHECK, back up the database and ask a maintainer. `ccmem admin migrate` does not remove those CHECKs. A pending upgrade means the table comparison was not run; it is not a legacy CHECK diagnosis. |
 | The daemon runs old code | `ccmem admin daemon status` | `code/schema STALE: code-changed` → `ccmem admin daemon restart` |
 | Background LLM calls fail or wait | `ccmem admin llm status` | `exhausted=…`, a pending `proposal` (`ccmem admin llm approve` / `reject`) |
 | A scheduled job never runs again | `ccmem admin cron list --issues` | a lease left `failed`/`running`; `ccmem admin cron run <task>` queues one now |
@@ -327,7 +329,9 @@ upgrade. Stop any running daemon with `ccmem admin daemon stop`, then run the
 upgrade once from a terminal. It verifies and saves a full pre-upgrade snapshot
 as `global.db.bak.<epoch-ms>` before applying the migrations. Large stores can
 take time to back up. Start the daemon again after the upgrade. Existing backup
-retention policy still applies during daily maintenance.
+retention policy still applies during daily maintenance. The same command can
+repair recognized full-text search (FTS) artifacts even when no schema upgrade
+is pending; it is not a repair for legacy table constraints.
 
 When all pending migrations are additive and hook reads still work on the old
 schema, SessionStart and UserPromptSubmit can keep injecting memories from a

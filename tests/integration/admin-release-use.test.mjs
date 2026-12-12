@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,9 +29,10 @@ function sourceTree(marker) {
   mkdirSync(path.join(root, 'commands'), { recursive: true });
   mkdirSync(path.join(root, '.claude-plugin'), { recursive: true });
   writeFileSync(path.join(root, 'scripts', 'cli.mjs'), `// cli ${marker}\n`);
+  writeFileSync(path.join(root, 'scripts', 'hook.mjs'), `// hook ${marker}\n`);
   writeFileSync(path.join(root, 'scripts', 'daemon', 'main.mjs'), `// daemon ${marker}\n`);
   writeFileSync(path.join(root, 'bin', 'ccmem'), '#!/bin/sh\n', { mode: 0o755 });
-  writeFileSync(path.join(root, 'hooks', 'hook.json'), '{}\n');
+  writeFileSync(path.join(root, 'hooks', 'hooks.json'), '{}\n');
   writeFileSync(path.join(root, 'commands', 'save.md'), '# save\n');
   writeFileSync(path.join(root, '.claude-plugin', 'plugin.json'), '{"name":"ccmem"}\n');
   writeFileSync(path.join(root, 'package.json'), '{"name":"ccmem"}\n');
@@ -74,7 +75,7 @@ function world() {
   const plist = path.join(laDir, 'com.ccmem.daemon.plist');
   writeFileSync(plist, plistText(path.join(checkout, 'scripts', 'daemon', 'main.mjs')));
 
-  const log = path.join(dataRoot, 'launchctl.log');
+  const log = path.join(laDir, 'launchctl.log');
   const fakeCtl = path.join(dataRoot, 'fake-launchctl');
   writeFileSync(fakeCtl, `#!/bin/sh\necho "$@" >> "${log}"\n`, { mode: 0o755 });
   chmodSync(fakeCtl, 0o755);
@@ -152,16 +153,36 @@ test('use refuses a plist that names zero or two daemon mains', async () => {
   assert.equal(readlinkSync(w.pluginLink), w.checkout);
 });
 
-test('use refuses a release built without the plugin manifest', async () => {
-  const w = world();
-  const src = sourceTree('C');
-  rmSync(path.join(src, '.claude-plugin'), { recursive: true, force: true });
-  const c = await cmdAdminReleaseBuild({ repoRoot: src, now: 1_900_000_005_000, label: 'c' });
-  const r = w.run('use', c.id);
-  assert.notEqual(r.status, 0);
-  assert.match(r.stderr, /release-incomplete/);
-  assert.equal(readlinkSync(w.pluginLink), w.checkout);
-});
+for (const [label, name, modify, expected] of [
+  ['c', 'an unlisted file', dir => writeFileSync(path.join(dir, 'scripts', 'unlisted.mjs'), '// not in manifest\n'), /release-invalid/],
+  ['no-hook', 'a hook missing from both the payload and manifest', dir => {
+    const file = path.join(dir, 'build-info.json');
+    const info = JSON.parse(readFileSync(file, 'utf8'));
+    rmSync(path.join(dir, 'scripts', 'hook.mjs'));
+    delete info.files['scripts/hook.mjs'];
+    writeFileSync(file, `${JSON.stringify(info, null, 2)}\n`);
+  }, /release-invalid:.*:scripts\/hook\.mjs/]
+]) {
+  test(`use refuses ${name} before changing links, plist, state, backups or restart log`, async () => {
+    const w = world();
+    const c = await cmdAdminReleaseBuild({ repoRoot: sourceTree('C'), now: 1_900_000_005_000, label });
+    modify(c.dir);
+    const previousPlist = readFileSync(w.plist, 'utf8');
+    const backupDir = path.join(dataRoot, 'release-backups');
+    const backups = () => existsSync(backupDir) ? readdirSync(backupDir).sort() : null;
+    const previousBackups = backups();
+    const r = w.run('use', c.id, '--restart');
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, expected);
+    assert.equal(readlinkSync(w.pluginLink), w.checkout);
+    assert.equal(readlinkSync(w.binLink), path.join(w.checkout, 'bin', 'ccmem'));
+    assert.equal(readFileSync(w.plist, 'utf8'), previousPlist);
+    assert.equal(existsSync(w.log), false);
+    assert.deepEqual(backups(), previousBackups);
+    assert.equal(existsSync(path.join(dataRoot, 'release-state.json')), false);
+    assert.equal(existsSync(path.join(dataRoot, 'release-state.json.next')), false);
+  });
+}
 
 test('test mode refuses the default installation paths before touching anything', async () => {
   const b = await cmdAdminReleaseBuild({ repoRoot: sourceTree('D'), now: 1_900_000_006_000, label: 'd' });

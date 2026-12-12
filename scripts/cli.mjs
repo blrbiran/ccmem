@@ -1554,7 +1554,8 @@ try {
   } else if (verb === 'admin' && args[0] === 'release' && (args[1] === 'build' || args[1] === 'list' || args[1] === 'show')) {
     if (args[1] === 'build') {
       const result = await cmdAdminReleaseBuild({ label: getOptionValue('--label') ?? null });
-      process.stdout.write(`ccmem: release ${result.id} built at ${result.dir} (${result.files} files${result.missing.length ? `, missing ${result.missing.join(',')}` : ''})\n`);
+      process.stdout.write(`ccmem: release ${result.id} built at ${result.dir} (${result.files} files)\n`);
+      if (result.cleanupWarning) process.stderr.write(`ccmem: ${result.cleanupWarning}\n`);
     } else if (args[1] === 'list') {
       const rows = await cmdAdminReleaseList();
       if (args.includes('--json')) process.stdout.write(`${JSON.stringify(rows, null, 2)}\n`);

@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -39,10 +44,14 @@ function sourceTree() {
   mkdirSync(path.join(root, 'hooks'), { recursive: true });
   mkdirSync(path.join(root, 'commands'), { recursive: true });
   writeFileSync(path.join(root, 'scripts', 'cli.mjs'), '// cli\n');
+  writeFileSync(path.join(root, 'scripts', 'hook.mjs'), '// hook\n');
   writeFileSync(path.join(root, 'scripts', 'daemon', 'main.mjs'), '// daemon\n');
-  writeFileSync(path.join(root, 'bin', 'ccmem'), '#!/bin/sh\n');
-  writeFileSync(path.join(root, 'hooks', 'hook.json'), '{}\n');
+  writeFileSync(path.join(root, 'bin', 'ccmem'), '#!/bin/sh\n', { mode: 0o755 });
+  writeFileSync(path.join(root, 'hooks', 'hooks.json'), '{}\n');
   writeFileSync(path.join(root, 'commands', 'save.md'), '# save\n');
+  mkdirSync(path.join(root, '.claude-plugin'));
+  writeFileSync(path.join(root, '.claude-plugin', 'plugin.json'), '{"name":"ccmem"}\n');
+  writeFileSync(path.join(root, 'package-lock.json'), '{}\n');
   writeFileSync(path.join(root, 'package.json'), '{"name":"ccmem"}\n');
   writeFileSync(path.join(root, 'config.default.json'), '{}\n');
   return root;
@@ -52,7 +61,7 @@ test('release build snapshots the runnable tree with a build-info and a manifest
   const source = sourceTree();
   const built = await cmdAdminReleaseBuild({ repoRoot: source, now: 1_800_000_000_000, label: 'test' });
   assert.match(built.id, /^2027-.*-test$/);
-  assert.equal(built.missing.includes('package-lock.json'), true);
+  assert.deepEqual(built.missing, []);
   const info = JSON.parse(readFileSync(path.join(built.dir, 'build-info.json'), 'utf8'));
   assert.equal(info.schema, 'ccmem-build-info-v1');
   assert.equal(info.id, built.id);
@@ -61,6 +70,9 @@ test('release build snapshots the runnable tree with a build-info and a manifest
   assert.equal(Object.keys(info.files).includes('scripts/daemon/main.mjs'), true);
   assert.equal(Object.keys(info.files).includes('build-info.json'), false);
   assert.equal(info.dependencyClosure.nodeModules, 'not-bundled');
+  assert.equal(lstatSync(built.dir).mode & 0o777, 0o700);
+  assert.equal(lstatSync(path.join(built.dir, 'bin', 'ccmem')).mode & 0o777, 0o700);
+  assert.equal(lstatSync(path.join(built.dir, 'build-info.json')).mode & 0o777, 0o600);
 });
 
 test('release show --verify reports the files that changed since the build', async () => {
@@ -82,6 +94,302 @@ test('release list reports built releases newest-last, and an empty store has no
   assert.equal(rows.length, 2);
   assert.match(rows[0].id, /-a$/);
   assert.match(rows[1].id, /-b$/);
+});
+
+const FIXED_NOW = Date.parse('2027-01-01T00:00:00.000Z');
+const FIXED_ID = '2027-01-01T00-00-00-000Z';
+
+function releaseRoot(name) {
+  const root = path.join(freshRoot(name), 'releases');
+  mkdirSync(root, { mode: 0o700 });
+  return root;
+}
+
+for (const [name, prepare, preserved] of [
+  ['empty', dir => mkdirSync(dir), dir => assert.deepEqual(readdirSync(dir), [])],
+  ['partial', dir => { mkdirSync(dir); writeFileSync(path.join(dir, 'old'), 'keep'); }, dir => {
+    assert.deepEqual(readdirSync(dir), ['old']);
+    assert.equal(readFileSync(path.join(dir, 'old'), 'utf8'), 'keep');
+  }],
+  ['file', dir => writeFileSync(dir, 'keep'), dir => assert.equal(readFileSync(dir, 'utf8'), 'keep')],
+  ['dangling', dir => symlinkSync('absent', dir), dir => assert.equal(readlinkSync(dir), 'absent')]
+]) {
+  test(`build does not replace an occupied ID (${name})`, async () => {
+    const root = releaseRoot(name);
+    const dir = path.join(root, FIXED_ID);
+    prepare(dir);
+    const before = lstatSync(dir);
+    await assert.rejects(cmdAdminReleaseBuild({ repoRoot: sourceTree(), now: FIXED_NOW }), /release-exists/);
+    preserved(dir);
+    assert.equal(lstatSync(dir).ino, before.ino);
+    assert.deepEqual(readdirSync(root), [FIXED_ID]);
+  });
+}
+
+test('two separate ccmem publishers cannot both succeed on one ID', async () => {
+  const root = releaseRoot('concurrent');
+  const moduleUrl = new URL('../../scripts/lib/admin/release.mjs', import.meta.url).href;
+  const run = repoRoot => promisify(execFile)(process.execPath, ['--input-type=module', '-e',
+    `import { cmdAdminReleaseBuild } from ${JSON.stringify(moduleUrl)}; await cmdAdminReleaseBuild({ repoRoot: process.argv[1], now: ${FIXED_NOW} });`, repoRoot]);
+  const results = await Promise.allSettled([run(sourceTree()), run(sourceTree())]);
+  assert.deepEqual(results.map(r => r.status).sort(), ['fulfilled', 'rejected']);
+  assert.match(results.find(r => r.status === 'rejected').reason.stderr, /release-(busy|exists)/);
+  assert.deepEqual(readdirSync(root), [FIXED_ID]);
+  assert.deepEqual((await cmdAdminReleaseShow(FIXED_ID, { verify: true })).mismatched, []);
+});
+
+test('abandoned claims and stages are hidden and never reclaimed', async () => {
+  const root = releaseRoot('stale');
+  const claim = `.claim-${FIXED_ID}`;
+  mkdirSync(path.join(root, claim));
+  mkdirSync(path.join(root, '.stage-stale'));
+  assert.deepEqual(await cmdAdminReleaseList(), []);
+  await assert.rejects(cmdAdminReleaseShow(claim), /release-build-info-invalid/);
+  await assert.rejects(cmdAdminReleaseBuild({ repoRoot: sourceTree(), now: FIXED_NOW }), /release-busy/);
+  assert.deepEqual(readdirSync(root).sort(), [claim, '.stage-stale']);
+});
+
+test('a build does not write through a symlinked release root', async () => {
+  const parent = freshRoot('symlink');
+  const target = path.join(parent, 'other');
+  mkdirSync(target, { mode: 0o700 });
+  symlinkSync(target, path.join(parent, 'releases'));
+  await assert.rejects(cmdAdminReleaseBuild({ repoRoot: sourceTree(), now: FIXED_NOW }), /release-root-unsafe/);
+  assert.deepEqual(readdirSync(target), []);
+});
+
+test('an existing public release root is read-only to the publisher, not chmodded', async () => {
+  const root = releaseRoot('public');
+  chmodSync(root, 0o755);
+  await assert.rejects(cmdAdminReleaseBuild({ repoRoot: sourceTree(), now: FIXED_NOW }), /release-root-unsafe/);
+  assert.equal(lstatSync(root).mode & 0o777, 0o755);
+  assert.deepEqual(readdirSync(root), []);
+});
+
+test('list refuses a writable release root without repairing its permissions', async () => {
+  const root = releaseRoot('writable');
+  chmodSync(root, 0o770);
+  await assert.rejects(cmdAdminReleaseList(), /release-root-unsafe/);
+  assert.equal(lstatSync(root).mode & 0o777, 0o770);
+});
+
+test('build refuses a release root not owned by this user', async () => {
+  const root = releaseRoot('wrong-owner');
+  const lstat = fsp.lstat;
+  fsp.lstat = async (file, ...args) => {
+    const entry = await lstat(file, ...args);
+    if (file === root) entry.uid += 1;
+    return entry;
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(cmdAdminReleaseBuild({ repoRoot: sourceTree(), now: FIXED_NOW }), /release-root-unsafe/);
+    assert.deepEqual(readdirSync(root), []);
+  } finally {
+    fsp.lstat = lstat;
+    syncBuiltinESMExports();
+  }
+});
+
+test('a target already present at the final lstat is not replaced', async () => {
+  const root = releaseRoot('late-target');
+  const target = path.join(root, FIXED_ID);
+  let ino;
+  const writeFile = fsp.writeFile;
+  fsp.writeFile = async (file, ...args) => {
+    await writeFile(file, ...args);
+    if (path.basename(file) === 'build-info.json') {
+      mkdirSync(target);
+      ino = lstatSync(target).ino;
+    }
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(cmdAdminReleaseBuild({ repoRoot: sourceTree(), now: FIXED_NOW }), /release-exists/);
+    assert.ok(ino);
+    assert.equal(lstatSync(target).ino, ino);
+    assert.deepEqual(readdirSync(target), []);
+    assert.deepEqual(readdirSync(root), [FIXED_ID]);
+  } finally {
+    fsp.writeFile = writeFile;
+    syncBuiltinESMExports();
+  }
+});
+
+test('failure before publication does not leave a final ID', async () => {
+  const root = releaseRoot('incomplete');
+  const source = sourceTree();
+  rmSync(path.join(source, 'package-lock.json'));
+  await assert.rejects(cmdAdminReleaseBuild({ repoRoot: source, now: FIXED_NOW }), /release-incomplete/);
+  assert.deepEqual(readdirSync(root), []);
+});
+
+test('build refuses a source without the plugin hook entrypoint before publication', async () => {
+  const root = releaseRoot('no-hook');
+  const source = sourceTree();
+  rmSync(path.join(source, 'scripts', 'hook.mjs'));
+  await assert.rejects(cmdAdminReleaseBuild({ repoRoot: source, now: FIXED_NOW }), /release-incomplete:scripts\/hook\.mjs/);
+  assert.deepEqual(readdirSync(root), []);
+});
+
+test('cleanup failure after publication retains the verified snapshot and reports residue', async () => {
+  const root = releaseRoot('cleanup');
+  const claim = path.join(root, `.claim-${FIXED_ID}`);
+  const rmdir = fsp.rmdir;
+  fsp.rmdir = (dir, ...args) => dir === claim ? Promise.reject(new Error('claim cleanup blocked')) : rmdir(dir, ...args);
+  syncBuiltinESMExports();
+  try {
+    const built = await cmdAdminReleaseBuild({ repoRoot: sourceTree(), now: FIXED_NOW });
+    assert.match(built.cleanupWarning ?? '', /claim cleanup blocked/);
+    assert.deepEqual((await cmdAdminReleaseShow(FIXED_ID, { verify: true })).mismatched, []);
+    assert.equal(lstatSync(claim).isDirectory(), true);
+  } finally {
+    fsp.rmdir = rmdir;
+    syncBuiltinESMExports();
+  }
+});
+
+for (const [name, modify, expected] of [
+  ['extra', dir => writeFileSync(path.join(dir, 'scripts', 'extra.mjs'), '// extra'), 'scripts/extra.mjs'],
+  ['missing', dir => rmSync(path.join(dir, 'scripts', 'cli.mjs')), 'scripts/cli.mjs'],
+  ['symlink', dir => {
+    const file = path.join(dir, 'scripts', 'cli.mjs');
+    const other = path.join(dir, '..', 'same-bytes');
+    writeFileSync(other, readFileSync(file));
+    rmSync(file);
+    symlinkSync(other, file);
+  }, 'scripts/cli.mjs'],
+  ['hard link', dir => linkSync(path.join(dir, 'scripts', 'cli.mjs'), path.join(dir, '..', 'link')), 'scripts/cli.mjs'],
+  ['nonexecutable bin', dir => chmodSync(path.join(dir, 'bin', 'ccmem'), 0o600), 'bin/ccmem']
+]) {
+  test(`exact release verification rejects ${name}`, async () => {
+    freshRoot('verify');
+    const { dir, id } = await cmdAdminReleaseBuild({ repoRoot: sourceTree(), now: FIXED_NOW });
+    modify(dir);
+    assert.deepEqual((await cmdAdminReleaseShow(id, { verify: true })).mismatched, [expected]);
+  });
+}
+
+for (const [name, mutate] of [
+  ['malformed JSON', text => text.slice(0, -2)],
+  ['duplicate keys', (text, info) => text.replace(`  "id": "${info.id}",`, `  "id": "wrong",\n  "id": "${info.id}",`)],
+  ['wrong ID', (_text, info) => JSON.stringify({ ...info, id: 'other' }, null, 2) + '\n'],
+  ['array manifest', (_text, info) => JSON.stringify({ ...info, files: [] }, null, 2) + '\n'],
+  ['unsafe path', (_text, info) => JSON.stringify({ ...info, files: { ...info.files, '../package.json': '0'.repeat(64) } }, null, 2) + '\n']
+]) {
+  test(`release metadata refuses ${name}`, async () => {
+    freshRoot('metadata');
+    const { dir, id } = await cmdAdminReleaseBuild({ repoRoot: sourceTree(), now: FIXED_NOW });
+    const metadata = path.join(dir, 'build-info.json');
+    const text = readFileSync(metadata, 'utf8');
+    writeFileSync(metadata, mutate(text, JSON.parse(text)));
+    await assert.rejects(cmdAdminReleaseShow(id, { verify: true }), /release-build-info-invalid/);
+  });
+}
+
+test('a manifest path must match the actual spelling even on a case-folding filesystem', async () => {
+  freshRoot('alias');
+  const { id, dir } = await cmdAdminReleaseBuild({ repoRoot: sourceTree(), now: FIXED_NOW });
+  const file = path.join(dir, 'build-info.json');
+  const text = readFileSync(file, 'utf8');
+  writeFileSync(file, text.replace('"scripts/cli.mjs"', '"scripts/CLI.mjs"'));
+  assert.deepEqual((await cmdAdminReleaseShow(id, { verify: true })).mismatched, ['scripts/CLI.mjs', 'scripts/cli.mjs']);
+});
+
+for (const required of ['hooks/hooks.json', '.claude-plugin/plugin.json', 'scripts/hook.mjs']) {
+  test(`validation requires ${required} even when payload and hashes otherwise agree`, async () => {
+    freshRoot('required');
+    const { id, dir } = await cmdAdminReleaseBuild({ repoRoot: sourceTree(), now: FIXED_NOW });
+    const file = path.join(dir, 'build-info.json');
+    const info = JSON.parse(readFileSync(file, 'utf8'));
+    rmSync(path.join(dir, required));
+    delete info.files[required];
+    if (required.startsWith('.claude-plugin')) {
+      const note = '.claude-plugin/other.json';
+      const bytes = '{}\n';
+      writeFileSync(path.join(dir, note), bytes);
+      info.files[note] = createHash('sha256').update(bytes).digest('hex');
+    }
+    writeFileSync(file, `${JSON.stringify(info, null, 2)}\n`);
+    assert.ok((await cmdAdminReleaseShow(id, { verify: true })).mismatched.includes(required));
+  });
+}
+
+test('verification follows the payload config under the release ID, not the diagnostic sourceRoot', async () => {
+  const root = releaseRoot('config');
+  const source = sourceTree();
+  writeFileSync(path.join(source, 'config.json'), '{"localOnly":true}\n');
+  const { id, dir } = await cmdAdminReleaseBuild({ repoRoot: source, now: FIXED_NOW });
+  assert.equal(fs.existsSync(path.join(dir, 'config.json')), false);
+  const file = path.join(dir, 'build-info.json');
+  const info = JSON.parse(readFileSync(file, 'utf8'));
+  info.sourceRoot = path.join(root, 'absent-source');
+  writeFileSync(file, `${JSON.stringify(info, null, 2)}\n`);
+  assert.deepEqual((await cmdAdminReleaseShow(id, { verify: true })).mismatched, []);
+  writeFileSync(path.join(dir, 'config.default.json'), '{"modified":true}\n');
+  assert.deepEqual((await cmdAdminReleaseShow(id, { verify: true })).mismatched, ['config.default.json']);
+});
+
+test('a complete v1 snapshot in an owned non-writable-to-others legacy root remains verifiable', async () => {
+  const root = releaseRoot('legacy');
+  chmodSync(root, 0o755);
+  const dir = path.join(root, FIXED_ID);
+  fs.cpSync(sourceTree(), dir, { recursive: true });
+  const names = ['.claude-plugin/plugin.json', 'bin/ccmem', 'commands/save.md', 'config.default.json', 'hooks/hooks.json',
+    'package-lock.json', 'package.json', 'scripts/cli.mjs', 'scripts/daemon/main.mjs', 'scripts/hook.mjs'];
+  const files = Object.fromEntries(names.map(name => {
+    const file = path.join(dir, name);
+    chmodSync(file, name === 'bin/ccmem' ? 0o755 : 0o644);
+    return [name, createHash('sha256').update(readFileSync(file)).digest('hex')];
+  }));
+  const legacy = {
+    schema: 'ccmem-build-info-v1', id: FIXED_ID, commit: 'a'.repeat(40), builtAt: '2027-01-01T00:00:00.000Z',
+    node: 'v24.13.0', sourceRoot: '/old/checkout', missing: [],
+    dependencyClosure: { packageLock: files['package-lock.json'], nodeModules: 'not-bundled' }, files
+  };
+  writeFileSync(path.join(dir, 'build-info.json'), `${JSON.stringify(legacy, null, 2)}\n`, { mode: 0o600 });
+  assert.deepEqual((await cmdAdminReleaseShow(FIXED_ID, { verify: true })).mismatched, []);
+  assert.deepEqual((await cmdAdminReleaseList()).map(row => row.id), [FIXED_ID]);
+  assert.equal(lstatSync(root).mode & 0o777, 0o755);
+});
+
+test('release verification refuses a bin the OS marks non-executable despite its mode', async () => {
+  freshRoot('noexec');
+  const { id, dir } = await cmdAdminReleaseBuild({ repoRoot: sourceTree(), now: FIXED_NOW });
+  const accessSync = fs.accessSync;
+  fs.accessSync = (file, mode) => {
+    if (file === path.join(dir, 'bin', 'ccmem') && mode === fs.constants.X_OK) throw new Error('execution denied');
+    return accessSync(file, mode);
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual((await cmdAdminReleaseShow(id, { verify: true })).mismatched, ['bin/ccmem']);
+  } finally {
+    fs.accessSync = accessSync;
+    syncBuiltinESMExports();
+  }
+});
+
+test('release metadata rejects invalid UTF-8 rather than normalizing it on read', async () => {
+  freshRoot('bad-utf8');
+  const { id, dir } = await cmdAdminReleaseBuild({ repoRoot: sourceTree(), now: FIXED_NOW });
+  const file = path.join(dir, 'build-info.json');
+  const text = readFileSync(file, 'utf8');
+  const info = { ...JSON.parse(text), sourceRoot: 'READ_ONLY_FIXTURE' };
+  const [before, after] = JSON.stringify(info, null, 2).split('READ_ONLY_FIXTURE');
+  writeFileSync(file, Buffer.concat([Buffer.from(before), Buffer.from([0xff]), Buffer.from(`${after}\n`)]));
+  await assert.rejects(cmdAdminReleaseShow(id, { verify: true }), /release-build-info-invalid/);
+});
+
+test('metadata cannot present a release with both lock digests omitted', async () => {
+  freshRoot('no-lock-digest');
+  const { id, dir } = await cmdAdminReleaseBuild({ repoRoot: sourceTree(), now: FIXED_NOW });
+  const file = path.join(dir, 'build-info.json');
+  const info = JSON.parse(readFileSync(file, 'utf8'));
+  delete info.files['package-lock.json'];
+  delete info.dependencyClosure.packageLock;
+  writeFileSync(file, `${JSON.stringify(info, null, 2)}\n`);
+  await assert.rejects(cmdAdminReleaseShow(id), /release-build-info-invalid/);
 });
 
 test('store backup writes a VACUUM INTO snapshot beside global.db and refuses to overwrite it', async () => {
@@ -116,7 +424,13 @@ test('the CLI wires admin release and admin store backup', () => {
   assert.equal(build.status, 0, build.stderr);
   assert.match(build.stdout, /release .*cli built at /);
   const shown = run('release', 'list', '--json');
-  assert.equal(JSON.parse(shown.stdout).length, 1);
+  const rows = JSON.parse(shown.stdout);
+  assert.equal(rows.length, 1);
+  const [row] = rows;
+  writeFileSync(path.join(cliRoot, 'releases', row.id, 'scripts', 'unlisted.mjs'), '// extra\n');
+  const rejected = run('release', 'show', row.id, '--verify', '--json');
+  assert.equal(rejected.status, 1, rejected.stderr);
+  assert.deepEqual(JSON.parse(rejected.stdout).mismatched, ['scripts/unlisted.mjs']);
   const unknown = run('release', 'bogus');
   assert.equal(unknown.status, 64);
   const backup = run('store', 'backup');

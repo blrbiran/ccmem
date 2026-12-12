@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { accessSync, constants, closeSync, lstatSync, openSync, readFileSync as readFileSyncSync } from 'node:fs';
-import { copyFile, cp, lstat, mkdir, readFile, readdir, readlink, rename, stat, symlink, unlink, writeFile } from 'node:fs/promises';
-import { existsSync, readFileSync } from 'node:fs';
+import { copyFile, lstat, mkdir, readFile, readdir, readlink, rename, rm, rmdir, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -44,9 +44,12 @@ function assertRedirected(plugin, bin, plist) {
 export const RELEASE_USAGE = 'ccmem admin release <build [--label <name>]|list [--json]|show <id> [--verify] [--json]|use <id> [--restart]|rollback [--restart]>';
 
 /** The runnable entries a release must contain; everything else in a checkout is tests, docs or data. */
-const SOURCE_ENTRIES = ['scripts', 'bin', 'hooks', 'commands', '.claude-plugin', 'package.json', 'package-lock.json', 'config.default.json'];
+const SOURCE_DIRS = ['scripts', 'bin', 'hooks', 'commands', '.claude-plugin'];
+const SOURCE_FILES = ['package.json', 'package-lock.json', 'config.default.json'];
+const REQUIRED_FILES = [...SOURCE_FILES, '.claude-plugin/plugin.json', 'hooks/hooks.json', 'scripts/hook.mjs', 'scripts/cli.mjs', 'scripts/daemon/main.mjs', 'bin/ccmem'];
 const BUILD_INFO = 'build-info.json';
 const BUILD_SCHEMA = 'ccmem-build-info-v1';
+const RESERVED_ID = /^\.(claim|stage)-/i;
 
 export function releasesDir() {
   return path.join(getDataRoot(), 'releases');
@@ -65,18 +68,60 @@ function gitHead(root) {
   }
 }
 
-async function sha256File(file) {
-  return createHash('sha256').update(await readFile(file)).digest('hex');
+async function lstatOrAbsent(file) {
+  try {
+    return await lstat(file);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+    return null;
+  }
 }
 
-async function walkFiles(root, base = root, out = []) {
-  for (const entry of await readdir(root, { withFileTypes: true })) {
-    const full = path.join(root, entry.name);
-    const rel = path.relative(base, full).split(path.sep).join('/');
-    if (entry.isDirectory()) await walkFiles(full, base, out);
-    else if (entry.isFile()) out.push(rel);
+function assertOwnedDirectory(dir, entry, forbiddenMode) {
+  if (!entry?.isDirectory() || (entry.mode & forbiddenMode) !== 0 ||
+      (process.getuid && entry.uid !== process.getuid())) throw new Error(`release-root-unsafe:${dir}`);
+}
+
+async function releaseRoot(create = false) {
+  const root = path.resolve(releasesDir());
+  const parent = path.dirname(root);
+  if (create) await mkdir(parent, { recursive: true, mode: 0o700 });
+  const parentEntry = await lstatOrAbsent(parent);
+  if (!parentEntry) return null;
+  assertOwnedDirectory(parent, parentEntry, 0o022);
+  if (create) {
+    try {
+      await mkdir(root, { mode: 0o700 });
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+    }
   }
-  return out;
+  const entry = await lstatOrAbsent(root);
+  if (!entry && !create) return null;
+  // A v1 builder could publish under an existing 0755 root. Reading those releases does not grant publication access.
+  assertOwnedDirectory(root, entry, create ? 0o077 : 0o022);
+  return root;
+}
+
+function sha256(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+async function copyPayload(source, stage, rel, files) {
+  const src = path.join(source, rel);
+  const dest = path.join(stage, rel);
+  const entry = await lstatOrAbsent(src);
+  if (!entry) throw new Error(`release-incomplete:${rel}`);
+  if (entry.isDirectory()) {
+    await mkdir(dest, { mode: 0o700 });
+    for (const name of await readdir(src)) await copyPayload(source, stage, `${rel}/${name}`, files);
+  } else if (entry.isFile()) {
+    const bytes = await readFile(src);
+    await writeFile(dest, bytes, { mode: entry.mode & 0o111 ? 0o700 : 0o600, flag: 'wx' });
+    files.set(rel, sha256(bytes));
+  } else {
+    throw new Error(`release-source-type:${rel}`);
+  }
 }
 
 function releaseId(now, label) {
@@ -87,65 +132,155 @@ function releaseId(now, label) {
 
 export async function cmdAdminReleaseBuild({ repoRoot = repoRootFromModule(), label = null, now = Date.now() } = {}) {
   const id = releaseId(now, label);
-  const dir = path.join(releasesDir(), id);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const missing = [];
-  for (const entry of SOURCE_ENTRIES) {
-    const source = path.join(repoRoot, entry);
-    if (!existsSync(source)) {
-      missing.push(entry);
-      continue;
-    }
-    await cp(source, path.join(dir, entry), { recursive: true, force: true });
+  const root = await releaseRoot(true);
+  const dir = path.join(root, id);
+  const claim = path.join(root, `.claim-${id}`);
+  try {
+    await mkdir(claim, { mode: 0o700 });
+  } catch (error) {
+    if (error?.code === 'EEXIST') throw new Error(`release-busy:${id}: choose a fresh ID`);
+    throw error;
   }
-  const files = {};
-  for (const rel of (await walkFiles(dir)).sort()) files[rel] = await sha256File(path.join(dir, rel));
-  const build = {
-    schema: BUILD_SCHEMA,
-    id,
-    commit: gitHead(repoRoot),
-    builtAt: new Date(now).toISOString(),
-    node: process.version,
-    sourceRoot: repoRoot,
-    missing,
-    dependencyClosure: {
-      packageLock: files['package-lock.json'] ?? null,
-      nodeModules: 'not-bundled'
-    },
-    files
-  };
-  await writeFile(path.join(dir, BUILD_INFO), `${JSON.stringify(build, null, 2)}\n`, { mode: 0o600 });
-  return { id, dir, files: Object.keys(files).length, missing };
+
+  let stage;
+  let result;
+  let failure;
+  try {
+    const candidate = path.join(root, `.stage-${randomUUID()}`);
+    await mkdir(candidate, { mode: 0o700 });
+    stage = candidate;
+    const payload = new Map();
+    for (const entry of [...SOURCE_DIRS, ...SOURCE_FILES]) await copyPayload(repoRoot, stage, entry, payload);
+    const missing = REQUIRED_FILES.filter(file => !payload.has(file));
+    if (missing.length) throw new Error(`release-incomplete:${missing.join(',')}`);
+    const files = Object.fromEntries([...payload.keys()].sort().map(rel => [rel, payload.get(rel)]));
+    const build = {
+      schema: BUILD_SCHEMA,
+      id,
+      commit: gitHead(repoRoot),
+      builtAt: new Date(now).toISOString(),
+      node: process.version,
+      sourceRoot: repoRoot,
+      missing,
+      dependencyClosure: { packageLock: files['package-lock.json'], nodeModules: 'not-bundled' },
+      files
+    };
+    await writeFile(path.join(stage, BUILD_INFO), buildInfoText(build), { mode: 0o600, flag: 'wx' });
+    const mismatched = verifyRelease(stage, readBuildInfo(stage, id));
+    if (mismatched.length) throw new Error(`release-invalid:${id}:${mismatched.join(',')}`);
+
+    // Local atomic rename under the claim protects against cooperating publishers, not another writer ignoring it.
+    if (await lstatOrAbsent(dir)) throw new Error(`release-exists:${id}: choose a fresh ID`);
+    await rename(stage, dir);
+    stage = undefined;
+    result = { id, dir, files: payload.size, missing };
+  } catch (error) {
+    failure = error;
+  }
+
+  const residue = [];
+  if (stage) {
+    try { await rm(stage, { recursive: true, force: true }); }
+    catch (error) { residue.push(`${stage}: ${error.message}`); }
+  }
+  try { await rmdir(claim); }
+  catch (error) { residue.push(`${claim}: ${error.message}`); }
+  if (failure) {
+    if (residue.length) throw new Error(`${failure.message}; cleanup failed: ${residue.join('; ')}`, { cause: failure });
+    throw failure;
+  }
+  if (residue.length) result.cleanupWarning = `release-published-with-residue:${id}: ${residue.join('; ')}`;
+  return result;
+}
+
+function buildInfoText(info) {
+  return `${JSON.stringify(info, null, 2)}\n`;
+}
+
+function isPayloadPath(rel) {
+  const parts = rel.split('/');
+  if (parts.some(part => !part || part === '.' || part === '..' || /[\\\x00-\x1f\x7f]/.test(part))) return false;
+  return parts.length === 1 ? SOURCE_FILES.includes(rel) : SOURCE_DIRS.includes(parts[0]);
+}
+
+function isMap(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function readBuildInfo(dir, id) {
+  try {
+    if (!lstatSync(dir).isDirectory()) throw new Error('not a release directory');
+    const file = path.join(dir, BUILD_INFO);
+    const entry = lstatSync(file);
+    if (!entry.isFile() || entry.nlink !== 1) throw new Error('not a regular build-info file');
+    const raw = readFileSync(file);
+    const info = JSON.parse(raw.toString('utf8'));
+    // Compare bytes so v1 round-tripping rejects duplicate keys as well as lossy UTF-8 decoding.
+    if (!isMap(info) || !raw.equals(Buffer.from(buildInfoText(info))) || info.schema !== BUILD_SCHEMA || info.id !== id ||
+        typeof info.commit !== 'string' || !/^(unknown|[0-9a-f]{40}|[0-9a-f]{64})$/.test(info.commit) ||
+        typeof info.builtAt !== 'string' || new Date(info.builtAt).toISOString() !== info.builtAt ||
+        typeof info.node !== 'string' || !info.node || typeof info.sourceRoot !== 'string' || !info.sourceRoot ||
+        !Array.isArray(info.missing) || info.missing.length || !isMap(info.files) ||
+        !isMap(info.dependencyClosure) || info.dependencyClosure.nodeModules !== 'not-bundled' ||
+        !Object.hasOwn(info.files, 'package-lock.json') || info.dependencyClosure.packageLock !== info.files['package-lock.json'] ||
+        Object.entries(info.files).some(([rel, hash]) => !isPayloadPath(rel) || typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash))) {
+      throw new Error('invalid fields');
+    }
+    return info;
+  } catch (error) {
+    throw new Error(`release-build-info-invalid:${id}:${error.message}`, { cause: error });
+  }
 }
 
 async function readBuild(id) {
-  // An id is a directory name under releases/; traversal or a separator is refused before any path is joined.
-  if (typeof id !== 'string' || !/^[A-Za-z0-9._-]+$/.test(id) || id === '.' || id === '..') throw new Error(`release-build-info-invalid:${id}`);
-  const dir = path.join(releasesDir(), id);
-  if (path.dirname(dir) !== releasesDir()) throw new Error(`release-build-info-invalid:${id}`);
-  const info = JSON.parse(await readFile(path.join(dir, BUILD_INFO), 'utf8'));
-  if (info.schema !== BUILD_SCHEMA || info.id !== id) throw new Error(`release-build-info-invalid:${id}`);
-  return { dir, info };
+  // Claim and staging names are not public IDs, even if a stage contains a generated manifest.
+  if (typeof id !== 'string' || !/^[A-Za-z0-9._-]+$/.test(id) || id === '.' || id === '..' || RESERVED_ID.test(id)) {
+    throw new Error(`release-build-info-invalid:${id}`);
+  }
+  const root = await releaseRoot();
+  if (!root) throw new Error(`release-build-info-invalid:${id}`);
+  const dir = path.join(root, id);
+  return { dir, info: readBuildInfo(dir, id) };
 }
 
 function verifyRelease(dir, info) {
-  // Synchronous re-hash: `release show --verify` is a person's diagnostic, not a routine gate.
-  const mismatched = [];
-  for (const [rel, expected] of Object.entries(info.files)) {
-    const file = path.join(dir, rel);
-    try {
-      const actual = createHash('sha256').update(readFileSync(file)).digest('hex');
-      if (actual !== expected) mismatched.push(rel);
-    } catch {
-      mismatched.push(rel);
+  const expected = new Set(Object.keys(info.files));
+  const directories = new Set();
+  for (const rel of expected) {
+    for (let slash = rel.indexOf('/'); slash !== -1; slash = rel.indexOf('/', slash + 1)) directories.add(rel.slice(0, slash));
+  }
+  const mismatched = new Set(REQUIRED_FILES.filter(rel => !expected.has(rel)));
+  for (const name of SOURCE_DIRS) if (!directories.has(name)) mismatched.add(name);
+
+  function walk(parent) {
+    for (const name of readdirSync(path.join(dir, parent))) {
+      if (!parent && name === BUILD_INFO) continue;
+      const rel = parent ? `${parent}/${name}` : name;
+      const file = path.join(dir, rel);
+      try {
+        const entry = lstatSync(file);
+        if (entry.isDirectory() && directories.has(rel)) {
+          walk(rel);
+        } else if (!expected.delete(rel) || !entry.isFile() || entry.nlink !== 1 || sha256(readFileSync(file)) !== info.files[rel]) {
+          mismatched.add(rel);
+        } else if (rel === 'bin/ccmem') {
+          accessSync(file, constants.X_OK);
+        }
+      } catch {
+        mismatched.add(rel);
+      }
     }
   }
-  return mismatched;
+
+  // Walk actual spellings, never open a path constructed from metadata. Filesystems that fold names cannot alias a key.
+  walk('');
+  return [...new Set([...mismatched, ...expected])].sort();
 }
 
 export async function cmdAdminReleaseList() {
-  if (!existsSync(releasesDir())) return [];
-  const entries = (await readdir(releasesDir(), { withFileTypes: true })).filter((entry) => entry.isDirectory());
+  const root = await releaseRoot();
+  if (!root) return [];
+  const entries = (await readdir(root, { withFileTypes: true })).filter(entry => entry.isDirectory() && !RESERVED_ID.test(entry.name));
   const rows = [];
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     try {

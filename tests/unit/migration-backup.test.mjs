@@ -85,6 +85,36 @@ test('atomic publication retries a concurrent EEXIST without replacing either ba
   assert.equal(existsSync(published), true);
 }));
 
+test('fresh_repair_backup_reports_its_link_if_directory_fsync_fails', () => withRoot((root, dbPath) => {
+  const source = new DatabaseSync(dbPath);
+  try {
+    source.exec('CREATE TABLE sample(value TEXT); INSERT INTO sample VALUES (\'unchanged\')');
+    const previous = createMigrationBackup(dbPath, null, { prune: false });
+    assert.equal(createMigrationBackup(dbPath, null, { prune: false }), previous, 'baseline deduplicates');
+    const fresh = createMigrationBackup(dbPath, null, { prune: false, fresh: true });
+    assert.notEqual(fresh, previous);
+    assert.match(path.basename(fresh), /^global\.db\.bak\.\d+$/);
+    assert.ok(existsSync(previous));
+
+    const publicationError = new Error('directory fsync fault');
+    let linked;
+    assert.throws(() => createMigrationBackup(dbPath, null, {
+      prune: false, fresh: true,
+      onLinked(file) { linked = file; },
+      syncDirectory(dir) {
+        assert.equal(dir, root);
+        assert.ok(existsSync(linked), 'the real link precedes fsync');
+        throw publicationError;
+      }
+    }), (error) => error === publicationError);
+    assert.match(path.basename(linked), /^global\.db\.bak\.\d+$/);
+    assert.deepEqual(listMigrationBackups(dbPath).map(({ path }) => path).sort(), [previous, fresh, linked].sort());
+    const retained = new DatabaseSync(linked, { readOnly: true });
+    try { assert.equal(retained.prepare('SELECT value FROM sample').get().value, 'unchanged'); }
+    finally { retained.close(); }
+  } finally { source.close(); }
+}));
+
 test('rotation honors a max_keep above sixteen', () => withRoot((root, dbPath) => {
   for (let i = 1; i <= 21; i += 1) {
     const backup = new DatabaseSync(path.join(root, `global.db.bak.${i}`));

@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, realpathSync } from 'node:fs';
+import { constants, chmodSync, copyFileSync, lstatSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { FTS_TRIGGER_SQL, latestMigrationVersion } from '../db.mjs';
+import { createMigrationBackup, DB_BUSY_TIMEOUT_MS, fileHash, FTS_TRIGGER_SQL, latestMigrationVersion } from '../db.mjs';
 import { buildMigrationSchemaReference, describeMigrationSchemas, normalizeSchemaSql } from './feedback-schema.mjs';
 
 const REPAIR_VERSION = 24;
@@ -11,8 +12,8 @@ const PLAN_REVISION = 'v1';
 const TARGETS = ['memory_feedback', 'tasks'];
 const METADATA = ['schema_meta', 'daemon_lock', 'config_kv', 'schema_migrations'];
 const CHECK_CHANGES = {
-  memory_feedback: ['Install the shipped injection_source and outcome definitions, preserving the agent CHECK.'],
-  tasks: ['Install the shipped status definition so future tasks can settle as skipped.']
+  memory_feedback: ['Remove the legacy injection_source and outcome CHECKs, allowing summarize_pending judgments. Keep the shipped agent CHECK.'],
+  tasks: ['Remove the legacy status CHECK, allowing future tasks to settle as skipped.']
 };
 
 function usage(message) {
@@ -265,9 +266,14 @@ function buildLegacySchemaRepairPlan(db, reference, store, tables) {
   };
 }
 
-export function previewLegacySchemaRepair({ dbPath, tables }) {
+function selectedTables(tables) {
   if (!Array.isArray(tables) || tables.length === 0 || new Set(tables).size !== tables.length
     || tables.some((name) => !TARGETS.includes(name))) usage('Select one or both repair tables exactly once');
+  return [...tables].sort();
+}
+
+export function previewLegacySchemaRepair({ dbPath, tables }) {
+  const selection = selectedTables(tables);
   const store = resolveLegacySchemaStore(dbPath);
   let db;
   let reference;
@@ -275,7 +281,7 @@ export function previewLegacySchemaRepair({ dbPath, tables }) {
     db = new DatabaseSync(store.path, { readOnly: true });
     db.exec('BEGIN');
     reference = buildMigrationSchemaReference();
-    return buildLegacySchemaRepairPlan(db, reference, store, [...tables].sort()).report;
+    return buildLegacySchemaRepairPlan(db, reference, store, selection).report;
   } catch (error) {
     if (error.report) throw error;
     refusal('store_read_failed', 'Could not read the repair plan from the database snapshot.', undefined, error);
@@ -286,4 +292,298 @@ export function previewLegacySchemaRepair({ dbPath, tables }) {
       db?.close();
     }
   }
+}
+
+function fileUri(file, mode) {
+  const url = pathToFileURL(file);
+  url.searchParams.set('mode', mode);
+  return url.href;
+}
+
+function attachSnapshot(db, file) {
+  db.prepare('ATTACH DATABASE ? AS repair_source').run(fileUri(file, 'ro'));
+}
+
+function checkStoreIdentity(store) {
+  if (!isDeepStrictEqual(resolveLegacySchemaStore(store.path), store)) {
+    refusal('store_identity_changed', 'Database identity changed during repair. Run a fresh preview.');
+  }
+}
+
+function snapshotIdentity(file) {
+  const stat = lstatSync(file, { bigint: true });
+  if (!stat.isFile() || stat.nlink !== 1n || (stat.mode & 0o777n) !== 0o600n
+    || ['-wal', '-shm', '-journal'].some((suffix) => lstatSync(file + suffix, { throwIfNoEntry: false }))) {
+    throw new Error('The backup must be a private, standalone regular file with exactly one link.');
+  }
+  return { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeNs: stat.mtimeNs };
+}
+
+function checkSnapshotIdentity(file, identity) {
+  if (!isDeepStrictEqual(snapshotIdentity(file), identity)) throw new Error('The backup changed during repair.');
+}
+
+function beginWriter(db) {
+  db.exec(`PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS}; PRAGMA foreign_keys = ON; PRAGMA main.synchronous = FULL`);
+  const { journal_mode } = db.prepare('PRAGMA main.journal_mode').get();
+  if (journal_mode !== 'wal' && journal_mode !== 'delete') {
+    refusal('unsupported_journal_mode', 'Repair requires WAL or DELETE journal mode.');
+  }
+  db.exec('BEGIN IMMEDIATE');
+}
+
+function quoteIdentifier(name) {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+// Compare values inside SQLite. A BLOB cast preserves the full bytes of text, including NULs.
+function exactValue(column) {
+  return `CASE WHEN typeof(${column}) IN ('text', 'blob') THEN CAST(${column} AS BLOB) ELSE ${column} END`;
+}
+
+function checkSelectedRows(db, { name, columns }) {
+  const different = columns.map((name) => {
+    const column = quoteIdentifier(name);
+    return `typeof(a.${column}) <> typeof(b.${column}) OR ${exactValue(`a.${column}`)} IS NOT ${exactValue(`b.${column}`)}`;
+  }).join(' OR ');
+  if (db.prepare(`
+    SELECT 1 FROM main.${name} AS a LEFT JOIN repair_source.${name} AS b ON b.id = a.id
+    WHERE b.id IS NULL OR ${different}
+    UNION ALL
+    SELECT 1 FROM repair_source.${name} AS b WHERE NOT EXISTS (SELECT 1 FROM main.${name} AS a WHERE a.id = b.id)
+    LIMIT 1
+  `).get()) throw new Error(`Rows in ${name} differ from the starting snapshot.`);
+}
+
+function sqliteSchema(db, schema) {
+  return db.prepare(`SELECT type, name, tbl_name, sql FROM ${schema}.sqlite_schema ORDER BY type, name COLLATE BINARY`).all();
+}
+
+// SQLite can instantiate one of these internal tables during a scoped ANALYZE.
+const PLANNER_STATS = {
+  sqlite_stat1: ['tbl', 'idx', 'stat'],
+  sqlite_stat4: ['tbl', 'idx', 'neq', 'nlt', 'ndlt', 'sample']
+};
+
+function checkMultiset(db, name, columns, { where = '', missing = [] } = {}) {
+  const fields = columns.flatMap((name) => {
+    const column = quoteIdentifier(name);
+    return [`typeof(${column})`, exactValue(column)];
+  });
+  const group = fields.map((_, index) => index + 1).join(', ');
+  const select = (schema) => missing.includes(schema)
+    ? `SELECT ${fields.map(() => 'NULL').join(', ')}, 0 WHERE 0`
+    : `SELECT ${fields.join(', ')}, count(*) FROM ${schema}.${name} ${where} GROUP BY ${group}`;
+  const main = select('main');
+  const snapshot = select('repair_source');
+  if (db.prepare(`
+    WITH live AS (${main}), saved AS (${snapshot}),
+    added AS (SELECT * FROM live EXCEPT SELECT * FROM saved),
+    lost AS (SELECT * FROM saved EXCEPT SELECT * FROM live)
+    SELECT 1 FROM added UNION ALL SELECT 1 FROM lost LIMIT 1
+  `).get()) throw new Error(`Preserved rows in ${name} differ from the starting snapshot.`);
+}
+
+function checkInventory(db, reference, selected, rebuilt = []) {
+  const main = sqliteSchema(db, 'main');
+  const saved = sqliteSchema(db, 'repair_source');
+  const names = rebuilt.map(({ name }) => name);
+  const isPreserved = ({ tbl_name }) => !names.includes(tbl_name);
+  const mainNames = new Set(main.map(({ name }) => name));
+  const savedNames = new Set(saved.map(({ name }) => name));
+  const statsCreated = ({ type, name, tbl_name, sql }) => names.length > 0
+    && !savedNames.has(name) && Object.hasOwn(PLANNER_STATS, name) && type === 'table' && tbl_name === name
+    && normalizeSchemaSql(sql) === normalizeSchemaSql(`CREATE TABLE ${name}(${PLANNER_STATS[name].join(',')})`);
+  if (!isDeepStrictEqual(main.filter(isPreserved).filter((object) => !statsCreated(object)), saved.filter(isPreserved))) {
+    throw new Error('Preserved schema definitions differ from the starting snapshot.');
+  }
+  for (const entry of selected) checkSelectedRows(db, entry);
+  checkMultiset(db, 'sqlite_sequence', ['name', 'seq']);
+  for (const name of METADATA) {
+    checkMultiset(db, name, tableLayout(reference, name).columns.map((column) => column.name));
+  }
+  for (const [name, columns] of Object.entries(PLANNER_STATS)) {
+    if (!mainNames.has(name) && !savedNames.has(name)) continue;
+    const missing = [!mainNames.has(name) && 'main', !savedNames.has(name) && 'repair_source'];
+    const where = names.length ? `WHERE NOT coalesce(tbl COLLATE NOCASE IN (${names.map((name) => `'${name}'`).join(', ')}), 0)` : '';
+    checkMultiset(db, name, columns, { where, missing });
+  }
+}
+
+function checkIntegrity(db, schema) {
+  const results = db.prepare(`PRAGMA ${schema}.integrity_check`).all();
+  if (results.length !== 1 || results[0].integrity_check !== 'ok') throw new Error(`${schema} failed integrity_check.`);
+  if (db.prepare(`PRAGMA ${schema}.foreign_key_check`).all().length) throw new Error(`${schema} failed foreign_key_check.`);
+}
+
+function rebuildTables(db, rebuild) {
+  const stats = sqliteSchema(db, 'repair_source');
+  for (const { name, sql, columns, indexes } of rebuild) {
+    const columnList = columns.map(quoteIdentifier).join(', ');
+    db.exec(`DROP TABLE main.${name}`);
+    db.exec(sql);
+    db.exec(`INSERT INTO main.${name} (${columnList}) SELECT ${columnList} FROM repair_source.${name}`);
+    for (const index of indexes) db.exec(index.sql);
+    db.prepare('DELETE FROM main.sqlite_sequence WHERE name = ?').run(name);
+    db.prepare('INSERT INTO main.sqlite_sequence (name, seq) SELECT name, seq FROM repair_source.sqlite_sequence WHERE name = ?').run(name);
+    if (Object.keys(PLANNER_STATS).some((table) => stats.some((object) => object.name === table)
+      && db.prepare(`SELECT 1 FROM repair_source.${table} WHERE tbl = ? COLLATE NOCASE LIMIT 1`).get(name))) {
+      db.exec(`ANALYZE main.${name}`);
+    }
+  }
+}
+
+function verifyRebuild(db, reference, store, selected, plan) {
+  const { report, rebuild } = buildLegacySchemaRepairPlan(db, reference, store, selected.map(({ name }) => name));
+  if (rebuild.length) throw new Error('A selected table still has a legacy schema.');
+  checkInventory(db, reference, selected, plan.rebuild);
+  checkIntegrity(db, 'main');
+  return Object.fromEntries(TARGETS.map((name) => [`${name}_schema`, report[`${name}_schema`]]));
+}
+
+function removeOwnedScratch(dir) {
+  rmSync(dir, { recursive: true });
+}
+
+export function applyLegacySchemaRepair({ dbPath, tables, confirm, onVerifiedBackup }, {
+  openExistingWriter = (uri) => new DatabaseSync(uri),
+  createBackup = createMigrationBackup,
+  removeScratch = removeOwnedScratch
+} = {}) {
+  let phase = 'preflight';
+  let transaction = 'not_applied';
+  let backup = { state: 'none', path: null, sha256: null };
+  let status;
+  let report;
+  let reference;
+  let writer;
+  let reserved = false;
+  let scratchDir;
+  let retainedScratch;
+  let scratch;
+  let error;
+  let rollbackError;
+  let cleanupError;
+  try {
+    const selection = selectedTables(tables);
+    if (!confirm) usage('Apply requires a plan ID');
+    const store = resolveLegacySchemaStore(dbPath);
+    phase = 'reservation';
+    writer = openExistingWriter(fileUri(store.path, 'rw'));
+    beginWriter(writer);
+    reserved = true;
+    phase = 'preflight';
+    checkStoreIdentity(store);
+    reference = buildMigrationSchemaReference();
+    const plan = buildLegacySchemaRepairPlan(writer, reference, store, selection);
+    report = plan.report;
+    if (writer.prepare('SELECT 1 FROM main.daemon_lock LIMIT 1').get()) {
+      refusal('daemon_lock_present', 'A daemon_lock row blocks repair. Keep clients stopped and drain daemon ownership.');
+    }
+    if (confirm !== report.planId) refusal('stale_plan', 'The confirmation no longer matches the store or selection. Run a fresh preview.');
+    if (!plan.rebuild.length) {
+      status = 'no_change';
+      phase = 'cleanup';
+      reserved = false;
+      writer.exec('ROLLBACK');
+    } else {
+      const selected = selection.map((name) => ({ name, columns: tableLayout(reference, name).columns.map((column) => column.name) }));
+      phase = 'backup';
+      checkStoreIdentity(store);
+      const file = createBackup(store.path, null, {
+        prune: false,
+        fresh: true,
+        onLinked(linked) { backup = { state: 'unverified', path: linked, sha256: null }; }
+      });
+      if (!file || file !== backup.path) throw new Error('Backup publication did not confirm a linked path.');
+      checkStoreIdentity(store);
+      const identity = snapshotIdentity(file);
+      attachSnapshot(writer, file);
+      checkIntegrity(writer, 'repair_source');
+      checkInventory(writer, reference, selected);
+      const sha256 = fileHash(file);
+      checkSnapshotIdentity(file, identity);
+      backup = { state: 'verified', path: file, sha256 };
+      onVerifiedBackup?.({ path: file, sha256 });
+
+      phase = 'rehearsal';
+      scratchDir = mkdtempSync(path.join(path.dirname(store.path), '.global.db.repair-'));
+      chmodSync(scratchDir, 0o700);
+      const copy = path.join(scratchDir, 'global.db');
+      copyFileSync(file, copy, constants.COPYFILE_EXCL);
+      chmodSync(copy, 0o600);
+      if (fileHash(copy) !== sha256) throw new Error('The rehearsal copy differs from the verified backup.');
+      scratch = openExistingWriter(fileUri(copy, 'rw'));
+      beginWriter(scratch);
+      attachSnapshot(scratch, file);
+      rebuildTables(scratch, plan.rebuild);
+      verifyRebuild(scratch, reference, store, selected, plan);
+      scratch.exec('COMMIT');
+      scratch.close();
+      scratch = null;
+      scratch = new DatabaseSync(copy, { readOnly: true });
+      scratch.exec('BEGIN');
+      attachSnapshot(scratch, file);
+      verifyRebuild(scratch, reference, store, selected, plan);
+      scratch.close();
+      scratch = null;
+      checkSnapshotIdentity(file, identity);
+      checkStoreIdentity(store);
+
+      phase = 'rebuild';
+      transaction = 'indeterminate';
+      rebuildTables(writer, plan.rebuild);
+      phase = 'verification';
+      const verdicts = verifyRebuild(writer, reference, store, selected, plan);
+      phase = 'commit';
+      checkSnapshotIdentity(file, identity);
+      checkStoreIdentity(store);
+      writer.exec('COMMIT');
+      transaction = 'committed';
+      reserved = false;
+      status = 'applied';
+      Object.assign(report, verdicts, { rebuiltTables: plan.rebuild.map(({ name }) => name) });
+    }
+  } catch (failure) {
+    error = failure;
+    if (reserved) {
+      try {
+        writer.exec('ROLLBACK');
+        if (transaction === 'indeterminate') transaction = 'rolled_back';
+      } catch (failure) { rollbackError = failure; }
+    }
+  } finally {
+    for (const db of [writer, scratch, reference]) {
+      try { db?.close(); } catch (failure) { cleanupError ??= failure; }
+    }
+    if (scratchDir) {
+      try { removeScratch(scratchDir); }
+      catch (failure) {
+        cleanupError ??= failure;
+        retainedScratch = scratchDir;
+      }
+    }
+  }
+  if (!error && cleanupError) {
+    phase = 'cleanup';
+    error = cleanupError;
+    cleanupError = undefined;
+  }
+  if (error) {
+    const { planId: _planId, ...details } = report ?? {};
+    const { phase: _preflight, ...refusalReport } = error.report ?? {};
+    const errcode = error.errcode ?? error.cause?.errcode;
+    return {
+      exitCode: error.exitCode ?? 1,
+      report: {
+        ...details, status: 'failed', ...refusalReport, phase, transaction, backup,
+        error: error.message,
+        ...(errcode !== undefined && { errcode }),
+        ...(rollbackError && { rollbackError: rollbackError.message }),
+        ...(cleanupError && { cleanupError: cleanupError.message }),
+        ...(retainedScratch && { scratchPath: retainedScratch })
+      }
+    };
+  }
+  return { exitCode: 0, report: { ...report, status, phase: status === 'no_change' ? 'preflight' : phase, transaction, backup } };
 }

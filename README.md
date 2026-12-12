@@ -199,7 +199,7 @@ writes); `--json` prints the whole result.
 | Memory is read-only or off after an update | `ccmem admin diagnose`, `ccmem admin daemon status` | `migration pending` or `schema STALE`. See [Database upgrades](#database-upgrades) for when hooks can still inject and how to finish the upgrade. |
 | New memories stop appearing | `ccmem admin daemon status` | `memory extraction last_success`, `failed_24h`, `last_error`, `newest extracted memory` |
 | Saving a memory reports an error involving `memories_fts`, the full-text search index | `ccmem admin diagnose` | `FTS triggers: repair-needed` means the triggers that keep the index in sync need attention. See [Database upgrades](#database-upgrades) for how to stop the daemon and run `ccmem admin migrate` to repair recognized FTS artifacts. Ask a maintainer if the diagnosis lists unrecognized triggers. |
-| SQLite reports a `CHECK constraint failed` error on `memory_feedback.injection_source` or `tasks.status` | `ccmem admin diagnose --migrations` | If the report names a known legacy CHECK, back up the database and ask a maintainer. `ccmem admin migrate` does not remove those CHECKs. A pending upgrade means the table comparison was not run; it is not a legacy CHECK diagnosis. |
+| SQLite reports a `CHECK constraint failed` error on `memory_feedback.injection_source` or `tasks.status` | `ccmem admin diagnose --migrations` | A `known_legacy` verdict identifies a candidate for [legacy schema repair](#repair-known-legacy-check-constraints). For a `mismatch` verdict, ask a maintainer. If a migration is pending, run the shape check again after upgrading. |
 | The daemon runs old code | `ccmem admin daemon status` | `code/schema STALE: code-changed` → `ccmem admin daemon restart` |
 | Background LLM calls fail or wait | `ccmem admin llm status` | `exhausted=…`, a pending `proposal` (`ccmem admin llm approve` / `reject`) |
 | A scheduled job never runs again | `ccmem admin cron list --issues` | a lease left `failed`/`running`; `ccmem admin cron run <task>` queues one now |
@@ -345,6 +345,68 @@ and daemon startup on the new code require the upgrade.
 If the upgrade fails, keep the published backup and the active database together
 with its SQLite sidecars. Restore a verified backup with all ccmem processes
 stopped and the current database files moved aside.
+
+### Repair known legacy CHECK constraints
+
+Run `ccmem admin diagnose --migrations` to check both tables. On schema version 24,
+`admin repair-legacy-schema` can rebuild a table that the diagnosis identifies as
+`known_legacy`. It enables future `summarize_pending` judgment writes in
+`memory_feedback` and future `skipped` statuses in `tasks`. The repair preserves
+existing rows, including historical `failed` tasks and their error excerpts.
+`admin migrate` leaves these legacy CHECK constraints in place. If a migration is
+pending, finish the upgrade before checking the table shapes again.
+
+Preview the table you want to repair. Repeat `--table` to include the other table.
+The preview shows both shape verdicts, the selected changes, counts, ID sequences,
+dependencies and a `plan-id`. It leaves the main database and committed WAL bytes
+unchanged. SQLite can maintain the shared-memory index or create an empty WAL.
+
+```bash
+ccmem admin repair-legacy-schema --table tasks
+ccmem admin repair-legacy-schema --table tasks --apply --confirm '<plan-id>'
+```
+
+Before running the second command, stop the daemon with `ccmem admin daemon stop`,
+disable any automatic restarts, and drain hooks and other database clients. Replace
+`<plan-id>` with the ID from the preview and use the same table selection. Apply
+requires a regular database file with one hard link in WAL or DELETE journal mode.
+Any row in `daemon_lock` blocks repair, even a stale row. Keep the database path and
+its sidecars in place throughout the maintenance window. If the plan is stale, run
+and review a fresh preview. A confirmed selection of current tables returns
+`no_change` without creating a backup.
+
+Apply holds SQLite's writer reservation through backup, rehearsal and one live
+commit. It publishes a new `global.db.bak.<epoch>` snapshot beside the store,
+verifies it against the reserved database, and reports its path and SHA-256
+before making live changes. Keep that backup and its hash for [offline readback
+and operator recovery](#offline-readback-and-operator-recovery). With `--json`,
+the backup notice goes to stderr and stdout carries one result object.
+
+#### Offline readback and operator recovery
+
+On `indeterminate` or an interrupted run, keep clients stopped and check the store
+before deciding whether to restore. `rolled_back` means SQLite acknowledged the
+rollback on the writer connection. `committed` means the repair committed, even
+if cleanup failed and the command exited 1. A backup reported as `unverified`
+needs independent verification before it can be used for recovery.
+
+1. Preserve `global.db` with any matching `global.db-wal`, `global.db-shm` or
+   `global.db-journal` files as one frozen set. Open a disposable copy of the set
+   so SQLite can read committed WAL frames or replay a hot journal. Check
+   `PRAGMA integrity_check` for `ok`, `PRAGMA foreign_key_check` for zero rows,
+   and compare version bookkeeping, both table verdicts, rows, sequences,
+   dependencies and planner statistics against the verified starting snapshot
+   and the expected repair. Keep the files and investigate if neither state matches.
+2. Before any restore, verify a standalone copy of the backup against the
+   reported SHA-256, run the same SQLite checks, and confirm the starting schema,
+   rows, sequences and legacy behavior. Restoring the whole store discards any
+   commits made since that snapshot. The operator decides whether to proceed.
+3. With clients and restarts still stopped, move the current main file and its
+   matching sidecars together into a private location. Stage the verified backup
+   on the store filesystem with appropriate ownership and mode, fsync the staged
+   file, and atomically rename it into the vacated `global.db` path. Fsync the
+   parent directory. Verify the restored database before allowing clients back
+   in, and keep both the backup and the preserved file set.
 
 ## Running the tests
 

@@ -106,7 +106,7 @@ function validMigrationBackup(filePath) {
   }
 }
 
-function fileHash(filePath) {
+export function fileHash(filePath) {
   const hash = createHash('sha256');
   const fd = openSync(filePath, 'r');
   const buffer = Buffer.allocUnsafe(1024 * 1024);
@@ -140,7 +140,19 @@ function publishMigrationSnapshot(snapshotPath, dbPath, initialTs = Date.now(), 
   throw new Error('migration-backup-name-exhausted');
 }
 
-function createMigrationBackup(dbPath = getDbPath(), sourceDb = null, { prune = true } = {}) {
+function syncBackupDirectory(directory) {
+  const fd = openSync(directory, 'r');
+  try { fsyncSync(fd); }
+  catch (error) {
+    try { closeSync(fd); } catch {}
+    throw error;
+  }
+  closeSync(fd);
+}
+
+function createMigrationBackup(dbPath = getDbPath(), sourceDb = null, {
+  prune = true, fresh = false, onLinked, syncDirectory = syncBackupDirectory
+} = {}) {
   if (!existsSync(dbPath)) {
     return null;
   }
@@ -148,6 +160,7 @@ function createMigrationBackup(dbPath = getDbPath(), sourceDb = null, { prune = 
   // An interrupted snapshot must not even match a person's global.db.bak.* glob.
   const snapshotPath = path.join(path.dirname(dbPath), `.${path.basename(dbPath)}.backup-${randomUUID()}.partial`);
   const db = sourceDb ?? new DatabaseSync(dbPath, { readOnly: true });
+  let failed = false;
   try {
     const oldUmask = process.umask(0o077);
     try { db.exec(`VACUUM INTO '${snapshotPath.replaceAll("'", "''")}'`); }
@@ -159,17 +172,23 @@ function createMigrationBackup(dbPath = getDbPath(), sourceDb = null, { prune = 
     } finally { verify.close(); }
     const fd = openSync(snapshotPath, 'r');
     try { fsyncSync(fd); } finally { closeSync(fd); }
-    const snapshotHash = fileHash(snapshotPath);
-    const reusableBackup = findReusableMigrationBackup(dbPath, Date.now(), snapshotHash);
-    if (reusableBackup) return reusableBackup;
+    if (!fresh) {
+      const reusableBackup = findReusableMigrationBackup(dbPath, Date.now(), fileHash(snapshotPath));
+      if (reusableBackup) return reusableBackup;
+    }
     const backupPath = publishMigrationSnapshot(snapshotPath, dbPath);
-    const dir = openSync(path.dirname(dbPath), 'r');
-    try { fsyncSync(dir); } finally { closeSync(dir); }
+    onLinked?.(backupPath);
+    syncDirectory(path.dirname(dbPath));
     if (prune) pruneMigrationBackups(dbPath);
     return backupPath;
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
-    if (sourceDb === null) db.close();
-    rmSync(snapshotPath, { force: true });
+    let cleanupError;
+    try { if (sourceDb === null) db.close(); } catch (error) { cleanupError = error; }
+    try { rmSync(snapshotPath, { force: true }); } catch (error) { cleanupError ??= error; }
+    if (!failed && cleanupError) throw cleanupError;
   }
 }
 

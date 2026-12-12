@@ -9,10 +9,11 @@ import { cmdRecallReport, formatRecallReport, RECALL_REPORT_USAGE } from './lib/
 import { cmdDbStats, DB_STATS_USAGE, formatDbStats } from './lib/admin/db-stats.mjs';
 import { cmdAdminReleaseBuild, cmdAdminReleaseList, cmdAdminReleaseShow, cmdAdminReleaseUse, cmdAdminReleaseRollback, cmdAdminStoreBackup, RELEASE_USAGE } from './lib/admin/release.mjs';
 import { cmdRetrievalCheck } from './lib/admin/retrieval-check.mjs';
+import { applyLegacySchemaRepair, parseRepairLegacySchemaArgs, previewLegacySchemaRepair } from './lib/admin/repair-legacy-schema.mjs';
 import { candidateLine, lexicalLine, shadowOrLine } from './lib/admin/retrievalReadouts.mjs';
 import { cmdAdminSemantic } from './lib/admin/semantic.mjs';
 import { DB_BUSY_TIMEOUT_MS, getDbPath, getSchemaVersion, latestMigrationVersion, MigrationRequiredError, openDb } from './lib/db.mjs';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { cmdAuditShow } from './lib/cmd/audit.mjs';
 import { cmdExport } from './lib/cmd/export.mjs';
 import { cmdForget } from './lib/cmd/forget.mjs';
@@ -44,6 +45,7 @@ const [verb, ...rawArgs] = process.argv.slice(2);
 const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs;
 // Retrieval's provider lookup can open a second, writable SQLite connection.
 const separateMigrationReadout = ['--retrieval', '--feedback', '--cost'].find((flag) => args.includes(flag));
+const REPAIR_USAGE = 'ccmem admin repair-legacy-schema --table <memory_feedback|tasks> [--table <other>] [--dry-run | --apply --confirm <plan-id>] [--json]';
 
 function getDb() {
   if (!db) {
@@ -107,6 +109,7 @@ function printHelp() {
     '  audit show <id>\n' +
     '  admin daemon <status [--json]|start|stop|restart|install|uninstall|rotate-log [--keep-bytes N]>\n' +
     '  admin migrate           back up and upgrade an existing database\n' +
+    `  ${REPAIR_USAGE.slice('ccmem '.length)}\n` +
     `  ${TASKS_PRUNE_USAGE.slice('ccmem '.length)}   (default: dry-run)\n` +
     '  admin cron <list|run>\n' +
     '             list [--issues] [--history N --task <type>] [--verbose]\n' +
@@ -154,6 +157,68 @@ if (verb === 'admin' && args[0] === 'migrate') {
     process.exit(1);
   }
   process.exit(0);
+}
+
+function repairReadout(report) {
+  const lines = [`ccmem repair-legacy-schema ${report.status} (${report.phase ?? 'preflight'})`];
+  if (report.transaction) lines.push(`Transaction: ${report.transaction}`);
+  if (report.transaction === 'committed' && report.status === 'failed') lines.push('The repair committed before cleanup failed.');
+  if (report.transaction === 'indeterminate') lines.push('Keep clients stopped and perform offline readback before deciding on recovery.');
+  if (report.path) lines.push(`Store: ${report.path}`, `Schema version: ${report.version}, expected ${report.expectedVersion}`);
+  for (const table of ['memory_feedback', 'tasks']) {
+    const verdict = report[`${table}_schema`];
+    if (verdict) lines.push(`${table}: ${verdict.status} (${verdict.message})`);
+  }
+  if (report.planId && report.status === 'preview') lines.push(`Plan ID: ${report.planId}`);
+  for (const { name, action, rows, sequence, changes, dependencies } of report.tables ?? []) {
+    lines.push(`${name}: ${action}, ${rows} rows, sequence ${sequence ?? 'absent'}`,
+      ...changes.map((change) => `  ${change}`), `  Dependencies: ${JSON.stringify(dependencies)}`);
+  }
+  if (report.error) lines.push(`${report.reason ?? 'error'}: ${report.error}${report.errcode === undefined ? '' : ` (SQLite ${report.errcode})`}`);
+  if (report.rollbackError) lines.push(`Rollback: ${report.rollbackError}`);
+  if (report.cleanupError) lines.push(`Cleanup: ${report.cleanupError}`);
+  if (report.scratchPath) lines.push(`Retained rehearsal directory: ${report.scratchPath}`);
+  if (report.backup?.naming) lines.push(`Backup naming: ${report.backup.naming}`);
+  if (report.backup?.state) lines.push(`Backup: ${report.backup.state}${report.backup.path ? ` ${report.backup.path}` : ''}`);
+  if (report.backup?.sha256) lines.push(`Backup SHA-256: ${report.backup.sha256}`);
+  for (const step of report.recovery ?? []) lines.push(`  ${step}`);
+  return `${lines.join('\n')}\n`;
+}
+
+if (verb === 'admin' && args[0] === 'repair-legacy-schema') {
+  const flags = args.slice(1);
+  let exitCode = 0;
+  let report;
+  let options;
+  try {
+    options = parseRepairLegacySchemaArgs(flags);
+    if (options.help) {
+      process.stdout.write(`Usage: ${REPAIR_USAGE}\nPreview is the default. Stop the daemon, disable automatic restarts and drain database clients before apply.\n`);
+      process.exit(0);
+    }
+    const dbPath = getDbPath();
+    if (options.apply) {
+      const noticeFd = (options.json ? process.stderr : process.stdout).fd;
+      ({ exitCode, report } = applyLegacySchemaRepair({
+        dbPath, ...options,
+        onVerifiedBackup({ path, sha256 }) { writeFileSync(noticeFd, `Verified backup ${path} SHA-256 ${sha256}\n`); }
+      }));
+    } else {
+      report = previewLegacySchemaRepair({ dbPath, tables: options.tables });
+    }
+  } catch (error) {
+    exitCode = error.exitCode ?? 1;
+    const errcode = error.errcode ?? error.cause?.errcode;
+    report = {
+      status: exitCode === 64 ? 'invalid_arguments' : 'failed', phase: exitCode === 64 ? 'usage' : 'preflight',
+      ...error.report, error: error.message, ...(errcode !== undefined && { errcode })
+    };
+  }
+  const json = options?.json ?? flags.includes('--json');
+  const stream = json || exitCode === 0 ? process.stdout : process.stderr;
+  const output = json ? `${JSON.stringify(report)}\n` : repairReadout(report) + (exitCode === 64 ? `Usage: ${REPAIR_USAGE}\n` : '');
+  await new Promise((resolve) => stream.write(output, resolve));
+  process.exit(exitCode);
 }
 
 if (verb === 'admin' && args[0] === 'daemon' && args[1] === '--help') {
@@ -293,7 +358,7 @@ if (verb === 'admin' && args[0] == null) {
   process.exit(0);
 }
 
-const ADMIN_VERBS = ['daemon', 'migrate', 'tasks-prune', 'cron', 'llm', 'semantic', 'retrieval-check', 'recall-report', 'db-stats', 'diagnose', 'alias', 'release', 'store'];
+const ADMIN_VERBS = ['daemon', 'migrate', 'repair-legacy-schema', 'tasks-prune', 'cron', 'llm', 'semantic', 'retrieval-check', 'recall-report', 'db-stats', 'diagnose', 'alias', 'release', 'store'];
 if (verb === 'admin' && !ADMIN_VERBS.includes(args[0])) {
   process.stderr.write(`ccmem: unknown admin verb: ${args[0]}\n`);
   process.stderr.write(`usage: ccmem admin <${ADMIN_VERBS.join('|')}>\n`);

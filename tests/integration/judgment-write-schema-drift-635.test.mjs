@@ -48,6 +48,45 @@ const HAND_BUILT_MEMORY_FEEDBACK = `CREATE TABLE memory_feedback (
                      'unhelpful', 'unhelpful_partial', 'unhelpful_unattributed'))
 )`;
 
+// #661 tester's archived status CHECK on the shipped column layout (attempts stays NOT NULL; the design document's
+// nullable variant is not the observed shape and must stay unknown -- spec 2026-12-12 §9.3).
+const LEGACY_TASKS_STATUS_CHECK = `CREATE TABLE tasks (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  type            TEXT NOT NULL,
+  payload         TEXT,
+  scheduled_for   INTEGER NOT NULL,
+  enqueued_at     INTEGER NOT NULL,
+  started_at      INTEGER,
+  finished_at     INTEGER,
+  status          TEXT NOT NULL DEFAULT 'queued',
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  error_excerpt   TEXT,
+  duration_ms     INTEGER NOT NULL DEFAULT 0,
+  reclaimed_ms    INTEGER,
+  CHECK (status IN ('queued', 'running', 'success', 'failed', 'superseded'))
+)`;
+
+function shippedDefinition(table) {
+  const reference = new DatabaseSync(':memory:');
+  try {
+    ensureSchema(reference);
+    return reference.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table).sql;
+  } finally {
+    reference.close();
+  }
+}
+
+// Rebuild both diagnosed tables from the requested DDL (null leaves the table absent), then settle the journal mode so
+// diagnose()'s byte comparison measures only the CLI call.
+function setSchema({ feedback = shippedDefinition('memory_feedback'), tasks = shippedDefinition('tasks') } = {}) {
+  const db = openDb();
+  db.exec('DROP TABLE IF EXISTS memory_feedback');
+  if (feedback != null) db.exec(feedback);
+  db.exec('DROP TABLE IF EXISTS tasks');
+  if (tasks != null) db.exec(tasks);
+  deleteJournal(db);
+}
+
 let seq = 0;
 async function extractWithJudgment(db, sessionId) {
   seq += 1;
@@ -110,6 +149,14 @@ function diagnose() {
   return { status: result.status, report: JSON.parse(result.stdout) };
 }
 
+function diagnoseText() {
+  const before = readFileSync(getDbPath());
+  const result = spawnSync(process.execPath, [CLI, 'admin', 'diagnose', '--migrations'],
+    { cwd: dataRoot, env: process.env, encoding: 'utf8' });
+  assert.deepEqual(readFileSync(getDbPath()), before, 'the text diagnosis must not change the store either');
+  return result;
+}
+
 function deleteJournal(db) {
   assert.equal(db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode, 'delete');
   db.close();
@@ -122,11 +169,14 @@ test('#635 diagnoses a hand-built feedback CHECK without changing the current DE
   deleteJournal(db);
   const { status, report } = diagnose();
   assert.equal(status, 1);
-  assert.equal(report.memory_feedback_schema.status, 'mismatch');
-  assert.match(report.memory_feedback_schema.message, /memory_feedback.*columns or CHECK.*back up.*maintainer/i);
-  const text = spawnSync(process.execPath, [CLI, 'admin', 'diagnose', '--migrations'],
-    { cwd: dataRoot, env: process.env, encoding: 'utf8' });
-  assert.match(text.stdout, /memory_feedback.*columns or CHECK.*back up.*maintainer/i);
+  // Independent review disposition §9.3 keeps only this observed shape in the catalogue; the ruling permitting this
+  // narrower assertion (Orca session `1c853cf1`) covers the prior `mismatch` expectation's status wording only.
+  assert.equal(report.memory_feedback_schema.status, 'known_legacy');
+  assert.match(report.memory_feedback_schema.message, /injection_source CHECK.*summarize_pending.*migrate.*maintainer/is);
+  assert.equal(report.tasks_schema.status, 'match');
+  const text = diagnoseText();
+  assert.equal(text.status, 1);
+  assert.match(text.stdout, /^ccmem: memory_feedback .*injection_source CHECK.*refuses summarize_pending judgment writes.*maintainer/m);
 });
 
 test('#635 a migrated feedback table matches, but changing only a CHECK literal’s case is drift', () => {
@@ -174,4 +224,102 @@ test('#635 migration diagnosis refuses JSON retrieval before it can open the cur
   const plain = run('--retrieval', '--json');
   assert.equal(plain.status, 0, plain.stderr);
   assert.ok(JSON.parse(plain.stdout).retrieval);
+});
+
+test('#635/#661 a current healthy store matches both diagnosed tables and exits 0', () => {
+  setSchema();
+  const { status, report } = diagnose();
+  assert.equal(status, 0);
+  assert.deepEqual(report.memory_feedback_schema, { status: 'match' });
+  assert.deepEqual(report.tasks_schema, { status: 'match' });
+  const text = diagnoseText();
+  assert.equal(text.status, 0);
+  assert.doesNotMatch(text.stdout, /matches the v0\.(1\/v0\.)?2 design document/);
+});
+
+test('#661 a legacy tasks status CHECK alone is named and makes the command nonzero', () => {
+  setSchema({ tasks: LEGACY_TASKS_STATUS_CHECK });
+  const { status, report } = diagnose();
+  // tasks-only: memory_feedback is the shipped shape, so the nonzero exit can only come from tasks_schema.
+  assert.equal(status, 1);
+  assert.deepEqual(report.memory_feedback_schema, { status: 'match' });
+  assert.equal(report.tasks_schema.status, 'known_legacy');
+  assert.match(report.tasks_schema.message,
+    /status CHECK.*'skipped'.*'failed'.*error_excerpt.*migrate.*maintainer/is);
+  const text = diagnoseText();
+  assert.equal(text.status, 1);
+  assert.match(text.stdout, /^ccmem: tasks .*status CHECK.*'skipped'.*'failed'.*error_excerpt.*maintainer/m);
+});
+
+test('#635/#661 exact catalogue equality keeps near misses unknown', () => {
+  const cases = [
+    ['an extra CHECK', 'memory_feedback_schema', {
+      feedback: HAND_BUILT_MEMORY_FEEDBACK.replace('CHECK (injection_source', "CHECK (session_id <> ''),\n  CHECK (injection_source")
+    }],
+    ['the design document’s nullable attempts', 'tasks_schema', {
+      tasks: LEGACY_TASKS_STATUS_CHECK.replace('attempts        INTEGER NOT NULL DEFAULT 0', 'attempts        INTEGER DEFAULT 0')
+    }],
+    // SQLite accepts U+00A0 inside a column name; JavaScript's \s would have skipped it as layout.
+    ['an NBSP inside a column name', 'memory_feedback_schema', {
+      feedback: HAND_BUILT_MEMORY_FEEDBACK.replace('evidence        TEXT', 'evidence TEXT')
+    }]
+  ];
+  for (const [label, field, schema] of cases) {
+    setSchema(schema);
+    const { status, report } = diagnose();
+    assert.equal(status, 1, label);
+    assert.equal(report[field].status, 'mismatch', `${label} must stay unknown, not known_legacy`);
+    const other = field === 'tasks_schema' ? 'memory_feedback_schema' : 'tasks_schema';
+    assert.equal(report[other].status, 'match', `${label} leaves the other table alone`);
+  }
+});
+
+test('#661 a current tasks table the timeout query cannot read reports null, not zero', () => {
+  // Only error_excerpt is absent: the timeout count would throw a generic SQL error, which must not read as zero.
+  const withoutErrorExcerpt = shippedDefinition('tasks').replace(/,\n  error_excerpt TEXT/, '');
+  setSchema({ tasks: withoutErrorExcerpt });
+  const { status, report } = diagnose();
+  assert.equal(status, 1);
+  assert.equal(report.tasks_schema.status, 'mismatch');
+  assert.equal(report.extraction_timeouts_24h, null, 'unknown is null, never a silent zero');
+
+  setSchema({ tasks: null });
+  const missing = diagnose();
+  assert.equal(missing.status, 1);
+  assert.equal(missing.report.tasks_schema.status, 'mismatch');
+  assert.equal(missing.report.extraction_timeouts_24h, null);
+
+  setSchema();
+});
+
+test('#635/#661 a pending migration keeps even catalogue-exact tables not_checked and exits 0', () => {
+  try {
+    const db = openDb();
+    db.exec('DROP TABLE memory_feedback');
+    db.exec(HAND_BUILT_MEMORY_FEEDBACK);
+    db.exec('DROP TABLE tasks');
+    db.exec(LEGACY_TASKS_STATUS_CHECK);
+    db.prepare('UPDATE schema_meta SET version = 23').run();
+    deleteJournal(db);
+    const { status, report } = diagnose();
+    assert.equal(status, 0);
+    assert.equal(report.memory_feedback_schema.status, 'not_checked');
+    assert.equal(report.tasks_schema.status, 'not_checked');
+  } finally {
+    // Restore a current-version store for the tests that follow, even when an assertion above failed.
+    const raw = new DatabaseSync(getDbPath());
+    raw.prepare('UPDATE schema_meta SET version = 24').run();
+    raw.close();
+    setSchema();
+  }
+});
+
+test('#635 the ordinary JSON diagnosis gains no tasks_schema key', () => {
+  setSchema();
+  const result = spawnSync(process.execPath, [CLI, 'admin', 'diagnose', '--json'],
+    { cwd: dataRoot, env: process.env, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.memory_feedback_schema, null);
+  assert.equal('tasks_schema' in report, false, 'tasks_schema is additive only on --migrations');
 });

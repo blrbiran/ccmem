@@ -1696,9 +1696,11 @@ try {
       days: Number(getOptionValue('--days') ?? (args.includes('--context-history') ? 7 : 14))
     });
 
-    if (result.memory_feedback_schema?.status === 'mismatch') process.exitCode = 1;
-    if (!args.includes('--json') && result.memory_feedback_schema?.message) {
-      process.stdout.write(`ccmem: ${result.memory_feedback_schema.message}\n`);
+    for (const schema of [result.memory_feedback_schema, result.tasks_schema]) {
+      if (schema?.status === 'mismatch' || schema?.status === 'known_legacy') process.exitCode = 1;
+      if (!args.includes('--json') && schema?.message) {
+        process.stdout.write(`ccmem: ${schema.message}\n`);
+      }
     }
 
     // #525 criterion 4 / #577 criterion 2: `--json` prints the whole result object instead of the text report.

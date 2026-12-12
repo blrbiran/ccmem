@@ -1,4 +1,4 @@
-import { describeFeedbackSchema } from './feedback-schema.mjs';
+import { describeMigrationSchemas } from './feedback-schema.mjs';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { isLockRowAlive } from '../../daemon/lock.mjs';
@@ -1469,6 +1469,7 @@ export async function cmdAdminDiagnose(
          ORDER BY id ASC`
       ).all()
     : [];
+  const schemaDiagnostics = migrations ? describeMigrationSchemas(db) : null;
   const projectKey = resolveProjectKey(cwd);
   const fallbackKey = fallbackProjectKey(cwd);
   const daemonAlive = isLockRowAlive(lock);
@@ -1516,7 +1517,10 @@ export async function cmdAdminDiagnose(
     // #577 criterion 1: injections per agent in the last 24 h (recent_injections.agent; NULL = rows from before
     // attribution, or an agent recorded as unknown), so "is ccmem reaching omp/pi/codex" is a count, not a guess.
     injections_by_agent_24h: injectionsByAgent(db, Date.now()),
-    extraction_timeouts_24h: countExtractionTimeoutTasks(db, Date.now()),
+    // Drift can leave the timeout query without its table or columns. In that case the count is unknown.
+    extraction_timeouts_24h: schemaDiagnostics?.tasks_schema.status === 'mismatch'
+      ? null
+      : countExtractionTimeoutTasks(db, Date.now()),
     summarize_insert_errors_24h: summarizeInsertErrors24h(db, Date.now()),
     daemon: {
       alive: daemonAlive,
@@ -1553,7 +1557,8 @@ export async function cmdAdminDiagnose(
     injections: injectionDiagnostics,
     context_history: contextHistoryDiagnostics,
     restart_history: restartHistory ? loadRestartHistory(db) : null,
-    memory_feedback_schema: migrations ? describeFeedbackSchema(db) : null,
+    memory_feedback_schema: null,
+    ...schemaDiagnostics,
     migrations: migrations
       ? migrationRows.map((row) => ({
           from_version: row.from_version,

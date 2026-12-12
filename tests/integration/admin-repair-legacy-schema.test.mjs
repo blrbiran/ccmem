@@ -888,6 +888,55 @@ test('fsync_failure_after_link_is_not_applied', async (t) => {
   }
 });
 
+test('invalidated_backup_loses_verified_state_and_hash', async (t) => {
+  for (const phase of ['rehearsal', 'commit']) {
+    await t.test(phase, (t) => {
+      const f = fixture(t);
+      seedBoth(f.db);
+      const before = fullState(f.db);
+      const moved = path.join(f.dir, 'moved-backup.db');
+      let verified;
+      let liveDrops = 0;
+      let liveCommits = 0;
+      let rollbacks = 0;
+      const result = apply(f, BOTH, {
+        onVerifiedBackup(backup) {
+          verified = backup;
+          assertVerifiedBackup({ state: 'verified', ...backup });
+          if (phase === 'rehearsal') {
+            renameSync(backup.path, moved);
+            copyFileSync(moved, backup.path);
+            assert.notEqual(lstatSync(backup.path).ino, lstatSync(moved).ino);
+          }
+        }
+      }, {
+        openExistingWriter: observeWriter((_db, sql, run, uri) => {
+          const value = run();
+          if (isLive(uri, f)) {
+            if (/DROP TABLE main\./i.test(sql)) liveDrops++;
+            if (phase === 'commit' && sql.startsWith('INSERT INTO main.tasks ')) renameSync(verified.path, moved);
+            if (sql === 'COMMIT') liveCommits++;
+            if (sql === 'ROLLBACK') rollbacks++;
+          }
+          return value;
+        })
+      });
+      const { report } = result;
+      assert.equal(result.exitCode, 1, JSON.stringify(report));
+      assert.equal(report.status, 'failed');
+      assert.equal(report.phase, phase);
+      assert.equal(report.transaction, phase === 'rehearsal' ? 'not_applied' : 'rolled_back');
+      assert.equal(liveDrops, phase === 'rehearsal' ? 0 : 2);
+      assert.equal(liveCommits, 0);
+      assert.equal(rollbacks, 1);
+      assert.deepEqual(readback(f.dbPath, fullState), before);
+      assert.equal(sha256(moved), verified.sha256);
+      assert.equal(existsSync(verified.path), phase === 'rehearsal');
+      assert.deepEqual(report.backup, { state: 'unverified', path: verified.path, sha256: null });
+    });
+  }
+});
+
 test('second_table_failure_rolls_back_both', async (t) => {
   for (const journal of ['DELETE', 'WAL']) {
     for (const failure of ['second table', 'before commit', 'identity before commit']) {

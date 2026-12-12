@@ -498,11 +498,18 @@ export function applyLegacySchemaRepair({ dbPath, tables, confirm, onVerifiedBac
       if (!file || file !== backup.path) throw new Error('Backup publication did not confirm a linked path.');
       checkStoreIdentity(store);
       const identity = snapshotIdentity(file);
+      const recheckBackup = () => {
+        try { checkSnapshotIdentity(file, identity); }
+        catch (failure) {
+          backup = { state: 'unverified', path: file, sha256: null };
+          throw failure;
+        }
+      };
       attachSnapshot(writer, file);
       checkIntegrity(writer, 'repair_source');
       checkInventory(writer, reference, selected);
       const sha256 = fileHash(file);
-      checkSnapshotIdentity(file, identity);
+      recheckBackup();
       backup = { state: 'verified', path: file, sha256 };
       onVerifiedBackup?.({ path: file, sha256 });
 
@@ -527,7 +534,7 @@ export function applyLegacySchemaRepair({ dbPath, tables, confirm, onVerifiedBac
       verifyRebuild(scratch, reference, store, selected, plan);
       scratch.close();
       scratch = null;
-      checkSnapshotIdentity(file, identity);
+      recheckBackup();
       checkStoreIdentity(store);
 
       phase = 'rebuild';
@@ -536,7 +543,7 @@ export function applyLegacySchemaRepair({ dbPath, tables, confirm, onVerifiedBac
       phase = 'verification';
       const verdicts = verifyRebuild(writer, reference, store, selected, plan);
       phase = 'commit';
-      checkSnapshotIdentity(file, identity);
+      recheckBackup();
       checkStoreIdentity(store);
       writer.exec('COMMIT');
       transaction = 'committed';

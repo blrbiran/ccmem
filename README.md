@@ -16,11 +16,13 @@ Clone or download this repository and open a shell in the checkout. ccmem is ins
 
 ## Save and recall your first memory
 
-These commands work with the default configuration without an agent, a model, or a daemon. `--global` makes the memory available across projects.
+Save to a temporary data root so the example does not change your regular memories. The default configuration needs no
+agent, model, or daemon. `--global` makes the memory available across projects within that store.
 
 ```bash
-./bin/ccmem save "Prefer concise answers" --global
-./bin/ccmem list --json --scope global
+demo=$(mktemp -d)
+env -u CCMEM_CONFIG_PATH CCMEM_DATA_ROOT="$demo" ./bin/ccmem save "Prefer concise answers" --global
+env -u CCMEM_CONFIG_PATH CCMEM_DATA_ROOT="$demo" ./bin/ccmem list --json --scope global
 ```
 
 The save prints a memory ID. Look for the same ID and `"content":"Prefer concise answers"` in the `memories` array.
@@ -44,5 +46,6 @@ See [Agent setup](docs/agent-setup.md) for plugin launch, installer details, and
 ## Documentation
 
 - [Agent setup](docs/agent-setup.md) covers hook approval, extension paths, and memory injection.
-- [CLI and operations](docs/operations.md) covers memory commands, configuration, embeddings, the daemon, and database maintenance and repair.
-- [JSON output and Orca integration](docs/integration.md) covers machine-readable memory rows, run outcomes, and corrections.
+- [CLI and operations](docs/operations.md) covers memory commands, configuration, embeddings, the daemon, and database maintenance and repair. Semantic search offers `--provider transformers-local`, `openai`, `jina`, or `ollama`. The shadow OR retrieval diagnostic is off by default: set `retrieval.fts.shadow_or: true` to collect it as described in the guide.
+- [JSON output and Orca integration](docs/integration.md) covers `list --json`, `orca-outcome`, and `orca-correction`.
+- Developing ccmem? Run `npm test` from the source checkout; see [test setup](docs/operations.md).

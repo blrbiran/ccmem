@@ -70,6 +70,9 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 - 产品候选树 Node 24.22.3、私有 HOME 下 `npm test -- --test-concurrency=2 --test-reporter=spec` exit 0，1,802 过／0 跳；Node 22.23.4 `sh scripts/run-tests.sh --test-concurrency=1 --test-reporter=spec tests/integration/admin-release-inspect.test.mjs` exit 0，38 过／0 跳。日志 `/tmp/cc686f.WND4Fs/{full24,focused22,red,review-red,review-green,permission}.log`。合后同一提交的干净克隆以相同 Node 24 命令 exit 0，1,802 过／0 跳（`/tmp/cc686main.XlhhAl/main24.log`）。
 - **未做**：未改 `release use` 或真实安装，未启用 #656 intake。下一道门是独立见证 supervisor 已加载的 argv／构建与实际锁拥有者、配对 A→B→A、旧入口不再能写；`inspect` 结果不授权切换。#593/#581 可复用启动验证链，目前未加拒启收据。#635/#661 的显式修复工具边界照旧：真实库未修，不授权未知形状，恢复前独立重验现存备份。
 
+- **README 续轮（同会话）**：`docs(readme): lead with save and recall` 把 agent 接入、运维和 Orca 集成分别移到 `docs/{agent-setup,operations,integration}.md`；补齐既有文档判据，不改测试。隔离数据根的 README `./bin/ccmem save … --global` → `./bin/ccmem list --json --scope global` 各 exit 0，读回相同 ID 与文本；Node 24.22.3 `node --test tests/integration/readme-command-coverage.test.mjs tests/unit/retrieval-readouts.test.mjs` 14/14。日志 `/tmp/ccmem-readme-check.XJn6Vw/`。
+- **#593 候选未合**：`candidate #593 startup refusal receipt — not qualified, do not ship` stash 原样保存代码与判据，勿把它算进 README 产品树。定向 22/22，`last_refusal` 的 CLI 见证在去掉字段时红；候选混合门 `/tmp/ccmem-593-full.log` 1,802 过／5 红：A10 超时见证与四条 README 判据。后四条用文案修复，未改判据。卸下候选的原产品树单跑 A10 也红（`/tmp/ccmem-readme-check.XJn6Vw/a10-on-main.log`）；不把定向重跑当合后全量。后续先独立复审拒启数据来源、坏配置时可读路径、目录/软链/原子写与跨实例陈旧性，再定 spec 与方案。
+
 ### 1.上一轮 2026-12-12／13（Orca 会话 `43674fb0`）—— #685 制品发布先验后见
 
 - `fix(release): verify complete snapshots before publication (#685)` 已快进本地 main。新发布用私有 stage、同 ID 的协作者排他 claim 和同文件系统 rename；已占用的 ID 不覆盖，中断遗留的私有名字不出现在 list、也不能激活。`show --verify` 与 `use` 共用实际文件集合、摘要、类型与入口校验。独立复审找到 `scripts/hook.mjs` 漏列：缺源码的 build、缺载荷与清单的 verify/use 三个新回归先红后绿。兼容完整的旧 v1 制品；不证不遵守 claim 的旧二进制并发，不承诺掉电耐久或运行中身份。见 `docs/superpowers/specs/2026-12-11-release-publication-design.md` 后附的复审处置。

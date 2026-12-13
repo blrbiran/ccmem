@@ -1,15 +1,89 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { getDbPath } from '../db.mjs';
+import path from 'node:path';
+import { getDbPath, isMigrationBackupName } from '../db.mjs';
 
 // #507 criterion 3: "which table is the database's size in?" used to mean hand-writing SQL against global.db (README's
 // troubleshooting row). This answers it: per-table row counts and approximate bytes, the file and the WAL sizes. It
 // opens its own SQLite read-only connection (SQLITE_OPEN_READONLY), so it cannot write, migrate or change the journal
 // mode, and it answers on a store with a pending migration too.
+//
+// #662 adds a backup inventory to the same view. It aggregates owned names from one directory read with lstat; it never
+// opens a backup (no integrity check, no repair), never prunes, and never follows a symlink. Retention already
+// integrity-checks and ranks backups, so this makes no "prunable" claim; it only reports what is there.
 
 export const DB_STATS_USAGE = 'ccmem admin db-stats [--json]';
 
 const fileBytes = (file) => (existsSync(file) ? statSync(file).size : null);
+
+// A sidecar is a naming observation even when no matching backup remains.
+function backupBucket(name, base) {
+  if (isMigrationBackupName(name, base)) return 'migration';
+  const stem = name.replace(/-(?:wal|shm)$/, '');
+  const prefix = `${base}.bak`;
+  if (stem !== prefix && !stem.startsWith(`${prefix}.`) && !stem.startsWith(`${prefix}-`)) return null;
+  return stem === name ? 'other' : 'sidecars';
+}
+
+function emptyBackups(state, reason) {
+  return { state, reason, migration: null, other: null, sidecars: null, excluded: null };
+}
+
+/**
+ * Read-only inventory of the names beside the store. `state` is `listed` when the directory was read,
+ * `missing` when it is not there, and `skipped` when it exists but cannot be read -- the last two carry
+ * null buckets, because "no backups" and "could not look" must not print the same number.
+ */
+export function inventoryBackups(dbPath = getDbPath(), { lstat = lstatSync, readdir = readdirSync } = {}) {
+  const dir = path.dirname(dbPath);
+  const base = path.basename(dbPath);
+  let names;
+  try {
+    if (lstatSync(dir).isSymbolicLink()) return emptyBackups('skipped', 'directory-symlink');
+    names = readdir(dir, { encoding: 'buffer' });
+  } catch (error) {
+    if (error.code === 'ENOENT') return emptyBackups('missing', 'directory-missing');
+    return emptyBackups('skipped', 'directory-unreadable');
+  }
+
+  const excluded = { symlink: 0, directory: 0, unmeasured: 0 };
+  const buckets = { migration: { files: 0, bytes: 0 }, other: { files: 0, bytes: 0 }, sidecars: { files: 0, bytes: 0 } };
+  for (const rawName of names) {
+    const name = rawName.toString('utf8');
+    const kind = backupBucket(name, base);
+    if (kind === null) continue;
+    // A lossy decode can alias a different entry whose name literally contains U+FFFD.
+    if (!rawName.equals(Buffer.from(name, 'utf8'))) {
+      excluded.unmeasured += 1;
+      continue;
+    }
+    let entry;
+    try {
+      entry = lstat(path.join(dir, name));
+    } catch {
+      // Named like a backup but gone or unreadable: count it, do not invent bytes for it.
+      excluded.unmeasured += 1;
+      continue;
+    }
+    if (entry.isSymbolicLink()) {
+      // A symlink is never followed: its target's bytes are not this backup's bytes.
+      excluded.symlink += 1;
+      continue;
+    }
+    if (entry.isDirectory()) {
+      excluded.directory += 1;
+      continue;
+    }
+    if (!entry.isFile()) {
+      excluded.unmeasured += 1;
+      continue;
+    }
+    const bucket = buckets[kind];
+    bucket.files += 1;
+    bucket.bytes += entry.size;
+  }
+  return { state: 'listed', reason: null, ...buckets, excluded };
+}
 
 export function cmdDbStats({ dbPath = getDbPath() } = {}) {
   if (!existsSync(dbPath)) {
@@ -58,7 +132,8 @@ export function cmdDbStats({ dbPath = getDbPath() } = {}) {
       free_pages: freePages,
       dbstat: sizes !== null,
       tables,
-      audit_top_actions: auditActions
+      audit_top_actions: auditActions,
+      backups: inventoryBackups(dbPath)
     };
   } finally {
     db.close();
@@ -80,5 +155,24 @@ export function formatDbStats(stats) {
   if (stats.audit_top_actions.length) {
     lines.push(`audit_log top actions: ${stats.audit_top_actions.map((row) => `${row.action} ${row.rows}`).join(', ')}`);
   }
+  lines.push(formatBackupInventory(stats.backups));
   return `${lines.join('\n')}\n`;
+}
+
+function formatBackupInventory(backups) {
+  if (backups.state === 'missing') return 'backups: not listed (directory missing); no inventory inferred';
+  if (backups.state === 'skipped') {
+    const reason = backups.reason === 'directory-symlink' ? 'directory is a symlink' : 'directory unreadable';
+    return `backups: not listed (${reason}); no safe inference`;
+  }
+  const counted = backups.migration.files + backups.other.files + backups.sidecars.files;
+  const group = (bucket, label) => `${bucket.files} ${label} (${bucket.bytes} bytes)`;
+  const notCounted = [
+    backups.excluded.symlink ? `${backups.excluded.symlink} symlink` : '',
+    backups.excluded.directory ? `${backups.excluded.directory} directory` : '',
+    backups.excluded.unmeasured ? `${backups.excluded.unmeasured} unmeasured` : ''
+  ].filter(Boolean);
+  if (counted === 0 && notCounted.length === 0) return 'backups: none listed; read-only, retention is separate';
+  const excluded = notCounted.length ? `not counted: ${notCounted.join(', ')}; ` : '';
+  return `backups: ${group(backups.migration, 'migration-pattern')}, ${group(backups.other, 'other')}, ${group(backups.sidecars, 'sidecars')}; ${excluded}read-only, retention is separate`;
 }

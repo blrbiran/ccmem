@@ -60,6 +60,12 @@ export function latestMigrationVersion() {
   return latest;
 }
 
+// Name only; retention still validates and ranks the files independently.
+export function isMigrationBackupName(file, dbBasename) {
+  const marker = `${dbBasename}.bak.`;
+  return file.startsWith(marker) && /^\d+$/.test(file.slice(marker.length));
+}
+
 function listMigrationBackups(dbPath = getDbPath()) {
   const dir = path.dirname(dbPath);
   const base = path.basename(dbPath);
@@ -69,7 +75,7 @@ function listMigrationBackups(dbPath = getDbPath()) {
   }
 
   return readdirSync(dir)
-    .filter((file) => file.startsWith(`${base}.bak.`) && /^\d+$/.test(file.slice(`${base}.bak.`.length)))
+    .filter((file) => isMigrationBackupName(file, base))
     .map((file) => ({
       file,
       path: path.join(dir, file),

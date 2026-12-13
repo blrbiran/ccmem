@@ -119,7 +119,7 @@ function printHelp() {
     '  admin semantic <on|off|status> [--provider <transformers-local|openai|jina|ollama>]\n' +
     '  admin retrieval-check [--corpus <path>] [--k 1,3,5]\n' +
     `  ${RECALL_REPORT_USAGE.slice('ccmem '.length)}   injected vs referenced per memory (#570; read-only)\n` +
-    `  ${DB_STATS_USAGE.slice('ccmem '.length)}   rows and size per table, file and WAL size (#507; read-only)\n` +
+    `  ${DB_STATS_USAGE.slice('ccmem '.length)}   rows and size per table, file and WAL size, adjacent backups (#507 #662; read-only)\n` +
     `  ${RELEASE_USAGE.slice('ccmem '.length)}   snapshot the runnable tree for rollback; list/show with --verify\n` +
     '  admin store backup      VACUUM INTO global.db.bak.<ms> beside the store (never overwrites)\n' +
     '  admin diagnose [--json] [--retrieval] [--embedding-circuit <open|close|status>] [--migrations|--key|--sessions|--security|--tuning|--metrics|--synthesis|--restart-history|--injections|--context-history|--feedback|--cost|--config] [--session ID] [--hash HASH] [--days N]\n' +

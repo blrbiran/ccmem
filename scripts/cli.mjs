@@ -1788,6 +1788,15 @@ try {
       if (schema?.status === 'mismatch' || schema?.status === 'known_legacy') process.exitCode = 1;
       if (!args.includes('--json') && schema?.message) {
         process.stdout.write(`ccmem: ${schema.message}\n`);
+        if (schema.difference) {
+          const { tableMissing, missingColumns, extraColumnCount, changedColumns } = schema.difference;
+          const changed = changedColumns.map(({ name, fields }) => `${name} (${fields.join(', ')})`);
+          const details = [tableMissing ? 'table missing' : 'DDL differs'];
+          if (missingColumns.length) details.push(`missing: ${missingColumns.join(', ')}`);
+          if (extraColumnCount) details.push(`${extraColumnCount} extra column(s)`);
+          if (changed.length) details.push(`changed: ${changed.join('; ')}`);
+          process.stdout.write(`ccmem: schema difference: ${details.join('; ')}\n`);
+        }
       }
     }
 

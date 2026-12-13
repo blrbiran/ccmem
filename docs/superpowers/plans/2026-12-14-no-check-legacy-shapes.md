@@ -37,3 +37,13 @@ A column literally named `check` must not be confused with the table-level CHECK
 ### Task 2: Merge and re-gate
 
 - [ ] Fast-forward into `main` after verifying ancestry; run the same two test files against the merged tree on Node 24.22.3 and the focused files on Node 22.23.4.
+
+## Reviewed replacement (controlling; supersedes Tasks 1–2 above)
+
+Keep the existing diagnosis status, message and exit code, with no change to apply or preview. The safe-to-forward fields are `memory_feedback_schema` and `tasks_schema`, not the entire existing `diagnose` response (for example `quick_check` can report an arbitrary table name). Add optional `difference` only on mismatch under `admin diagnose --migrations`: `{tableMissing, definitionDiffers, missingColumns, extraColumnCount, changedColumns: [{name, fields}]}`. No CHECK parser or raw live metadata in these fields. Only shipped column names are emitted. SQL reports per-field comparison flags, not the live values.
+
+- [ ] Add an isolated CLI test for known/current schema, altered shipped columns, extra hostile identifier/default, and an unchanged column layout whose DDL differs. Assert exact enum arrays, named absence, text reason and no private text emitted by the new fields/lines. Run through `scripts/run-tests.sh` with Node 22 and see the missing report fail first.
+- [ ] In `feedback-schema.mjs`, add opt-in `{ differences: true }` to `describeMigrationSchemas(db, reference, options)`. Compare to trusted in-memory migrated metadata; qualify all live PRAGMAs to `main`. Keep version, catalog and column reads in one short read savepoint, nesting safely, released on error. Wire only `diagnose.mjs` and format from the same report in `cli.mjs`. Add a two-connection WAL observation test, also checking that `TEMP tasks` does not affect the report. No retained diagnostics, backup or schema writes.
+- [ ] Run focused diagnosis and repair suites on Node 22/24; clone mutations for opt-in detail, approved-name-only output and the snapshot guard must show their own witness red. Run the repository gate before and after fast-forward. Keep the unknown-shape refusal; report the tests and explicit skips.
+
+Ruling (bf2df192): a schema table named `pragma_table_xinfo` can shadow the table-valued form. Use direct `PRAGMA main.table_xinfo` with fixed table names and compare in memory, returning only fixed flags and trusted names. Skip live metadata entirely on a catalog miss even if a view or case-alias exists. Both findings had focused REDs. The privacy boundary covers the new mismatch section and the two schema verdicts, not existing unrelated CLI fields. Warn the operator to forward only the two verdicts.

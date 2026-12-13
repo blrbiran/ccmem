@@ -79,12 +79,31 @@ export function buildMigrationSchemaReference() {
   }
 }
 
-function describeShape(db, table, expected, pending) {
-  // Comparing an older store with today's DDL would mistake a pending migration for drift. Pending wins for both
-  // tables, and the catalogue lookup never runs before this gate.
-  if (pending) {
-    return { status: 'not_checked', message: `${table} shape check requires the current schema version` };
+function schemaDifference(db, reference, table, tableMissing) {
+  // Names come from KNOWN_LEGACY_SHAPES, never the catalog. A direct PRAGMA is not shadowable by a table named
+  // pragma_table_xinfo; the main qualifier also keeps TEMP objects out. On a catalog miss do not inspect a view or alias.
+  const metadata = `PRAGMA main.table_xinfo(${table})`;
+  const shipped = reference.prepare(metadata).all();
+  const live = new Map((tableMissing ? [] : db.prepare(metadata).all()).map(column => [column.name, column]));
+  const fieldsByName = { ordinal: 'cid', type: 'type', notNull: 'notnull', default: 'dflt_value', primaryKey: 'pk', hidden: 'hidden' };
+  const missingColumns = [], changedColumns = [];
+  for (const column of shipped) {
+    const { name } = column;
+    const observed = live.get(name);
+    if (!observed) missingColumns.push(name);
+    else {
+      const fields = Object.keys(fieldsByName).filter(field => observed[fieldsByName[field]] !== column[fieldsByName[field]]);
+      if (fields.length) changedColumns.push({ name, fields });
+    }
   }
+  return { tableMissing, definitionDiffers: true, missingColumns,
+    extraColumnCount: live.size - shipped.length + missingColumns.length, changedColumns };
+}
+
+function describeShape(db, table, reference, differences) {
+  if (!reference) return { status: 'not_checked', message: `${table} shape check requires the current schema version` };
+  const expected = tableDefinition(reference, table);
+  if (!expected) throw new Error(`migrations did not create ${table}`);
   const actual = tableDefinition(db, table);
   if (actual === expected) return { status: 'match' };
   if (actual != null && KNOWN_LEGACY_SHAPES[table].includes(actual)) {
@@ -94,21 +113,31 @@ function describeShape(db, table, expected, pending) {
   return {
     status: 'mismatch',
     message: `${table} ${difference} compared with the shipped migrations; it is not a known legacy shape. `
-      + 'Back up the database and ask a ccmem maintainer to help repair it.'
+      + 'Back up the database and ask a ccmem maintainer to help repair it.',
+    ...(differences ? { difference: schemaDifference(db, reference, table, actual === null) } : {})
   };
 }
 
-/** Both `memory_feedback` and `tasks` shape verdicts for `admin diagnose --migrations`. */
-export function describeMigrationSchemas(db, reference) {
-  const pending = getSchemaVersion(db) !== latestMigrationVersion();
-  const ownedReference = !pending && !reference ? buildMigrationSchemaReference() : null;
+/** Both `memory_feedback` and `tasks` shape verdicts for diagnosis and explicit repair. */
+export function describeMigrationSchemas(db, reference, { differences = false } = {}) {
+  // An outer caller can already own a read or write transaction. A savepoint takes no write lock and preserves it.
+  // Compare the version, catalog and column flags in one snapshot, not on opposite sides of a migration.
+  if (differences) db.exec('SAVEPOINT ccmem_schema_diagnosis');
+  let ownedReference;
   try {
-    return Object.fromEntries(Object.keys(KNOWN_LEGACY_SHAPES).map((table) => {
-      const expected = pending ? null : tableDefinition(reference ?? ownedReference, table);
-      if (!pending && !expected) throw new Error(`migrations did not create ${table}`);
-      return [`${table}_schema`, describeShape(db, table, expected, pending)];
-    }));
+    const version = differences
+      ? db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='schema_meta'").get()
+        ? db.prepare('SELECT version FROM main.schema_meta LIMIT 1').get()?.version
+        : 0
+      : getSchemaVersion(db);
+    const pending = version !== latestMigrationVersion();
+    if (!pending && !reference) ownedReference = buildMigrationSchemaReference();
+    const current = pending ? null : reference ?? ownedReference;
+    return Object.fromEntries(Object.keys(KNOWN_LEGACY_SHAPES).map(table => [
+      `${table}_schema`, describeShape(db, table, current, differences)
+    ]));
   } finally {
-    ownedReference?.close();
+    try { ownedReference?.close(); }
+    finally { if (differences) db.exec('RELEASE ccmem_schema_diagnosis'); }
   }
 }

@@ -1469,7 +1469,7 @@ export async function cmdAdminDiagnose(
          ORDER BY id ASC`
       ).all()
     : [];
-  const schemaDiagnostics = migrations ? describeMigrationSchemas(db) : null;
+  const schemaDiagnostics = migrations ? describeMigrationSchemas(db, undefined, { differences: true }) : null;
   const projectKey = resolveProjectKey(cwd);
   const fallbackKey = fallbackProjectKey(cwd);
   const daemonAlive = isLockRowAlive(lock);

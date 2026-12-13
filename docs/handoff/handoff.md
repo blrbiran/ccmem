@@ -64,7 +64,14 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-13（Orca 会话 `f84a3834`）—— #686 只读发布路由检查
+### 1.最新 2026-12-13（Orca 会话 `8aba463c`）—— agent 入口、#593 复审、#635/#661 边界
+
+- `docs(readme): add a quick path for agent automation` 已快进本地 main；README 将临时库的无 hook 检查与托管接入分开。Node 24.22.3 隔离 `save` → `list --json --scope global` 读回同一 ID 和内容；合后同树 `sh scripts/run-tests.sh tests/integration/readme-command-coverage.test.mjs` 4/4，`/tmp/agent-entrance.NGDUCskg/logs/ccmem-{final,merged-guide}.log`。首次探针误把 `#1` 当 `m1` 比较，原日志保留；未改判据。
+- **#686（本轮）**：`fix(release): preflight deployment destinations before mutation (#686)` 已快进本地 main。现有 `use`／`rollback` 共用首次写入前的目录、入口与 plist 类型/权限预检；rollback 先对齐本机路径，再独立推导 v1 备份文件，保留可用的旧相对链接和缺 plist 恢复。Node 22.23.4／24.22.3 各定向 107 过，Node 24.22.3 候选与合后同一产品提交 `npm test -- --test-concurrency=2 --test-reporter=spec` 均 exit 0、1,826 过／0 跳，独立复审通过、20 个具名变异见红且副本双 diff 0 B。设计、计划分别见 `docs/superpowers/specs/2026-12-13-recoverable-deployment-design.md`、`docs/superpowers/plans/2026-12-13-release-destination-preflight.md`；完整日志在 `.worktrees/686-recoverable-deployment-20261213/.superpowers/sdd/2026-12-13-release-destination-preflight/`。该预检不围栏同时或迟到修改；没有引入第二个 mutator。恢复与排他设计经独立评审修订：guard 与 active intent 同域，实际 argv／route、进程／epoch、ready 分证，staging 不等于激活。真实 supervisor、回切、旧入口排他与 #656 激活均未证。
+- **#593 独立只读复审拒发布**：原 stash `candidate #593 startup refusal receipt — not qualified, do not ship` 保持原样。候选不能绑定具体启动尝试、构建、实际数据根；CLI 仍可能被坏配置或 DB 提前中止，另一次启动可覆盖或删除该收据。写入非原子，读写跟随软链，读不设大小上限。下一版先定独立于配置、DB 和 supervisor 的失败记录读链、尝试身份与陈旧性、固定目录和原子发布；其失败记录不得充当 #686 正向运行证据。已支持的旧 schema 只读诊断保留。
+- **#635/#661**：Node 24.22.3 使用真实 classifier 和合成 v24 表证实，仅五值 CHECK 不足以认证 `tasks`，可由 nullable 列、DDL 或额外列变成 `mismatch`。合成 SQLite 隔离实验只重建 feedback 可以保留独立邻表，反例有 `tasks` 对选中表的 cascade 时，删表会丢未选行而 `foreign_key_check` 仍为空。现有显式修复为已知形状，现场仍缺完整脱敏 `tasks` DDL、列/索引、两表关联的 FK/触发器/视图和迁移台账；不取实际数据行或库副本。本轮没有改 matcher、修真实库或放宽预检。
+
+### 1.上一轮 2026-12-13（Orca 会话 `f84a3834`）—— #686 只读发布路由检查
 
 - `feat(admin): inspect release routes without activating a build (#686)` 已快进本地 main。`ccmem admin release inspect <id> [--json]` 分开报告制品完整性、上次选择、磁盘入口和未知的运行身份。原 `ccmem-686-inspect` 未提交工作区保留；在 `/tmp/cc686f.WND4Fs/repo` 重放、独立审查并修正。PATH 空项／符号链接的父级、Codex TOML-only／错 event／不支持的路径、plist 顶层与 Node 参数、未知别名及大清单拒绝都有隔离红证；夹具读回记录软链目标，Node 权限夹具拒写、拒 spawn。只认给定观察环境：未验证的配置目标与 marketplace 保持 unknown。
 - 产品候选树 Node 24.22.3、私有 HOME 下 `npm test -- --test-concurrency=2 --test-reporter=spec` exit 0，1,802 过／0 跳；Node 22.23.4 `sh scripts/run-tests.sh --test-concurrency=1 --test-reporter=spec tests/integration/admin-release-inspect.test.mjs` exit 0，38 过／0 跳。日志 `/tmp/cc686f.WND4Fs/{full24,focused22,red,review-red,review-green,permission}.log`。合后同一提交的干净克隆以相同 Node 24 命令 exit 0，1,802 过／0 跳（`/tmp/cc686main.XlhhAl/main24.log`）。
@@ -449,7 +456,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-13，Orca 会话 `f84a3834` 续 `43674fb0`：#686 只读 `release inspect` 已快进本地 main、合后门已收，完整证据见 §1.最新；#685 及 #635/#661 显式修复仍在 main，不碰真实库、不 `release use`、不动 daemon/plist/安装链接；备份恢复前重验路径与摘要。实际加载和旧入口排他未证，#656 保同步 `recordWriteHistory`、不启用 intake。Orca #646、#539/#670 边界见 Orca §3；ccloop 产品未改、不 repin。先前 launchd 恢复与 Qoder `post-commit` 处置记录留在 git 历史。
+- 2026-12-13，Orca 会话 `8aba463c` 续 `f84a3834`：README 的 agent 入口已快进；#686 只读路由与写前预检均已合后验收，真实 supervisor／旧入口排他分开验；#656 保同步 `recordWriteHistory`，不启用 intake。#593 stash 复审否决发布；#635/#661 仅取合成隔离证据，未知真实 `tasks` 不修，备份恢复前重验路径与摘要。证据见 §1.最新。Orca #692、#646 与 #539/#543 审查见其 §3；ccloop 产品未改、不 repin。未改 daemon／安装链接或真实库。之前 launchd 恢复与 Qoder `post-commit` 处置仍可由本节 git 历史取回。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

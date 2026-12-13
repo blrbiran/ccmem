@@ -6,6 +6,16 @@ ccmem gives coding agents memory across sessions. Save a preference, project rul
 
 Anyone who uses a coding agent can save and look up memories with the standalone CLI. Claude Code, Codex CLI, oh-my-pi (OMP), and pi have their own integrations for automatic recall. Teams using Orca can also connect it through the [ccmem CLI](docs/integration.md).
 
+## For agents and automation
+
+- **Use the CLI without installing hooks.** Run the [save → JSON readback](#save-and-recall-your-first-memory) from a
+  source checkout. Use a fresh `CCMEM_DATA_ROOT` and unset `CCMEM_CONFIG_PATH` so it neither changes your usual memories
+  nor inherits a custom backend. Verify exit `0` and match the saved ID and content in `memories`.
+- **Parse JSON, not terminal text.** Use `list --json` or `show --json` to read memories. See
+  [JSON output and Orca integration](docs/integration.md) for row shapes and the Orca-specific CLI contract.
+- **Connect hooks only when requested.** Follow [Agent setup](docs/agent-setup.md) for Claude Code, Codex CLI, OMP and
+  pi. A temporary data root does not redirect the installer's agent configuration paths.
+
 ## Install from source
 
 Clone or download this repository and open a shell in the checkout. ccmem is installed from source (`package.json` sets `"private": true`). It requires Node.js 22.5 or later with `node:sqlite`.

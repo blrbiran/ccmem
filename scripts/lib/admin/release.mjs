@@ -362,6 +362,79 @@ function launchCtlBin() {
   return process.env.CCMEM_LAUNCHCTL_BIN ?? 'launchctl';
 }
 
+function releaseRoutes() {
+  const routes = { plugin: pluginLinkPath(), bin: binLinkPath(), plist: launchAgentPath() };
+  assertRedirected(routes.plugin, routes.bin, routes.plist);
+  for (const file of Object.values(routes)) {
+    if (!path.isAbsolute(file)) throw new Error(`release-route-not-absolute:${JSON.stringify(file)}`);
+  }
+  return routes;
+}
+
+async function preflightStat(file, lookup, prefix) {
+  try {
+    return await lookup(file);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    const reason = error?.code === 'ENOTDIR' ? 'not-directory' : 'inaccessible';
+    throw new Error(`${prefix}-${reason}:${JSON.stringify(file)}`);
+  }
+}
+
+function preflightAccess(file, mode, reason) {
+  try {
+    accessSync(file, mode);
+  } catch {
+    throw new Error(`${reason}:${JSON.stringify(file)}`);
+  }
+}
+
+// This checks foreseeable failures on an unchanged filesystem, not a fence against late changes.
+async function preflightReleaseRoutes({ plugin, bin, plist }, { rollback = false } = {}) {
+  for (const parent of new Set([path.dirname(plugin), path.dirname(bin), path.dirname(plist)])) {
+    const entry = await preflightStat(parent, stat, 'release-parent');
+    if (!entry) throw new Error(`release-parent-missing:${JSON.stringify(parent)}`);
+    if (!entry.isDirectory()) throw new Error(`release-parent-not-directory:${JSON.stringify(parent)}`);
+    preflightAccess(parent, constants.W_OK | constants.X_OK, 'release-parent-not-writable');
+  }
+  for (const link of [plugin, bin]) {
+    // A trailing separator names a directory, even if lstat would report that it is absent.
+    if (link.endsWith(path.sep)) throw new Error(`release-link-not-symlink:${JSON.stringify(link)}`);
+    const entry = await preflightStat(link, lstat, 'release-link');
+    if (entry && !entry.isSymbolicLink()) throw new Error(`release-link-not-symlink:${link}`);
+  }
+  const entry = await preflightStat(plist, lstat, 'release-plist');
+  if (!entry) {
+    if (!rollback) throw new Error(`release-plist-missing:${plist}`);
+    return null;
+  }
+  if (entry.isSymbolicLink()) throw new Error(`release-plist-symlink:${plist}`);
+  if (!entry.isFile()) throw new Error(`release-plist-not-regular:${JSON.stringify(plist)}`);
+  // Use reads and renames the plist. Legacy rollback copies into the existing file.
+  if (rollback) preflightAccess(plist, constants.W_OK, 'release-plist-not-writable');
+  else preflightAccess(plist, constants.R_OK, 'release-plist-not-readable');
+  return entry;
+}
+
+async function rollbackBackupPath(state) {
+  const time = typeof state.at === 'string' ? Date.parse(state.at) : NaN;
+  if (!Number.isFinite(time) || new Date(time).toISOString() !== state.at) {
+    throw new Error('release-rollback-backup-mismatch');
+  }
+  const root = path.join(getDataRoot(), 'release-backups');
+  const backup = path.join(root, `${time}.plist`);
+  // A v1 record is a claim; neither the backup directory nor the filename comes from it.
+  if (state.previous.plist.backup !== backup) throw new Error('release-rollback-backup-mismatch');
+  const dir = await preflightStat(root, lstat, 'release-backup-root');
+  if (!dir) throw new Error(`release-backup-missing:${JSON.stringify(backup)}`);
+  if (!dir.isDirectory()) throw new Error(`release-backup-root-not-directory:${JSON.stringify(root)}`);
+  const entry = await preflightStat(backup, lstat, 'release-backup');
+  if (!entry) throw new Error(`release-backup-missing:${JSON.stringify(backup)}`);
+  if (!entry.isFile() || entry.nlink !== 1) throw new Error(`release-backup-not-regular:${JSON.stringify(backup)}`);
+  preflightAccess(backup, constants.R_OK, 'release-backup-not-readable');
+  return backup;
+}
+
 async function linkTargetOrNull(linkPath) {
   try {
     return await readlink(linkPath);
@@ -452,16 +525,11 @@ export async function cmdAdminReleaseUse(id, { restart = false, now = Date.now()
     throw new Error(`release-incomplete:${id}:bin-not-executable`);
   }
 
-  const plugin = pluginLinkPath();
-  const bin = binLinkPath();
-  const plist = launchAgentPath();
-  assertRedirected(plugin, bin, plist);
-  if (!existsSync(plist)) throw new Error(`release-plist-missing:${plist}`);
+  const routes = releaseRoutes();
+  const { plugin, bin, plist } = routes;
+  const plistMode = (await preflightReleaseRoutes(routes)).mode & 0o777;
   const pluginTarget = await linkTargetOrNull(plugin);
   const binTarget = await linkTargetOrNull(bin);
-
-  // Everything that can refuse runs before the first mutation.
-  const plistMode = lstatSync(plist).mode & 0o777;
   const newText = rewritePlistMain(readPlistText(plist), releaseMain);
 
   const backups = path.join(getDataRoot(), 'release-backups');
@@ -519,22 +587,28 @@ export async function cmdAdminReleaseRollback({ restart = false } = {}) {
   if (!existsSync(statePath())) throw new Error('release-no-previous');
   const state = JSON.parse(await readFile(statePath(), 'utf8'));
   if (state?.schema !== STATE_SCHEMA || !state.previous) throw new Error('release-no-previous');
-  const { plugin, bin, plist } = state.previous;
-
-  // Verify everything before the first mutation: a rollback must not half-restore.
-  if (!existsSync(plist.backup)) throw new Error(`release-backup-missing:${plist.backup}`);
-  for (const entry of [plugin, bin]) {
-    if (entry.target === null) continue;
-    const target = await lstat(entry.target).catch(() => null);
-    if (!target) throw new Error(`release-target-missing:${entry.target}`);
+  const routes = releaseRoutes();
+  const previous = state.previous;
+  for (const [name, file] of Object.entries(routes)) {
+    if (previous[name]?.path !== file) throw new Error('release-rollback-route-mismatch');
+  }
+  await preflightReleaseRoutes(routes, { rollback: true });
+  const backup = await rollbackBackupPath(state);
+  const links = [[routes.plugin, previous.plugin.target], [routes.bin, previous.bin.target]];
+  for (const [file, target] of links) {
+    if (target === null) continue;
+    if (typeof target !== 'string' || !target) throw new Error('release-no-previous');
+    // Resolve relative targets as the filesystem will after restoration. Join without folding '..' across symlinks.
+    const location = path.isAbsolute(target) ? target : `${path.dirname(file)}${path.sep}${target}`;
+    if (!(await stat(location).catch(() => null))) throw new Error(`release-target-missing:${JSON.stringify(file)}`);
   }
 
-  await copyFile(plist.backup, plist.path);
-  for (const entry of [plugin, bin]) {
-    if (entry.target === null) await unlink(entry.path).catch((error) => { if (error?.code !== 'ENOENT') throw error; });
-    else await switchLink(entry.path, entry.target);
+  await copyFile(backup, routes.plist);
+  for (const [file, target] of links) {
+    if (target === null) await unlink(file).catch((error) => { if (error?.code !== 'ENOENT') throw error; });
+    else await switchLink(file, target);
   }
   await unlink(statePath());
-  if (restart) await reloadDaemon(plist.path, null);
-  return { restored: { plugin: plugin.target, bin: bin.target, plist: plist.path }, restarted: restart };
+  if (restart) await reloadDaemon(routes.plist, null);
+  return { restored: { plugin: previous.plugin.target, bin: previous.bin.target, plist: routes.plist }, restarted: restart };
 }

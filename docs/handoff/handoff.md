@@ -64,7 +64,13 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-14（Orca 会话 `33fdd56a`）—— #662 已合；#686 独立复审和 CLI 硬切证据
+### 1.最新 2026-12-14（Orca 会话 `bf2df192`）—— #635/#661 只读差异已合；不放宽修复准入
+
+- `feat(admin): report bounded legacy schema differences (#635 #661)` 已快进本地 main。纠正本会话前半的判断：迁移生成的 `tasks` 本来就没有旧 status CHECK；本机 `admin diagnose --migrations --json` 两表 `match`，双表 `repair-legacy-schema --dry-run --json` 均 `already_current`。不是测试者那个 `shape_tasks` 现场；没执行修复，也没把无 CHECK 加入 legacy 白名单。
+- `admin diagnose --migrations` 在同一读快照内展示已发布列的缺失/变更字段和附加列数，CHECK 或 AUTOINCREMENT 等仅 DDL 差异仍明报。只转交 JSON 中 `tasks_schema` / `memory_feedback_schema`，无 live 列名、默认值、CHECK 正文或数据行；整份旧 CLI 报告不是脱敏件。`repair-legacy-schema` 拒绝、计划 ID、备份和写入规则未改。原报告仍需测试者证据。两轮复审发现的 catalog 同名遮蔽／缺表却读到视图已先红后绿；两连接 WAL 固定跨读取快照。Node 22.23.4、24.22.3 各 `sh scripts/run-tests.sh --test-concurrency=1 --test-reporter=spec tests/integration/admin-{migration-shape-details,diagnose-command,repair-legacy-schema}.test.mjs` 154 过／0 跳；Node 24 候选与实际合后同产品树 `CCMEM_INSTALL_NODE_PATH=<Node24> TMPDIR=/tmp npm test -- --test-concurrency=2 --test-reporter=spec` 各 1,843 过／0 跳、exit 0。日志 `/private/tmp/ccmem-shape-final.pqFWdM/`、`/tmp/ccmem-shape-merged.ZN4HRN`；三条独立 clone 变异各见断言红且双 diff 0 B，见 `/private/tmp/ccmem-shape-mut.M3Qadx/`。
+- #686 仍从 disk-only 计划接手，不启用受管新 mutator；#656 保同步，#593 stash 不应用。未手动重启或安装服务，未写实际库或付费真跑。
+
+### 1.上一轮 2026-12-14（Orca 会话 `33fdd56a`）—— #662 已合；#686 独立复审和 CLI 硬切证据
 
 - **#662** `feat(admin): show adjacent backup inventory in db-stats (#662)` 与其交接提交已快进本地 main。以 `docs(handoff): record qualified backup inventory candidate` 树在 Node 24.13.0 `/usr/local/bin/node` 下跑 `CCMEM_INSTALL_NODE_PATH=/usr/local/bin/node TMPDIR=/tmp npm test -- --test-concurrency=2`，exit 0，1,838 过、0 跳，`/tmp/ccmem-662-main-gate.log`。候选 Node 22 / 24.22 证据在上一轮。`db-stats` 计相邻备份、旁车和无法量测的项，不认领、不轮换或清理。
 - **#686** 以该合后产品树、私有重定向，在 Node 22.23.4／24.22.3 各运行 `node .git/recovery-qualification/crash-cli-probe.mjs`（Node 22 带 `--disable-warning=ExperimentalWarning`）均 exit 0：真实 CLI 切 B，替身 supervisor 落盘观察 B 后、CLI 返回前硬杀；选择记录已是 B 且原回退边为 A。新进程再次 `use B` 后回退边变成 B，`rollback` 留在 B。另两版 `node .git/recovery-qualification/guard-probe.mjs` 均证明不同数据根的私有进程在同一 SQLite guard 上忙拒，杀持锁者后可取原 intent。后一实验只证锁原语，不证生产路由、旧入口排他或 supervisor 迟到动作。保留 `.worktrees/recover-686-30ae/.git/recovery-qualification/` 的命令和日志。
@@ -468,7 +474,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-14，Orca 会话 `33fdd56a`：#662 只读备份盘点已合。#686 私有 CLI 硬切、锁原语与复审计划见 §1 最新，真实恢复、加载／回切与排他仍未证；#656 保同步，#593 stash 不应用，#635/#661 等脱敏 schema。Orca 逐组 attention、runs 索引及 V1 确认判定复用已合，V2 未切，见 Orca §3 最新；ccloop 不 repin，精确 S14 默认 unary。未操作安装、daemon 或真库。
+- 2026-12-14，Orca 会话 `bf2df192`：#635/#661 诊断差异已合，未知形状仍拒修；本机已是 shipped，无需修。#662 保只读，#686 disk-only 计划未启用，#656 保同步，#593 stash 不应用。Orca #646 读边界、资格证据与 #678 的余项见 Orca §3 最新；精确 S14 默认 unary，不 repin。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

@@ -64,13 +64,19 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-12／13（Orca 会话 `43674fb0`）—— #685 制品发布先验后见
+### 1.最新 2026-12-13（Orca 会话 `f84a3834`）—— #686 只读发布路由检查
+
+- `feat(admin): inspect release routes without activating a build (#686)` 已快进本地 main。`ccmem admin release inspect <id> [--json]` 分开报告制品完整性、上次选择、磁盘入口和未知的运行身份。原 `ccmem-686-inspect` 未提交工作区保留；在 `/tmp/cc686f.WND4Fs/repo` 重放、独立审查并修正。PATH 空项／符号链接的父级、Codex TOML-only／错 event／不支持的路径、plist 顶层与 Node 参数、未知别名及大清单拒绝都有隔离红证；夹具读回记录软链目标，Node 权限夹具拒写、拒 spawn。只认给定观察环境：未验证的配置目标与 marketplace 保持 unknown。
+- 产品候选树 Node 24.22.3、私有 HOME 下 `npm test -- --test-concurrency=2 --test-reporter=spec` exit 0，1,802 过／0 跳；Node 22.23.4 `sh scripts/run-tests.sh --test-concurrency=1 --test-reporter=spec tests/integration/admin-release-inspect.test.mjs` exit 0，38 过／0 跳。日志 `/tmp/cc686f.WND4Fs/{full24,focused22,red,review-red,review-green,permission}.log`。合后同一提交的干净克隆以相同 Node 24 命令 exit 0，1,802 过／0 跳（`/tmp/cc686main.XlhhAl/main24.log`）。
+- **未做**：未改 `release use` 或真实安装，未启用 #656 intake。下一道门是独立见证 supervisor 已加载的 argv／构建与实际锁拥有者、配对 A→B→A、旧入口不再能写；`inspect` 结果不授权切换。#593/#581 可复用启动验证链，目前未加拒启收据。#635/#661 的显式修复工具边界照旧：真实库未修，不授权未知形状，恢复前独立重验现存备份。
+
+### 1.上一轮 2026-12-12／13（Orca 会话 `43674fb0`）—— #685 制品发布先验后见
 
 - `fix(release): verify complete snapshots before publication (#685)` 已快进本地 main。新发布用私有 stage、同 ID 的协作者排他 claim 和同文件系统 rename；已占用的 ID 不覆盖，中断遗留的私有名字不出现在 list、也不能激活。`show --verify` 与 `use` 共用实际文件集合、摘要、类型与入口校验。独立复审找到 `scripts/hook.mjs` 漏列：缺源码的 build、缺载荷与清单的 verify/use 三个新回归先红后绿。兼容完整的旧 v1 制品；不证不遵守 claim 的旧二进制并发，不承诺掉电耐久或运行中身份。见 `docs/superpowers/specs/2026-12-11-release-publication-design.md` 后附的复审处置。
 - 在上述提交的候选和合后 main 上各跑 Node 24.22.3 `CCMEM_INSTALL_NODE_PATH=<该 node> TMPDIR=/tmp npm test -- --test-concurrency=2`（去掉 inherited 配置及模型命令/密钥，测试 runner 改道 HOME/data root），两次 exit 0、1,657 过／0 红／0 跳；全日志 `/tmp/ccmem-685-current.mbhLfT/{candidate-full,main-full}.log`。未在真实安装执行 `release use`、修表、迁移或显式重启 daemon。
 - **#635/#661 显式修复已合**：`feat(admin): preflight legacy schema repair read-only` → `fix(admin): validate both migration ledger endpoints` → `feat(admin): verify and apply known legacy schema repair` → `fix(admin): invalidate a changed repair backup`。只修版本 24 中目录精确识别的两种旧表（任一目标 `mismatch` 在备份前拒绝）；`--apply --confirm <plan-id>` 在单个 `BEGIN IMMEDIATE` 内重验身份/所有权、发布并验证 `global.db.bak.<epoch>`、演练、逐值校验后一次 live commit；真实 SQLITE_BUSY 读者令 commit 失败→显式回滚→重开原状；备份复核失败降级 `unverified`；历史 `failed` 行不改写。独立复审 APPROVE（1 条 MEDIUM 已修并变异见红）。合成库证据在 `/private/tmp/ccmem-repair-task2.HnkbFevn/evidence/`（含 12 项变异与 fix round）；组合候选 Node 24 全套 1,764 过／0 跳、Node 22 定向 186 过（`/tmp/ccmem-43674fb0-integrate.huq8ua/repair-{candidate-full2,final-22}.log`）。spec/plan 随修复提交落库。未对真实库执行修复；维护窗口停客户端与保留 sidecar 是前提。
 - **收尾复核**：上面修复产品树合后用同一 Node 24 全套再跑，exit 0，1,764 过／0 跳，`/tmp/ccmem-43674fb0-integrate.huq8ua/main-full-final.log`。保留一个窄缺口：若 verified 通知之后、演练 copy 之前备份已经消失，copy 先失败，最后报文仍可能沿用早先的 `verified` 与旧摘要；事务未提交，按 README 必须在恢复前重新验路径和摘要。不要把报文当当前文件证明。已有的两处显式复核失败仍会正确降级。
-- **#686 首片候选未合**：`admin release inspect <id>` 只读区分候选完整性、上次选择、磁盘路由与未知的加载身份。`ccmem-686-inspect` 同级独立克隆、分支 `686-release-inspect`，基于 #685 的提交，产品 patch 未提交、不要覆盖；`sh scripts/run-tests.sh tests/integration/admin-release-inspect.test.mjs tests/integration/admin-release-command.test.mjs tests/integration/admin-release-use.test.mjs tests/integration/install-codex.test.mjs tests/integration/install-omp.test.mjs tests/integration/install-pi.test.mjs` 在最终候选 exit 0、109 过／0 跳（`/tmp/686-focused-43674fb0.log`）。早先全套不是最终树证据。下一位先做独立复审、逐次文件访问／不 spawn 证明，补 PATH 空项、Codex 错分类/仅 TOML、plist 顶层歧义、loader 物理别名和缺独立见证的变异。spec/plan `docs/superpowers/{specs/2026-12-13-release-route-inspection-design.md,plans/2026-12-13-release-route-inspection.md}`。真实加载/旧入口排他仍是 #656 的闸。
+- **#686 首片来路**：上轮保留的 `ccmem-686-inspect` 独立克隆分支 `686-release-inspect` 基于 #685；当时仅候选定向 109 过／0 跳（`/tmp/686-focused-43674fb0.log`）。本轮已从原补丁另检出重放、补证并本地合入，原克隆原样保留。候选历史与当前证据见上节。
 
 ### 1.上一轮 2026-12-09 第九轮（Orca 会话 `5a6f4859`）—— prompt hook embedding 之后的串行段 −37%（向量列表挪进 embedding 等待、稳定区每行只量一次、行加载带 scope）；测试构造器
 
@@ -440,7 +446,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-13，Orca 会话 `43674fb0`：#685 制品原子发布与 #635/#661 显式旧表修复已快进本地 main（见 §1.最新，含门禁计数与合成库证据）；本机两表仍 `match`，未对真实库执行修复或迁移，未 `release use`、未动 daemon/plist/安装链接。#686 首片 `release inspect` 只有已复审设计与未合实现候选；真实加载身份与旧入口排他仍未证，#656 保同步 `recordWriteHistory`、不启用 intake。Orca 侧 #539/#670/#646 归因与候选见 Orca §3 最新；ccloop 产品未改、不 repin。上轮 launchd 恢复与 Qoder `post-commit` 处置记录保留在 git 历史（本压缩提交的父提交）。
+- 2026-12-13，Orca 会话 `f84a3834` 续 `43674fb0`：#686 只读 `release inspect` 已快进本地 main、合后门已收，完整证据见 §1.最新；#685 及 #635/#661 显式修复仍在 main，不碰真实库、不 `release use`、不动 daemon/plist/安装链接；备份恢复前重验路径与摘要。实际加载和旧入口排他未证，#656 保同步 `recordWriteHistory`、不启用 intake。Orca #646、#539/#670 边界见 Orca §3；ccloop 产品未改、不 repin。先前 launchd 恢复与 Qoder `post-commit` 处置记录留在 git 历史。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

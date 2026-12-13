@@ -64,7 +64,13 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-13（Orca 会话 `8aba463c`）—— agent 入口、#593 复审、#635/#661 边界
+### 1.最新 2026-12-13（Orca 会话 `83a5877c`）—— #662 只读备份盘点候选
+
+- `feat(admin): show adjacent backup inventory in db-stats (#662)`，在 `/private/tmp/orca-status-ccmem-handoff.dxZiPr/ccmem` 分支 `integrate/orca-83a5877c-ccmem`，**候选已验、未合共享 main**。现有 `admin db-stats` 人读与 JSON 追加普通备份的逻辑字节／件数，分数字命名、其他、WAL/SHM 旁车；不计符号链接目标、目录或无法测量的匹配项。名字不证明所有权或可回收；不打开备份验完整性，不改保留、轮换、不删除。独立复审找到 UTF-8 失真可能重复计量 U+FFFD 文件；末版用原始目录项识别歧义，无法无损解码的匹配项报 `unmeasured`。合成原始名字夹具先红。独立 clone 的去掉 UTF-8 守卫／误跟随软链／合并旁车三个变异各见断言红，复原双 diff 0 字节（`/private/tmp/ccmem-backup-mutation.l4FFNx/`）。
+- 门：Node 22.23.4 `sh scripts/run-tests.sh --test-concurrency=1 --test-reporter=spec` 指定备份盘点单元与集成、原 db-stats、migration-backup、db、db-write-transaction-busy 六文件，32 过、0 跳、exit 0；Node 24.22.3 `npm test -- --test-concurrency=2 --test-reporter=spec` 末版 1,838 过、0 跳、exit 0（均设置 `CCMEM_INSTALL_NODE_PATH`、私有测试根、取消真实命令/密钥继承）。初版全套 1,837 过不是末版门。完整日志在候选父目录的 `final-{focused22,full24}.log`。无实际合后门。生产 daemon、数据库、安装、模型未操作。
+- #686 同一账号／服务域下的 enrollment、guard、intent 与可恢复磁盘操作需一起实现；不发布独立 enrollment marker。实际加载／真实回切／旧入口排他仍是不同判据，#656 保同步。#593 stash 不应用，#635/#661 要完整脱敏 schema；现有显式旧库修复仍拒未知形状。
+
+### 1.上一轮 2026-12-13（Orca 会话 `8aba463c`）—— agent 入口、#593 复审、#635/#661 边界
 
 - `docs(readme): add a quick path for agent automation` 已快进本地 main；README 将临时库的无 hook 检查与托管接入分开。Node 24.22.3 隔离 `save` → `list --json --scope global` 读回同一 ID 和内容；合后同树 `sh scripts/run-tests.sh tests/integration/readme-command-coverage.test.mjs` 4/4，`/tmp/agent-entrance.NGDUCskg/logs/ccmem-{final,merged-guide}.log`。首次探针误把 `#1` 当 `m1` 比较，原日志保留；未改判据。
 - **#686（本轮）**：`fix(release): preflight deployment destinations before mutation (#686)` 已快进本地 main。现有 `use`／`rollback` 共用首次写入前的目录、入口与 plist 类型/权限预检；rollback 先对齐本机路径，再独立推导 v1 备份文件，保留可用的旧相对链接和缺 plist 恢复。Node 22.23.4／24.22.3 各定向 107 过，Node 24.22.3 候选与合后同一产品提交 `npm test -- --test-concurrency=2 --test-reporter=spec` 均 exit 0、1,826 过／0 跳，独立复审通过、20 个具名变异见红且副本双 diff 0 B。设计、计划分别见 `docs/superpowers/specs/2026-12-13-recoverable-deployment-design.md`、`docs/superpowers/plans/2026-12-13-release-destination-preflight.md`；完整日志在 `.worktrees/686-recoverable-deployment-20261213/.superpowers/sdd/2026-12-13-release-destination-preflight/`。该预检不围栏同时或迟到修改；没有引入第二个 mutator。恢复与排他设计经独立评审修订：guard 与 active intent 同域，实际 argv／route、进程／epoch、ready 分证，staging 不等于激活。真实 supervisor、回切、旧入口排他与 #656 激活均未证。
@@ -456,7 +462,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-13，Orca 会话 `8aba463c` 续 `f84a3834`：README 的 agent 入口已快进；#686 只读路由与写前预检均已合后验收，真实 supervisor／旧入口排他分开验；#656 保同步 `recordWriteHistory`，不启用 intake。#593 stash 复审否决发布；#635/#661 仅取合成隔离证据，未知真实 `tasks` 不修，备份恢复前重验路径与摘要。证据见 §1.最新。Orca #692、#646 与 #539/#543 审查见其 §3；ccloop 产品未改、不 repin。未改 daemon／安装链接或真实库。之前 launchd 恢复与 Qoder `post-commit` 处置仍可由本节 git 历史取回。
+- 2026-12-13，Orca 会话 `83a5877c`：#662 是已验未合的只读备份盘点候选，末版门与日志见 §1 最新。#686 恢复、真实加载／回切及排他仍开着；#656 保同步，#593 stash 不应用，#635/#661 等脱敏 schema。Orca 逐组 attention 与 runs 索引均按精确 S14 验证，受工作树隔离未合共享 main；见 Orca §3 最新。ccloop 产品不改、不 repin。未操作安装、daemon 或真库。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

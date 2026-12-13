@@ -43,6 +43,7 @@ export const ALL_CLASSIFIED_KEYS = [
   ...FREE_KEYS
 ];
 
+export const DAEMON_LAUNCH_FLAGS = Object.freeze(['--no-warnings', '--experimental-sqlite']);
 const ENV_OPEN = '<key>EnvironmentVariables</key><dict>';
 const PROGRAM_ARGS_RE = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/;
 

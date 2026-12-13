@@ -43,13 +43,19 @@ function assertRedirected(plugin, bin, plist) {
  */
 export const RELEASE_USAGE = 'ccmem admin release <build [--label <name>]|list [--json]|show <id> [--verify] [--json]|use <id> [--restart]|rollback [--restart]>';
 
+/** A public release ID: the shape `build` accepts and `list`/`show` can look up (staging names excluded). */
+export function isCanonicalReleaseId(id) {
+  return typeof id === 'string' && CANONICAL_ID.test(id) && id !== '.' && id !== '..' && !RESERVED_ID.test(id);
+}
+
 /** The runnable entries a release must contain; everything else in a checkout is tests, docs or data. */
 const SOURCE_DIRS = ['scripts', 'bin', 'hooks', 'commands', '.claude-plugin'];
 const SOURCE_FILES = ['package.json', 'package-lock.json', 'config.default.json'];
-const REQUIRED_FILES = [...SOURCE_FILES, '.claude-plugin/plugin.json', 'hooks/hooks.json', 'scripts/hook.mjs', 'scripts/cli.mjs', 'scripts/daemon/main.mjs', 'bin/ccmem'];
+const RELEASE_REQUIRED_FILES = [...SOURCE_FILES, '.claude-plugin/plugin.json', 'hooks/hooks.json', 'scripts/hook.mjs', 'scripts/cli.mjs', 'scripts/daemon/main.mjs', 'bin/ccmem'];
 const BUILD_INFO = 'build-info.json';
 const BUILD_SCHEMA = 'ccmem-build-info-v1';
 const RESERVED_ID = /^\.(claim|stage)-/i;
+const CANONICAL_ID = /^[A-Za-z0-9._-]+$/;
 
 export function releasesDir() {
   return path.join(getDataRoot(), 'releases');
@@ -151,7 +157,7 @@ export async function cmdAdminReleaseBuild({ repoRoot = repoRootFromModule(), la
     stage = candidate;
     const payload = new Map();
     for (const entry of [...SOURCE_DIRS, ...SOURCE_FILES]) await copyPayload(repoRoot, stage, entry, payload);
-    const missing = REQUIRED_FILES.filter(file => !payload.has(file));
+    const missing = RELEASE_REQUIRED_FILES.filter(file => !payload.has(file));
     if (missing.length) throw new Error(`release-incomplete:${missing.join(',')}`);
     const files = Object.fromEntries([...payload.keys()].sort().map(rel => [rel, payload.get(rel)]));
     const build = {
@@ -207,13 +213,13 @@ function isMap(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function readBuildInfo(dir, id) {
+function readBuildInfo(dir, id, readBytes = readFileSync) {
   try {
     if (!lstatSync(dir).isDirectory()) throw new Error('not a release directory');
     const file = path.join(dir, BUILD_INFO);
     const entry = lstatSync(file);
     if (!entry.isFile() || entry.nlink !== 1) throw new Error('not a regular build-info file');
-    const raw = readFileSync(file);
+    const raw = readBytes(file);
     const info = JSON.parse(raw.toString('utf8'));
     // Compare bytes so v1 round-tripping rejects duplicate keys as well as lossy UTF-8 decoding.
     if (!isMap(info) || !raw.equals(Buffer.from(buildInfoText(info))) || info.schema !== BUILD_SCHEMA || info.id !== id ||
@@ -232,28 +238,28 @@ function readBuildInfo(dir, id) {
   }
 }
 
-async function readBuild(id) {
+async function readBuild(id, readBytes) {
   // Claim and staging names are not public IDs, even if a stage contains a generated manifest.
-  if (typeof id !== 'string' || !/^[A-Za-z0-9._-]+$/.test(id) || id === '.' || id === '..' || RESERVED_ID.test(id)) {
+  if (!isCanonicalReleaseId(id)) {
     throw new Error(`release-build-info-invalid:${id}`);
   }
   const root = await releaseRoot();
   if (!root) throw new Error(`release-build-info-invalid:${id}`);
   const dir = path.join(root, id);
-  return { dir, info: readBuildInfo(dir, id) };
+  return { dir, info: readBuildInfo(dir, id, readBytes) };
 }
 
-function verifyRelease(dir, info) {
+function verifyRelease(dir, info, { readBytes = readFileSync, list = readdirSync } = {}) {
   const expected = new Set(Object.keys(info.files));
   const directories = new Set();
   for (const rel of expected) {
     for (let slash = rel.indexOf('/'); slash !== -1; slash = rel.indexOf('/', slash + 1)) directories.add(rel.slice(0, slash));
   }
-  const mismatched = new Set(REQUIRED_FILES.filter(rel => !expected.has(rel)));
+  const mismatched = new Set(RELEASE_REQUIRED_FILES.filter(rel => !expected.has(rel)));
   for (const name of SOURCE_DIRS) if (!directories.has(name)) mismatched.add(name);
 
   function walk(parent) {
-    for (const name of readdirSync(path.join(dir, parent))) {
+    for (const name of list(path.join(dir, parent))) {
       if (!parent && name === BUILD_INFO) continue;
       const rel = parent ? `${parent}/${name}` : name;
       const file = path.join(dir, rel);
@@ -261,7 +267,7 @@ function verifyRelease(dir, info) {
         const entry = lstatSync(file);
         if (entry.isDirectory() && directories.has(rel)) {
           walk(rel);
-        } else if (!expected.delete(rel) || !entry.isFile() || entry.nlink !== 1 || sha256(readFileSync(file)) !== info.files[rel]) {
+        } else if (!expected.delete(rel) || !entry.isFile() || entry.nlink !== 1 || sha256(readBytes(file)) !== info.files[rel]) {
           mismatched.add(rel);
         } else if (rel === 'bin/ccmem') {
           accessSync(file, constants.X_OK);
@@ -275,6 +281,19 @@ function verifyRelease(dir, info) {
   // Walk actual spellings, never open a path constructed from metadata. Filesystems that fold names cannot alias a key.
   walk('');
   return [...new Set([...mismatched, ...expected])].sort();
+}
+
+/** The inspection budget applies only to the opt-in observer. The verifier still walks actual directory entries. */
+export async function verifyReleaseForInspection(id, { readMetadata, readBytes, list }) {
+  const { dir, info } = await readBuild(id, readMetadata);
+  const mismatched = verifyRelease(dir, info, { readBytes, list });
+  const bad = new Set(mismatched);
+  return {
+    dir,
+    mismatchCount: mismatched.length,
+    requiredMissing: RELEASE_REQUIRED_FILES.filter(file => !Object.hasOwn(info.files, file) || bad.has(file)),
+    hasVerifiedFile: file => Object.hasOwn(info.files, file) && !bad.has(file)
+  };
 }
 
 export async function cmdAdminReleaseList() {
@@ -325,18 +344,18 @@ export async function cmdAdminStoreBackup(db, { dbPath, now = Date.now() } = {})
 // --- release use / rollback (spec 2026-12-10-release-use-design.md) -----------------------------------------------
 
 const STATE_SCHEMA = 'ccmem-release-state-v1';
-const LAUNCHD_LABEL = 'com.ccmem.daemon';
+export const LAUNCHD_LABEL = 'com.ccmem.daemon';
 
 function statePath() {
   return path.join(getDataRoot(), 'release-state.json');
 }
-function pluginLinkPath() {
+export function pluginLinkPath() {
   return process.env.CCMEM_PLUGIN_LINK ?? path.join(os.homedir(), '.claude', 'plugins', 'ccmem');
 }
-function binLinkPath() {
+export function binLinkPath() {
   return process.env.CCMEM_BIN_LINK ?? '/usr/local/bin/ccmem';
 }
-function launchAgentPath() {
+export function launchAgentPath() {
   return path.join(process.env.CCMEM_LAUNCHAGENT_DIR ?? path.join(os.homedir(), 'Library', 'LaunchAgents'), `${LAUNCHD_LABEL}.plist`);
 }
 function launchCtlBin() {

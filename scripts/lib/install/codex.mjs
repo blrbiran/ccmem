@@ -38,13 +38,13 @@ const EVENTS = [
 // Codex runs a command hook through `$SHELL -lc <command>`, and the command
 // format below is unquoted, so a path a shell would split or expand would run
 // something else. Refuse rather than write a hook that silently misfires.
-const SHELL_SAFE_PATH = /^[A-Za-z0-9_./@+:,=-]+$/;
+export const SHELL_SAFE_PATH = /^[A-Za-z0-9_./@+:,=-]+$/;
 
 export function getCodexHome() {
   return process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex');
 }
 
-function codexEntries({ repoRoot, execPath }) {
+export function codexEntries({ repoRoot, execPath }) {
   return EVENTS.map(([event, mode]) => ({
     event,
     group: {

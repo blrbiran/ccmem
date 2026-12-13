@@ -7,7 +7,8 @@ import { cmdAdminDiagnose, cmdDiagnoseCost, cmdDiagnoseFeedback } from './lib/ad
 import { cmdAdminLlm, formatLlmStatus } from './lib/admin/llm.mjs';
 import { cmdRecallReport, formatRecallReport, RECALL_REPORT_USAGE } from './lib/admin/recall-report.mjs';
 import { cmdDbStats, DB_STATS_USAGE, formatDbStats } from './lib/admin/db-stats.mjs';
-import { cmdAdminReleaseBuild, cmdAdminReleaseList, cmdAdminReleaseShow, cmdAdminReleaseUse, cmdAdminReleaseRollback, cmdAdminStoreBackup, RELEASE_USAGE } from './lib/admin/release.mjs';
+import { cmdAdminReleaseBuild, cmdAdminReleaseList, cmdAdminReleaseShow, cmdAdminReleaseUse, cmdAdminReleaseRollback, cmdAdminStoreBackup, isCanonicalReleaseId, RELEASE_USAGE } from './lib/admin/release.mjs';
+import { cmdAdminReleaseInspect, formatReleaseInspect, RELEASE_INSPECT_USAGE } from './lib/admin/release-inspect.mjs';
 import { cmdRetrievalCheck } from './lib/admin/retrieval-check.mjs';
 import { applyLegacySchemaRepair, parseRepairLegacySchemaArgs, previewLegacySchemaRepair } from './lib/admin/repair-legacy-schema.mjs';
 import { candidateLine, lexicalLine, shadowOrLine } from './lib/admin/retrievalReadouts.mjs';
@@ -398,8 +399,8 @@ if (verb === 'admin' && args[0] === 'daemon' && DAEMON_VERBS.includes(args[1]) &
 }
 
 // #644 S11-2: admin release <build|list|show|use|rollback> and admin store backup. An unknown subverb is an input error,
-// not a crash.
-const RELEASE_VERBS = ['build', 'list', 'show', 'use', 'rollback'];
+// not a crash. #686 adds read-only `inspect`.
+const RELEASE_VERBS = ['build', 'list', 'show', 'use', 'rollback', 'inspect'];
 if (verb === 'admin' && args[0] === 'release' && (args[1] == null || args[1] === '--help' || args[1] === '-h')) {
   process.stdout.write(`usage: ${RELEASE_USAGE}\n`);
   process.exit(0);
@@ -408,7 +409,7 @@ if (verb === 'admin' && args[0] === 'release' && !RELEASE_VERBS.includes(args[1]
   process.stderr.write(`ccmem: unknown admin release verb: ${args[1]}\nusage: ${RELEASE_USAGE}\n`);
   process.exit(64);
 }
-if (verb === 'admin' && args[0] === 'release' && (args[1] === 'show' || args[1] === 'use') && args[2] == null) {
+if (verb === 'admin' && args[0] === 'release' && (args[1] === 'show' || args[1] === 'use' || args[1] === 'inspect') && args[2] == null) {
   process.stderr.write(`ccmem: admin release ${args[1]} needs an id\nusage: ${RELEASE_USAGE}\n`);
   process.exit(64);
 }
@@ -1635,6 +1636,27 @@ try {
       }
       if (result.mismatched !== undefined && result.mismatched.length !== 0) process.exitCode = 1;
     }
+  } else if (verb === 'admin' && args[0] === 'release' && args[1] === 'inspect') {
+    // #686: one positional id and an optional --json; no third positional, no other flag. Read-only: no DB, no launchctl.
+    const rest = args.slice(2);
+    const id = rest.find((arg) => !arg.startsWith('--'));
+    const allowed = rest.length >= 1 && rest.length <= 2 && rest.filter((arg) => arg !== '--json').length === 1 &&
+      id === rest[0] && isCanonicalReleaseId(id);
+    if (!allowed) {
+      process.stderr.write(`ccmem: admin release inspect takes <id> [--json]\nusage: ${RELEASE_INSPECT_USAGE}\n`);
+      process.exit(64);
+    }
+    let report;
+    try {
+      report = await cmdAdminReleaseInspect(id);
+    } catch (error) {
+      // A release root the store does not own (or a lookup error) is a top-level inspection refusal: a fixed code f
+      // the operator, never a filesystem message or path.
+      process.stderr.write(`ccmem: ${error.code === 'release-inspect-refused' ? 'release-inspect-refused' : error.message}\n`);
+      process.exit(1);
+    }
+    process.stdout.write(args.includes('--json') ? `${JSON.stringify(report, null, 2)}\n` : formatReleaseInspect(report));
+    if (report.candidate.integrity !== 'verified') process.exitCode = 1;
   } else if (verb === 'admin' && args[0] === 'release' && (args[1] === 'use' || args[1] === 'rollback')) {
     const restart = args.includes('--restart');
     if (args[1] === 'use') {

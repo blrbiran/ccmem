@@ -16,6 +16,7 @@ import {
   ALL_CLASSIFIED_KEYS,
   classifyKey,
   comparePlist,
+  DAEMON_LAUNCH_FLAGS,
   EMPTY_LISTS,
   evaluateGates,
   parseEnvDict,
@@ -299,7 +300,7 @@ function resolveInstallNodePath(baseEnv = process.env, cfg = loadConfig()) {
 export { resolveInstallNodePath };
 
 function buildLaunchdProgramArguments(nodePath) {
-  return [nodePath, '--no-warnings', '--experimental-sqlite', DAEMON_MAIN];
+  return [nodePath, ...DAEMON_LAUNCH_FLAGS, DAEMON_MAIN];
 }
 
 function renderProgramArguments(args) {

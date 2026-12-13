@@ -64,9 +64,15 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-13（Orca 会话 `83a5877c`）—— #662 只读备份盘点候选
+### 1.最新 2026-12-14（Orca 会话 `33fdd56a`）—— #662 已合；#686 独立复审和 CLI 硬切证据
 
-- `feat(admin): show adjacent backup inventory in db-stats (#662)`，在 `/private/tmp/orca-status-ccmem-handoff.dxZiPr/ccmem` 分支 `integrate/orca-83a5877c-ccmem`，**候选已验、未合共享 main**。现有 `admin db-stats` 人读与 JSON 追加普通备份的逻辑字节／件数，分数字命名、其他、WAL/SHM 旁车；不计符号链接目标、目录或无法测量的匹配项。名字不证明所有权或可回收；不打开备份验完整性，不改保留、轮换、不删除。独立复审找到 UTF-8 失真可能重复计量 U+FFFD 文件；末版用原始目录项识别歧义，无法无损解码的匹配项报 `unmeasured`。合成原始名字夹具先红。独立 clone 的去掉 UTF-8 守卫／误跟随软链／合并旁车三个变异各见断言红，复原双 diff 0 字节（`/private/tmp/ccmem-backup-mutation.l4FFNx/`）。
+- **#662** `feat(admin): show adjacent backup inventory in db-stats (#662)` 与其交接提交已快进本地 main。以 `docs(handoff): record qualified backup inventory candidate` 树在 Node 24.13.0 `/usr/local/bin/node` 下跑 `CCMEM_INSTALL_NODE_PATH=/usr/local/bin/node TMPDIR=/tmp npm test -- --test-concurrency=2`，exit 0，1,838 过、0 跳，`/tmp/ccmem-662-main-gate.log`。候选 Node 22 / 24.22 证据在上一轮。`db-stats` 计相邻备份、旁车和无法量测的项，不认领、不轮换或清理。
+- **#686** 以该合后产品树、私有重定向，在 Node 22.23.4／24.22.3 各运行 `node .git/recovery-qualification/crash-cli-probe.mjs`（Node 22 带 `--disable-warning=ExperimentalWarning`）均 exit 0：真实 CLI 切 B，替身 supervisor 落盘观察 B 后、CLI 返回前硬杀；选择记录已是 B 且原回退边为 A。新进程再次 `use B` 后回退边变成 B，`rollback` 留在 B。另两版 `node .git/recovery-qualification/guard-probe.mjs` 均证明不同数据根的私有进程在同一 SQLite guard 上忙拒，杀持锁者后可取原 intent。后一实验只证锁原语，不证生产路由、旧入口排他或 supervisor 迟到动作。保留 `.worktrees/recover-686-30ae/.git/recovery-qualification/` 的命令和日志。
+- **独立复审 REWORK**：v1 plist／链接／备份／选择记录缺各自的耐久边界。现有 mutator 不能靠补 `recover` 动词交付。更正附在 `docs/superpowers/specs/2026-12-13-recoverable-deployment-design.md` 末尾；计划 `docs/superpowers/plans/2026-12-14-recoverable-disk-deployment.md`。显式 enrollment 在与 guard 和 intent 同域的 managed record 内；协作的 lifecycle/install 入口与同一个磁盘恢复流程一起交付；受管 `--restart` 先拒。**未实现、未激活新 mutator**，实际 loaded argv／route、进程归属与 ready、真回切和旧入口排他仍分开验。#656 保同步，#593 stash 不应用。#635/#661 仍等完整脱敏 schema。未操作安装、daemon、真库或真模型。
+
+### 1.上一轮 2026-12-13（Orca 会话 `83a5877c`）—— #662 只读备份盘点候选（已合，见上）
+
+- `feat(admin): show adjacent backup inventory in db-stats (#662)`，在 `/private/tmp/orca-status-ccmem-handoff.dxZiPr/ccmem` 分支 `integrate/orca-83a5877c-ccmem`，**该轮交接时已验未合；本轮合后见上**。现有 `admin db-stats` 人读与 JSON 追加普通备份的逻辑字节／件数，分数字命名、其他、WAL/SHM 旁车；不计符号链接目标、目录或无法测量的匹配项。名字不证明所有权或可回收；不打开备份验完整性，不改保留、轮换、不删除。独立复审找到 UTF-8 失真可能重复计量 U+FFFD 文件；末版用原始目录项识别歧义，无法无损解码的匹配项报 `unmeasured`。合成原始名字夹具先红。独立 clone 的去掉 UTF-8 守卫／误跟随软链／合并旁车三个变异各见断言红，复原双 diff 0 字节（`/private/tmp/ccmem-backup-mutation.l4FFNx/`）。
 - 门：Node 22.23.4 `sh scripts/run-tests.sh --test-concurrency=1 --test-reporter=spec` 指定备份盘点单元与集成、原 db-stats、migration-backup、db、db-write-transaction-busy 六文件，32 过、0 跳、exit 0；Node 24.22.3 `npm test -- --test-concurrency=2 --test-reporter=spec` 末版 1,838 过、0 跳、exit 0（均设置 `CCMEM_INSTALL_NODE_PATH`、私有测试根、取消真实命令/密钥继承）。初版全套 1,837 过不是末版门。完整日志在候选父目录的 `final-{focused22,full24}.log`。无实际合后门。生产 daemon、数据库、安装、模型未操作。
 - #686 同一账号／服务域下的 enrollment、guard、intent 与可恢复磁盘操作需一起实现；不发布独立 enrollment marker。实际加载／真实回切／旧入口排他仍是不同判据，#656 保同步。#593 stash 不应用，#635/#661 要完整脱敏 schema；现有显式旧库修复仍拒未知形状。
 
@@ -462,7 +468,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-13，Orca 会话 `83a5877c`：#662 是已验未合的只读备份盘点候选，末版门与日志见 §1 最新。#686 恢复、真实加载／回切及排他仍开着；#656 保同步，#593 stash 不应用，#635/#661 等脱敏 schema。Orca 逐组 attention 与 runs 索引均按精确 S14 验证，受工作树隔离未合共享 main；见 Orca §3 最新。ccloop 产品不改、不 repin。未操作安装、daemon 或真库。
+- 2026-12-14，Orca 会话 `33fdd56a`：#662 只读备份盘点已合。#686 私有 CLI 硬切、锁原语与复审计划见 §1 最新，真实恢复、加载／回切与排他仍未证；#656 保同步，#593 stash 不应用，#635/#661 等脱敏 schema。Orca 逐组 attention、runs 索引及 V1 确认判定复用已合，V2 未切，见 Orca §3 最新；ccloop 不 repin，精确 S14 默认 unary。未操作安装、daemon 或真库。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

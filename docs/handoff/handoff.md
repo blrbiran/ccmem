@@ -64,7 +64,16 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-14（Orca #694 适用性召回轮）—— 有界任务召回、隔离生命周期见证
+### 1.最新 2026-12-15（Orca 会话 `fd3ed2ac`）—— #694 有界召回续片；#661/#693 只读诊断
+
+- **已快进本地 main**：`fix(memory): qualify bounded scoped and short Han recall (#694)` 收紧两端共用的 opt-in 选择器。不改默认、embedding、原有稳定区/冻结包和 `orca-task-memory-v1`。常见短中文词须两条不同证据，不抢原八个长词位。FTS 饱和或两条短线索需要另取完整集合：只在物理最多 4,096 行、资格后最多 256 行内判，超出具名 unavailable，不把前缀误当完整。内容与 ranked tags 各限 8 KiB；评分后才读胜出元数据，锁定同一读快照，拒错型／读不到的 FTS。`applicable-v1` 回放区分空与不可用，既有 fixture 无 selector 不变。大库短词仍需真正作用域／词项访问路径，裸「继续」及旧私有向量签名未证，不开默认。
+- **已快进本地 main**：`fix(admin): distinguish legacy extraction skips and CHECK drift (#661 #693)` 只读健康统计把精确旧 `failed` surrogate 归 skipped，普通异常同文在写入前加前缀；历史同文无法追溯区分。诊断仅添 CHECK 类别，不出约束 SQL、名称和值，不改阈值、表或严格修复准入；`admin cron --issues` 仍读原状态。#635 真实旧库仍等测试者 verdict／必要脱敏 DDL，不 apply。
+- **资格**：独立 spec review 后写 plan，再实现，每个 Important 补先红判据。召回两版 Node 最终产品逻辑专项各 24 过，其后真实 non-trigram 见证纳入组合定向（Node 24 的 `applicable-memory`、`admin-migration-shape-details`、`daemon-health`、`summarize-pending` 四文件 **35 过／0 跳**）。诊断最终版 Node 22/24 的五文件专项各 **169 过／0 跳**。末版分别十和十六组具名 clone 变异见红，恢复双 diff 0 B。候选合并树 `fix(admin): distinguish legacy extraction skips and CHECK drift (#661 #693)`，Node 24.22.3 `TMPDIR=/tmp CCMEM_INSTALL_NODE_PATH=<绝对 Node> npm test -- --test-concurrency=1 --test-reporter=spec` **1,874 过／0 红／0 跳**；实际合后记录见本节末。保留早期 1,863 过／1 红（A10 输出 0 vs 4321）和诊断先前树另一条 A10 dispatch 顺序红；A10 输出一例旧树与候选各定点 5/5，是重跑，不作根因裁定。资格材料 `/private/tmp/ccmem-694-f1e237.FAKHHD/` 和隔离诊断检出的 `evidence-661-693/`。
+- **配对和成本**：`node --disable-warning=ExperimentalWarning paired-artifact.mjs <Orca 精确 S14 制品> <候选 ccmem>`（Node 22.23.4，上述组合树）真实 CLI 按中文和远处干扰的精确目标各取一条、离题为空、合成 DB 字节不变，`ccloop-memory-v1` 不变。`node recall-cost.mjs <恢复的基线 clone> <召回候选>`（Node 24.22.3，`fix(memory): qualify bounded scoped and short Han recall (#694)` 产品代码）内存库合成观测：40,001 行正常 FTS p50 0.290→0.275 ms，两臂都命中；2,001 行饱和恢复 1.493 ms 与短 Han 1.102 ms p50（旧臂拒绝／空，不是提速对照）；40,001 行短词拒判 p50 0.720 ms。不是实机 hook、缓存或整体质量指标。
+- **不能越过的边界**：隔离 loopback 预检 listener `EPERM`，无真实宿主启动或付费／cache；离线协议 4/4 只验人工构造请求的 Read 回执关联，`/private/tmp/ccmem694-host.U2iQmryV/`。下一轮先证专用 loopback 可达、邻端口和外部网络不可达、全进程树无真实用户状态，再做宿主与 cache/任务质量对照。没有启动新写者、schema、切换或回写真实数据。增量生产写入、明确替代、原子覆盖和陈旧撤销设计在 `docs/superpowers/{specs,plans}/2026-12-15-memory-authority-and-delivery*`；#656 保同步、#686 保 disk-only，#695/#702/#705 待证，不用人工评分作产品前置。发布状态按实查远端，不从本机主线推断已安装。
+- **实际合后门**：同一产品提交、独立 main clone、Node 24.22.3 `TMPDIR=/tmp CCMEM_INSTALL_NODE_PATH=<绝对 Node> npm test -- --test-concurrency=1 --test-reporter=spec` 首轮 **1,873 过／1 红／0 跳**：`daemon-stop-wait-budget` 的 container-fallback 清理 `kill EPERM`。未改该判据；旧基线和合后树单文件各 2/2 只是定点重跑。随后同树同命令完整再跑 **1,874 过／0 红／0 跳，exit 0**，原失败保留，`merged-main.log`／`stop-{mutations,merged}.log`／`merged-main-repeat.log`。不据绿复跑确认 EPERM 根因。
+
+### 1.上一轮 2026-12-14（Orca #694 适用性召回轮）—— 有界任务召回、隔离生命周期见证
 
 - `feat(memory): qualify bounded applicable recall (#694)` 已快进本地 main。`retrieval.applicable.enabled` 缺省 false；开启时四种 agent 共用同一 prompt hook，只有当前显式请求的精确标识符可加一条，当次稳定区已交付的项不挤掉原召回。原 embedding 输入、普通回退和投递姿势不变。`export --json --current-for-run --query-stdin` 返回 `orca-task-memory-v1`：仅当前项目＋全局，资格／证据在结果截断前判，一次最多六条；FTS 池超过 256 个 ID 时拒判，TUI 保留原结果。新响应不迁库、不调模型，旧 current export 与 `0.7` 各自不变。
 - 合成 replay `policy:"applicable-v1"` 由实际查询在固定时点排除仍在库里的未来、已过期、已替换行，不拿标签作检索条件；旧 fixture 原样。两臂四案例均满足原标签，普通查询新臂少给一条，不宣称全语料或语义增益。真实本地 CLI 与 Orca 配对：两目标取不同记忆，离题为空，合成库字节不变。四种输入通过的是共享 hook，不是四个真实宿主的 provider 投递。
@@ -489,7 +498,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-14，Orca #694 适用性召回轮：旧时效读保留，可选任务读 `orca-task-memory-v1` 的适用性、配对与实际合入见 ccmem §1 最新及 Orca §3 最新。不动 ccloop pin、旧包、面板或 daemon。#646 待换装；#678 保留迟到写反例。#656 只有已审接纳设计，先证排他和 history 首生产者、保持同步；#686 接 `docs/superpowers/plans/2026-12-14-recoverable-disk-deployment.md`，disk-only。#635/#661 等测试者 verdict、不 apply；#662 只读，#593 不应用 stash；精确 S14 默认 unary。
+- 2026-12-15，会话 `fd3ed2ac`：#694 可选 `orca-task-memory-v1` 召回修正／实制品配对、真实宿主隔离阻塞，及 #661/#693 诊断见 §1 与 Orca §3 最新。#646 私有 S14 制品的 V2 已读回，本机待换装；不动 ccloop pin、旧包、面板或 daemon，默认 unary。#678 保留迟到写反例；#656 先证排他，保同步，#686 按已有计划 disk-only。#635/#661 等测试者 verdict、不 apply；#662 只读，#593 不应用 stash。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

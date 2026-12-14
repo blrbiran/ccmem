@@ -72,6 +72,8 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 - **真实 CLI 与写权边界**：Orca `produceMemoryBundle` 配合真实 ccmem 的合成显式 `save --replaces`，新包只取新、旧包哈希不变、离题空、读取库字节不变（Orca §3 最新）。私有 Node 24 双代 owner＋真实旧 `hook.mjs prompt-submit`：旧 credential 确实拒，但新 owner 存活时旧 hook 仍写 `context_write_log`；#656 保同步，禁止宣称排他或新增生产 writer。#698/#703/#704 仍缺认证来源、耐久接纳和实际自动修订。
 - **未越界**：普通 loopback listener 恢复，但受限 Node 运行时启动后允许 TCP 仍 `EPERM`，邻端口、外网与合成外部数据也拒；未得正控，不启宿主／不付费／无 cache。`ccmem eval replay` 公开合成项复跑 4/4；未复验私有基线。#686 独立候选 `candidate/686-managed-disk-qualification`，未合入；只处理磁盘，不当运行排他证据。#695 不搬库、#702 不建 wiki、#705 不删活路径；#635/#661/#693 等旧库脱敏 verdict，不 apply。生产 data root、daemon、安装、默认开关与 ccloop pin 均未动。发布状态看 `ls-remote`。
 
+- **收尾**：#686 候选改动尚未提交，留在上述具名隔离工作树；`.superpowers/sdd/2026-12-14-recoverable-disk-deployment/candidate.patch` 的 SHA-256 已与实施者报值复核一致。实施者报告真实 CLI 三文件 Node 22／24 各 88 过、Node 24 候选整套 1,893 过／0 跳，均为隔离候选证据；独立复审、冻结 clone 全门与具名变异未完成，不合、不实际加载。普通 ccmem main 推送被发布权限审查拒绝一次；`ls-remote` 现核未更新，不拆推、不改渠道。Orca／ccloop 同轮交接未向远端发，SyncSkill 无改动。最终边界见 Orca 本轮 T2 检查点。
+
 ### 1.上一轮 2026-12-15（Orca 会话 `fd3ed2ac`）—— #694 有界召回续片；#661/#693 只读诊断
 
 - **已快进本地 main**：`fix(memory): qualify bounded scoped and short Han recall (#694)` 收紧两端共用的 opt-in 选择器。不改默认、embedding、原有稳定区/冻结包和 `orca-task-memory-v1`。常见短中文词须两条不同证据，不抢原八个长词位。FTS 饱和或两条短线索需要另取完整集合：只在物理最多 4,096 行、资格后最多 256 行内判，超出具名 unavailable，不把前缀误当完整。内容与 ranked tags 各限 8 KiB；评分后才读胜出元数据，锁定同一读快照，拒错型／读不到的 FTS。`applicable-v1` 回放区分空与不可用，既有 fixture 无 selector 不变。大库短词仍需真正作用域／词项访问路径，裸「继续」及旧私有向量签名未证，不开默认。

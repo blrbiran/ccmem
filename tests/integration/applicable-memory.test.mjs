@@ -112,10 +112,14 @@ test('short Han cues cannot suppress a qualified exact hit in an oversized store
   const f = isolated(t);
   const wanted = f.seed(current);
   f.db.exec('BEGIN');
-  for (let i = 0; i < 4096; i += 1) f.seed(`Foreign history ${i}`, {scope: 'project', key: 'foreign'});
+  for (let i = 0; i < 4096; i += 1) {
+    f.seed(`Foreign ${i < 257 ? 'amber semaphore' : 'history'} ${i}`, {scope: 'project', key: 'foreign'});
+  }
   f.db.exec('COMMIT');
   f.db.close();
-  assert.deepEqual(json(f.run(cli, ranked, 'Investigate RIVER_WRITE_364 部署 回滚')).memories.map(row => row.id), [wanted]);
+  for (const prompt of ['Investigate RIVER_WRITE_364 部署 回滚', 'RIVER_WRITE_364 amber semaphore']) {
+    assert.deepEqual(json(f.run(cli, ranked, prompt)).memories.map(row => row.id), [wanted]);
+  }
 });
 
 test('ordinary evidence is a fallback only after a qualified exact miss', t => {
@@ -139,17 +143,20 @@ test('an undecidable exact tier does not silently fall through to an ordinary ca
   assert.match(reply.stderr, /ccmem-task-memory-unavailable/);
 });
 
-test('a readable FTS index without its insert trigger cannot prove an exact miss', t => {
-  const f = isolated(t);
-  f.seed('Amber semaphore inspection uses a separate procedure');
-  f.db.exec('DROP TRIGGER memories_ai');
-  f.seed(current);
-  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memories_fts WHERE memories_fts MATCH ?').get('"amber"').n, 1);
-  f.db.close();
-  const reply = f.run(cli, ranked, 'RIVER_WRITE_364 amber semaphore');
-  assert.equal(reply.status, 1);
-  assert.equal(reply.stdout, '');
-  assert.match(reply.stderr, /ccmem-task-memory-unavailable/);
+test('a readable FTS index with insert maintenance drift cannot prove an exact miss', t => {
+  for (const wrongDefinition of [false, true]) {
+    const f = isolated(t);
+    f.seed('Amber semaphore inspection uses a separate procedure');
+    f.db.exec('DROP TRIGGER memories_ai');
+    if (wrongDefinition) f.db.exec('CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN SELECT 1; END');
+    f.seed(current);
+    assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memories_fts WHERE memories_fts MATCH ?').get('"amber"').n, 1);
+    f.db.close();
+    const reply = f.run(cli, ranked, 'RIVER_WRITE_364 amber semaphore');
+    assert.equal(reply.status, 1, wrongDefinition ? 'wrong insert trigger' : 'missing insert trigger');
+    assert.equal(reply.stdout, '');
+    assert.match(reply.stderr, /ccmem-task-memory-unavailable/);
+  }
 });
 
 test('foreign and expired FTS hits cannot exhaust the current project’s eligible pool', t => {

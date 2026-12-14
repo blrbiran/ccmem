@@ -108,6 +108,50 @@ test('a saturated FTS query refuses to report a truncated decision', t => {
   assert.match(busy.stderr,/ccmem-task-memory-unavailable/);
 });
 
+test('short Han cues cannot suppress a qualified exact hit in an oversized store', t => {
+  const f = isolated(t);
+  const wanted = f.seed(current);
+  f.db.exec('BEGIN');
+  for (let i = 0; i < 4096; i += 1) f.seed(`Foreign history ${i}`, {scope: 'project', key: 'foreign'});
+  f.db.exec('COMMIT');
+  f.db.close();
+  assert.deepEqual(json(f.run(cli, ranked, 'Investigate RIVER_WRITE_364 部署 回滚')).memories.map(row => row.id), [wanted]);
+});
+
+test('ordinary evidence is a fallback only after a qualified exact miss', t => {
+  const f = isolated(t);
+  const wanted = f.seed(current);
+  const ordinary = f.seed('Amber semaphore inspection uses a separate procedure');
+  f.seed('LARCH_WRITE_461_SUFFIX is a distinct identifier');
+  f.db.close();
+  assert.deepEqual(json(f.run(cli, ranked, 'RIVER_WRITE_364 amber semaphore')).memories.map(row => row.id), [wanted]);
+  assert.deepEqual(json(f.run(cli, ranked, 'LARCH_WRITE_461 amber semaphore')).memories.map(row => row.id), [ordinary]);
+});
+
+test('an undecidable exact tier does not silently fall through to an ordinary candidate', t => {
+  const f = isolated(t);
+  for (let i = 0; i < 257; i += 1) f.seed(`${current} ${i}`);
+  f.seed('Amber semaphore inspection uses a separate procedure');
+  f.db.close();
+  const reply = f.run(cli, ranked, 'RIVER_WRITE_364 amber semaphore');
+  assert.equal(reply.status, 1);
+  assert.equal(reply.stdout, '');
+  assert.match(reply.stderr, /ccmem-task-memory-unavailable/);
+});
+
+test('a readable FTS index without its insert trigger cannot prove an exact miss', t => {
+  const f = isolated(t);
+  f.seed('Amber semaphore inspection uses a separate procedure');
+  f.db.exec('DROP TRIGGER memories_ai');
+  f.seed(current);
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM memories_fts WHERE memories_fts MATCH ?').get('"amber"').n, 1);
+  f.db.close();
+  const reply = f.run(cli, ranked, 'RIVER_WRITE_364 amber semaphore');
+  assert.equal(reply.status, 1);
+  assert.equal(reply.stdout, '');
+  assert.match(reply.stderr, /ccmem-task-memory-unavailable/);
+});
+
 test('foreign and expired FTS hits cannot exhaust the current project’s eligible pool', t => {
   const f = isolated(t);
   for (let i = 0; i < 128; i += 1) {

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { hasCompatibleTrigramFts, hasUsableFts } from './db.mjs';
+import { hasMaintainedTrigramFts, hasUsableFts } from './db.mjs';
 import { blobToVec, cosineSimilarity, vecToBlob } from './embedding/cosine.mjs';
 import { getProvider, getProviderWithCircuit, recordEmbedFailure, recordEmbedSuccess } from './embedding/provider.mjs';
 import { currentEmbeddingSig } from './embedding/signature.mjs';
@@ -354,7 +354,7 @@ export function selectApplicableMemories(db, { projectKey, identifiers, words, f
   // One short word cannot carry the ordinary-evidence gate on its own. Two
   // can, and trigram MATCH cannot enumerate that otherwise invisible lane.
   const needsCompleteStore = words.length - longWords.length >= 2;
-  const terms = [...new Set([...identifiers.map(id => id.toLowerCase()), ...longWords])];
+  const exactTerms = [...new Set(identifiers.map(id => id.toLowerCase()))];
   const maxCandidates = 256;
   const maxStoreRows = 4096;
   // The CASE order bounds JSON parsing; do not rely on SQL AND to short-circuit.
@@ -369,46 +369,63 @@ export function selectApplicableMemories(db, { projectKey, identifiers, words, f
 
   db.exec('SAVEPOINT ccmem_applicable_read');
   try {
-    if (!hasCompatibleTrigramFts(db)) return null;
-    if (!needsCompleteStore && !terms.length) return [];
+    if (!hasMaintainedTrigramFts(db)) return null;
+    if (!needsCompleteStore && !exactTerms.length && !longWords.length) return [];
     const indexed = db.prepare('SELECT rowid AS id FROM main.memories_fts WHERE memories_fts MATCH ? LIMIT ?');
-    const match = terms.map(term => `"${term.replaceAll('"', '')}"`).join(' OR ');
-    // A same-shaped but unreadable persistent index must refuse both lanes.
-    if (needsCompleteStore) indexed.get('"ccmem_index_probe"', 1);
-    let pool = needsCompleteStore ? null : indexed.all(match, maxCandidates + 1);
-    if (pool === null || pool.length > maxCandidates) {
-      // No scope index exists. This unfiltered, unsorted ID probe bounds
-      // even a store full of other projects or inactive rows. Never rank a prefix.
-      pool = db.prepare('SELECT id FROM main.memories LIMIT ?').all(maxStoreRows + 1);
-      if (pool.length > maxStoreRows) return null;
-    }
-    const eligible = db.prepare(`SELECT m.id FROM main.memories m
-      WHERE m.id IN (SELECT value FROM json_each(?))
-        AND ((m.scope = 'global' AND m.project_key IS NULL) OR (m.scope = 'project' AND m.project_key = ?))
-        AND m.status = 'active' AND m.decay_status IN ('active','probation')
-        AND m.created_at <= ? AND (m.expires_at IS NULL OR m.expires_at > ?)
-        AND octet_length(m.content) <= 8192
-        ${forRun ? runTags : ''}
-      LIMIT ?`).all(JSON.stringify(pool.map(row => row.id)), projectKey, asOf, asOf, maxCandidates + 1);
-    if (eligible.length > maxCandidates) return null;
-    if (!eligible.length) return [];
+    let complete;
+    const completePool = () => {
+      if (complete !== undefined) return complete;
+      // Probe IDs only. A prefix of a large store cannot prove absence or rank.
+      const rows = db.prepare('SELECT id FROM main.memories LIMIT ?').all(maxStoreRows + 1);
+      return (complete = rows.length > maxStoreRows ? null : rows);
+    };
+    const shortlist = terms => {
+      const match = terms.map(term => `"${term.replaceAll('"', '')}"`).join(' OR ');
+      const rows = indexed.all(match, maxCandidates + 1);
+      return rows.length > maxCandidates ? completePool() : rows;
+    };
+    const select = (pool, boundaries) => {
+      if (pool === null) return null;
+      if (!pool.length) return [];
+      const eligible = db.prepare(`SELECT m.id FROM main.memories m
+        WHERE m.id IN (SELECT value FROM json_each(?))
+          AND ((m.scope = 'global' AND m.project_key IS NULL) OR (m.scope = 'project' AND m.project_key = ?))
+          AND m.status = 'active' AND m.decay_status IN ('active','probation')
+          AND m.created_at <= ? AND (m.expires_at IS NULL OR m.expires_at > ?)
+          AND octet_length(m.content) <= 8192
+          ${forRun ? runTags : ''}
+        LIMIT ?`).all(JSON.stringify(pool.map(row => row.id)), projectKey, asOf, asOf, maxCandidates + 1);
+      if (eligible.length > maxCandidates) return null;
+      if (!eligible.length) return [];
 
-    const boundaries = identifiers.map(id => new RegExp(`(?:^|[^A-Z0-9_])${id}(?![A-Z0-9_])`, 'i'));
-    const rows = db.prepare(`SELECT id,content FROM main.memories
-      WHERE id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(eligible.map(row => row.id)));
-    const selected = rows.map(({id, content}) => {
-      const exact = boundaries.filter(regex => regex.test(content)).length;
-      const tokens = words.length ? new Set(tokenize(content)) : null;
-      const lexical = tokens ? words.filter(term => tokens.has(term)).length : 0;
-      return {id, evidence: exact || lexical >= 2 ? exact * 16 + lexical : 0};
-    }).filter(item => item.evidence > 0)
-      .sort((a, b) => b.evidence - a.evidence || a.id - b.id)
-      .slice(0, forRun ? 6 : 1).map(item => item.id);
-    if (!selected.length) return [];
-    const fields = forRun ? 'm.project_key,m.pinned,m.source,m.trust_score,m.tags,m.created_at,m.updated_at,' : '';
-    return db.prepare(`SELECT ${fields} m.id,m.scope,m.type,m.content
-      FROM json_each(?) selected JOIN main.memories m ON m.id = selected.value
-      ORDER BY selected.key`).all(JSON.stringify(selected));
+      const rows = db.prepare(`SELECT id,content FROM main.memories
+        WHERE id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(eligible.map(row => row.id)));
+      const selected = rows.map(({id, content}) => {
+        const exact = boundaries?.filter(regex => regex.test(content)).length ?? 0;
+        const tokens = words.length ? new Set(tokenize(content)) : null;
+        const lexical = tokens ? words.filter(term => tokens.has(term)).length : 0;
+        return {id, evidence: boundaries ? (exact ? exact * 16 + lexical : 0) : (lexical >= 2 ? lexical : 0)};
+      }).filter(item => item.evidence > 0)
+        .sort((a, b) => b.evidence - a.evidence || a.id - b.id)
+        .slice(0, forRun ? 6 : 1).map(item => item.id);
+      if (!selected.length) return [];
+      const fields = forRun ? 'm.project_key,m.pinned,m.source,m.trust_score,m.tags,m.created_at,m.updated_at,' : '';
+      return db.prepare(`SELECT ${fields} m.id,m.scope,m.type,m.content
+        FROM json_each(?) selected JOIN main.memories m ON m.id = selected.value
+        ORDER BY selected.key`).all(JSON.stringify(selected));
+    };
+    if (exactTerms.length) {
+      const boundaries = exactTerms.map(id => new RegExp(`(?:^|[^A-Z0-9_])${id}(?![A-Z0-9_])`, 'i'));
+      const exact = select(shortlist(exactTerms), boundaries);
+      // A verified hit settles the exact tier. Only a complete miss can use weaker evidence.
+      if (exact === null || exact.length) return exact;
+    }
+    if (needsCompleteStore) {
+      // A same-shaped but unreadable persistent index must refuse both lanes.
+      indexed.get('"ccmem_index_probe"', 1);
+      return select(completePool());
+    }
+    return longWords.length ? select(shortlist(longWords)) : [];
   } finally {
     db.exec('RELEASE ccmem_applicable_read');
   }

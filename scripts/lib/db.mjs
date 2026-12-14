@@ -294,6 +294,12 @@ export function hasCompatibleTrigramFts(db) {
   return supportsFts(db) && isCanonicalTrigramFts(db);
 }
 
+/** A literal miss is only meaningful with the canonical maintenance path installed. */
+export function hasMaintainedTrigramFts(db) {
+  return hasCompatibleTrigramFts(db)
+    && matchingFtsTriggers(db, FTS_TRIGGER_SQL).length === FTS_TRIGGER_NAMES.length;
+}
+
 /**
  * #415 D: what the retrieval path is actually running on, for `admin diagnose`. The three
  * answers are deliberately separate: a disabled-by-env process, a SQLite without FTS5, and a

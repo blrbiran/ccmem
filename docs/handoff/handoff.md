@@ -474,7 +474,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-14，Orca 会话 `0a258309`：#656 只交付独立复审后的接纳设计，见 Orca `docs/superpowers/specs/2026-12-14-ccmem-intake-admission-and-retention-design.md`；先证旧写者排他，再验 history 首生产者，Stop 与真实入口不切。#686 仍接 disk-only 计划；#635/#661 本机 match、不 apply，等测试者 verdict；#662 只读，#593 不应用 stash。Orca §3 最新记 #646/#678；精确 S14 默认 unary。
+- 2026-12-14，Orca 会话 `0a258309`：#656 只交付独立复审后的接纳设计，见 Orca `docs/superpowers/specs/2026-12-14-ccmem-intake-admission-and-retention-design.md`；先证旧写者排他，再验 history 首生产者，Stop 与真实入口不切，ccmem 保同步。#686 仍接 ccmem `docs/superpowers/plans/2026-12-14-recoverable-disk-deployment.md`（disk-only，先用隔离真实 CLI 重放 A→B 中断丢回退边），工程排期在 Orca #678 之后。#635/#661 本机 match、不 apply，等测试者 verdict；#662 只读，#593 不应用 stash。Orca §3 最新记 #646（已进本地 main 且已推、合后门通过、未部署）/#678；精确 S14 默认 unary、不 repin。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

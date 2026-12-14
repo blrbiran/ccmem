@@ -108,6 +108,114 @@ test('a saturated FTS query refuses to report a truncated decision', t => {
   assert.match(busy.stderr,/ccmem-task-memory-unavailable/);
 });
 
+test('foreign and expired FTS hits cannot exhaust the current project’s eligible pool', t => {
+  const f = isolated(t);
+  for (let i = 0; i < 128; i += 1) {
+    f.seed(`Foreign RIVER_WRITE_364 ${i}`, {scope: 'project', key: 'foreign'});
+    f.seed(`Expired RIVER_WRITE_364 ${i}`, {expiry: 1});
+  }
+  const expected = f.seed(current);
+  f.db.close();
+  assert.deepEqual(json(f.run(cli, ranked, 'Investigate RIVER_WRITE_364')).memories.map(row => row.id), [expected]);
+});
+
+test('ranked recall admits distinct complete short Han words with and without a long FTS cue', t => {
+  const f = isolated(t);
+  const expected = f.seed('部署 回滚 前检查上一个制品');
+  f.seed('artifact history serves a separate purpose');
+  f.seed('部署 records a separate convention');
+  f.seed('部署 回滚 in another project', {scope: 'project', key: 'foreign'});
+  f.seed('部署 回滚 historically differed', {expiry: 1});
+  f.seed('部署 回滚 future evidence', {created: 8_000_000_000_000});
+  f.seed('部署 回滚 is omitted here', {tags: '["retrieval_only"]'});
+  f.seed('AA BB are unrelated short ASCII tokens');
+  f.db.close();
+  for (const query of ['部署 回滚', '部署 回滚 artifact']) {
+    assert.deepEqual(json(f.run(cli, ranked, query)).memories.map(row => row.id), [expected]);
+  }
+  for (const query of ['部署', 'AA BB']) {
+    assert.deepEqual(json(f.run(cli, ranked, query)).memories, []);
+  }
+});
+
+test('short word recall refuses a large physical store rather than ranking its first rows', t => {
+  const f = isolated(t);
+  f.seed('部署 回滚 前检查上一个制品');
+  f.db.exec('BEGIN');
+  for (let i = 0; i < 4096; i += 1) f.seed(`Foreign row ${i}`, {scope: 'project', key: 'foreign'});
+  f.db.exec('COMMIT');
+  f.db.close();
+  const result = f.run(cli, ranked, '部署 回滚');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /ccmem-task-memory-unavailable/);
+});
+
+test('a same-named plain table does not qualify the short-word lane', t => {
+  const f = isolated(t);
+  f.seed('部署 回滚 前检查上一个制品');
+  f.db.exec('DROP TABLE memories_fts; CREATE TABLE memories_fts (id INTEGER, content TEXT)');
+  f.db.close();
+  const result = f.run(cli, ranked, '部署 回滚');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /ccmem-task-memory-unavailable/);
+});
+
+test('a working non-trigram index does not qualify the short-word lane', t => {
+  const f = isolated(t);
+  f.seed('部署 回滚 前检查上一个制品');
+  f.db.exec("DROP TABLE memories_fts; CREATE VIRTUAL TABLE memories_fts USING fts5(content, tokenize='unicode61')");
+  f.db.close();
+  const result = f.run(cli, ranked, '部署 回滚');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /ccmem-task-memory-unavailable/);
+});
+
+test('a short Han word does not evict the eighth ordinary word', t => {
+  const f = isolated(t);
+  const expected = f.seed('topaz zircon is the sought detail');
+  f.db.close();
+  const goal = 'amber beacon cobalt delta ember flint topaz 部署 zircon';
+  assert.deepEqual(json(f.run(cli, ranked, goal)).memories.map(row => row.id), [expected]);
+});
+
+test('oversize tags do not displace a bounded, evidenced result', t => {
+  const f = isolated(t);
+  for (let i = 0; i < 6; i += 1) {
+    f.seed(current, {tags: JSON.stringify(['界'.repeat(4000)])});
+  }
+  const expected = f.seed(current, {tags: '["small"]'});
+  f.db.close();
+  assert.deepEqual(json(f.run(cli, ranked, 'Investigate RIVER_WRITE_364')).memories.map(row => row.id), [expected]);
+});
+
+test('short-word recall refuses an FTS definition whose index is unreadable', t => {
+  const f = isolated(t);
+  f.seed('部署 回滚 前检查上一个制品');
+  f.db.enableDefensive?.(false); // Deliberately construct a broken index in this private fixture.
+  f.db.exec('DROP TABLE memories_fts_data');
+  f.db.close();
+  const result = f.run(cli, ranked, '部署 回滚');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /ccmem-task-memory-unavailable/);
+});
+
+test('applicable replay distinguishes a qualified empty result from saturation', t => {
+  const f = isolated(t);
+  f.db.close();
+  const bundle = join(f.cwd, 'refusal.json');
+  const base = {version:'ccmem-lexical-fixture-v1', policy:'applicable-v1', asOf:20,
+    memories:Array.from({length:257}, (_, i) => ({id:`row-${i}`, content:`${current} ${i}`}))};
+  const query = {id:'query', projectKey:'project', prompt:'Investigate RIVER_WRITE_364'};
+  for (const [label, status] of [['unavailable', 0], ['empty', 1]]) {
+    writeFileSync(bundle, JSON.stringify({...base, cases:[{...query, [label]:true}]}), {mode:0o600});
+    const result = f.run(cli, ['eval', 'replay', '--bundle', bundle, '--json']);
+    assert.equal(result.status, status, result.stderr);
+    const output = JSON.parse(result.stdout);
+    assert.equal(output.cases[0].path, 'applicable-unavailable');
+    assert.equal(output.cases[0].availabilityMismatch === true, label === 'empty');
+  }
+});
+
 test('a cue already present in the stable section does not spend a retrieved slot', t => {
   const f=isolated(t);
   const stable=f.seed(current);

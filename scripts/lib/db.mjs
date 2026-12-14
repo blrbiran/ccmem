@@ -287,6 +287,13 @@ export function hasUsableFts(db) {
   return supportsFts(db) && tableExists(db, 'memories_fts');
 }
 
+const isCanonicalTrigramFts = db =>
+  normalizedSql(tableSql(db, 'memories_fts')) === "create virtual table memories_fts using fts5(content,tokenize='trigram')";
+
+export function hasCompatibleTrigramFts(db) {
+  return supportsFts(db) && isCanonicalTrigramFts(db);
+}
+
 /**
  * #415 D: what the retrieval path is actually running on, for `admin diagnose`. The three
  * answers are deliberately separate: a disabled-by-env process, a SQLite without FTS5, and a
@@ -399,7 +406,7 @@ function runVersionedMigration(db, file) {
 }
 
 function rebuildFtsIndex(db) {
-  if (normalizedSql(tableSql(db, 'memories_fts')) !== "create virtual table memories_fts using fts5(content,tokenize='trigram')") {
+  if (!isCanonicalTrigramFts(db)) {
     throw new Error('cannot rebuild FTS: memories_fts is not a recognized FTS5 table');
   }
   db.exec('DELETE FROM memories_fts');

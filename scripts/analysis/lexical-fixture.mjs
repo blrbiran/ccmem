@@ -51,12 +51,15 @@ function validate(bundle) {
   }
   const cases = new Set();
   for (const item of bundle.cases) {
-    requireFixture(record(item, ['id','prompt','projectKey','required','forbidden','empty','priorPrompt']) && text(item.id, 96) &&
+    const optional = bundle.policy === 'applicable-v1' ? ['unavailable'] : [];
+    requireFixture(record(item, ['id','prompt','projectKey','required','forbidden','empty','priorPrompt', ...optional]) && text(item.id, 96) &&
       !cases.has(item.id) && text(item.prompt, 32768) && text(item.projectKey, 256) &&
       (!own(item,'priorPrompt') || text(item.priorPrompt, 2000)), 'invalid or repeated case');
-    const {required = [], forbidden = [], empty = false} = item;
+    const {required = [], forbidden = [], empty = false, unavailable = false} = item;
     requireFixture(Array.isArray(required) && Array.isArray(forbidden) && typeof empty === 'boolean' &&
-      (empty ? required.length + forbidden.length === 0 : required.length + forbidden.length > 0), 'case lacks an unambiguous assertion');
+      (!own(item, 'unavailable') || unavailable === true) && !(empty && unavailable) &&
+      (empty || unavailable ? required.length + forbidden.length === 0 : required.length + forbidden.length > 0),
+    'case lacks an unambiguous assertion');
     const labels = [...required, ...forbidden];
     requireFixture(labels.every(id => ids.has(id)) && new Set(labels).size === labels.length, 'unknown, duplicate or conflicting labels');
     cases.add(item.id);
@@ -88,12 +91,16 @@ async function replay(bundle) {
       const outcome = applicable
         ? { rows: selectTaskRecall(db,item.prompt,item.projectKey,{forRun:true,asOf:bundle.asOf}), retrievalPath:'applicable-v1' }
         : await retrieveWithIntent(db, item.prompt, item.projectKey, {}, {forceLexical:true, relevanceFloor:true}, item.priorPrompt);
-      const returned = outcome.rows.map(row => ids.get(row.id));
+      const unavailable = outcome.rows === null;
+      const returned = (outcome.rows ?? []).map(row => ids.get(row.id));
       const missing = (item.required ?? []).filter(id => !returned.includes(id));
       const unexpected = item.empty ? returned : returned.filter(id => item.forbidden?.includes(id));
-      cases.push({id:item.id, path:outcome.retrievalPath ?? 'empty-query', returned, missing, unexpected});
+      const path = unavailable ? 'applicable-unavailable' : (outcome.retrievalPath ?? 'empty-query');
+      cases.push({id:item.id, path, returned, missing, unexpected,
+        ...(unavailable !== (item.unavailable === true) ? {availabilityMismatch:true} : {})});
     }
-    return {version:'ccmem-lexical-replay-v1', backend:'fts5', asOf:bundle.asOf, cases, passed:cases.every(x => !x.missing.length && !x.unexpected.length)};
+    return {version:'ccmem-lexical-replay-v1', backend:'fts5', asOf:bundle.asOf, cases,
+      passed:cases.every(x => !x.availabilityMismatch && !x.missing.length && !x.unexpected.length)};
   } finally {
     if (inheritedFts !== undefined) process.env.CCMEM_DISABLE_FTS5 = inheritedFts;
     db.close();

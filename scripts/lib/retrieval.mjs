@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { hasUsableFts } from './db.mjs';
+import { hasCompatibleTrigramFts, hasUsableFts } from './db.mjs';
 import { blobToVec, cosineSimilarity, vecToBlob } from './embedding/cosine.mjs';
 import { getProvider, getProviderWithCircuit, recordEmbedFailure, recordEmbedSuccess } from './embedding/provider.mjs';
 import { currentEmbeddingSig } from './embedding/signature.mjs';
@@ -348,45 +348,80 @@ function renderRow(row, score = null) {
 
 /** Bounded task candidates, with hard eligibility and evidence before the result cap. */
 export function selectApplicableMemories(db, { projectKey, identifiers, words, forRun, asOf = Date.now() }) {
-  const terms = [...new Set([...identifiers.map(id => id.toLowerCase()), ...words])];
-  if (!forRun && !terms.length) return [];
-  if (!hasUsableFts(db)) return null;
-  if (!terms.length) return [];
-  const boundaries = identifiers.map(id => new RegExp(`(?:^|[^A-Z0-9_])${id}(?![A-Z0-9_])`, 'i'));
-  const match = terms.map(term => `"${term.replaceAll('"','')}"`).join(' OR ');
-  // Do not sort or read bodies until FTS proves the entire candidate set fits.
-  // Broad matches degrade/refuse rather than conferring eligibility on a truncated pool.
+  if (!forRun && !identifiers.length && !words.length) return [];
+
+  const longWords = words.filter(word => !isShortHan(word));
+  // One short word cannot carry the ordinary-evidence gate on its own. Two
+  // can, and trigram MATCH cannot enumerate that otherwise invisible lane.
+  const needsCompleteStore = words.length - longWords.length >= 2;
+  const terms = [...new Set([...identifiers.map(id => id.toLowerCase()), ...longWords])];
   const maxCandidates = 256;
-  const candidates = db.prepare('SELECT rowid FROM memories_fts WHERE memories_fts MATCH ? LIMIT ?')
-    .all(match,maxCandidates + 1);
-  if (candidates.length > maxCandidates) return null;
-  db.function('ccmem_applicable_evidence', { deterministic: true }, content => {
-    const exact = boundaries.filter(regex => regex.test(content)).length;
-    const tokens = words.length ? new Set(tokenize(content)) : null;
-    const lexical = tokens ? words.filter(term => tokens.has(term)).length : 0;
-    return exact || lexical >= 2 ? exact * 16 + lexical : 0;
-  });
-  const runTags = `AND (m.tags IS NULL OR (CASE WHEN json_valid(m.tags) THEN json_type(m.tags) ELSE NULL END = 'array'
-      AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(m.tags) THEN m.tags ELSE '[]' END) WHERE type <> 'text')
-      AND (NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(m.tags) THEN m.tags ELSE '[]' END) WHERE value = 'retrieval_only')
-        OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(m.tags) THEN m.tags ELSE '[]' END) WHERE value = 'orca-correction'))))`;
-  return db.prepare(`SELECT m.id,m.scope,m.project_key,m.type,m.content,m.pinned,m.source,
-      m.trust_score,m.tags,m.created_at,m.updated_at
-    FROM memories m
-    WHERE m.id IN (SELECT value FROM json_each(?))
-      AND ((m.scope = 'global' AND m.project_key IS NULL) OR (m.scope = 'project' AND m.project_key = ?))
-      AND m.status = 'active' AND m.decay_status IN ('active','probation')
-      AND m.created_at <= ? AND (m.expires_at IS NULL OR m.expires_at > ?)
-      AND length(CAST(m.content AS BLOB)) <= 8192
-      ${forRun ? runTags : ''}
-      AND ccmem_applicable_evidence(m.content) > 0
-    ORDER BY ccmem_applicable_evidence(m.content) DESC, m.id
-    LIMIT ?`).all(JSON.stringify(candidates.map(row => row.rowid)), projectKey, asOf, asOf, forRun ? 6 : 1);
+  const maxStoreRows = 4096;
+  // The CASE order bounds JSON parsing; do not rely on SQL AND to short-circuit.
+  const runTags = `AND CASE
+    WHEN m.tags IS NULL THEN 1
+    WHEN octet_length(m.tags) > 8192 THEN 0
+    WHEN NOT json_valid(m.tags) THEN 0
+    WHEN json_type(m.tags) <> 'array' THEN 0
+    ELSE (SELECT count(*) FILTER (WHERE type <> 'text') = 0 AND
+      (count(*) FILTER (WHERE value = 'retrieval_only') = 0 OR count(*) FILTER (WHERE value = 'orca-correction') > 0)
+      FROM json_each(m.tags)) END`;
+
+  db.exec('SAVEPOINT ccmem_applicable_read');
+  try {
+    if (!hasCompatibleTrigramFts(db)) return null;
+    if (!needsCompleteStore && !terms.length) return [];
+    const indexed = db.prepare('SELECT rowid AS id FROM main.memories_fts WHERE memories_fts MATCH ? LIMIT ?');
+    const match = terms.map(term => `"${term.replaceAll('"', '')}"`).join(' OR ');
+    // A same-shaped but unreadable persistent index must refuse both lanes.
+    if (needsCompleteStore) indexed.get('"ccmem_index_probe"', 1);
+    let pool = needsCompleteStore ? null : indexed.all(match, maxCandidates + 1);
+    if (pool === null || pool.length > maxCandidates) {
+      // No scope index exists. This unfiltered, unsorted ID probe bounds
+      // even a store full of other projects or inactive rows. Never rank a prefix.
+      pool = db.prepare('SELECT id FROM main.memories LIMIT ?').all(maxStoreRows + 1);
+      if (pool.length > maxStoreRows) return null;
+    }
+    const eligible = db.prepare(`SELECT m.id FROM main.memories m
+      WHERE m.id IN (SELECT value FROM json_each(?))
+        AND ((m.scope = 'global' AND m.project_key IS NULL) OR (m.scope = 'project' AND m.project_key = ?))
+        AND m.status = 'active' AND m.decay_status IN ('active','probation')
+        AND m.created_at <= ? AND (m.expires_at IS NULL OR m.expires_at > ?)
+        AND octet_length(m.content) <= 8192
+        ${forRun ? runTags : ''}
+      LIMIT ?`).all(JSON.stringify(pool.map(row => row.id)), projectKey, asOf, asOf, maxCandidates + 1);
+    if (eligible.length > maxCandidates) return null;
+    if (!eligible.length) return [];
+
+    const boundaries = identifiers.map(id => new RegExp(`(?:^|[^A-Z0-9_])${id}(?![A-Z0-9_])`, 'i'));
+    const rows = db.prepare(`SELECT id,content FROM main.memories
+      WHERE id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(eligible.map(row => row.id)));
+    const selected = rows.map(({id, content}) => {
+      const exact = boundaries.filter(regex => regex.test(content)).length;
+      const tokens = words.length ? new Set(tokenize(content)) : null;
+      const lexical = tokens ? words.filter(term => tokens.has(term)).length : 0;
+      return {id, evidence: exact || lexical >= 2 ? exact * 16 + lexical : 0};
+    }).filter(item => item.evidence > 0)
+      .sort((a, b) => b.evidence - a.evidence || a.id - b.id)
+      .slice(0, forRun ? 6 : 1).map(item => item.id);
+    if (!selected.length) return [];
+    const fields = forRun ? 'm.project_key,m.pinned,m.source,m.trust_score,m.tags,m.created_at,m.updated_at,' : '';
+    return db.prepare(`SELECT ${fields} m.id,m.scope,m.type,m.content
+      FROM json_each(?) selected JOIN main.memories m ON m.id = selected.value
+      ORDER BY selected.key`).all(JSON.stringify(selected));
+  } finally {
+    db.exec('RELEASE ccmem_applicable_read');
+  }
 }
 
-/** Existing tokenization and stop words, without an expensive per-query corpus scan. */
+const isShortHan = word => /^\p{Script=Han}{2}$/u.test(word);
+
+/** Existing tokenization and stop words, including whole two-character Han words. */
 export function applicableWords(text) {
-  return [...new Set(tokenize(text).filter(word => [...word].length >= 3 && !STOP_WORDS.has(word)))].slice(0, 8);
+  const terms = tokenize(text).filter(word => !STOP_WORDS.has(word));
+  const long = terms.filter(word => [...word].length >= 3).slice(0, 8);
+  const short = terms.filter(isShortHan).slice(0, 2);
+  return [...long, ...short];
 }
 
 function relevanceFloorFor(config, sig) {

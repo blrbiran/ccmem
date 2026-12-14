@@ -61,6 +61,7 @@ export const DEFAULT_CONFIG = {
   },
   retrieval: {
     intent: { enabled: false },
+    applicable: { enabled: false },
     like_fallback: {
       enabled: true,
       trigger_when_fts_below: 3,

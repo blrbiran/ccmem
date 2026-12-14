@@ -346,6 +346,49 @@ function renderRow(row, score = null) {
   };
 }
 
+/** Bounded task candidates, with hard eligibility and evidence before the result cap. */
+export function selectApplicableMemories(db, { projectKey, identifiers, words, forRun, asOf = Date.now() }) {
+  const terms = [...new Set([...identifiers.map(id => id.toLowerCase()), ...words])];
+  if (!forRun && !terms.length) return [];
+  if (!hasUsableFts(db)) return null;
+  if (!terms.length) return [];
+  const boundaries = identifiers.map(id => new RegExp(`(?:^|[^A-Z0-9_])${id}(?![A-Z0-9_])`, 'i'));
+  const match = terms.map(term => `"${term.replaceAll('"','')}"`).join(' OR ');
+  // Do not sort or read bodies until FTS proves the entire candidate set fits.
+  // Broad matches degrade/refuse rather than conferring eligibility on a truncated pool.
+  const maxCandidates = 256;
+  const candidates = db.prepare('SELECT rowid FROM memories_fts WHERE memories_fts MATCH ? LIMIT ?')
+    .all(match,maxCandidates + 1);
+  if (candidates.length > maxCandidates) return null;
+  db.function('ccmem_applicable_evidence', { deterministic: true }, content => {
+    const exact = boundaries.filter(regex => regex.test(content)).length;
+    const tokens = words.length ? new Set(tokenize(content)) : null;
+    const lexical = tokens ? words.filter(term => tokens.has(term)).length : 0;
+    return exact || lexical >= 2 ? exact * 16 + lexical : 0;
+  });
+  const runTags = `AND (m.tags IS NULL OR (CASE WHEN json_valid(m.tags) THEN json_type(m.tags) ELSE NULL END = 'array'
+      AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(m.tags) THEN m.tags ELSE '[]' END) WHERE type <> 'text')
+      AND (NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(m.tags) THEN m.tags ELSE '[]' END) WHERE value = 'retrieval_only')
+        OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(m.tags) THEN m.tags ELSE '[]' END) WHERE value = 'orca-correction'))))`;
+  return db.prepare(`SELECT m.id,m.scope,m.project_key,m.type,m.content,m.pinned,m.source,
+      m.trust_score,m.tags,m.created_at,m.updated_at
+    FROM memories m
+    WHERE m.id IN (SELECT value FROM json_each(?))
+      AND ((m.scope = 'global' AND m.project_key IS NULL) OR (m.scope = 'project' AND m.project_key = ?))
+      AND m.status = 'active' AND m.decay_status IN ('active','probation')
+      AND m.created_at <= ? AND (m.expires_at IS NULL OR m.expires_at > ?)
+      AND length(CAST(m.content AS BLOB)) <= 8192
+      ${forRun ? runTags : ''}
+      AND ccmem_applicable_evidence(m.content) > 0
+    ORDER BY ccmem_applicable_evidence(m.content) DESC, m.id
+    LIMIT ?`).all(JSON.stringify(candidates.map(row => row.rowid)), projectKey, asOf, asOf, forRun ? 6 : 1);
+}
+
+/** Existing tokenization and stop words, without an expensive per-query corpus scan. */
+export function applicableWords(text) {
+  return [...new Set(tokenize(text).filter(word => [...word].length >= 3 && !STOP_WORDS.has(word)))].slice(0, 8);
+}
+
 function relevanceFloorFor(config, sig) {
   const value = sig ? config?.retrieval?.min_cosine_by_signature?.[sig] : undefined;
   return typeof value === 'number' && Number.isFinite(value) ? value : null;

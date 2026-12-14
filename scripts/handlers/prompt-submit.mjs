@@ -10,7 +10,7 @@ import { getNextPromptIdx, writeRecentInjection } from '../lib/recent-injections
 import { attributionOf, storableAgent } from '../lib/agents.mjs';
 import { renderRetrievedBlock } from '../lib/render.mjs';
 import { computeAhead, replayAhead, retrieveMemories } from '../lib/retrieval.mjs';
-import { retrieveWithIntent } from '../lib/recall-intent.mjs';
+import { augmentApplicableRecall, retrieveWithIntent } from '../lib/recall-intent.mjs';
 
 const SHADOW_NOTICE = 'ccmem: mode=shadow (read-only diagnostic — no writes, no inject)\n';
 
@@ -92,7 +92,10 @@ export async function handlePromptSubmit(hookData, deps = {}) {
       }
     }
 
-    const rows = retrieval.rows;
+    const augmented = augmentApplicableRecall(db,String(hookData.prompt ?? ''),projectKey,config,retrieval);
+    const applicableId = augmented !== retrieval.rows ? augmented[0].id : null;
+    const retrievedLimit = applicableId === null ? undefined : (config.inject?.max_per_prompt ?? 6);
+    const rows = useFileBased || retrievedLimit === undefined ? augmented : augmented.slice(0,retrievedLimit);
     // #453: the gated, capped retrieved rows go into additionalContext too (default off).
     const inlineBounded = useFileBased && config.injection?.inline_bounded === true;
     let contextFileWritten = false;
@@ -126,7 +129,7 @@ export async function handlePromptSubmit(hookData, deps = {}) {
               deliveredStableIds = new Set();
             }
           }
-          const result = writeContextFile(hookData.cwd, rows, hookData.session_id, frozen ? null : db, { stableRows, projectKey, notice, deliveredStableIds });
+          const result = writeContextFile(hookData.cwd, rows, hookData.session_id, frozen ? null : db, { stableRows, projectKey, notice, deliveredStableIds, retrievedLimit });
           contextFileWritten = result.written;
           contextFileBytes = result.bytes;
           inlineRetrieved = result.retrievedText;
@@ -154,7 +157,7 @@ export async function handlePromptSubmit(hookData, deps = {}) {
         'user_prompt_submit',
         injectedIds,
         retrieval.timing
-          ? injectedRows.map((row) => ({
+          ? injectedRows.filter((row) => row.id !== applicableId).map((row) => ({
               id: row.id,
               fts: Number((row.score?.fts ?? 0).toFixed(3)),
               jac: Number((row.score?.jaccard ?? 0).toFixed(3)),
@@ -191,7 +194,8 @@ export async function handlePromptSubmit(hookData, deps = {}) {
     return {
       additionalContext,
       _metricFields: {
-        matched: rows.length,
+        matched: Math.min(rows.length, retrievedLimit ?? rows.length),
+        ...(applicableId !== null && injectedRows.some(row => row.id === applicableId) ? { retrieval_applicable_cue: true } : {}),
         retrieval_gated: retrieval.gated ?? null,
         fused_count: rows.filter((row) => row.score).length,
         cosine_contribution: retrieval.cosineContribution ?? null,

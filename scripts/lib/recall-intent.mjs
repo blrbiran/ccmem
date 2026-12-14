@@ -1,4 +1,4 @@
-import { retrieveExactIdentifier, retrieveMemories } from './retrieval.mjs';
+import { applicableWords, retrieveExactIdentifier, retrieveMemories, selectApplicableMemories } from './retrieval.mjs';
 
 const CONTINUATION = /^(?:继续|接着做|再看一下|continue|go on)[.!?。！？]?$/iu;
 const REQUEST = /^(?:please\s+)?(?:fix|debug|investigate|check|review)\b|^(?:请)?(?:检查|排查|修复|调试|复核)/iu;
@@ -29,4 +29,36 @@ export async function retrieveWithIntent(db, prompt, projectKey, config, options
     return retrieveMemories(db, plan.text, projectKey, config, { forceLexical: true, relevanceFloor: true });
   }
   return retrieveMemories(db, prompt, projectKey, config, options);
+}
+
+const codeCue = /\b[A-Z][A-Z0-9]{1,}(?:_[A-Z0-9]+)+\b/g;
+
+function edgeLines(text) {
+  const firstBreak = text.indexOf('\n');
+  const lastBreak = text.lastIndexOf('\n');
+  const first = firstBreak < 0 ? text : text.slice(0,firstBreak);
+  const last = text.slice(lastBreak + 1);
+  return [...new Set([first,last].filter(line => line.length <= 2000).map(line => line.trim()).filter(Boolean))];
+}
+
+export function selectTaskRecall(db, text, projectKey, { forRun, asOf } = {}) {
+  const cues = edgeLines(text.trim()).filter(line => forRun || REQUEST.test(line)).join('\n');
+  const identifiers = [...new Set((cues.match(codeCue) ?? []).filter(id => id.length <= 80))].slice(0,4);
+  const words = forRun ? applicableWords(cues.replace(codeCue,' ')) : [];
+  return selectApplicableMemories(db,{projectKey,identifiers,words,forRun,asOf});
+}
+
+export function augmentApplicableRecall(db, text, projectKey, config, retrieval) {
+  if (config.retrieval?.applicable?.enabled !== true || retrieval.retrievalPath === 'B-lexical-exact') return retrieval.rows;
+  try {
+    const row = selectTaskRecall(db,text,projectKey,{forRun:false})?.[0];
+    if (row && !retrieval.rows.some(existing => existing.id === row.id)) {
+      const { id, type, content, scope } = row;
+      return [{id,type,content,scope}, ...retrieval.rows];
+    }
+  } catch {
+    // A mismatched or busy store may not support this optional read. Never log prompt material.
+    process.stderr.write('ccmem: applicable memory read unavailable\n');
+  }
+  return retrieval.rows;
 }

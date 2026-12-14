@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { ensureSchema, hasUsableFts } from '../lib/db.mjs';
-import { retrieveWithIntent } from '../lib/recall-intent.mjs';
+import { retrieveWithIntent, selectTaskRecall } from '../lib/recall-intent.mjs';
 
 export const EVAL_USAGE = 'ccmem eval replay --bundle <synthetic-json> --json';
 const MAX_BYTES = 1024 * 1024;
@@ -37,12 +37,14 @@ function readFixture(file) {
 }
 
 function validate(bundle) {
-  requireFixture(record(bundle, ['version','asOf','memories','cases']) && bundle.version === fixtureVersion &&
+  requireFixture(record(bundle, ['version','asOf','memories','cases','policy']) && bundle.version === fixtureVersion &&
+    (!own(bundle,'policy') || bundle.policy === 'applicable-v1') &&
     time(bundle.asOf) && Array.isArray(bundle.memories) && bundle.memories.length <= 2048 &&
     Array.isArray(bundle.cases) && bundle.cases.length > 0 && bundle.cases.length <= 512, 'invalid fixture header');
   const ids = new Set();
   for (const row of bundle.memories) {
-    requireFixture(record(row, ['id','content','projectKey','createdAt','expiresAt']) && text(row.id, 96) &&
+    requireFixture(record(row, ['id','content','projectKey','createdAt','expiresAt', ...(bundle.policy === 'applicable-v1' ? ['status'] : [])]) &&
+      (!own(row,'status') || ['active','superseded'].includes(row.status)) && text(row.id, 96) &&
       !ids.has(row.id) && text(row.content, 4096) && (!own(row,'projectKey') || text(row.projectKey, 256)) &&
       (!own(row,'createdAt') || time(row.createdAt)) && (!own(row,'expiresAt') || time(row.expiresAt)), 'invalid or repeated memory');
     ids.add(row.id);
@@ -68,20 +70,24 @@ async function replay(bundle) {
     delete process.env.CCMEM_DISABLE_FTS5;
     ensureSchema(db);
     requireFixture(hasUsableFts(db), 'fixture replay requires Node SQLite with FTS5');
-    const insert = db.prepare(`INSERT INTO memories (scope, project_key, type, content, source, last_touched_at, created_at, updated_at)
-      VALUES (?, ?, 'rule', ?, 'user_explicit', ?, ?, ?)`);
+    const applicable = bundle.policy === 'applicable-v1';
+    const insert = db.prepare(`INSERT INTO memories (scope, project_key, type, content, source, last_touched_at, created_at, updated_at, expires_at, status)
+      VALUES (?, ?, 'rule', ?, 'user_explicit', ?, ?, ?, ?, ?)`);
     const ids = new Map();
     for (const row of bundle.memories) {
       const created = row.createdAt ?? 0;
-      // Replay an already-frozen population: wall clock must never expire a row visible at asOf.
-      if (created > bundle.asOf || (row.expiresAt !== undefined && row.expiresAt <= bundle.asOf)) continue;
+      // The old policy projects at load time; the new one sees all rows and owns the as-of predicate.
+      if (!applicable && (created > bundle.asOf || (row.expiresAt !== undefined && row.expiresAt <= bundle.asOf))) continue;
       const project = row.projectKey ?? null;
-      const saved = insert.run(project === null ? 'global' : 'project', project, row.content, created, created, created);
+      const saved = insert.run(project === null ? 'global' : 'project', project, row.content, created, created, created,
+        applicable ? row.expiresAt ?? null : null, row.status ?? 'active');
       ids.set(Number(saved.lastInsertRowid), row.id);
     }
     const cases = [];
     for (const item of bundle.cases) {
-      const outcome = await retrieveWithIntent(db, item.prompt, item.projectKey, {}, {forceLexical:true, relevanceFloor:true}, item.priorPrompt);
+      const outcome = applicable
+        ? { rows: selectTaskRecall(db,item.prompt,item.projectKey,{forRun:true,asOf:bundle.asOf}), retrievalPath:'applicable-v1' }
+        : await retrieveWithIntent(db, item.prompt, item.projectKey, {}, {forceLexical:true, relevanceFloor:true}, item.priorPrompt);
       const returned = outcome.rows.map(row => ids.get(row.id));
       const missing = (item.required ?? []).filter(id => !returned.includes(id));
       const unexpected = item.empty ? returned : returned.filter(id => item.forbidden?.includes(id));

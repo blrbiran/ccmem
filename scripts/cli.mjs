@@ -1174,6 +1174,32 @@ try {
     } else {
       process.stdout.write(`ccmem: ${result.pinned ? 'pinned' : 'unpinned'} memory #m${result.id}\n`);
     }
+  } else if (verb === 'export' && args.includes('--query-stdin')) {
+    const { cmdTaskMemoryExport, readTaskQuery } = await import('./lib/cmd/export.mjs');
+    const query = args.length === 3 && args.includes('--json') && args.includes('--current-for-run')
+      ? await readTaskQuery(process.stdin) : null;
+    if (query === null) {
+      process.stderr.write('ccmem: ccmem-task-query-invalid\n');
+      process.exitCode = 2;
+    } else {
+      try {
+        const projectKey = resolveProjectKey(process.cwd());
+        const reader = new DatabaseSync(getDbPath(), {readOnly:true});
+        let response;
+        try {
+          reader.exec(`PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS}; BEGIN;`);
+          response = cmdTaskMemoryExport(reader,{projectKey,query});
+          reader.exec('COMMIT');
+        } finally { reader.close(); }
+        if (response === null) throw new Error('unavailable');
+        const wire = JSON.stringify(response);
+        if (Buffer.byteLength(wire) > 512 * 1024) throw new Error('unavailable');
+        process.stdout.write(`${wire}\n`);
+      } catch {
+        process.stderr.write('ccmem: ccmem-task-memory-unavailable\n');
+        process.exitCode = 1;
+      }
+    }
   } else if (verb === 'export' && args.includes('--current-for-run')) {
     if (args.length !== 2 || !args.includes('--json')) {
       process.stderr.write('usage: ccmem export --json --current-for-run\n');

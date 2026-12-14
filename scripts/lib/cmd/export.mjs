@@ -1,3 +1,27 @@
+import { selectTaskRecall } from '../recall-intent.mjs';
+
+const TASK_QUERY_MAX_BYTES = 16 * 1024;
+
+export async function readTaskQuery(input) {
+  const chunks = [];
+  let size = 0;
+  try {
+    for await (const chunk of input) {
+      size += chunk.length;
+      if (size > TASK_QUERY_MAX_BYTES) return null;
+      chunks.push(chunk);
+    }
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks,size));
+    return text.trim() && !text.includes('\0') ? text : null;
+  } catch { return null; }
+}
+
+export function cmdTaskMemoryExport(db,{ projectKey, query, asOf = Date.now() }) {
+  if (Buffer.byteLength(projectKey) > 512) return null;
+  const memories = selectTaskRecall(db,query,projectKey,{forRun:true,asOf});
+  return memories && { version:'orca-task-memory-v1',project_key:projectKey,exported_at:asOf,memories };
+}
+
 const EXPORT_ROWS = `SELECT id, scope, project_key, type, content, pinned, source,
                             trust_score, tags, created_at, updated_at
                      FROM memories

@@ -1,3 +1,12 @@
+// Reserved for summarize_pending skips on stores whose status CHECK predates 'skipped'.
+export const EXTRACTION_SKIP_PREFIX = 'skipped: ';
+export const LEGACY_EXTRACTION_SKIP_SUFFIX = " (this tasks.status CHECK cannot store 'skipped')";
+
+export function isLegacyExtractionSkip(message) {
+  return message.length > EXTRACTION_SKIP_PREFIX.length + LEGACY_EXTRACTION_SKIP_SUFFIX.length
+    && message.startsWith(EXTRACTION_SKIP_PREFIX) && message.endsWith(LEGACY_EXTRACTION_SKIP_SUFFIX);
+}
+
 export const RAN_BY = Object.freeze({
   DAEMON: 'daemon',
   OPPORTUNISTIC: 'opportunistic',

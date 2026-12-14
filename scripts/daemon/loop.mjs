@@ -2,7 +2,10 @@ import { loadConfig } from '../lib/config.mjs';
 import { isDatabaseBusy } from '../lib/db.mjs';
 import { writeAudit } from '../lib/audit.mjs';
 import { getMode } from '../lib/mode.mjs';
-import { RAN_BY, failLeaseOfTask, reclaimOrphanedLeases, tryClaimLease } from '../lib/task-runs.mjs';
+import {
+  EXTRACTION_SKIP_PREFIX, LEGACY_EXTRACTION_SKIP_SUFFIX, RAN_BY, failLeaseOfTask, isLegacyExtractionSkip,
+  reclaimOrphanedLeases, tryClaimLease
+} from '../lib/task-runs.mjs';
 import { idleSleep, wakeRecently } from './wake.mjs';
 import { EXHAUSTED_RETRY_MARK, UNAVAILABLE_RETRY_MARK } from './backend-state.mjs';
 
@@ -509,13 +512,12 @@ export async function runTask(db, task, dispatch, { afterTask } = {}) {
                  END,
                  error_excerpt = ?
              WHERE id = ? AND status = 'running'`
-          ).run(finishedAt, finishedAt, finishedAt, `skipped: ${skippedReason}`, task.id);
+          ).run(finishedAt, finishedAt, finishedAt, `${EXTRACTION_SKIP_PREFIX}${skippedReason}`, task.id);
           return true;
         } catch (error) {
-          // A database built from the v0.1 spec carries a `tasks.status` CHECK
-          // that predates 'skipped' (see the #444 note below). A skip must never
-          // crash the loop, and must never become green either: record it failed
-          // with the reason, which is what a health read will surface.
+          // A legacy tasks.status CHECK cannot store 'skipped' (see #444 below).
+          // Keep the compatible 'failed' status, with the reserved marker that
+          // extraction health reads as a skip.
           if (!/CHECK constraint failed/.test(String(error?.message))) throw error;
           db.prepare(
             `UPDATE tasks
@@ -531,7 +533,7 @@ export async function runTask(db, task, dispatch, { afterTask } = {}) {
             finishedAt,
             finishedAt,
             finishedAt,
-            `skipped: ${skippedReason} (this tasks.status CHECK cannot store 'skipped')`,
+            `${EXTRACTION_SKIP_PREFIX}${skippedReason}${LEGACY_EXTRACTION_SKIP_SUFFIX}`,
             task.id
           );
           return true;
@@ -558,7 +560,11 @@ export async function runTask(db, task, dispatch, { afterTask } = {}) {
       return true;
     }
 
-    const message = errorMessage(dispatchError).slice(0, ERROR_EXCERPT_MAX);
+    let message = errorMessage(dispatchError).slice(0, ERROR_EXCERPT_MAX);
+    // Check the stored excerpt, not the full error: truncation can produce a collision too.
+    if (task.type === 'summarize_pending' && isLegacyExtractionSkip(message)) {
+      message = `error: ${message}`.slice(0, ERROR_EXCERPT_MAX);
+    }
     const currentAttempt = Number(task.attempts ?? 0) + 1;
     db.prepare(
       `UPDATE tasks

@@ -1,13 +1,49 @@
 import { DatabaseSync } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
 import { ensureSchema, getSchemaVersion, latestMigrationVersion } from '../db.mjs';
 
+const COMMENTS_AND_QUOTES = /--[^\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]/;
+// Skip only SQLite layout: JavaScript's \s would also skip U+00A0, which is an identifier character.
+const NON_LAYOUT = /[^ \t\n\f\r]/;
+const REPAIR_TOKENS = new RegExp(`${COMMENTS_AND_QUOTES.source}|\\w+|${NON_LAYOUT.source}`, 'g');
+// SQLite also recognizes a BOM at the start of a token (not within an identifier) and vertical-tab layout.
+const CHECK_TOKENS = new RegExp(`${COMMENTS_AND_QUOTES.source}|\\uFEFF|[\\w$\\u0080-\\uFFFF]+|[^ \\t\\n\\v\\f\\r]`, 'g');
+
+function schemaTokens(sql, pattern) {
+  return (sql.match(pattern) ?? []).filter(token => !token.startsWith('--') && !token.startsWith('/*'));
+}
+
 export function normalizeSchemaSql(sql) {
-  // Keep quoted bytes intact and skip only SQLite layout and comments. JavaScript's \s would also skip U+00A0,
-  // which SQLite accepts inside a column name.
-  return (sql.match(/--[^\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|\w+|[^ \t\n\f\r]/g) ?? [])
-    .filter((token) => !token.startsWith('--') && !token.startsWith('/*'))
+  return schemaTokens(sql, REPAIR_TOKENS)
     .map((token) => /^\w/.test(token) ? token.toLowerCase() : token)
     .join(' ');
+}
+
+function checkClauses(sql) {
+  // Unlike exact repair's historical normalization, this scanner keeps '$' and non-ASCII identifier bytes
+  // together, and folds only ASCII in unquoted tokens (SQLite's identifier case behavior).
+  const tokens = schemaTokens(sql, CHECK_TOKENS).filter(token => token !== '﻿')
+    .map(token => /^[\w$\u0080-￿]/.test(token) ? token.replace(/[A-Z]/g, ch => ch.toLowerCase()) : token);
+  if (tokens[0] !== 'create' || tokens[1] !== 'table' || tokens[3] !== '(') return null;
+
+  const clauses = [];
+  let depth = 1;
+  let start = -1;
+  // A CHECK can only start at table-body depth. A parenthesized default or expression is deeper, and
+  // quote/comment spans cannot change depth or contribute a CHECK keyword.
+  for (let i = 4; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (depth === 1 && token === 'check' && tokens[i + 1] === '(') start = i;
+    if (token === '(') depth++;
+    if (token === ')') {
+      if (--depth === 0) return clauses;
+      if (depth === 1 && start !== -1) {
+        clauses.push(tokens.slice(start, i + 1));
+        start = -1;
+      }
+    }
+  }
+  return null;
 }
 
 // Observation #635: the v0.2 design-doc table (docs/ccmem-design.md, memory_feedback) after migration 024's
@@ -63,8 +99,7 @@ const LEGACY_MESSAGES = {
 };
 
 function tableDefinition(db, table) {
-  const sql = db.prepare("SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = ?").get(table)?.sql;
-  return sql ? normalizeSchemaSql(sql) : null;
+  return db.prepare("SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = ?").get(table)?.sql || null;
 }
 
 /** Build one migrated reference for both tables. The caller owns the open connection. */
@@ -102,20 +137,29 @@ function schemaDifference(db, reference, table, tableMissing) {
 
 function describeShape(db, table, reference, differences) {
   if (!reference) return { status: 'not_checked', message: `${table} shape check requires the current schema version` };
-  const expected = tableDefinition(reference, table);
-  if (!expected) throw new Error(`migrations did not create ${table}`);
-  const actual = tableDefinition(db, table);
-  if (actual === expected) return { status: 'match' };
+  const expectedSql = tableDefinition(reference, table);
+  if (!expectedSql) throw new Error(`migrations did not create ${table}`);
+  const actualSql = tableDefinition(db, table);
+  const actual = actualSql == null ? null : normalizeSchemaSql(actualSql);
+  if (actual === normalizeSchemaSql(expectedSql)) return { status: 'match' };
   if (actual != null && KNOWN_LEGACY_SHAPES[table].includes(actual)) {
     return { status: 'known_legacy', message: LEGACY_MESSAGES[table] };
   }
-  const difference = actual == null ? 'is missing' : 'definition differs (check its columns or CHECK constraints)';
-  return {
+  const problem = actual == null ? 'is missing' : 'definition differs (check its columns or CHECK constraints)';
+  const verdict = {
     status: 'mismatch',
-    message: `${table} ${difference} compared with the shipped migrations; it is not a known legacy shape. `
-      + 'Back up the database and ask a ccmem maintainer to help repair it.',
-    ...(differences ? { difference: schemaDifference(db, reference, table, actual === null) } : {})
+    message: `${table} ${problem} compared with the shipped migrations; it is not a known legacy shape. `
+      + 'Back up the database and ask a ccmem maintainer to help repair it.'
   };
+  if (differences) {
+    verdict.difference = schemaDifference(db, reference, table, actualSql === null);
+    const liveChecks = actualSql == null ? null : checkClauses(actualSql);
+    const shippedChecks = checkClauses(expectedSql);
+    if (liveChecks !== null && shippedChecks !== null && !isDeepStrictEqual(liveChecks, shippedChecks)) {
+      verdict.difference.checkConstraintsDiffer = true;
+    }
+  }
+  return verdict;
 }
 
 /** Both `memory_feedback` and `tasks` shape verdicts for diagnosis and explicit repair. */

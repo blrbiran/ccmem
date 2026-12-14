@@ -1837,12 +1837,13 @@ try {
       if (!args.includes('--json') && schema?.message) {
         process.stdout.write(`ccmem: ${schema.message}\n`);
         if (schema.difference) {
-          const { tableMissing, missingColumns, extraColumnCount, changedColumns } = schema.difference;
+          const { tableMissing, missingColumns, extraColumnCount, changedColumns, checkConstraintsDiffer } = schema.difference;
           const changed = changedColumns.map(({ name, fields }) => `${name} (${fields.join(', ')})`);
           const details = [tableMissing ? 'table missing' : 'DDL differs'];
           if (missingColumns.length) details.push(`missing: ${missingColumns.join(', ')}`);
           if (extraColumnCount) details.push(`${extraColumnCount} extra column(s)`);
           if (changed.length) details.push(`changed: ${changed.join('; ')}`);
+          if (checkConstraintsDiffer) details.push('CHECK constraints differ');
           process.stdout.write(`ccmem: schema difference: ${details.join('; ')}\n`);
         }
       }

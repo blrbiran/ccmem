@@ -110,8 +110,8 @@ test('a bad-payload summarize task still writes its audit row (#496)', async () 
 
 // A database built from the v0.1 spec carries `tasks.status CHECK (…, 'success', …)`
 // and cannot store the new terminal value (that is the #444 history in loop.mjs).
-// A skip there must not crash the loop and must not turn green: it is recorded
-// 'failed' with the reason, which is what every health read surfaces.
+// A skip there must not crash the loop or look like a success. The reserved
+// reason makes its on-disk 'failed' status unambiguous to extraction health.
 test('a skip on a store whose tasks.status CHECK predates it is recorded failed, not success (#496)', async () => {
   const { DatabaseSync } = await import('node:sqlite');
   const legacy = new DatabaseSync(':memory:');
@@ -141,6 +141,22 @@ test('a skip on a store whose tasks.status CHECK predates it is recorded failed,
 
   const settled = legacy.prepare('SELECT status, error_excerpt FROM tasks WHERE id = ?').get(id);
   assert.equal(settled.status, 'failed');
-  assert.match(String(settled.error_excerpt), /skipped: no-transcript/);
+  assert.equal(settled.error_excerpt, "skipped: no-transcript (this tasks.status CHECK cannot store 'skipped')");
   legacy.close();
+});
+
+test('a real extraction exception cannot write the reserved legacy skip marker (#661)', async (t) => {
+  const db = openDb();
+  t.after(() => db.close());
+  reset(db);
+  const marker = "skipped: a genuine dispatch error (this tasks.status CHECK cannot store 'skipped')";
+  const id = enqueueSummarize(db, {});
+  const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id);
+  await runTask(db, task, async () => { throw new Error(marker); });
+
+  const health = describeExtractionHealth(db);
+  assert.equal(statusOf(db, id), 'failed');
+  assert.equal(health.last_error, `error: ${marker}`);
+  assert.equal(health.failed_24h, 1);
+  assert.equal(health.skipped_24h, 0);
 });

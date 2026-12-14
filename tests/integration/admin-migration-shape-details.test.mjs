@@ -39,16 +39,70 @@ test('migration diagnosis names only shipped columns and changed metadata fields
   f.db.exec(`ALTER TABLE tasks ADD COLUMN "${privateName}" TEXT DEFAULT '${privateValue}' CHECK(length("${privateName}") > 0)`);
   const json = f.cli('--json');
   assert.equal(json.status, 1, json.stderr);
+  // Ruling: Orca f1e237, 2026-12-15 (#661/#693): the existing JSON difference adds only the redacted CHECK flag.
   assert.deepEqual(JSON.parse(json.stdout).tasks_schema.difference, {
     tableMissing: false, definitionDiffers: true, missingColumns: [], extraColumnCount: 1,
-    changedColumns: [{ name: 'attempts', fields: ['notNull', 'default'] }]
+    changedColumns: [{ name: 'attempts', fields: ['notNull', 'default'] }], checkConstraintsDiffer: true
   });
   const text = f.cli();
   assert.equal(text.status, 1, text.stderr);
-  assert.match(text.stdout, /schema difference:.*1 extra column.*attempts \(notNull, default\)/);
+  // Ruling: Orca f1e237, 2026-12-15 (#661/#693): the same text diagnostic adds the CHECK category, not its contents.
+  assert.match(text.stdout, /schema difference:.*1 extra column.*attempts \(notNull, default\).*CHECK constraints differ/);
   const outputs = json.stdout + json.stderr + text.stdout + text.stderr;
   assert.equal(outputs.includes(privateName), false);
   assert.equal(outputs.includes(privateValue), false);
+});
+
+test('a changed table CHECK is diagnosed even when every column field matches, without leaking the CHECK', t => {
+  const f = fixture(t);
+  const privateName = 'private_check_name_not_for_report';
+  const privateValue = 'private_check_value_not_for_report)';
+  replaceTasks(f.db, sql => sql.replace(/\)$/, `, CONSTRAINT "${privateName}" ﻿CHECK ((type <> '${privateValue}')))`));
+  const json = f.cli('--json');
+  assert.equal(json.status, 1, json.stderr);
+  assert.deepEqual(JSON.parse(json.stdout).tasks_schema.difference, {
+    tableMissing: false, definitionDiffers: true, missingColumns: [], extraColumnCount: 0,
+    changedColumns: [], checkConstraintsDiffer: true
+  });
+  const text = f.cli();
+  assert.equal(text.status, 1, text.stderr);
+  assert.match(text.stdout, /schema difference: DDL differs; CHECK constraints differ/);
+  const outputs = json.stdout + json.stderr + text.stdout + text.stderr;
+  for (const privateSql of [privateName, privateValue, 'CREATE TABLE', 'type <>']) {
+    assert.equal(outputs.includes(privateSql), false);
+  }
+});
+
+test('changing an existing column CHECK is diagnosed but reformatting it is not CHECK drift', t => {
+  const { db } = fixture(t);
+  const sql = db.prepare("SELECT sql FROM main.sqlite_schema WHERE name='memory_feedback'").get().sql;
+  const replace = ddl => db.exec(`DROP TABLE main.memory_feedback; ${ddl}`);
+  const difference = () => describeMigrationSchemas(db, undefined, { differences: true }).memory_feedback_schema.difference;
+  replace(sql.replace(' AUTOINCREMENT', '').replace('CHECK (agent', 'check /* ignored ( ) CHECK (0) */ \v(AGENT'));
+  assert.deepEqual(difference(), {
+    tableMissing: false, definitionDiffers: true, missingColumns: [], extraColumnCount: 0, changedColumns: []
+  });
+  replace(sql.replace("'pi'", "'private_agent_check_value'"));
+  assert.deepEqual(difference(), {
+    tableMissing: false, definitionDiffers: true, missingColumns: [], extraColumnCount: 0,
+    changedColumns: [], checkConstraintsDiffer: true
+  });
+});
+
+test('SQL defaults, comments and quoted or longer identifiers are not CHECK constraints', t => {
+  const f = fixture(t);
+  replaceTasks(f.db, sql => sql.replace(/\)$/, `,
+    private_default TEXT DEFAULT (upper('CHECK(0)')),
+    private_quoted "CHECK"(42), private_dollar prefix$CHECK(42), private_unicode 界CHECK(42)
+    /* CHECK (0) */)`));
+  const json = f.cli('--json');
+  assert.equal(json.status, 1, json.stderr);
+  assert.deepEqual(JSON.parse(json.stdout).tasks_schema.difference, {
+    tableMissing: false, definitionDiffers: true, missingColumns: [], extraColumnCount: 4, changedColumns: []
+  });
+  const text = f.cli();
+  assert.equal(text.status, 1, text.stderr);
+  assert.doesNotMatch(text.stdout, /schema difference:.*CHECK constraints differ/);
 });
 
 test('DDL-only mismatch is named without mistaking TEMP columns for main', t => {

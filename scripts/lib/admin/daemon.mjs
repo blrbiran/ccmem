@@ -8,6 +8,7 @@ import { clearStartHistory } from '../../daemon/crash-guard.mjs';
 import { daemonLockCredential, isLockRowAlive, readDaemonLock, releaseObservedDaemonLock } from '../../daemon/lock.mjs';
 import { ConfigError, DEFAULT_CONFIG, loadConfig } from '../config.mjs';
 import { daemonCostFile } from '../metrics.mjs';
+import { EXTRACTION_SKIP_PREFIX, LEGACY_EXTRACTION_SKIP_SUFFIX } from '../task-runs.mjs';
 import { QUEUE_OVERDUE_MS } from './cron.mjs';
 import { lastWakeAt } from '../../daemon/wake.mjs';
 import { DB_BUSY_TIMEOUT_MS, getDataRoot, latestMigrationVersion } from '../db.mjs';
@@ -1725,6 +1726,14 @@ function countExtractionTimeouts(since, now) {
 // same answers); when the table is larger than that, `scanned_rows` says how far the answer reaches.
 const EXTRACTION_SCAN_ROWS = 200000;
 
+// BLOB slices keep the comparison case-sensitive and include any embedded NULs.
+// The type guard keeps NULL excerpts as failures (SQL NOT NULL would otherwise be unknown).
+const LEGACY_EXTRACTION_SKIP_SQL = `(typeof(error_excerpt) = 'text'
+  AND octet_length(error_excerpt) > octet_length($skipPrefix) + octet_length($skipSuffix)
+  AND substr(CAST(error_excerpt AS BLOB), 1, octet_length($skipPrefix)) = CAST($skipPrefix AS BLOB)
+  AND substr(CAST(error_excerpt AS BLOB), -octet_length($skipSuffix)) = CAST($skipSuffix AS BLOB))`;
+const LEGACY_EXTRACTION_SKIP_PARAMS = { $skipPrefix: EXTRACTION_SKIP_PREFIX, $skipSuffix: LEGACY_EXTRACTION_SKIP_SUFFIX };
+
 export function describeExtractionHealth(db, now = Date.now(), scanRows = EXTRACTION_SCAN_ROWS) {
   const since = now - 24 * 60 * 60 * 1000;
   const floor = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS n FROM tasks').get().n) - scanRows;
@@ -1735,21 +1744,21 @@ export function describeExtractionHealth(db, now = Date.now(), scanRows = EXTRAC
   ).get(floor);
   const failed24h = db.prepare(
     `SELECT COUNT(*) AS n FROM tasks
-     WHERE id > ? AND type = 'summarize_pending' AND status = 'failed' AND finished_at >= ?`
-  ).get(floor, since);
+     WHERE id > ? AND type = 'summarize_pending' AND status = 'failed' AND finished_at >= ?
+       AND NOT ${LEGACY_EXTRACTION_SKIP_SQL}`
+  ).get(LEGACY_EXTRACTION_SKIP_PARAMS, floor, since);
   const lastFailed = db.prepare(
     `SELECT error_excerpt FROM tasks
      WHERE id > ? AND type = 'summarize_pending' AND status = 'failed'
+       AND NOT ${LEGACY_EXTRACTION_SKIP_SQL}
      ORDER BY id DESC LIMIT 1`
-  ).get(floor);
-  // Tester #496: a summarize task with no transcript could only ever be recorded
-  // 'success', so "nothing was extracted" and "extraction worked" read the same.
-  // The task is 'skipped' now; both counts come straight from the rows they name,
-  // so a store full of them can no longer look green.
+  ).get(LEGACY_EXTRACTION_SKIP_PARAMS, floor);
+  // A skip means nothing was extracted, whether stored explicitly or as a legacy surrogate.
   const skipped24h = db.prepare(
     `SELECT COUNT(*) AS n FROM tasks
-     WHERE id > ? AND type = 'summarize_pending' AND status = 'skipped' AND finished_at >= ?`
-  ).get(floor, since);
+     WHERE id > ? AND type = 'summarize_pending' AND finished_at >= ?
+       AND (status = 'skipped' OR (status = 'failed' AND ${LEGACY_EXTRACTION_SKIP_SQL}))`
+  ).get(LEGACY_EXTRACTION_SKIP_PARAMS, floor, since);
   // The audit also covers bad payloads that older builds recorded as successes.
   const badPayload24h = db.prepare(
     `SELECT COUNT(*) AS n FROM audit_log

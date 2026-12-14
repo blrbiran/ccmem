@@ -48,6 +48,47 @@ test('a skipped summarize task is counted, and is never the last success (#496)'
   db.close();
 });
 
+const legacySkip = "skipped: no-transcript (this tasks.status CHECK cannot store 'skipped')";
+
+test('extraction health counts the exact legacy skip without hiding NULL or near-match failures (#661)', (t) => {
+  const now = Date.now();
+  const db = openDb();
+  t.after(() => db.close());
+  reset(db);
+  const nearMatch = legacySkip.replace('CHECK', 'check');
+  insertTask(db, { now, status: 'skipped', finishedAt: now - 4 * HOUR });
+  insertTask(db, { now, status: 'failed', finishedAt: now - 3 * HOUR });
+  insertTask(db, { now, status: 'failed', finishedAt: now - 2 * HOUR, error: nearMatch });
+  insertTask(db, { now, status: 'failed', finishedAt: now - HOUR, error: legacySkip });
+
+  const health = describeExtractionHealth(db, now);
+  assert.equal(health.failed_24h, 2);
+  assert.equal(health.skipped_24h, 2);
+  assert.equal(health.last_error, nearMatch);
+  assert.equal(health.last_success_at, null);
+});
+
+test('the legacy skip respects task type, scan and time bounds, and requires a reason (#661)', (t) => {
+  const now = Date.now();
+  const db = openDb();
+  t.after(() => db.close());
+  reset(db);
+  const age = now - HOUR;
+  const emptyReason = legacySkip.replace('no-transcript', '');
+  insertTask(db, { now, status: 'failed', finishedAt: age, error: legacySkip }); // outside row bound
+  insertTask(db, { now, status: 'failed', finishedAt: now - 25 * HOUR, error: legacySkip });
+  insertTask(db, { now, type: 'weekly_synthesis', status: 'failed', finishedAt: age, error: legacySkip });
+  insertTask(db, { now, status: 'failed', finishedAt: age, error: legacySkip.replace('skipped:', 'failure:') });
+  insertTask(db, { now, status: 'failed', finishedAt: age, error: `${legacySkip}\0extra` });
+  insertTask(db, { now, status: 'failed', finishedAt: age, error: emptyReason });
+
+  const health = describeExtractionHealth(db, now, 5);
+  assert.equal(health.skipped_24h, 0);
+  assert.equal(health.failed_24h, 3);
+  assert.equal(health.last_error, "skipped: (this tasks.status CHECK cannot store 'skipped')");
+  assert.equal(health.scanned_rows, 5);
+});
+
 test('the bad-payload and skipped counts are 24h windows, not totals (#496)', () => {
   const now = Date.now();
   const db = openDb();

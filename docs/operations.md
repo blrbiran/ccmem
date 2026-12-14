@@ -78,6 +78,14 @@ ccmem show 42 --json
 
 See [JSON output and Orca integration](integration.md) for the machine-readable row format.
 
+`ccmem export --json --current-for-run` reads current-project and global memories from an existing store at one read instant. It excludes expired memories even before background cleanup runs, and uses the distinct `orca-run-memory-v1` response. It never creates or migrates a store, but SQLite itself may maintain WAL coordination files. Keep ordinary `export --json --scope …` for the legacy export/import format.
+
+### Offline synthetic recall evaluation
+
+Run `ccmem eval replay --bundle fixture.json --json` to replay a checked-in synthetic `ccmem-lexical-fixture-v1` file, e.g. from `ccmem-evals`. The command uses an in-memory SQLite projection at the fixture's `asOf`, requires SQLite FTS5 and ignores local provider configuration or inherited FTS overrides. Each case reports returned, missing and unexpected IDs. Exit `0` means the declared assertions held, `1` that at least one failed, and `2` that the command or fixture was invalid. This is a lexical regression check, not a context-delivery, provider-cache or end-task benchmark.
+
+`retrieval.intent.enabled` (default `false`) lets an actionable final line with one structured error identifier in a long prompt try an exact FTS5 probe first. The ordinary retrieval path runs on a miss or when FTS5 is unavailable. The hook does not read prior transcripts or send newly inspected tail text to embedding; explicit continuation is exercised only in synthetic replay.
+
 ## Semantic search
 
 Retrieval is lexical by default. Turning embeddings on adds a semantic score to the ranking. For OpenAI embeddings

@@ -218,13 +218,18 @@ function loadRowsByIds(db, ids, scopeSql = '', scopeParams = []) {
   ).all(...ids, ...scopeParams);
 }
 
-export function ftsSearch(db, ftsQuery, projectKey, limit, disableScopeIsolation = false) {
+export function ftsSearch(db, ftsQuery, projectKey, limit, disableScopeIsolation = false, exactIdentifier = null) {
   if (!ftsQuery) {
     return [];
   }
 
   const scopeClause = disableScopeIsolation ? '' : "AND (m.scope = 'global' OR m.project_key = ?)";
   const scopeParams = disableScopeIsolation ? [] : [projectKey];
+  if (exactIdentifier !== null) {
+    if (!/^[A-Z0-9_]+$/i.test(exactIdentifier)) return [];
+    const exact = new RegExp(`\\b${exactIdentifier}\\b`, 'i');
+    db.function('ccmem_exact_identifier', { deterministic: true }, content => exact.test(content) ? 1 : 0);
+  }
 
   return db.prepare(
     `SELECT m.id, m.type, m.content, m.scope, m.pinned, m.trust_score,
@@ -236,9 +241,23 @@ export function ftsSearch(db, ftsQuery, projectKey, limit, disableScopeIsolation
        AND m.status = 'active'
        AND m.decay_status IN ('active', 'probation')
        AND (m.expires_at IS NULL OR m.expires_at > (strftime('%s','now') * 1000))
+       ${exactIdentifier !== null ? 'AND ccmem_exact_identifier(m.content) = 1' : ''}
      ORDER BY m.pinned DESC, rank ASC
      LIMIT ?`
   ).all(ftsQuery, ...scopeParams, limit);
+}
+
+/** Cheap probe only: reject substring distractors before LIMIT and never scan on a miss. */
+export function retrieveExactIdentifier(db, identifier, projectKey, config) {
+  if (!hasUsableFts(db)) return null;
+  const limit = Number(config?.inject?.max_per_prompt ?? 6);
+  const hits = ftsSearch(db, sanitizeFtsQuery(identifier), projectKey, limit, false, identifier);
+  if (!hits.length) return null;
+  const rows = hits.map(row => {
+    const fts = normalizeRank(row.rank, hits);
+    return renderRow(row, {fused:fts, fts, jaccard:0, semantic:0});
+  });
+  return {rows, total:rows.length, candidates:rows.length, queryVec:null, cosineContribution:null, timing:null, retrievalPath:'B-lexical-exact'};
 }
 
 export function likeSearch(db, prompt, projectKey, limit, disableScopeIsolation = false, maxTerms = 10) {
@@ -647,6 +666,12 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
   const ftsQuery = orTerms ? orTerms.query : (andOverride ?? sanitizeFtsQuery(promptText));
   const gate = orTerms && options?.relevanceFloor ? orTerms : null;
   const useFts = hasUsableFts(db);
+  const lexicalOnly = path => {
+    const lexical = lexicalRetrieve(db, promptText, promptTokens, projectKey, config, limit, useFts, ftsQuery, fusedFirst, gate);
+    return { ...lexical, queryVec: null, cosineContribution: null, retrievalPath: path };
+  };
+  // Fixture replay and local intent probes must not resolve an embedding provider or open its store.
+  if (options.forceLexical === true) return lexicalOnly('B-lexical-only');
   const baseProvider = getProvider(config);
   // Signature reflects the configured provider's identity (provider:model:dim),
   // resolved from applyConfig() at getProvider() time — independent of the
@@ -724,19 +749,7 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
     aheadMs = Date.now() - tAhead;
   }
 
-  if (!useEmbedding) {
-    const lexical = lexicalRetrieve(db, promptText, promptTokens, projectKey, config, limit, useFts, ftsQuery, fusedFirst, gate);
-    return {
-      rows: lexical.rows,
-      total: lexical.total,
-      ...(gate ? { gated: lexical.gated } : {}),
-      candidates: lexical.candidates,
-      queryVec: null,
-      cosineContribution: null,
-      timing: lexical.timing,
-      retrievalPath: circuit === 'open' ? 'B-circuit' : 'B-off'
-    };
-  }
+  if (!useEmbedding) return lexicalOnly(circuit === 'open' ? 'B-circuit' : 'B-off');
 
   let embedMs = 0;
   if (!queryVec) {

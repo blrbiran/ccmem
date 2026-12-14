@@ -10,6 +10,7 @@ import { getNextPromptIdx, writeRecentInjection } from '../lib/recent-injections
 import { attributionOf, storableAgent } from '../lib/agents.mjs';
 import { renderRetrievedBlock } from '../lib/render.mjs';
 import { computeAhead, replayAhead, retrieveMemories } from '../lib/retrieval.mjs';
+import { retrieveWithIntent } from '../lib/recall-intent.mjs';
 
 const SHADOW_NOTICE = 'ccmem: mode=shadow (read-only diagnostic — no writes, no inject)\n';
 
@@ -70,7 +71,8 @@ export async function handlePromptSubmit(hookData, deps = {}) {
     // original read below touches injection_cache or memories, and an error is thrown there, not here.
     let stableAhead = null;
     // #583: shadowOr only measures (ids/counts/cosines/timings into the metrics line); the injected rows are unchanged.
-    const retrieval = await retrieveMemories(db, hookData.prompt ?? '', projectKey, config, {
+    const retrieve = config.retrieval?.intent?.enabled === true ? retrieveWithIntent : retrieveMemories;
+    const retrieval = await retrieve(db, String(hookData.prompt ?? ''), projectKey, config, {
       relevanceFloor: true,
       shadowOr: config?.retrieval?.fts?.shadow_or === true,
       ...(deps.vectorIndex ? { vectorIndex: deps.vectorIndex } : {}),

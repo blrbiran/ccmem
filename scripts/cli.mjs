@@ -16,7 +16,7 @@ import { cmdAdminSemantic } from './lib/admin/semantic.mjs';
 import { DB_BUSY_TIMEOUT_MS, getDbPath, getSchemaVersion, latestMigrationVersion, MigrationRequiredError, openDb } from './lib/db.mjs';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { cmdAuditShow } from './lib/cmd/audit.mjs';
-import { cmdExport } from './lib/cmd/export.mjs';
+import { cmdExport, cmdRunMemoryExport } from './lib/cmd/export.mjs';
 import { cmdForget } from './lib/cmd/forget.mjs';
 import { cmdImport } from './lib/cmd/import.mjs';
 import { cmdList, cmdListJson } from './lib/cmd/list.mjs';
@@ -103,6 +103,8 @@ function printHelp() {
     '  revert <id>             undo a current weekly synthesis merge and restore its source memories\n' +
     '  pin <id> [--remove]     pin a memory so decay never takes it\n' +
     '  export --json [--scope global|project]\n' +
+    '  export --json --current-for-run   current project and global memories as of one read\n' +
+    '  eval replay --bundle <synthetic-json> --json   isolated, offline lexical replay\n' +
     '  import <file>\n' +
     '  orca-correction <upsert|withdraw>   (JSON on stdin; cwd = the target repository)\n' +
     '  orca-outcome <upsert|list>   (upsert: JSON on stdin, cwd = the target repository; list [--project KEY] [--since DATE] [--json])\n' +
@@ -136,6 +138,14 @@ function printHelp() {
 if (!verb || verb === '--help' || verb === '-h' || verb === 'help') {
   printHelp();
   process.exit(0);
+}
+
+if (verb === 'eval') {
+  const { runFixtureReplay } = await import('./analysis/lexical-fixture.mjs');
+  process.exitCode = await runFixtureReplay(args);
+  // Flush even when the JSON report is larger than a downstream pipe buffer.
+  await new Promise(resolve => process.stdout.write('', resolve));
+  process.exit(process.exitCode);
 }
 
 if (verb === 'admin' && args[0] === 'migrate') {
@@ -1163,6 +1173,18 @@ try {
       process.exitCode = 2;
     } else {
       process.stdout.write(`ccmem: ${result.pinned ? 'pinned' : 'unpinned'} memory #m${result.id}\n`);
+    }
+  } else if (verb === 'export' && args.includes('--current-for-run')) {
+    if (args.length !== 2 || !args.includes('--json')) {
+      process.stderr.write('usage: ccmem export --json --current-for-run\n');
+      process.exitCode = 2;
+    } else {
+      const projectKey = resolveProjectKey(process.cwd());
+      const reader = new DatabaseSync(getDbPath(), { readOnly: true });
+      try {
+        reader.exec(`PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS};`);
+        process.stdout.write(`${JSON.stringify(cmdRunMemoryExport(reader, { projectKey }))}\n`);
+      } finally { reader.close(); }
     }
   } else if (verb === 'export') {
     const scope = getOptionValue('--scope');

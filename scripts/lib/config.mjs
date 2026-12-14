@@ -60,6 +60,7 @@ export const DEFAULT_CONFIG = {
     cosine_threshold: 0.85
   },
   retrieval: {
+    intent: { enabled: false },
     like_fallback: {
       enabled: true,
       trigger_when_fts_below: 3,

@@ -64,7 +64,15 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-14（Orca 会话 `bf2df192`）—— #635/#661 只读差异已合；不放宽修复准入
+### 1.最新 2026-12-14（Orca 会话 `fe392bdd`）—— #694 离线词法回放与运行记忆有效性首片
+
+- `feat(memory): replay synthetic recall and qualify current run exports (#694)` 已快进本地 main。`ccmem eval replay --bundle FILE --json` 只收合成 lexical fixture 格式，先验再建内存 SQLite；固定 FTS5/`asOf`，不读继承配置、不调模型、gold 不进检索。控制的 prior 可验「继续」，实际 hook 不读历史文件（当前分支归属未证）；线上仅 `retrieval.intent.enabled: true` 可试长贴文末行的单精确标识符，先 FTS5 与边界过滤后限量，漏则回原检索；不改默认投递。旧私有 replay/向量签名资格未改。公开 `ccmem-evals` 本地 main 的合成件重放 4/4，本轮未推；外部语料原件留在相邻 `datasets/`，未导入、未用私有正文或付费提供商。
+- `export --json --current-for-run` 以新版本 `orca-run-memory-v1` 在一次查询提供当前项目与全局未过期条目，旧 export 仍 `0.7`。真实 CLI 的 WAL 夹具见已提交数据、不见未提交事务；SQLite 可以维护 WAL 协调文件，不声称目录绝对无副作用。Orca 拒以旧格式准备新 run，既有冻结包与 ccloop 不变；部署顺序 ccmem 先于 Orca。真 CLI 配对 `/tmp/orca-ccmem-expiry-pair.Tc0R6F/readout.log`。
+- **资格**：设计和实现独立审阅；两版 Node 定向最后各 8 过／0 跳（`/tmp/ccmem-694-reviewed.{G54tHU,jJRgI2}`）；Node 24.22.3 隔离 `npm test -- --test-concurrency=2 --test-reporter=spec` 候选 1,851 过／0 跳、exit 0（`/tmp/ccmem-694-reviewed-gate.zc1VRJ`）。变异：过期等号 `/tmp/ccmem-694-mut.22BlpC/expiry.log`，跳过 offline 分流触达 fixture 配置哨兵 `…/lexical.log`（只是假配置），去 exact-before-LIMIT `/tmp/ccmem-694-tail-mutation.cdnRpl`；均见红、复原双 diff 0。**合后门见本节末条**。设计及计划分别 `docs/superpowers/specs/2026-12-14-intent-and-memory-replay-design.md`、`docs/superpowers/plans/2026-12-14-memory-first-slice.md`。
+
+- **实际合后门**：在本地 main 的产品提交 `feat(memory): replay synthetic recall and qualify current run exports (#694)` 的独立 clone 中，同一 Node 24.22.3 隔离 `npm test -- --test-concurrency=2 --test-reporter=spec`，1,851 过、0 红、0 跳、exit 0，完整 `/tmp/ccmem-694-main.JPYxEB/gate.log`。答复标签、测量与复现都没有外发原始记录。没有改真实 daemon 的安装与运行状态。
+
+### 1.上一轮 2026-12-14（Orca 会话 `bf2df192`）—— #635/#661 只读差异已合；不放宽修复准入
 
 - `feat(admin): report bounded legacy schema differences (#635 #661)` 已快进本地 main。纠正本会话前半的判断：迁移生成的 `tasks` 本来就没有旧 status CHECK；本机 `admin diagnose --migrations --json` 两表 `match`，双表 `repair-legacy-schema --dry-run --json` 均 `already_current`。不是测试者那个 `shape_tasks` 现场；没执行修复，也没把无 CHECK 加入 legacy 白名单。
 - `admin diagnose --migrations` 在同一读快照内展示已发布列的缺失/变更字段和附加列数，CHECK 或 AUTOINCREMENT 等仅 DDL 差异仍明报。只转交 JSON 中 `tasks_schema` / `memory_feedback_schema`，无 live 列名、默认值、CHECK 正文或数据行；整份旧 CLI 报告不是脱敏件。`repair-legacy-schema` 拒绝、计划 ID、备份和写入规则未改。原报告仍需测试者证据。两轮复审发现的 catalog 同名遮蔽／缺表却读到视图已先红后绿；两连接 WAL 固定跨读取快照。Node 22.23.4、24.22.3 各 `sh scripts/run-tests.sh --test-concurrency=1 --test-reporter=spec tests/integration/admin-{migration-shape-details,diagnose-command,repair-legacy-schema}.test.mjs` 154 过／0 跳；Node 24 候选与实际合后同产品树 `CCMEM_INSTALL_NODE_PATH=<Node24> TMPDIR=/tmp npm test -- --test-concurrency=2 --test-reporter=spec` 各 1,843 过／0 跳、exit 0。日志 `/private/tmp/ccmem-shape-final.pqFWdM/`、`/tmp/ccmem-shape-merged.ZN4HRN`；三条独立 clone 变异各见断言红且双 diff 0 B，见 `/private/tmp/ccmem-shape-mut.M3Qadx/`。
@@ -474,7 +482,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-14，Orca 会话 `0a258309`：#656 只交付独立复审后的接纳设计，见 Orca `docs/superpowers/specs/2026-12-14-ccmem-intake-admission-and-retention-design.md`；先证旧写者排他，再验 history 首生产者，Stop 与真实入口不切，ccmem 保同步。#686 仍接 ccmem `docs/superpowers/plans/2026-12-14-recoverable-disk-deployment.md`（disk-only，先用隔离真实 CLI 重放 A→B 中断丢回退边），工程排期在 Orca #678 之后。#635/#661 本机 match、不 apply，等测试者 verdict；#662 只读，#593 不应用 stash。Orca §3 最新记 #646（已进本地 main 且已推、合后门通过、未部署）/#678；精确 S14 默认 unary、不 repin。
+- 2026-12-14，Orca 会话 `fe392bdd`：#694 见 ccmem §1 最新及 Orca §3 最新；新 run 读一份已筛时效的 `orca-run-memory-v1`，不动 ccloop pin、旧包、面板或 daemon。#646 已合并并过门、未换装；#678 真实迟到写反例仍开放。#656 只有已审接纳设计，先证排他和 history 首生产者、保持同步；#686 接 `docs/superpowers/plans/2026-12-14-recoverable-disk-deployment.md`，disk-only。#635/#661 等测试者 verdict、不 apply；#662 只读，#593 不应用 stash；精确 S14 默认 unary。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

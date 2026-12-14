@@ -64,7 +64,14 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-14（Orca 会话 `fe392bdd`）—— #694 离线词法回放与运行记忆有效性首片
+### 1.最新 2026-12-14（Orca #694 适用性召回轮）—— 有界任务召回、隔离生命周期见证
+
+- `feat(memory): qualify bounded applicable recall (#694)` 已快进本地 main。`retrieval.applicable.enabled` 缺省 false；开启时四种 agent 共用同一 prompt hook，只有当前显式请求的精确标识符可加一条，当次稳定区已交付的项不挤掉原召回。原 embedding 输入、普通回退和投递姿势不变。`export --json --current-for-run --query-stdin` 返回 `orca-task-memory-v1`：仅当前项目＋全局，资格／证据在结果截断前判，一次最多六条；FTS 池超过 256 个 ID 时拒判，TUI 保留原结果。新响应不迁库、不调模型，旧 current export 与 `0.7` 各自不变。
+- 合成 replay `policy:"applicable-v1"` 由实际查询在固定时点排除仍在库里的未来、已过期、已替换行，不拿标签作检索条件；旧 fixture 原样。两臂四案例均满足原标签，普通查询新臂少给一条，不宣称全语料或语义增益。真实本地 CLI 与 Orca 配对：两目标取不同记忆，离题为空，合成库字节不变。四种输入通过的是共享 hook，不是四个真实宿主的 provider 投递。
+- 隔离生命周期见证：生产摘要截尾会漏中段约定；测试用 receipt 与替换在同一 SQLite 事务，失败不消费、同摘要重试不重复、同偏移异文拒、后缀留到下次。现有 `revert` 会让新旧都可见，**不能当自动撤销**。没有新增生产写者或迁移。设计、审阅处置和计划见 `docs/superpowers/{specs,plans}/2026-12-14-applicable-memory-selection*`。
+- 资格：在上述产品主题行对应的候选树、实际合后 main 独立 clone，Node 24.22.3 隔离 `CCMEM_INSTALL_NODE_PATH=<该 Node> TMPDIR=/tmp npm test -- --test-concurrency=2 --test-reporter=spec` 各 **1,859 过／0 红／0 跳、exit 0**。最终 Node 22 同改动定向 `sh scripts/run-tests.sh --test-concurrency=1 --test-reporter=spec` 指定 `applicable-memory*`、`eval-replay`、`recall-intent-hook`、`run-memory-export`：16 过；三条 ccmem 具名 clone 变异见红。私有原始日志留本轮隔离资格目录。未动真实库、daemon、安装、不跑付费或改 pin；真实缓存与分支「继续」、生产增量抽取和启用默认值均待另证。
+
+### 1.上一轮 2026-12-14（Orca 会话 `fe392bdd`）—— #694 离线词法回放与运行记忆有效性首片
 
 - `feat(memory): replay synthetic recall and qualify current run exports (#694)` 已快进本地 main。`ccmem eval replay --bundle FILE --json` 只收合成 lexical fixture 格式，先验再建内存 SQLite；固定 FTS5/`asOf`，不读继承配置、不调模型、gold 不进检索。控制的 prior 可验「继续」，实际 hook 不读历史文件（当前分支归属未证）；线上仅 `retrieval.intent.enabled: true` 可试长贴文末行的单精确标识符，先 FTS5 与边界过滤后限量，漏则回原检索；不改默认投递。旧私有 replay/向量签名资格未改。公开 `ccmem-evals` 本地 main 的合成件重放 4/4，本轮未推；外部语料原件留在相邻 `datasets/`，未导入、未用私有正文或付费提供商。
 - `export --json --current-for-run` 以新版本 `orca-run-memory-v1` 在一次查询提供当前项目与全局未过期条目，旧 export 仍 `0.7`。真实 CLI 的 WAL 夹具见已提交数据、不见未提交事务；SQLite 可以维护 WAL 协调文件，不声称目录绝对无副作用。Orca 拒以旧格式准备新 run，既有冻结包与 ccloop 不变；部署顺序 ccmem 先于 Orca。真 CLI 配对 `/tmp/orca-ccmem-expiry-pair.Tc0R6F/readout.log`。
@@ -482,7 +489,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-14，Orca 会话 `fe392bdd`：#694 见 ccmem §1 最新及 Orca §3 最新；新 run 读一份已筛时效的 `orca-run-memory-v1`，不动 ccloop pin、旧包、面板或 daemon。#646 已合并并过门、未换装；#678 真实迟到写反例仍开放。#656 只有已审接纳设计，先证排他和 history 首生产者、保持同步；#686 接 `docs/superpowers/plans/2026-12-14-recoverable-disk-deployment.md`，disk-only。#635/#661 等测试者 verdict、不 apply；#662 只读，#593 不应用 stash；精确 S14 默认 unary。
+- 2026-12-14，Orca #694 适用性召回轮：旧时效读保留，可选任务读 `orca-task-memory-v1` 的适用性、配对与实际合入见 ccmem §1 最新及 Orca §3 最新。不动 ccloop pin、旧包、面板或 daemon。#646 待换装；#678 保留迟到写反例。#656 只有已审接纳设计，先证排他和 history 首生产者、保持同步；#686 接 `docs/superpowers/plans/2026-12-14-recoverable-disk-deployment.md`，disk-only。#635/#661 等测试者 verdict、不 apply；#662 只读，#593 不应用 stash；精确 S14 默认 unary。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

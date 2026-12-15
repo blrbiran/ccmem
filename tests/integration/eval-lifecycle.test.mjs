@@ -28,7 +28,8 @@ function replay(bundle) {
     writeFileSync(source, JSON.stringify(bundle), {mode:0o600, flag:'wx'});
     writeFileSync(invalidConfig, 'not JSON', {mode:0o600, flag:'wx'});
     const result = spawnSync(process.execPath, ['--no-warnings', cli, 'eval', 'replay', '--bundle', source, '--json'], {
-      cwd:root, env:{...process.env, CCMEM_DATA_ROOT:root, CCMEM_CONFIG_PATH:invalidConfig}, encoding:'utf8', timeout:8_000
+      cwd:root, env:{PATH:process.env.PATH, HOME:root, TMPDIR:root, CCMEM_DATA_ROOT:root, CCMEM_CONFIG_PATH:invalidConfig},
+      encoding:'utf8', timeout:8_000
     });
     assert.deepEqual(readdirSync(root).sort(), ['config.json','fixture.json']);
     return result;
@@ -55,4 +56,20 @@ test('lifecycle labels affect the verdict but cannot change the selected revisio
   const report = JSON.parse(result.stdout);
   assert.equal(report.passed, false);
   assert.deepEqual(report.stages.map(stage => stage.ranked), [[2],[4]]);
+});
+
+test('lifecycle input refuses broken Unicode keys, bodies and queries without rejecting scalar pairs', () => {
+  for (const broken of [
+    {...fixture, stream:{...stream,project:`${stream.project}\ud800`}},
+    {...fixture, records:[records[0], {...records[1],content:`${records[1].content}\udc00`},...records.slice(2)]},
+    {...fixture, query:`${fixture.query}\ud801`}
+  ]) {
+    const result = replay(broken);
+    assert.equal(result.status,2,result.stderr);
+    assert.equal(result.stdout,'');
+  }
+  const valid = replay({...fixture,stream:{...stream,project:'fixture/🧭'},
+    records:[records[0], {...records[1],content:`🧭 ${records[1].content}`},...records.slice(2)]});
+  assert.equal(valid.status,0,valid.stderr);
+  assert.deepEqual(JSON.parse(valid.stdout).stages[0].ranked,[2]);
 });

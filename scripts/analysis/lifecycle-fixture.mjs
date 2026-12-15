@@ -13,7 +13,7 @@ function validObject(value, keys) {
 function validate(bundle) {
   if (!validObject(bundle,['version','asOf','stream','records','query','stages']) ||
       bundle.version !== LIFECYCLE_FIXTURE_VERSION || typeof bundle.query !== 'string' || !bundle.query.trim() ||
-      bundle.query.includes('\0') || Buffer.byteLength(bundle.query) > TASK_QUERY_MAX_BYTES ||
+      !bundle.query.isWellFormed() || bundle.query.includes('\0') || Buffer.byteLength(bundle.query) > TASK_QUERY_MAX_BYTES ||
       !Array.isArray(bundle.stages) || bundle.stages.length === 0 || bundle.stages.length > 128) {
     throw new LifecycleFixtureError('invalid lifecycle fixture header');
   }

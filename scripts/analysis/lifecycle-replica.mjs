@@ -26,7 +26,7 @@ function objectWith(value, keys) {
 }
 
 function text(value, max) {
-  return typeof value === 'string' && value.trim() !== '' && value.length <= max && !value.includes('\0');
+  return typeof value === 'string' && value.trim() !== '' && value.length <= max && value.isWellFormed() && !value.includes('\0');
 }
 
 function validateEvent(event, seq) {

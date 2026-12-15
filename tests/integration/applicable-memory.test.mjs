@@ -363,7 +363,8 @@ test('quoted and fenced actions are not confirmed tasks, including under a list 
   f.db.close();
   assert.deepEqual(json(f.run(cli, ranked, action)).memories.map(row => row.id), [exact]);
   for (const goal of [`> ${action}`, `- > ${action}`, `1. > ${action}`, `\`\`\`\n${action}`,
-    `- \`\`\`\`log\n\`\`\`\n~~~~\n\`\`\`\`text\n${action}`, '继续。']) {
+    `- \`\`\`\`log\n\`\`\`\n${action}`, `- \`\`\`\`log\n~~~~\n${action}`,
+    `- \`\`\`\`log\n\`\`\`\`text\n${action}`, '继续。']) {
     assert.deepEqual(json(f.run(cli, ranked, goal)).memories, [], goal);
   }
   const resumed = `\`\`\`\`log\n~~~\n\`\`\`\`\`\n${action}`;

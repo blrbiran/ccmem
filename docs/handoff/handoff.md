@@ -64,7 +64,14 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-15（Orca 会话 `cfea66`）—— #694 共享评分证据；#686 磁盘候选暂缓
+### 1.最新 2026-12-15（Orca 会话 `c4f74d`）—— #694 共用复合任务选择，无默认切换
+
+- `feat(memory): share a bounded compound-task recall decision (#694)` 与复审修正已快进本地 main。现有 opt-in TUI 补充、确认目标导出和 applicable 回放共用受限查询计划、SQLite 同一读快照和分句轮转去重。中段显式任务、彼此独立的精确与普通证据不再互相吞掉；引用、围栏、标题、文件名与换行不冒充动作。不能判完仍具名 unavailable，不把局部候选冒充完整。TUI 仍只补一条，Orca 最多六条并保留其标签资格。没有新 flag、默认改动、schema 025、embedding 调用或既有判据改写。设计与计划见 `docs/superpowers/{specs,plans}/2026-12-15-shared-task-recall-policy*`。
+- **门**：以 `fix(memory): keep recall clauses out of excerpts and preserve file names (#694)` 产品树，Node 24.22.3 `TMPDIR=/tmp CCMEM_INSTALL_NODE_PATH=<该 Node> npm test -- --test-concurrency=1 --test-reporter=spec` 在冻结候选与实际合后 main 的独立 clone 各 **1,897 过／0 红／0 跳，exit 0**。Node 22.23.4 同树八文件定向 57 过（`sh scripts/run-tests.sh --test-concurrency=1 --test-reporter=spec tests/integration/{applicable-memory,recall-intent-hook,eval-replay,recall-score-evidence,eval-query-vector-seam,applicable-memory-lifecycle,bounded-inline-injection,run-memory-export}.test.mjs`）。旧码 9 条先红，独立复审另见文件名前缀、换行和 Setext 标题三红后绿；尾点处理改为一次后向扫描，不宣称线上提速。最终 17 条具名 clone 变异各见断言红、复原双 diff 0 B。第一次全门保留 3 红：候选 clone 落在 `node_modules`，Node 拒 OMP/pi 的 TS type stripping；同一树在普通路径定点 39/39，最终普通路径整门见上。第一遍围栏长度变异未打红保留，拆开负例后最终见红。原始门和变异在 `.worktrees/694-policy-qualification-20261215/`。
+- **可交付的边界**：私有合成 SQLite 与真实 Orca `produceMemoryBundle`／本仓 CLI 配对（Node 22.23.4，候选最终树，脚本 `feature/694-recall-policy-20261215` 工作树的 `node_modules/.qualification/paired-recall.mjs`）确认顺序、标签、离题和饱和省略、既有冻结包及读前后库字节不变。不是 provider 投递、真实私有语料质量或自动修订证据。无实际换装、daemon 重启、付费、repin。默认投递和既有 `work.memory`／`ccloop-memory-v1` 不变。
+- **续手**：#701 无已通过 TCP 正控的隔离宿主 runner，没有重试被拒动作；先证完整子树隔离及真实请求的读回，再量缓存。#696/#697 私有回放需具名来源和私有落盘目录，合成回放无语义增益结论；冻结向量签名判据不动。作用域索引仍候选，不合 025，裸「继续」不猜活动分支。#698/#703/#704 继续从同 scope、来源按范围绑定、耐久接纳与原子替代着手，先证 #656 排他，不新增生产 writer。#686 保留磁盘候选及三项阻断；#635/#661/#693 等受影响库 verdict；#695 不搬库、#702 不建 wiki、#705 不删活路径。发布以 `ls-remote` 为准。
+
+### 1.上一轮 2026-12-15（Orca 会话 `cfea66`）—— #694 共享评分证据；#686 磁盘候选暂缓
 
 - `fix(memory): score shared recall from actual FTS hits (#694)` 将词法回退、混合和 OR shadow 的加权实现收成一处，FTS 分按各自的真实返回池计算一次。旧词法回退会给 LIKE-only 行满分或负分，两种真实 SQLite 见证先红。正式混合和 shadow 原已正确，不改门、语义输入、预算或可选任务投递。`test(memory): qualify the lexical golden correction and isolate vectors (#694)` 按人授权只校正默认／显式 AND 的两条词法金样预期，原金样文件字节不变。设计与计划在 `docs/superpowers/{specs,plans}/2026-12-15-shared-recall-evidence*`。
 - **门**：两版 Node 用 `TMPDIR=/tmp CCMEM_INSTALL_NODE_PATH=<该 Node> sh scripts/run-tests.sh --test-concurrency=1 --test-reporter=spec tests/integration/{recall-score-evidence,fts-or-switch,applicable-memory,recall-intent-hook,eval-replay,eval-query-vector-seam,shadow-or-583,run-memory-export}.test.mjs` 各 47 过。首轮冻结门（评分提交，Node 24.22.3、`TMPDIR=/tmp CCMEM_INSTALL_NODE_PATH=<该 Node> npm test -- --test-concurrency=1 --test-reporter=spec`）1,882 过／1 红；原 `fts-or-switch` 金样红保留。补判据后独立复审无阻断，最终冻结候选与实际快进后的 main（`test(memory): qualify the lexical golden correction and isolate vectors (#694)`）由两份独立 clone 用同命令各 **1,883 过／0 红／0 跳，exit 0**。删缺席保护、错 singleton、反转 rank、shadow 用空池、重引旧金样误分五条克隆变异各见断言红，复原双 diff 0 B。未量线上时延。
@@ -517,7 +524,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-15，会话 `cfea66`：#694 共用词法／混合／shadow 的评分，不改 Orca 冻结包和现有 opt-in；作用域索引未合，#701 缓存未测。#686 独立复审暂缓，合成 CLI 见测试路由越界，#656 保同步。#646 私有 V2 已读回、本机待换装；pin 不变、默认 unary。#678 从迟到写接；#635/#661/#693 等测试者 verdict、不 apply；#662 只读，#593 不应用 stash。评分验证和恢复阻断见 §1 与 Orca §3 最新。
+- 2026-12-15，会话 `c4f74d`：#694 共用复合任务选择；实际 CLI 私有配对见 §1，不改 Orca 冻结包、pin 或默认 unary。#701 隔离正控未获资格，未测 cache；作用域索引不合 025。#686 保留原磁盘候选及恢复阻断，#656 保同步。#646 V2 与默认完整列表分开，#678 从迟到写接。#635/#661/#693 等 verdict，#662 只读、#593 不应用 stash。详 §1 与 Orca §3 最新。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

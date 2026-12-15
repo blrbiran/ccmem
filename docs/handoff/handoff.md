@@ -64,7 +64,16 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-15（Orca 会话 `9abf3e`）—— #694 精确证据先判；作用域索引未切换
+### 1.最新 2026-12-15（Orca 会话 `cfea66`）—— #694 共享评分证据；#686 磁盘候选暂缓
+
+- `fix(memory): score shared recall from actual FTS hits (#694)` 将词法回退、混合和 OR shadow 的加权实现收成一处，FTS 分按各自的真实返回池计算一次。旧词法回退会给 LIKE-only 行满分或负分，两种真实 SQLite 见证先红。正式混合和 shadow 原已正确，不改门、语义输入、预算或可选任务投递。`test(memory): qualify the lexical golden correction and isolate vectors (#694)` 按人授权只校正默认／显式 AND 的两条词法金样预期，原金样文件字节不变。设计与计划在 `docs/superpowers/{specs,plans}/2026-12-15-shared-recall-evidence*`。
+- **门**：两版 Node 用 `TMPDIR=/tmp CCMEM_INSTALL_NODE_PATH=<该 Node> sh scripts/run-tests.sh --test-concurrency=1 --test-reporter=spec tests/integration/{recall-score-evidence,fts-or-switch,applicable-memory,recall-intent-hook,eval-replay,eval-query-vector-seam,shadow-or-583,run-memory-export}.test.mjs` 各 47 过。首轮冻结门（评分提交，Node 24.22.3、`TMPDIR=/tmp CCMEM_INSTALL_NODE_PATH=<该 Node> npm test -- --test-concurrency=1 --test-reporter=spec`）1,882 过／1 红；原 `fts-or-switch` 金样红保留。补判据后独立复审无阻断，最终冻结候选与实际快进后的 main（`test(memory): qualify the lexical golden correction and isolate vectors (#694)`）由两份独立 clone 用同命令各 **1,883 过／0 红／0 跳，exit 0**。删缺席保护、错 singleton、反转 rank、shadow 用空池、重引旧金样误分五条克隆变异各见断言红，复原双 diff 0 B。未量线上时延。
+- **#701 / #696**：严格宿主探针 Node 24.22.3 四个检查均 `EPERM`（包括允许的 TCP 正控）；无真实宿主投递、cache 或付费。历史 Codex 对照是关闭与默认文件投递，并非内联。公开合成 `eval replay` 通过；私有包回放被权限层拒绝，不改道、不重试。线上「继续」不猜活动分支，`candidate/694-visible-scope-index` 未合、不带 025；先证落地收益及混合版本安装。
+- **#686**：独立复审暂缓 `candidate/686-managed-disk-qualification`，原补丁未动。Node 24.22.3、禁止真实 supervisor 和网络的私有 CLI `admin migrate` 后执行 `admin daemon uninstall`，实见假 supervisor 收 `bootout`、被删的是私有 HOME 外的**合成**夹具，两个命令 exit 0。另有制品校验等待后使用过时路径、selection 同步后未重读第三态、intent unlink 后目录同步失败无法按 ID 恢复的静态阻断。先把测试路由准入、最后观察与持久退休证明加成负例，再跑冻结门；不实际加载，不改变 #656 同步写。
+
+Hindsight、Letta 等对比只作架构参考；这片并不宣称已经替换召回策略。独立 clone 的原始日志保留在 `feature/694-shared-recall-20261215` 工作树内 `.git-score-*`、`.git-frozen-*`、`.git-merged-gate.*` 与 `.git-final-mutations.*`。本轮未做真实安装／daemon 重启；直接链接主工作树的 hook 可能在后续调用读到本地新源码，实际加载需现查。
+
+### 1.上一轮 2026-12-15（Orca 会话 `9abf3e`）—— #694 精确证据先判；作用域索引未切换
 
 - **已快进本地 main**：`fix(memory): qualify exact recall before ordinary cues (#694)` 与 `test(memory): witness exact tier and maintenance independence (#694)`。精确 FTS 候选独立：已证命中不被普通词或双字中文回退拖掉，只有完整未命中才选较弱结果，不可用不是空。查同一快照中的规范 trigram 与维护触发器定义；不宣称发现任意静默外部损坏。默认、embedding、版本化输出形状、旧包与线上「继续」不改。独立设计复审后写计划，再实现与独立产品复审；`docs/superpowers/{specs,plans}/2026-12-15-scoped-recall-*`。
 - **门**：Node 24.22.3，`TMPDIR=/tmp CCMEM_INSTALL_NODE_PATH=<该 Node> npm test -- --test-concurrency=1 --test-reporter=spec`，最终候选与实际合后独立 clone（上述 `test(memory)` 产品树）各 **1,878 过／0 红／0 跳、exit 0**。最终合后 Node 22.23.4 三文件专项 26 过；Node 24 在复审加宽反例前同专项 26 过，最终见全门。旧码先见精确丢失、混入普通结果、缺触发器三红；最终六组独立 clone 变异见断言红、双 diff 0 B。完整日志保留在会话的私有 `ccmem694-exact-proof` 证据根，不改既有判据。Node 24.22.3 用 `node --input-type=module` 在隔离根分别调用前一交接树及上述合后树的 `scripts/hook.mjs {session-start,prompt-submit} --agent <kind>`：默认 8 个输出与 4 个上下文文件逐字相同；四种输入不是四个真实宿主。
@@ -508,7 +517,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-15，会话 `9abf3e`：#694 精确候选独立已合、作用域索引留候选，显式纠正配对与真实宿主未达正控见 §1 和 Orca §3 最新。#646 私有 V2 已读回、本机待换装；pin、旧包、服务不变，默认 unary。#678 从迟到写接；#656 旧 hook 仍能写、保同步；#686 仍只磁盘路线。#635/#661/#693 等测试者 verdict、不 apply；#662 只读、#593 不应用 stash。
+- 2026-12-15，会话 `cfea66`：#694 共用词法／混合／shadow 的评分，不改 Orca 冻结包和现有 opt-in；作用域索引未合，#701 缓存未测。#686 独立复审暂缓，合成 CLI 见测试路由越界，#656 保同步。#646 私有 V2 已读回、本机待换装；pin 不变、默认 unary。#678 从迟到写接；#635/#661/#693 等测试者 verdict、不 apply；#662 只读，#593 不应用 stash。评分验证和恢复阻断见 §1 与 Orca §3 最新。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

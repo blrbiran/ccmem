@@ -208,9 +208,10 @@ function parseMemberIds(memberIds) {
 // priority, recency), global cache first, then the project scope(s). Returns
 // every member; the byte cap and the project/global fill order are applied
 // when the section is built (buildStableSection).
-export function selectStableRows(db, projectKey, { disableScopeIsolation = false } = {}) {
-  const scopeClause = disableScopeIsolation ? '' : "WHERE scope = 'global' OR scope = ?";
-  const scopeParams = disableScopeIsolation ? [] : [`project:${projectKey}`];
+export function selectStableRows(db, projectKey, { disableScopeIsolation = false, strictScope = false, asOf } = {}) {
+  const unscoped = disableScopeIsolation && !strictScope;
+  const scopeClause = unscoped ? '' : "WHERE scope = 'global' OR scope = ?";
+  const scopeParams = unscoped ? [] : [`project:${projectKey}`];
   const caches = db.prepare(
     `SELECT member_ids
      FROM injection_cache
@@ -226,13 +227,16 @@ export function selectStableRows(db, projectKey, { disableScopeIsolation = false
   // names a row archived or expired after the last rebuild injected content the person had already forgotten, and the
   // 4 KiB stable section is full on real data, so each stale row also crowded out a live rule. The reader's earlier
   // hand-copy had dropped the retrieval-only term, so an Orca correction could still be injected here.
+  if (strictScope) asOf ??= Date.now();
   const byId = new Map(
     db.prepare(
       `SELECT id, scope, content, pinned
        FROM memories
        WHERE id IN (SELECT value FROM json_each(?))
-       ${INJECTABLE_WHERE}`
-    ).all(JSON.stringify(ids)).map((row) => [row.id, row])
+       ${INJECTABLE_WHERE}
+       ${strictScope ? `AND ((scope = 'global' AND project_key IS NULL) OR (scope = 'project' AND project_key = ?))
+       AND created_at <= ? AND (expires_at IS NULL OR expires_at > ?)` : ''}`
+    ).all(JSON.stringify(ids), ...(strictScope ? [projectKey,asOf,asOf] : [])).map((row) => [row.id, row])
   );
   return ids.map((id) => byId.get(id)).filter(Boolean);
 }
@@ -471,12 +475,12 @@ export function boundedInlineContext(sections, fallback) {
 // stableIds in the result are the stable rows that actually landed in the
 // file (after the byte cap), for injection telemetry. stableText and
 // retrievedText are the capped sections as written, for inline injection.
-export function writeContextFile(cwd, rows, sessionId = null, db = null, { stableRows = null, projectKey = null, notice = null, deliveredStableIds = null, retrievedLimit } = {}) {
+export function writeContextFile(cwd, rows, sessionId = null, db = null, { stableRows = null, projectKey = null, notice = null, deliveredStableIds = null, retrievedLimit, preparedStable } = {}) {
   const dir = getContextDir(cwd);
   mkdirSync(dir, { recursive: true });
 
   const filePath = getContextFilePath(cwd, sessionId);
-  const stable = buildStableSection(projectKey, stableRows);
+  const stable = preparedStable ?? buildStableSection(projectKey, stableRows);
   const stableIds = new Set(deliveredStableIds === null ? stable.ids : stable.ids.filter((id) => deliveredStableIds.has(id)));
   const truncated = truncateRows(rows.filter((row) => !stableIds.has(row.id)).slice(0,retrievedLimit), stable.text, notice);
   if (truncated.notices > 0) {

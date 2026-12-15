@@ -1,6 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { getConfigPath } from './paths.mjs';
 
+export function replacementRecallEnabled(config, mode) {
+  const applicable = config.retrieval?.applicable;
+  return mode === 'active' && applicable?.enabled === true && applicable.mode === 'replace';
+}
+
 export const DEFAULT_CONFIG = {
   version: '0.14',
   inject: { max_per_prompt: 6 },

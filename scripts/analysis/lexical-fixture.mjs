@@ -14,6 +14,7 @@ const time = value => Number.isSafeInteger(value) && value >= 0;
 const record = (value, fields) => value !== null && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).every(key => fields.includes(key));
 const own = (value, key) => Object.hasOwn(value, key);
+const taskPolicy = policy => policy === 'applicable-v1' || policy === 'replacement-v1';
 
 function readFixture(file) {
   let fd;
@@ -38,12 +39,12 @@ function readFixture(file) {
 
 function validate(bundle) {
   requireFixture(record(bundle, ['version','asOf','memories','cases','policy']) && bundle.version === fixtureVersion &&
-    (!own(bundle,'policy') || bundle.policy === 'applicable-v1') &&
+    (!own(bundle,'policy') || taskPolicy(bundle.policy)) &&
     time(bundle.asOf) && Array.isArray(bundle.memories) && bundle.memories.length <= 2048 &&
     Array.isArray(bundle.cases) && bundle.cases.length > 0 && bundle.cases.length <= 512, 'invalid fixture header');
   const ids = new Set();
   for (const row of bundle.memories) {
-    requireFixture(record(row, ['id','content','projectKey','createdAt','expiresAt', ...(bundle.policy === 'applicable-v1' ? ['status'] : [])]) &&
+    requireFixture(record(row, ['id','content','projectKey','createdAt','expiresAt', ...(taskPolicy(bundle.policy) ? ['status'] : [])]) &&
       (!own(row,'status') || ['active','superseded'].includes(row.status)) && text(row.id, 96) &&
       !ids.has(row.id) && text(row.content, 4096) && (!own(row,'projectKey') || text(row.projectKey, 256)) &&
       (!own(row,'createdAt') || time(row.createdAt)) && (!own(row,'expiresAt') || time(row.expiresAt)), 'invalid or repeated memory');
@@ -51,7 +52,7 @@ function validate(bundle) {
   }
   const cases = new Set();
   for (const item of bundle.cases) {
-    const optional = bundle.policy === 'applicable-v1' ? ['unavailable'] : [];
+    const optional = taskPolicy(bundle.policy) ? ['unavailable'] : [];
     requireFixture(record(item, ['id','prompt','projectKey','required','forbidden','empty','priorPrompt', ...optional]) && text(item.id, 96) &&
       !cases.has(item.id) && text(item.prompt, 32768) && text(item.projectKey, 256) &&
       (!own(item,'priorPrompt') || text(item.priorPrompt, 2000)), 'invalid or repeated case');
@@ -73,7 +74,8 @@ async function replay(bundle) {
     delete process.env.CCMEM_DISABLE_FTS5;
     ensureSchema(db);
     requireFixture(hasUsableFts(db), 'fixture replay requires Node SQLite with FTS5');
-    const applicable = bundle.policy === 'applicable-v1';
+    const applicable = taskPolicy(bundle.policy);
+    const replacement = bundle.policy === 'replacement-v1';
     const insert = db.prepare(`INSERT INTO memories (scope, project_key, type, content, source, last_touched_at, created_at, updated_at, expires_at, status)
       VALUES (?, ?, 'rule', ?, 'user_explicit', ?, ?, ?, ?, ?)`);
     const ids = new Map();
@@ -89,7 +91,7 @@ async function replay(bundle) {
     const cases = [];
     for (const item of bundle.cases) {
       const outcome = applicable
-        ? { rows: selectTaskRecall(db,item.prompt,item.projectKey,{forRun:true,asOf:bundle.asOf}), retrievalPath:'applicable-v1' }
+        ? { rows: selectTaskRecall(db,item.prompt,item.projectKey,{forRun:!replacement,asOf:bundle.asOf,replacement,limit:6}), retrievalPath:bundle.policy }
         : await retrieveWithIntent(db, item.prompt, item.projectKey, {}, {forceLexical:true, relevanceFloor:true}, item.priorPrompt);
       const unavailable = outcome.rows === null;
       const returned = (outcome.rows ?? []).map(row => ids.get(row.id));

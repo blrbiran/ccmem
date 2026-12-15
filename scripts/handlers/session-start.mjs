@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 
 import { openDb } from '../lib/db.mjs';
-import { loadConfig } from '../lib/config.mjs';
+import { loadConfig, replacementRecallEnabled } from '../lib/config.mjs';
 import { getMode } from '../lib/mode.mjs';
 import { resolveProjectKey } from '../lib/project-key.mjs';
 import { writeRecentInjection } from '../lib/recent-injections.mjs';
@@ -12,6 +12,7 @@ import { INJECTABLE_WHERE } from '../lib/injectable.mjs';
 import { frozenError, frozenMetricFields, frozenNotice } from '../lib/hook-safety.mjs';
 import {
   boundedInlineContext,
+  buildStableSection,
   cleanupStaleContextFiles,
   contextFileName,
   getContextFilePath,
@@ -117,7 +118,8 @@ export async function handleSessionStart(hookData) {
     // mode silently succeeding on a broken config is itself a silent
     // failure. Do not wrap this in try/catch.
     const config = loadConfig();
-    const disableScopeIsolation = config?.eval?.disable_scope_isolation === true;
+    const replace = replacementRecallEnabled(config,mode);
+    const disableScopeIsolation = !replace && config?.eval?.disable_scope_isolation === true;
     const useFileBased = config.injection?.file_based !== false;
     
 // #453: the capped stable section goes into additionalContext instead of a read instruction.
@@ -127,8 +129,8 @@ export async function handleSessionStart(hookData) {
     const scopeParams = disableScopeIsolation ? [] : [`project:${projectKey}`];
     // File-based (default): the stable rules go into the context file, ranked
     // and bounded (spec §5.2). Legacy inline path: the whole rendered cache.
-    const stableRows = useFileBased ? selectStableRows(db, projectKey, { disableScopeIsolation }) : [];
-    const rows = useFileBased ? [] : db.prepare(
+    const stableRows = useFileBased || replace ? selectStableRows(db, projectKey, { disableScopeIsolation, strictScope:replace }) : [];
+    const rows = useFileBased || replace ? [] : db.prepare(
       `SELECT rendered_text, member_ids
        FROM injection_cache
        ${scopeClause}
@@ -144,7 +146,8 @@ export async function handleSessionStart(hookData) {
     }
     // #568: rendered_text is stale until the next cache rebuild, so the legacy inline path filters the ids it names through
     // the same predicate the writers use; an expired row is not injected here either.
-    const stableContext = useFileBased ? '' : rows.map((row) => renderedLive(row, db)).filter(Boolean).join('\n\n');
+    const replacementStable = replace && !useFileBased ? buildStableSection(projectKey,stableRows) : null;
+    const stableContext = useFileBased ? '' : (replacementStable?.text ?? rows.map((row) => renderedLive(row, db)).filter(Boolean).join('\n\n'));
 
     if (mode === 'shadow') {
       process.stderr.write(SHADOW_NOTICE);
@@ -183,7 +186,7 @@ export async function handleSessionStart(hookData) {
         writeRecentInjection(db, hookData.session_id, 0, 'session_start', injectedIds, null, storableAgent(attribution));
       }
     } else if (hookData.session_id && stableContext && !disableScopeIsolation && !frozen) {
-      const injectedIds = [...new Set(rows.flatMap((row) => parseMemberIds(row.member_ids)))];
+      const injectedIds = replacementStable?.ids ?? [...new Set(rows.flatMap((row) => parseMemberIds(row.member_ids)))];
       writeRecentInjection(db, hookData.session_id, 0, 'session_start', injectedIds, null, storableAgent(attribution));
     }
 

@@ -363,9 +363,10 @@ function renderRow(row, score = null) {
 }
 
 /** Bounded task candidates, with hard eligibility and evidence before the result cap. */
-export function selectApplicableMemories(db, { projectKey, clauses, forRun, asOf = Date.now() }) {
-  if (!clauses.length) return [];
-  const limit = forRun ? 6 : 1;
+export function selectApplicableMemories(db, {
+  projectKey, clauses, forRun, asOf = Date.now(), limit = forRun ? 6 : 1, excludeIds
+}) {
+  if (!clauses.length || limit === 0) return [];
   const maxCandidates = 256;
   const maxStoreRows = 4096;
   // The CASE order bounds JSON parsing; do not rely on SQL AND to short-circuit.
@@ -417,7 +418,10 @@ export function selectApplicableMemories(db, { projectKey, clauses, forRun, asOf
       return {id, evidence: boundaries ? (exact ? exact * 16 + lexical : 0) : (lexical >= 2 ? lexical : 0)};
     }).filter(item => item.evidence > 0)
       .sort((a, b) => b.evidence - a.evidence || a.id - b.id)
-      .slice(0, limit).map(item => item.id) ?? null;
+      .map(item => item.id) ?? null;
+    // Determine exact-tier coverage before excluding already delivered rows;
+    // a covered clause must not reopen weaker evidence to fill its slot.
+    const take = ids => (excludeIds?.size ? ids.filter(id => !excludeIds.has(id)) : ids).slice(0, limit);
 
     const lanes = [];
     for (const {identifiers, words} of clauses) {
@@ -426,7 +430,7 @@ export function selectApplicableMemories(db, { projectKey, clauses, forRun, asOf
         const boundaries = exactTerms.map(id => new RegExp(`(?:^|[^A-Z0-9_])${id}(?![A-Z0-9_])`, 'i'));
         const exact = rank(shortlist(exactTerms), words, boundaries);
         if (exact === null) return null;
-        if (exact.length) { lanes.push(exact); continue; }
+        if (exact.length) { lanes.push(take(exact)); continue; }
       }
       if (words.length < 2) continue; // One term cannot meet the ordinary evidence gate.
       const longWords = words.filter(word => !isShortHan(word));
@@ -436,7 +440,7 @@ export function selectApplicableMemories(db, { projectKey, clauses, forRun, asOf
       if (needsCompleteStore) indexed.get('"ccmem_index_probe"', 1);
       const lexical = rank(needsCompleteStore ? completePool() : shortlist(longWords), words);
       if (lexical === null) return null;
-      lanes.push(lexical);
+      lanes.push(take(lexical));
     }
 
     // The result cap is applied only after every independent clause is decided.

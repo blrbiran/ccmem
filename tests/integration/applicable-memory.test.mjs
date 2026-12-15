@@ -41,6 +41,137 @@ function json(result) {
   return JSON.parse(result.stdout);
 }
 
+function replacementConfig(f, {limit = 6, enabled = true, inline = false, disableScopeIsolation = false} = {}) {
+  writeFileSync(f.config, JSON.stringify({
+    hook_service:{enabled:false}, embedding:{enabled:false},
+    retrieval:{intent:{enabled:true}, applicable:{enabled,mode:'replace'},fts:{shadow_or:true}},
+    inject:{max_per_prompt:limit}, injection:{inline_bounded:inline}, eval:{disable_scope_isolation:disableScopeIsolation}
+  }), {mode:0o600});
+}
+
+function runTurn(f, prompt, session_id = 'replacement-turn') {
+  const reply = f.run(hook, ['prompt-submit','--agent','claude-code'], JSON.stringify({session_id,prompt,cwd:f.cwd}));
+  const output = json(reply);
+  let file = '';
+  try { file = readFileSync(getContextFilePath(f.cwd,session_id),'utf8'); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  return {file, reply, output};
+}
+
+function stableMembers(f, ...ids) {
+  f.db.prepare(`INSERT INTO injection_cache(scope,rendered_text,member_ids,rendered_at) VALUES ('global','',?,1)`)
+    .run(JSON.stringify(ids));
+}
+
+test('replacement takes a current middle task without keeping the unrelated legacy head', t => {
+  const f = isolated(t);
+  f.seed(head);
+  f.seed(current);
+  f.db.close();
+  const prompt = `${'HAZEL_ROUTE_408 '.repeat(145)}\nPlease investigate RIVER_WRITE_364\nEnd of report`;
+  replacementConfig(f,{enabled:false});
+  const legacy = runTurn(f,prompt,'replacement-control').file;
+  assert.ok(legacy.includes(head));
+  assert.ok(!legacy.includes(current));
+  replacementConfig(f);
+  const answer = runTurn(f,prompt);
+  assert.ok(answer.file.includes(current));
+  assert.ok(!answer.file.includes(head));
+});
+
+test('replacement shares a plain task decision with offline replay but excludes quoted commands and bare continuation', t => {
+  const f = isolated(t);
+  const memo = 'Amber semaphore requires a fixed read order';
+  f.seed(memo);
+  f.db.close();
+  replacementConfig(f);
+  const cases = [
+    {id:'plain',prompt:'Amber semaphore read order',required:['rule']},
+    {id:'quoted',prompt:'"Inspect amber semaphore"',empty:true},
+    {id:'continue',prompt:'继续',priorPrompt:'Inspect amber semaphore',empty:true}
+  ];
+  const bundle = join(f.cwd,'replacement.json');
+  writeFileSync(bundle,JSON.stringify({version:'ccmem-lexical-fixture-v1',policy:'replacement-v1',asOf:20,
+    memories:[{id:'rule',content:memo}],cases:cases.map(item=>({...item,projectKey:'demo'}))}),{mode:0o600});
+  for (const item of cases) {
+    assert.equal(runTurn(f,item.prompt).file.includes(memo),!item.empty,item.id);
+  }
+  const result = json(f.run(cli,['eval','replay','--bundle',bundle,'--json']));
+  assert.deepEqual(result.cases.map(item=>item.returned),[['rule'],[],[]]);
+});
+
+test('a saturated replacement drops the preceding dynamic selection and names unavailable', t => {
+  const f = isolated(t);
+  f.seed(current);
+  f.db.close();
+  replacementConfig(f);
+  assert.ok(runTurn(f,'Investigate RIVER_WRITE_364').file.includes(current));
+  const writer = new DatabaseSync(f.path);
+  writer.exec('BEGIN');
+  const add = writer.prepare("INSERT INTO memories(scope,type,content,source,created_at,updated_at,last_touched_at) VALUES ('global','rule',?,'user_explicit',1,1,1)");
+  for (let i=0;i<257;i++) add.run(`${current} unrelated fixture ${i}`);
+  writer.exec('COMMIT');
+  writer.close();
+  const answer = runTurn(f,'Investigate RIVER_WRITE_364');
+  assert.ok(!answer.file.includes(current));
+  assert.match(answer.reply.stderr,/replacement recall unavailable/);
+});
+
+test('the replacement applies the budget after excluding delivered and foreign stable members', t => {
+  const f = isolated(t);
+  const stable = f.seed(current);
+  const another = 'RIVER_WRITE_364 uses an independently applicable procedure';
+  f.seed(another);
+  const foreign = f.seed('FOREIGN_STABLE_299 must never be delivered',{scope:'project',key:'foreign'});
+  stableMembers(f,stable,foreign);
+  f.db.close();
+  replacementConfig(f,{limit:1,disableScopeIsolation:true});
+  const answer = runTurn(f,'Investigate RIVER_WRITE_364').file;
+  assert.ok(answer.includes(current));
+  assert.ok(answer.includes(another));
+  assert.ok(!answer.includes('FOREIGN_STABLE_299'));
+});
+
+test('delivered exact evidence does not admit weaker terms in the same replacement clause', t => {
+  const f = isolated(t);
+  const stable = f.seed(current);
+  const weak = 'Amber semaphore applies without the exact identifier';
+  f.seed(weak);
+  stableMembers(f,stable);
+  f.db.close();
+  replacementConfig(f);
+  const answer = runTurn(f,'Investigate RIVER_WRITE_364 amber semaphore').file;
+  assert.ok(answer.includes(current));
+  assert.ok(!answer.includes(weak));
+  assert.ok(!answer.includes('retrieved for current prompt'));
+});
+
+test('replacement rejects a foreign cached member at session start as well as at each turn', t => {
+  const f = isolated(t);
+  const global = f.seed('Genuine global stable convention');
+  const foreign = f.seed('FOREIGN_STABLE_299 must never be delivered',{scope:'project',key:'foreign'});
+  const future = f.seed('FUTURE_STABLE_415 is not effective yet',{created:8_000_000_000_000});
+  stableMembers(f,global,foreign,future);
+  f.db.close();
+  replacementConfig(f,{inline:true,disableScopeIsolation:true});
+  const output = json(f.run(hook,['session-start','--agent','claude-code'],JSON.stringify({session_id:'replacement-start',cwd:f.cwd})));
+  const context = output.hookSpecificOutput.additionalContext;
+  assert.match(context,/Genuine global stable convention/);
+  assert.doesNotMatch(context,/FOREIGN_STABLE_299/);
+  assert.doesNotMatch(context,/FUTURE_STABLE_415/);
+});
+
+test('a zero replacement budget disables dynamic delivery, not stable delivery', t => {
+  const f = isolated(t);
+  f.seed(current);
+  stableMembers(f,f.seed('Stable fixture convention survives zero dynamic budget'));
+  f.db.close();
+  replacementConfig(f,{limit:0});
+  const answer = runTurn(f,'Investigate RIVER_WRITE_364').file;
+  assert.ok(answer.includes('Stable fixture convention survives zero dynamic budget'));
+  assert.ok(!answer.includes(current));
+});
+
 test('ranked export limits only current, scoped, literally evidenced rows and never reads config', t => {
   const f = isolated(t);
   const right = f.seed(current);

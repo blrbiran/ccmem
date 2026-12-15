@@ -36,10 +36,11 @@ const codeCue = /\b[A-Z][A-Z0-9]{1,}(?:_[A-Z0-9]+)+\b/g;
 const taskAction = /^(?:(?:please\s+)?(?:fix|debug|investigate|check|review|inspect|find|locate|diagnose)(?=\s|$|:(?:\s|$)):?|请?(?:检查|排查|修复|调试|复核|查找|定位))/iu;
 const listPrefix = /^(?:[-+*]|\d+[.)])\s+/u;
 
-function taskClauses(text, forRun) {
+function taskClauses(text, forRun, replacement) {
   // Cheap reject before UTF-8 measurement of a potentially huge TUI paste.
   if (text.length > TASK_QUERY_MAX_BYTES || Buffer.byteLength(text) > TASK_QUERY_MAX_BYTES) return null;
   const actions = new Set();
+  let proseLines = 0;
   let fence = '';
   let first = '';
   let last = '';
@@ -57,6 +58,7 @@ function taskClauses(text, forRun) {
       fence = delimiter[1];
       continue;
     }
+    if (replacement && (/^(?: {4}|\t)/u.test(lines[i]) || /^["'“‘「『`]/u.test(line))) continue;
     if (!line || /^#{1,6}(?:\s|$)/u.test(line) || CONTINUATION.test(line)) continue;
     if (/^(?:=+|-+)$/u.test(lines[i + 1]?.trim() ?? '')) { i++; continue; }
     if (taskAction.test(line)) {
@@ -66,18 +68,21 @@ function taskClauses(text, forRun) {
     } else {
       if (!first) first = line;
       last = line;
+      proseLines++;
     }
   }
-  const cues = actions.size ? [...actions] : forRun && first ? [[...new Set([first, last])].join('\n')] : [];
+  const fallback = forRun && first ? [[...new Set([first, last])].join('\n')]
+    : replacement && proseLines === 1 ? [first] : [];
+  const cues = actions.size ? [...actions] : fallback;
   return cues.map(cue => ({
     identifiers: [...new Set((cue.match(codeCue) ?? []).filter(id => id.length <= 80))].slice(0, 4),
     words: applicableWords(cue.replace(codeCue, ' '))
   }));
 }
 
-export function selectTaskRecall(db, text, projectKey, { forRun, asOf } = {}) {
-  const clauses = taskClauses(text, forRun);
-  return clauses === null ? null : selectApplicableMemories(db, {projectKey, clauses, forRun, asOf});
+export function selectTaskRecall(db, text, projectKey, { forRun, asOf, replacement = false, limit, excludeIds } = {}) {
+  const clauses = taskClauses(text, forRun, replacement);
+  return clauses === null ? null : selectApplicableMemories(db, {projectKey, clauses, forRun, asOf, limit, excludeIds});
 }
 
 export function augmentApplicableRecall(db, text, projectKey, config, retrieval) {

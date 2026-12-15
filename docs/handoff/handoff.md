@@ -64,7 +64,15 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-15（Orca 会话 `0e0391`）—— #694 交互词法替代；#701 本地投递诊断
+### 1.最新 2026-12-16（Orca 会话 `9ce799`）—— #694 证据窗口、事务替代及真实消费者对照
+
+- `fix(memory): exclude future definitions from current run exports (#694)`：ranked 和默认 current export 共享 scope／状态和毫秒时点资格，创建等于点时收入，过期等于点时不收入。旧默认在正向夹具多出未来行，按旧 `0.7` 输出不变，Orca 不需要随之改协议。
+- `feat(eval): qualify closed evidence and atomic recall revisions (#694)`：`ccmem eval replay --bundle <fixture> --json` 增 `ccmem-lifecycle-fixture-v1`；只接合成，先由控制者绑定流和完整封存内容，读完整 LF，重验已消费前缀，以真实同步行写入、owner fence、supersession SQL、审计和同事务收据从空副本写 A→B。跨连接负例：重试、乱序、变更字节、截断、旧凭据、不同事实、晚到旧版本、部分 UTF-8、SQLite 收据失败。旧 replay 格式不变；独立复审发现孤立代理项会在 SQLite 键里合流，`fix(eval): preserve fixture identity across UTF-8 storage (#694)` 先红后修。设计与计划在 `docs/superpowers/{specs/2026-12-16-evidence-to-recall-design.md,plans/2026-12-16-memory-lifecycle.md}`；私有证据在工作树 `694-lifecycle-9ce799` 的本轮 SDD 目录。**这不是生产事件 writer、认证来源或 v1 乱序修复**。#656 仍保持同步；#698/#703/#704 续证真实分支身份、耐久接纳、旧启动器退场后才能开启。#686 仍是另一个磁盘候选。
+- `test(memory): pair real hook and Orca bundle decisions offline (#694)`：Node 22.23.4，从 Orca 根 `node --disable-warning=ExperimentalWarning --import tsx <本仓>/scripts/acceptance/memory-consumer-pair.mjs <本仓> <Orca>` （Orca 产品树同 `docs(handoff): record blocked main publication (#694)`），结果两次逐字节相同。按合成用例分开看：hook 词法→替代目标命中 2/4→3/4、非目标 2→0，Orca 默认→ranked 命中 4/4→3/4、非目标 14→0；两种 ranked 路径各有一条正确空及一条具名拒判。换说法仍漏，旧词法精确查询可收未来 row，不能据这组切默认。旧产包及 SHA、不变的读取库、新包只见新值有真实 CLI 观察；不等于在途 run 或真实宿主模型提交。#696/#697 私有基线仍缺具名来源及私有输出位置；没有真实 prompt、模型收益或缓存计量。
+- #701 的 Linux 隔离真 Pi 文件投递已验：Pi 1.7.0、Node v22.23.2、产品树 `feat(eval): qualify closed evidence and atomic recall revisions (#694)`。`sh <pi-proof>/docker-run.sh controls` 检查后，`python3 -I <pi-proof>/pty-run.py {off,stock} verified` 分两臂。同一容器隔离，子进程回环 HTTP 200，IPv4／IPv6 对照无路由，宿主数据根与 Docker socket 不可见。off 实际 1 次请求无标记；stock 2 次请求：先有读指令，真 `read` 后以同一工具调用 ID 返回本地文件原字节。私有 `<pi-proof>` 由本轮 progress 指向。仅证明 Pi 的固定合成规则走 stock 文件路径，不证模型自主使用、切换或压缩刷新、其他宿主、provider cache。未付费、不改默认、不换装。#695/#702/#705 仍暂缓，#646、#678 和测试者旧库 verdict 各自继续。
+- 产品冻结候选在 `test(memory): pair real hook and Orca bundle decisions offline (#694)` 的独立 clone，Node 24.22.3 `TMPDIR=/tmp CCMEM_INSTALL_NODE_PATH=<node24> npm test -- --test-concurrency=1 --test-reporter=spec` exit 0、1,924 过／0 跳；复审修正的 Node 22/24 定向各 78 过；最终 14 条具名 clone 变异见断言红、复原双 diff 0 B。原始产物见本轮进度记录。
+
+### 1.上一轮 2026-12-15（Orca 会话 `0e0391`）—— #694 交互词法替代；#701 本地投递诊断
 
 - 主题行 `feat(memory): qualify an interactive recall replacement (#694)`、`fix(admin): distinguish local delivery from provider cache (#701)`、`fix(memory): isolate replacement delivery from bookkeeping failures (#694)`。现有 `retrieval.applicable.enabled:true` 且 `mode:"replace"` 才整条替代旧交互检索；只开 enabled 仍是旧补充。替代以同一快照与 `asOf` 绑定当前稳定区和动态词法选择；选中但已交付的稳定项不占动态名额。超限/拒判不回旧检索；文件可写时清旧动态，写失败或硬超时不冒充已清。冻结失败走原诊断。交付不被辅助记账拒绝吞掉；注入观察与反馈一起回滚，空 bounded-inline 启动回执取代上一条。候选开关缺省不启，不合 025、无新增 embedding/写路径、不改 Orca/ccloop wire 与冻结包。`replacement-v1` 合成回放共用规划和选择，不用历史猜「继续」。
 - 设计、独立规格审阅处置及计划见 `docs/superpowers/{specs/2026-12-15-recall-replacement-design.md,plans/2026-12-15-recall-replacement.md}`。最终独立复审的交付、冻结、时钟及缩进问题用真 hook/SQLite 见红后修；低风险余项是 `diagnose --config` 可能将新 opt-in 键列为未知。最终克隆八条原变异与七条复审变异各打红自己的可执行断言；还原两种 diff 都为 0 B。原始证据在具名工作树 `694-recall-replacement-0e0391` 的本轮 ledger 同目录。最终产品锚点 `fix(memory): isolate replacement delivery from bookkeeping failures (#694)` 的复审冻结候选在 Node 24.22.3 按 `TMPDIR=/tmp CCMEM_INSTALL_NODE_PATH=<node24> npm test -- --test-concurrency=1 --test-reporter=spec` 1,911 过、0 跳、exit 0（`reviewed-gate.log`）；实际合后独立 clone 同命令 1,911 过、0 跳、exit 0（`merged-gate.log`），Node 22.23.4 定向 108 过、0 跳（`merged-focused22.log`）。两次合前合后是独立检出。
@@ -531,7 +539,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-15，会话 `0e0391`：#694 词法替代与真实 CLI 配对见 §1，不改 Orca 冻结包、pin 或默认 unary。#701 仅纠正诊断，隔离正控仍未获资格。#686 保留磁盘候选及恢复阻断，#656 保同步。#646 V2 与默认列表分开，#678 从迟到写接。#635/#661/#693 等 verdict，#662 只读、#593 不应用 stash。详 §1 与 Orca §3 最新。
+- 2026-12-16，会话 `9ce799`：#694 新 run 时间资格、封闭证据离线替代与四臂合成配对见 §1，不改 Orca 冻结包、pin 或默认 unary。#701 不以合成结果代替 cache。#686 保留磁盘候选及恢复阻断，#656 保同步；归档旧轮见本次提交父树。#646 V2 与默认列表分开，#678 从迟到写接。#635/#661/#693 等 verdict，#662 只读、#593 不应用 stash。详 §1 与 Orca §3 最新。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

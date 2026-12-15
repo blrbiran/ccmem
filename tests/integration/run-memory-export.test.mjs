@@ -33,6 +33,27 @@ test('the exported run view excludes the exact millisecond boundary, without exc
   } finally { db.close(); }
 });
 
+test('both run views admit creation at the snapshot and refuse later definitions', () => {
+  const db = new DatabaseSync(':memory:');
+  const projectKey = 'fixture/project';
+  const asOf = 10_123;
+  try {
+    ensureSchema(db);
+    const insert = db.prepare(`INSERT INTO memories (id,scope,project_key,type,content,source,status,
+      created_at,updated_at,last_touched_at,expires_at,tags)
+      VALUES (?,'project',?,'rule','Use SHELF_ORDER_821 for fixture sorting.','user_explicit',?,?,?,?,?,?)`);
+    insert.run(1, projectKey, 'active', asOf - 1, asOf - 1, asOf - 1, asOf + 1, null);
+    insert.run(2, projectKey, 'active', asOf, asOf, asOf, null, '["retrieval_only","orca-correction"]');
+    insert.run(3, projectKey, 'active', asOf + 1, asOf + 1, asOf + 1, null, null);
+    insert.run(4, projectKey, 'active', asOf - 1, asOf - 1, asOf - 1, asOf, null);
+    insert.run(5, projectKey, 'superseded', asOf - 1, asOf - 1, asOf - 1, null, null);
+    insert.run(6, 'fixture/other', 'active', asOf - 1, asOf - 1, asOf - 1, null, null);
+    assert.deepEqual(exports.cmdTaskMemoryExport(db, {projectKey, asOf, query:'Inspect SHELF_ORDER_821'}).memories.map(row => row.id), [1,2]);
+    assert.deepEqual(exports.cmdRunMemoryExport(db, {projectKey, asOf}).memories.map(row => row.id), [1,2]);
+    assert.deepEqual(exports.cmdExport(db, {scope:'project', projectKey}).memories.map(row => row.id), [1,2,3,4]);
+  } finally { db.close(); }
+});
+
 test('the real run export names the new version and filters expired rows without changing the legacy read or journal mode', () => {
   const root = mkdtempSync(join(tmpdir(), 'ccmem-run-export-'));
   try {

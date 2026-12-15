@@ -21,5 +21,15 @@ export function injectableWhere(alias = '', { bindAsOf = false } = {}) {
   return [...own, `AND (expires_at IS NULL OR expires_at > ${asOf})`, `AND ${notRetrievalOnlySql(alias)}`].join('\n       ');
 }
 
+/** The current visible rows at a single read instant. Bind project key, then the instant twice. */
+export function currentVisibleMemoryWhere(alias = '') {
+  const prefix = alias ? `${alias}.` : '';
+  const scope = `${prefix}scope`;
+  const project = `${prefix}project_key`;
+  return `((${scope} = 'global' AND ${project} IS NULL) OR (${scope} = 'project' AND ${project} = ?))
+    AND ${prefix}${TERMS[0]} AND ${prefix}${TERMS[1]}
+    AND ${prefix}created_at <= ? AND (${prefix}expires_at IS NULL OR ${prefix}expires_at > ?)`;
+}
+
 /** The same predicate for a bare `id IN (…)` reader, whose columns need no alias. */
 export const INJECTABLE_WHERE = injectableWhere();

@@ -3,6 +3,7 @@ import { hasMaintainedTrigramFts, hasUsableFts } from './db.mjs';
 import { blobToVec, cosineSimilarity, vecToBlob } from './embedding/cosine.mjs';
 import { getProvider, getProviderWithCircuit, recordEmbedFailure, recordEmbedSuccess } from './embedding/provider.mjs';
 import { currentEmbeddingSig } from './embedding/signature.mjs';
+import { currentVisibleMemoryWhere } from './injectable.mjs';
 
 /**
  * Issue 414: a prompt is not an FTS5 query. These tokens are what the lexical paths search for; the
@@ -385,9 +386,7 @@ export function selectApplicableMemories(db, {
     const indexed = db.prepare('SELECT rowid AS id FROM main.memories_fts WHERE memories_fts MATCH ? LIMIT ?');
     const eligibleIds = db.prepare(`SELECT m.id FROM main.memories m
       WHERE m.id IN (SELECT value FROM json_each(?))
-        AND ((m.scope = 'global' AND m.project_key IS NULL) OR (m.scope = 'project' AND m.project_key = ?))
-        AND m.status = 'active' AND m.decay_status IN ('active','probation')
-        AND m.created_at <= ? AND (m.expires_at IS NULL OR m.expires_at > ?)
+        AND ${currentVisibleMemoryWhere('m')}
         AND octet_length(m.content) <= 8192
         ${forRun ? runTags : ''}
       LIMIT ?`);

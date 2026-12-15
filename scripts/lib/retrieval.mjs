@@ -181,19 +181,34 @@ function jaccardSimilarity(a, b) {
   return intersection / (setA.size + setB.size - intersection);
 }
 
-function normalizeRank(rank, allRows) {
-  if (allRows.length <= 1) {
-    return 1;
+// Score only IDs that actually entered the FTS pool. A missing hit is not a
+// BM25 rank of zero (which can yield full or even negative credit).
+function ftsScoresById(rows) {
+  const scores = new Map();
+  let min = Infinity;
+  let max = -Infinity;
+  for (const { id, rank } of rows) {
+    const value = Number(rank ?? 0);
+    scores.set(id, value);
+    min = Math.min(min, value);
+    max = Math.max(max, value);
   }
-
-  const ranks = allRows.map((row) => Number(row.rank ?? 0));
-  const min = Math.min(...ranks);
-  const max = Math.max(...ranks);
-  if (max === min) {
-    return 1;
+  for (const [id, value] of scores) {
+    scores.set(id, max === min ? 1 : (max - value) / (max - min));
   }
+  return scores;
+}
 
-  return (max - Number(rank ?? 0)) / (max - min);
+function scoreCandidates(rows, ftsRows, promptTokens, weights, cosineScores) {
+  const scores = ftsScoresById(ftsRows);
+  return rows.map(row => {
+    const ftsScore = scores.get(row.id) ?? 0;
+    const jaccardScore = jaccardSimilarity(promptTokens, new Set(tokenize(row.content)));
+    const lexicalScore = (weights.fts * ftsScore) + (weights.jaccard * jaccardScore);
+    if (cosineScores === undefined) return { ...row, fused: lexicalScore, ftsScore, jaccardScore };
+    const cosineScore = cosineScores.get(row.id) ?? 0;
+    return { ...row, fused: lexicalScore + (weights.semantic * cosineScore), ftsScore, jaccardScore, cosineScore };
+  });
 }
 
 /**
@@ -253,8 +268,9 @@ export function retrieveExactIdentifier(db, identifier, projectKey, config) {
   const limit = Number(config?.inject?.max_per_prompt ?? 6);
   const hits = ftsSearch(db, sanitizeFtsQuery(identifier), projectKey, limit, false, identifier);
   if (!hits.length) return null;
+  const scores = ftsScoresById(hits);
   const rows = hits.map(row => {
-    const fts = normalizeRank(row.rank, hits);
+    const fts = scores.get(row.id);
     return renderRow(row, {fused:fts, fts, jaccard:0, semantic:0});
   });
   return {rows, total:rows.length, candidates:rows.length, queryVec:null, cosineContribution:null, timing:null, retrievalPath:'B-lexical-exact'};
@@ -594,19 +610,7 @@ function lexicalRetrieve(db, promptText, promptTokens, projectKey, config, limit
   }
 
   const weights = config?.retrieval?.weights ?? { fts: 0.4, jaccard: 0.2, semantic: 0.4 };
-  const scored = candidateRows.map((row) => {
-    const ftsScore = useFts && ftsRows.length
-      ? normalizeRank((ftsRows.find((candidate) => candidate.id === row.id)?.rank ?? 0), ftsRows)
-      : 0;
-    const jaccardScore = jaccardSimilarity(promptTokens, new Set(tokenize(row.content)));
-    const fused = (weights.fts * ftsScore) + (weights.jaccard * jaccardScore);
-    return {
-      ...row,
-      fused,
-      ftsScore,
-      jaccardScore
-    };
-  });
+  const scored = scoreCandidates(candidateRows, ftsRows, promptTokens, weights);
 
   scored.sort(compareScored(fusedFirst));
   const kept = lexicalGate(scored, gate);
@@ -664,13 +668,7 @@ function shadowOrSelection(db, ctx) {
     const known = new Map(andScored.map((row) => [row.id, row]));
     const rows = [...ids].filter((id) => known.has(id)).map((id) => known.get(id))
       .concat(loadRowsByIds(db, [...ids].filter((id) => !known.has(id)), ...shadowScope(projectKey, disableScopeIsolation)));
-    const scored = rows.map((row) => {
-      const ftsRow = ftsRows.find((candidate) => candidate.id === row.id);
-      const ftsScore = ftsRow ? normalizeRank(ftsRow.rank, ftsRows) : 0;
-      const jaccardScore = jaccardSimilarity(promptTokens, new Set(tokenize(row.content)));
-      const cosineScore = cosineScores.get(row.id) ?? 0;
-      return { ...row, fused: (weights.fts * ftsScore) + (weights.jaccard * jaccardScore) + (weights.semantic * cosineScore), cosineScore };
-    });
+    const scored = scoreCandidates(rows, ftsRows, promptTokens, weights, cosineScores);
     scored.sort(compareScored(false));
     const selected = (floor == null ? scored : scored.filter((row) => row.cosineScore >= floor)).slice(0, limit);
     const andIds = new Set(andScored.map((row) => row.id));
@@ -906,20 +904,7 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
 
   const candidates = loadRowsByIds(db, [...candidateIds], vecScopeClause, vecScopeParams);
   const weights = config?.retrieval?.weights ?? { fts: 0.4, jaccard: 0.2, semantic: 0.4 };
-  const scored = candidates.map((row) => {
-    const ftsRow = ftsRows.find((candidate) => candidate.id === row.id);
-    const ftsScore = ftsRow ? normalizeRank(ftsRow.rank, ftsRows) : 0;
-    const jaccardScore = jaccardSimilarity(promptTokens, new Set(tokenize(row.content)));
-    const cosineScore = cosineScores.get(row.id) ?? 0;
-    const fused = (weights.fts * ftsScore) + (weights.jaccard * jaccardScore) + (weights.semantic * cosineScore);
-    return {
-      ...row,
-      fused,
-      ftsScore,
-      jaccardScore,
-      cosineScore
-    };
-  });
+  const scored = scoreCandidates(candidates, ftsRows, promptTokens, weights, cosineScores);
 
   scored.sort(compareScored(fusedFirst));
 

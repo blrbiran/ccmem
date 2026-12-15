@@ -64,7 +64,14 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-16（Orca 会话 `9ce799`）—— #694 证据窗口、事务替代及真实消费者对照
+### 1.最新 2026-12-16（Orca 会话 `724800`）—— #694/#699：Pi 当前任务延续候选
+
+- 候选 `feature/694-task-lineage-724800`，主题 `feat(memory): bind Pi continuations to an observed active task (#694 #699)`：从 Pi 唯一匹配的交互输入绑定当前会话、目录、leaf，再有界向上取当前任务；旧分支、竞争输入、带图、编辑／压缩屏障或不明来源不猜。只在现有 `applicable.mode: replace`＋stock 文件投递时，给当轮有界隐藏回应；不会把由旧任务挑出的字节写进共享文件，不把 hook 返回说成模型读到。默认与其它宿主不变。设计先独立审、修订后写计划，均在候选 `docs/superpowers/` 下；审阅处置、红绿与验证见该树 `.superpowers/sdd/2026-12-16-pi-task-lineage/`。
+- Node 22.23.4 的现有真 CLI 与 Orca 合成配对两次同字节；较早的两版 Node 定向都绿。保留冻结门首跑的 13 个 `ERR_MODULE_NOT_FOUND`（最初把共享规则放在 `integrations/`，正好暴露复制 `scripts/` 的旧库和 warm fixture 不闭合），用 `fix(memory): keep continuation policy in the scripts runtime closure (#694)` 改模块归属，不改原判据。
+- **拒合候选**：独立复审及隔离 `unbound-preflight.test.mjs` 见红：较早扩展预检跨过 settlement 后先恢复，可取走后来真人同文输入的 task hint。当前 leaf 相同不代表同一请求。候选主题 `test(memory): preserve the no-merge Pi preflight counterexample (#699)` 保留复现，续手要宿主提供两事件可核对的请求身份；不加延时或同文字猜测。冻结 `fix(memory): keep continuation policy in the scripts runtime closure (#694)` 树在 Node 24.22.3 `TMPDIR=/private/tmp CCMEM_INSTALL_NODE_PATH=<Node24> npm test -- --test-concurrency=1 --test-reporter=spec` 1,934 过、0 跳、exit 0，单列的红证不在普通整门里。复审的父边／可选失败回退、反馈错归、返回观测和 16 KiB 边界也留候选处理。
+- 实际新候选 Pi 命令被自动审查拦下，未换路线执行该包；历史 stock 文件证据见下一节。私有 #696/#697 等具名输入和私有输出目录。生产 v1 迟到覆盖未修，#656 保同步，#686 磁盘候选与旧写者排他仍分开。不搬库、不换装、不改变默认，不把本轮配对当 cache 或任务收益。
+
+### 1.上一轮 2026-12-16（Orca 会话 `9ce799`）—— #694 证据窗口、事务替代及真实消费者对照
 
 - `fix(memory): exclude future definitions from current run exports (#694)`：ranked 和默认 current export 共享 scope／状态和毫秒时点资格，创建等于点时收入，过期等于点时不收入。旧默认在正向夹具多出未来行，按旧 `0.7` 输出不变，Orca 不需要随之改协议。
 - `feat(eval): qualify closed evidence and atomic recall revisions (#694)`：`ccmem eval replay --bundle <fixture> --json` 增 `ccmem-lifecycle-fixture-v1`；只接合成，先由控制者绑定流和完整封存内容，读完整 LF，重验已消费前缀，以真实同步行写入、owner fence、supersession SQL、审计和同事务收据从空副本写 A→B。跨连接负例：重试、乱序、变更字节、截断、旧凭据、不同事实、晚到旧版本、部分 UTF-8、SQLite 收据失败。旧 replay 格式不变；独立复审发现孤立代理项会在 SQLite 键里合流，`fix(eval): preserve fixture identity across UTF-8 storage (#694)` 先红后修。设计与计划在 `docs/superpowers/{specs/2026-12-16-evidence-to-recall-design.md,plans/2026-12-16-memory-lifecycle.md}`；私有证据在工作树 `694-lifecycle-9ce799` 的本轮 SDD 目录。**这不是生产事件 writer、认证来源或 v1 乱序修复**。#656 仍保持同步；#698/#703/#704 续证真实分支身份、耐久接纳、旧启动器退场后才能开启。#686 仍是另一个磁盘候选。
@@ -539,7 +546,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-16，会话 `9ce799`：#694 新 run 时间资格、封闭证据离线替代与四臂合成配对见 §1，不改 Orca 冻结包、pin 或默认 unary。#701 不以合成结果代替 cache。#686 保留磁盘候选及恢复阻断，#656 保同步；归档旧轮见本次提交父树。#646 V2 与默认列表分开，#678 从迟到写接。#635/#661/#693 等 verdict，#662 只读、#593 不应用 stash。详 §1 与 Orca §3 最新。
+- 2026-12-16，会话 `724800`：#694/#699 的 Pi 延续读取保留为候选，真实候选宿主运行需 Pi 包具名授权；真 CLI 的合成回放与旧 stock Pi 文件证明见 §1。Orca 冻结包、pin、默认 unary 不变；私有评测、cache 与生产自动替代仍未验。#686 磁盘候选、#656 保同步；#646 V2 与列表分开，#678 从迟到写接，#635/#661/#693 等 verdict，#662 只读、#593 不应用 stash。详 §1 与 Orca §3 最新。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

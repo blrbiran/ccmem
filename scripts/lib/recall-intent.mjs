@@ -33,7 +33,7 @@ export async function retrieveWithIntent(db, prompt, projectKey, config, options
 
 export const TASK_QUERY_MAX_BYTES = 16 * 1024;
 const codeCue = /\b[A-Z][A-Z0-9]{1,}(?:_[A-Z0-9]+)+\b/g;
-const taskAction = /^(?:(?:please\s+)?(?:fix|debug|investigate|check|review|inspect|find|locate|diagnose)\b|请?(?:检查|排查|修复|调试|复核|查找|定位))/iu;
+const taskAction = /^(?:(?:please\s+)?(?:fix|debug|investigate|check|review|inspect|find|locate|diagnose)(?=\s|$|:(?:\s|$)):?|请?(?:检查|排查|修复|调试|复核|查找|定位))/iu;
 const listPrefix = /^(?:[-+*]|\d+[.)])\s+/u;
 
 function taskClauses(text, forRun) {
@@ -43,16 +43,22 @@ function taskClauses(text, forRun) {
   let fence = '';
   let first = '';
   let last = '';
-  for (const raw of text.split('\n')) {
-    const line = raw.trim().replace(listPrefix, '');
+  const lines = text.split(/\r\n|[\r\n\u{2028}\u{2029}]/u);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim().replace(listPrefix, '');
     if (line.startsWith('>')) continue;
     const delimiter = /^(`{3,}|~{3,})(.*)$/u.exec(line);
     if (fence) {
       if (delimiter && delimiter[1][0] === fence[0] && delimiter[1].length >= fence.length && !delimiter[2]) fence = '';
       continue;
     }
-    if (delimiter) { fence = delimiter[1]; continue; }
+    // Backticks in an info string make this inline code, not a fence opener.
+    if (delimiter && (delimiter[1][0] === '~' || !delimiter[2].includes('`'))) {
+      fence = delimiter[1];
+      continue;
+    }
     if (!line || /^#{1,6}(?:\s|$)/u.test(line) || CONTINUATION.test(line)) continue;
+    if (/^(?:=+|-+)$/u.test(lines[i + 1]?.trim() ?? '')) { i++; continue; }
     if (taskAction.test(line)) {
       const action = line.replace(taskAction, '').trim();
       if (action && !CONTINUATION.test(action)) actions.add(action);

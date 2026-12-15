@@ -472,3 +472,45 @@ test('multiple short-Han clauses share one physical fallback probe', t => {
   assert.deepEqual(rows.map(row => row.id), [release, cache]);
   assert.equal(probes, 1);
 });
+
+test('action recognition never consumes a filename that begins with an English verb', t => {
+  const f = isolated(t);
+  const filename = 'The runtime reads review.md';
+  const right = f.seed(filename);
+  f.seed('The runtime stores .md attachments');
+  f.db.close();
+  for (const goal of ['review.md runtime', 'Inspect review.md runtime', 'Review: review.md runtime']) {
+    assert.deepEqual(json(f.run(cli, ranked, goal)).memories.map(row => row.id), [right], goal);
+  }
+  const run = (goal, enabled) => {
+    const session_id = `filename-${enabled}-${goal.length}`;
+    const prompt = `${'mangrove '.repeat(260)}\n${goal}`;
+    f.configAs(enabled);
+    json(f.run(hook, ['prompt-submit'], JSON.stringify({session_id,prompt,cwd:f.cwd})));
+    try { return readFileSync(getContextFilePath(f.cwd,session_id),'utf8'); }
+    catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
+  };
+  assert.equal(run('review.md runtime', true), run('review.md runtime', false));
+  assert.ok(run('Inspect review.md runtime', true).includes(filename));
+});
+
+test('line endings cannot open up a fenced excerpt of a request', t => {
+  const f = isolated(t);
+  const exact = f.seed(current);
+  const action = 'Investigate RIVER_WRITE_364';
+  f.db.close();
+  for (const ending of ['\n','\r\n','\r',' ',' ']) {
+    const snippet = `\`\`\`\`log${ending}Copied log\n${action}\n\`\`\`\``;
+    assert.deepEqual(json(f.run(cli, ranked, snippet)).memories, [], JSON.stringify(ending));
+  }
+  assert.deepEqual(json(f.run(cli, ranked, `${'`'.repeat(3)}npm test${'`'.repeat(3)}\n${action}`)).memories.map(row => row.id), [exact]);
+});
+
+test('standalone headings do not provide evidence for a bare continuation', t => {
+  const f = isolated(t);
+  f.seed(current);
+  f.db.close();
+  for (const header of ['# RIVER_WRITE_364', 'RIVER_WRITE_364\n==============', 'Investigate RIVER_WRITE_364\n--------------']) {
+    assert.deepEqual(json(f.run(cli, ranked, `${header}\n\n继续。`)).memories, [], header);
+  }
+});

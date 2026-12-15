@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { ensureSchema } from '../../scripts/lib/db.mjs';
 import { getContextFilePath } from '../../scripts/lib/context-file.mjs';
+import { selectTaskRecall } from '../../scripts/lib/recall-intent.mjs';
 
 const cli = fileURLToPath(new URL('../../scripts/cli.mjs', import.meta.url));
 const hook = fileURLToPath(new URL('../../scripts/hook.mjs', import.meta.url));
@@ -298,4 +299,175 @@ test('new replay applies the fixed clock before candidate limit, not an evaluati
   const report=json(f.run(cli,['eval','replay','--bundle',bundle,'--json']));
   assert.deepEqual(report.cases[0].returned,['current']);
   assert.equal(report.cases[0].path,'applicable-v1');
+});
+
+test('a confirmed task finds an explicit middle goal and normalizes sentence periods on both sides', t => {
+  const f = isolated(t);
+  const plain = f.seed('Amber semaphore requires inspection');
+  const dotted = f.seed('Observe the quartz dial.');
+  f.seed('Inspect the semaphore only'); // A generic verb is not a second evidence term.
+  const filename = f.seed('The runtime has a schema.json configuration');
+  f.seed('The runtime has a schema configuration');
+  f.db.close();
+  const select = goal => json(f.run(cli, ranked, goal)).memories.map(row => row.id);
+  assert.deepEqual(select('Inspect amber semaphore'), [plain]);
+  assert.deepEqual(select('Inspect amber semaphore.'), [plain]);
+  assert.deepEqual(select('Background follows\nInspect amber semaphore\nCarry out the request'), [plain]);
+  assert.deepEqual(select('Inspect quartz dial'), [dotted]);
+  assert.deepEqual(select('Inspect schema.json runtime'), [filename]);
+});
+
+test('literal evidence for one clause does not suppress a separately actionable lexical goal', t => {
+  const f = isolated(t);
+  const exact = f.seed(current);
+  const ordinary = f.seed('Amber semaphore requires inspection');
+  f.seed('Amber semaphore historically differed', {expiry:1});
+  f.seed('Amber semaphore is for a different project', {scope:'project',key:'foreign'});
+  f.db.close();
+  const goal = 'Investigate RIVER_WRITE_364\n- Inspect amber semaphore';
+  assert.deepEqual(json(f.run(cli, ranked, goal)).memories.map(row => row.id), [exact, ordinary]);
+});
+
+test('a compound result rotates distinct lanes before spending a second slot on either lane', t => {
+  const f = isolated(t);
+  const shared = f.seed('FROST_CHECK_715 and PLUM_BAND_518 share the intake test');
+  const left = f.seed('FROST_CHECK_715 reads its own persisted rollup');
+  const right = f.seed('PLUM_BAND_518 closes its own audit stage');
+  f.db.close();
+  const goal = 'Investigate FROST_CHECK_715\nInvestigate PLUM_BAND_518';
+  assert.deepEqual(json(f.run(cli, ranked, goal)).memories.map(row => row.id), [shared, right, left]);
+});
+
+test('the shared input owns the UTF-8 and distinct-clause limits, not a cutoff by code unit', t => {
+  const f = isolated(t);
+  const exact = f.seed(current);
+  f.db.close();
+  const goal = 'Investigate RIVER_WRITE_364';
+  const bytes = `${goal} ${'界'.repeat(5452)}`;
+  assert.equal(Buffer.byteLength(bytes), 16384);
+  assert.deepEqual(json(f.run(cli, ranked, bytes)).memories.map(row => row.id), [exact]);
+  const tooLong = f.run(cli, ranked, `${bytes}x`);
+  assert.equal(tooLong.status, 2);
+  assert.match(tooLong.stderr, /ccmem-task-query-invalid/);
+  assert.deepEqual(json(f.run(cli, ranked, Array(5).fill(goal).join('\n'))).memories.map(row => row.id), [exact]);
+  const refused = f.run(cli, ranked, [goal, ...Array.from({length:4}, (_,i) => `Review GUARD_REV_${100+i}`)].join('\n'));
+  assert.equal(refused.status, 1, refused.stdout);
+  assert.equal(refused.stdout, '');
+  assert.match(refused.stderr, /ccmem-task-memory-unavailable/);
+});
+
+test('quoted and fenced actions are not confirmed tasks, including under a list prefix', t => {
+  const f = isolated(t);
+  const exact = f.seed(current);
+  const action = 'Investigate RIVER_WRITE_364';
+  f.db.close();
+  assert.deepEqual(json(f.run(cli, ranked, action)).memories.map(row => row.id), [exact]);
+  for (const goal of [`> ${action}`, `- > ${action}`, `1. > ${action}`, `\`\`\`\n${action}`,
+    `- \`\`\`\`log\n\`\`\`\n~~~~\n\`\`\`\`text\n${action}`, '继续。']) {
+    assert.deepEqual(json(f.run(cli, ranked, goal)).memories, [], goal);
+  }
+  const resumed = `\`\`\`\`log\n~~~\n\`\`\`\`\`\n${action}`;
+  assert.deepEqual(json(f.run(cli, ranked, resumed)).memories.map(row => row.id), [exact]);
+});
+
+test('interactive augmentation uses the same clause order and keeps interactive-only candidates out of run packs', t => {
+  const f = isolated(t);
+  f.seed(current);
+  const ordinary = 'Amber semaphore for interactive repair';
+  f.seed(ordinary, {tags:'["retrieval_only"]'});
+  f.db.close();
+  const body = `${'puddle '.repeat(350)}\nInspect amber semaphore.\nInvestigate RIVER_WRITE_364`;
+  let seq = 0;
+  const run = (text, enabled) => {
+    f.configAs(enabled);
+    const session_id = `multi-clause-${++seq}`;
+    json(f.run(hook, ['prompt-submit'], JSON.stringify({session_id,prompt:text,cwd:f.cwd})));
+    try { return readFileSync(getContextFilePath(f.cwd,session_id),'utf8'); }
+    catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
+  };
+  assert.ok(!run(body, false).includes(ordinary));
+  const enabled = run(body, true);
+  assert.ok(enabled.includes(ordinary));
+  assert.ok(!enabled.includes(current));
+  for (const text of [`${'puddle '.repeat(350)}\n- > Inspect amber semaphore`, `${'puddle '.repeat(350)}\n\`\`\`\nInspect amber semaphore`]) {
+    assert.equal(run(text, true), run(text, false));
+  }
+  assert.deepEqual(json(f.run(cli, ranked, 'Inspect amber semaphore')).memories, []);
+});
+
+test('real applicable replay records compound hits, protected excerpts, and a refusal as distinct outcomes', t => {
+  const f = isolated(t); f.db.close();
+  const bundle = join(f.cwd, 'compound.json');
+  const action = 'Investigate RIVER_WRITE_364';
+  writeFileSync(bundle, JSON.stringify({version:'ccmem-lexical-fixture-v1', policy:'applicable-v1', asOf:20,
+    memories:[{id:'exact',content:current},{id:'ordinary',content:'Amber semaphore requires inspection'}],
+    cases:[{id:'compound', projectKey:'wanted', prompt:`${action}\nInspect amber semaphore.`, required:['exact','ordinary']},
+      {id:'quote', projectKey:'wanted', prompt:`> ${action}`, empty:true},
+      {id:'bare-continue', projectKey:'wanted', prompt:'继续', priorPrompt:action, empty:true},
+      {id:'clauses', projectKey:'wanted', prompt:`${action}\nReview MOSS_QUAD_101\nReview MOSS_QUAD_102\nReview MOSS_QUAD_103\nReview MOSS_QUAD_104`, unavailable:true},
+      {id:'bytes', projectKey:'wanted', prompt:`${action} ${'界'.repeat(5462)}`, unavailable:true}]}));
+  const report = json(f.run(cli, ['eval','replay','--bundle',bundle,'--json']));
+  assert.deepEqual(report.cases.map(row => row.returned), [['exact','ordinary'],[],[],[],[]]);
+  assert.deepEqual(report.cases.slice(3).map(row => row.path), ['applicable-unavailable','applicable-unavailable']);
+});
+
+test('a saturated independent clause is not silently dropped after a proved exact hit', t => {
+  const f = isolated(t);
+  f.seed(current);
+  for (let i = 0; i < 257; i++) f.seed(`Amber semaphore ${i}`);
+  f.db.close();
+  const reply = f.run(cli, ranked, 'Investigate RIVER_WRITE_364\nInspect amber semaphore');
+  assert.equal(reply.status, 1, reply.stdout);
+  assert.equal(reply.stdout, '');
+  assert.match(reply.stderr, /ccmem-task-memory-unavailable/);
+});
+
+test('a lone ordinary cue cannot spend the complete-store budget of a separate exact result', t => {
+  const f = isolated(t);
+  const exact = f.seed(current);
+  f.db.exec('BEGIN');
+  for (let i = 0; i < 4096; i++) f.seed(`humming ${i}`, {scope:'project',key:'foreign'});
+  f.db.exec('COMMIT');
+  f.db.close();
+  const goal = 'Investigate RIVER_WRITE_364\nInspect humming';
+  assert.deepEqual(json(f.run(cli, ranked, goal)).memories.map(row => row.id), [exact]);
+});
+
+test('the selector owns a single read snapshot while another connection commits between clauses', t => {
+  const f = isolated(t);
+  f.db.exec('PRAGMA journal_mode=WAL');
+  const exact = f.seed(current);
+  const ordinary = f.seed('Amber semaphore uses the read-only inspection');
+  const writer = new DatabaseSync(f.path);
+  t.after(() => { writer.close(); f.db.close(); });
+  let searches = 0;
+  // Both candidate statements really run in SQLite. Only the moment of the writer's commit is controlled here.
+  const reader = { exec: sql => f.db.exec(sql), prepare(sql) {
+    const statement = f.db.prepare(sql);
+    if (!sql.includes('FROM main.memories_fts WHERE memories_fts MATCH ? LIMIT ?')) return statement;
+    return {all(...params) {
+      if (++searches === 2) writer.prepare("UPDATE memories SET status='superseded' WHERE id=?").run(ordinary);
+      return statement.all(...params);
+    }};
+  }};
+  const goal = 'Investigate RIVER_WRITE_364\nInspect amber semaphore';
+  const pick = db => selectTaskRecall(db, goal, 'synthetic', {forRun:true,asOf:20}).map(row => row.id);
+  assert.deepEqual(pick(reader), [exact, ordinary]);
+  assert.equal(searches, 2);
+  assert.deepEqual(pick(f.db), [exact]);
+});
+
+test('multiple short-Han clauses share one physical fallback probe', t => {
+  const f = isolated(t);
+  t.after(() => f.db.close());
+  const release = f.seed('部署 回滚 前检查上一个制品');
+  const cache = f.seed('缓存 清理 前检查服务落盘');
+  let probes = 0;
+  const reader = { exec: sql => f.db.exec(sql), prepare(sql) {
+    if (sql === 'SELECT id FROM main.memories LIMIT ?') probes++;
+    return f.db.prepare(sql);
+  }};
+  const rows = selectTaskRecall(reader, '排查 部署 回滚\n检查 缓存 清理', 'synthetic', {forRun:true,asOf:20});
+  assert.deepEqual(rows.map(row => row.id), [release, cache]);
+  assert.equal(probes, 1);
 });

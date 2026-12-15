@@ -31,21 +31,47 @@ export async function retrieveWithIntent(db, prompt, projectKey, config, options
   return retrieveMemories(db, prompt, projectKey, config, options);
 }
 
+export const TASK_QUERY_MAX_BYTES = 16 * 1024;
 const codeCue = /\b[A-Z][A-Z0-9]{1,}(?:_[A-Z0-9]+)+\b/g;
+const taskAction = /^(?:(?:please\s+)?(?:fix|debug|investigate|check|review|inspect|find|locate|diagnose)\b|请?(?:检查|排查|修复|调试|复核|查找|定位))/iu;
+const listPrefix = /^(?:[-+*]|\d+[.)])\s+/u;
 
-function edgeLines(text) {
-  const firstBreak = text.indexOf('\n');
-  const lastBreak = text.lastIndexOf('\n');
-  const first = firstBreak < 0 ? text : text.slice(0,firstBreak);
-  const last = text.slice(lastBreak + 1);
-  return [...new Set([first,last].filter(line => line.length <= 2000).map(line => line.trim()).filter(Boolean))];
+function taskClauses(text, forRun) {
+  // Cheap reject before UTF-8 measurement of a potentially huge TUI paste.
+  if (text.length > TASK_QUERY_MAX_BYTES || Buffer.byteLength(text) > TASK_QUERY_MAX_BYTES) return null;
+  const actions = new Set();
+  let fence = '';
+  let first = '';
+  let last = '';
+  for (const raw of text.split('\n')) {
+    const line = raw.trim().replace(listPrefix, '');
+    if (line.startsWith('>')) continue;
+    const delimiter = /^(`{3,}|~{3,})(.*)$/u.exec(line);
+    if (fence) {
+      if (delimiter && delimiter[1][0] === fence[0] && delimiter[1].length >= fence.length && !delimiter[2]) fence = '';
+      continue;
+    }
+    if (delimiter) { fence = delimiter[1]; continue; }
+    if (!line || /^#{1,6}(?:\s|$)/u.test(line) || CONTINUATION.test(line)) continue;
+    if (taskAction.test(line)) {
+      const action = line.replace(taskAction, '').trim();
+      if (action && !CONTINUATION.test(action)) actions.add(action);
+      if (actions.size > 4) return null;
+    } else {
+      if (!first) first = line;
+      last = line;
+    }
+  }
+  const cues = actions.size ? [...actions] : forRun && first ? [[...new Set([first, last])].join('\n')] : [];
+  return cues.map(cue => ({
+    identifiers: [...new Set((cue.match(codeCue) ?? []).filter(id => id.length <= 80))].slice(0, 4),
+    words: applicableWords(cue.replace(codeCue, ' '))
+  }));
 }
 
 export function selectTaskRecall(db, text, projectKey, { forRun, asOf } = {}) {
-  const cues = edgeLines(text.trim()).filter(line => forRun || REQUEST.test(line)).join('\n');
-  const identifiers = [...new Set((cues.match(codeCue) ?? []).filter(id => id.length <= 80))].slice(0,4);
-  const words = forRun ? applicableWords(cues.replace(codeCue,' ')) : [];
-  return selectApplicableMemories(db,{projectKey,identifiers,words,forRun,asOf});
+  const clauses = taskClauses(text, forRun);
+  return clauses === null ? null : selectApplicableMemories(db, {projectKey, clauses, forRun, asOf});
 }
 
 export function augmentApplicableRecall(db, text, projectKey, config, retrieval) {

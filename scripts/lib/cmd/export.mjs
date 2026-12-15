@@ -1,6 +1,4 @@
-import { selectTaskRecall } from '../recall-intent.mjs';
-
-const TASK_QUERY_MAX_BYTES = 16 * 1024;
+import { selectTaskRecall, TASK_QUERY_MAX_BYTES } from '../recall-intent.mjs';
 
 export async function readTaskQuery(input) {
   const chunks = [];

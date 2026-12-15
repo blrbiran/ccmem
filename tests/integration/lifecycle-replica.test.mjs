@@ -138,7 +138,7 @@ test('a correction to one fact does not compete with another fact in the same pr
   {kind:'assert',fact:'access-hours',content:'Use morning hours for SHELF_HOURS_822.'},next], fixture => {
   const {replica,other,begin,advance,full} = fixture;
   appendFileSync(replica.source,full);
-  replica.consume({...begin,through:advance.through},replica.credential);
+  assert.doesNotThrow(() => replica.consume({...begin,through:advance.through},replica.credential));
   replica.consume({stream,from:advance.through,through:full.length},replica.credential);
   assert.deepEqual(cmdTaskMemoryExport(other,{projectKey:stream.project,query:'Inspect SHELF_ORDER_821',asOf}).memories.map(row => row.content),[next.content]);
   assert.deepEqual(cmdTaskMemoryExport(other,{projectKey:stream.project,query:'Inspect SHELF_HOURS_822',asOf}).memories.map(row => row.content),['Use morning hours for SHELF_HOURS_822.']);

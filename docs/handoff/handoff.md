@@ -64,7 +64,14 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-15（Orca 会话 `c4f74d`）—— #694 共用复合任务选择，无默认切换
+### 1.最新 2026-12-15（Orca 会话 `0e0391`）—— #694 交互词法替代；#701 本地投递诊断
+
+- 主题行 `feat(memory): qualify an interactive recall replacement (#694)`、`fix(admin): distinguish local delivery from provider cache (#701)`、`fix(memory): isolate replacement delivery from bookkeeping failures (#694)`。现有 `retrieval.applicable.enabled:true` 且 `mode:"replace"` 才整条替代旧交互检索；只开 enabled 仍是旧补充。替代以同一快照与 `asOf` 绑定当前稳定区和动态词法选择；选中但已交付的稳定项不占动态名额。超限/拒判不回旧检索；文件可写时清旧动态，写失败或硬超时不冒充已清。冻结失败走原诊断。交付不被辅助记账拒绝吞掉；注入观察与反馈一起回滚，空 bounded-inline 启动回执取代上一条。候选开关缺省不启，不合 025、无新增 embedding/写路径、不改 Orca/ccloop wire 与冻结包。`replacement-v1` 合成回放共用规划和选择，不用历史猜「继续」。
+- 设计、独立规格审阅处置及计划见 `docs/superpowers/{specs/2026-12-15-recall-replacement-design.md,plans/2026-12-15-recall-replacement.md}`。最终独立复审的交付、冻结、时钟及缩进问题用真 hook/SQLite 见红后修；低风险余项是 `diagnose --config` 可能将新 opt-in 键列为未知。最终克隆八条原变异与七条复审变异各打红自己的可执行断言；还原两种 diff 都为 0 B。原始证据在具名工作树 `694-recall-replacement-0e0391` 的本轮 ledger 同目录。最终产品锚点 `fix(memory): isolate replacement delivery from bookkeeping failures (#694)` 的复审冻结候选在 Node 24.22.3 按 `TMPDIR=/tmp CCMEM_INSTALL_NODE_PATH=<node24> npm test -- --test-concurrency=1 --test-reporter=spec` 1,911 过、0 跳、exit 0（`reviewed-gate.log`）；合后独立 clone 的日志为 `merged-gate.log`，不可从候选反推。
+- Node 22.23.4 真 CLI＋Orca `produceMemoryBundle` 的合成配对保持离题无包、更新后新包只见新、旧包与只读库字节不变；真实 v1 `orca-correction upsert` 的迟到旧输入可覆盖新值。隔离 `node correction-ownership-probe.mjs <冻结候选>` 用真 `consumeOwnedWrite` 和 supersede 验事务回执、故障回滚、重试、来源变更、跨 scope、旧凭据和旧 revision 拒写；临时 receipt 不进生产，不证明旧写者排他。#656 保同步、#686 候选原样；#698/#703/#704 先走认证增量来源与接纳。#695 不搬库、#702 不建 wiki、#705 不删活路径。
+- #696/#697 有合成 A/B 和入口回放，不是私有质量门，仍须具名来源和落盘目录，分 hook/Orca 两组。大可见范围短词仍会拒判，不能用大 LIMIT 冒充完整；作用域 seek 的候选不能解决真正大的可见池。#701 `diagnose --injections` 人读版只报本地投递和 `provider cache: unmeasured`，JSON 不变；无已合格隔离 runner、无缓存/付费或实际安装。不改默认开关，不搬库，不上线。
+
+### 1.上一轮 2026-12-15（Orca 会话 `c4f74d`）—— #694 共用复合任务选择，无默认切换
 
 - `feat(memory): share a bounded compound-task recall decision (#694)` 与复审修正已快进本地 main。现有 opt-in TUI 补充、确认目标导出和 applicable 回放共用受限查询计划、SQLite 同一读快照和分句轮转去重。中段显式任务、彼此独立的精确与普通证据不再互相吞掉；引用、围栏、标题、文件名与换行不冒充动作。不能判完仍具名 unavailable，不把局部候选冒充完整。TUI 仍只补一条，Orca 最多六条并保留其标签资格。没有新 flag、默认改动、schema 025、embedding 调用或既有判据改写。设计与计划见 `docs/superpowers/{specs,plans}/2026-12-15-shared-task-recall-policy*`。
 - **门**：以 `fix(memory): keep recall clauses out of excerpts and preserve file names (#694)` 产品树，Node 24.22.3 `TMPDIR=/tmp CCMEM_INSTALL_NODE_PATH=<该 Node> npm test -- --test-concurrency=1 --test-reporter=spec` 在冻结候选与实际合后 main 的独立 clone 各 **1,897 过／0 红／0 跳，exit 0**。Node 22.23.4 同树八文件定向 57 过（`sh scripts/run-tests.sh --test-concurrency=1 --test-reporter=spec tests/integration/{applicable-memory,recall-intent-hook,eval-replay,recall-score-evidence,eval-query-vector-seam,applicable-memory-lifecycle,bounded-inline-injection,run-memory-export}.test.mjs`）。旧码 9 条先红，独立复审另见文件名前缀、换行和 Setext 标题三红后绿；尾点处理改为一次后向扫描，不宣称线上提速。最终 17 条具名 clone 变异各见断言红、复原双 diff 0 B。第一次全门保留 3 红：候选 clone 落在 `node_modules`，Node 拒 OMP/pi 的 TS type stripping；同一树在普通路径定点 39/39，最终普通路径整门见上。第一遍围栏长度变异未打红保留，拆开负例后最终见红。原始门和变异在 `.worktrees/694-policy-qualification-20261215/`。
@@ -524,7 +531,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-15，会话 `c4f74d`：#694 共用复合任务选择；实际 CLI 私有配对见 §1，不改 Orca 冻结包、pin 或默认 unary。#701 隔离正控未获资格，未测 cache；作用域索引不合 025。#686 保留原磁盘候选及恢复阻断，#656 保同步。#646 V2 与默认完整列表分开，#678 从迟到写接。#635/#661/#693 等 verdict，#662 只读、#593 不应用 stash。详 §1 与 Orca §3 最新。
+- 2026-12-15，会话 `0e0391`：#694 词法替代与真实 CLI 配对见 §1，不改 Orca 冻结包、pin 或默认 unary。#701 仅纠正诊断，隔离正控仍未获资格。#686 保留磁盘候选及恢复阻断，#656 保同步。#646 V2 与默认列表分开，#678 从迟到写接。#635/#661/#693 等 verdict，#662 只读、#593 不应用 stash。详 §1 与 Orca §3 最新。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

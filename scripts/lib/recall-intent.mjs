@@ -46,6 +46,7 @@ function taskClauses(text, forRun, replacement) {
   let last = '';
   const lines = text.split(/\r\n|[\r\n\u{2028}\u{2029}]/u);
   for (let i = 0; i < lines.length; i++) {
+    if (replacement && /^(?: {4}| {0,3}\t)/u.test(lines[i])) continue;
     const line = lines[i].trim().replace(listPrefix, '');
     if (line.startsWith('>')) continue;
     const delimiter = /^(`{3,}|~{3,})(.*)$/u.exec(line);
@@ -58,7 +59,7 @@ function taskClauses(text, forRun, replacement) {
       fence = delimiter[1];
       continue;
     }
-    if (replacement && (/^(?: {4}|\t)/u.test(lines[i]) || /^["'“‘「『`]/u.test(line))) continue;
+    if (replacement && /^["'“‘「『`]/u.test(line)) continue;
     if (!line || /^#{1,6}(?:\s|$)/u.test(line) || CONTINUATION.test(line)) continue;
     if (/^(?:=+|-+)$/u.test(lines[i + 1]?.trim() ?? '')) { i++; continue; }
     if (taskAction.test(line)) {

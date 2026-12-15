@@ -154,13 +154,13 @@ export async function handleSessionStart(hookData) {
       return { additionalContext: '' };
     }
 
-    if (!frozen) upsertSessionContext(db, hookData.session_id, projectKey, attribution);
+    if (!replace && !frozen) upsertSessionContext(db, hookData.session_id, projectKey, attribution);
 
     let notice = null;
     let inlineStable = '';
+    let injectedIds = [];
     if (useFileBased) {
       cleanupStaleContextFiles(hookData.cwd, hookData.session_id);
-      let injectedIds = [];
       // A backend switch waiting for the human's approval leads the file: the
       // daemon is headless, so this is where the ask gets seen (spec §5.5).
       try {
@@ -181,16 +181,27 @@ export async function handleSessionStart(hookData) {
           process.stderr.write(`ccmem: context file write failed (${error.message})\n`);
         }
       }
-      // Only the rows that landed in the file count as injected.
-      if (hookData.session_id && injectedIds.length && !disableScopeIsolation && !frozen) {
-        writeRecentInjection(db, hookData.session_id, 0, 'session_start', injectedIds, null, storableAgent(attribution));
-      }
-    } else if (hookData.session_id && stableContext && !disableScopeIsolation && !frozen) {
-      const injectedIds = replacementStable?.ids ?? [...new Set(rows.flatMap((row) => parseMemberIds(row.member_ids)))];
-      writeRecentInjection(db, hookData.session_id, 0, 'session_start', injectedIds, null, storableAgent(attribution));
+    } else if (stableContext) {
+      injectedIds = replacementStable?.ids ?? [...new Set(rows.flatMap((row) => parseMemberIds(row.member_ids)))];
     }
 
+    // A successful bounded-inline start supersedes the prior receipt even when empty.
+    const recordStart = () => {
+      if (hookData.session_id && !disableScopeIsolation && (injectedIds.length || (replace && inlineBounded))) {
+        writeRecentInjection(db, hookData.session_id, 0, 'session_start', injectedIds, null, storableAgent(attribution));
+      }
+    };
     if (!frozen) {
+      if (replace) {
+        try {
+          recordStart();
+          upsertSessionContext(db,hookData.session_id,projectKey,attribution);
+        } catch {
+          process.stderr.write('ccmem: replacement session bookkeeping unavailable\n');
+        }
+      } else {
+        recordStart();
+      }
       try {
         runSessionStartMiniPrelude(db);
       } catch {}

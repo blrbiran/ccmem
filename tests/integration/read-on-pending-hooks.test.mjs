@@ -142,6 +142,26 @@ test('UserPromptSubmit whose code reads a pending column: the previous context f
   assert.match(line?.error ?? '', /schema migration required/);
 });
 
+test('review replacement: a failed notice read on a frozen store withdraws the old context', t => {
+  const copy = scriptsCopy(t);
+  const {root,project} = frozenStore(t);
+  const db = new DatabaseSync(path.join(root,'global.db'));
+  db.exec('DROP TABLE llm_switch_proposals');
+  db.close();
+  writeFileSync(path.join(root,'config.json'),JSON.stringify({embedding:{enabled:false},retrieval:{applicable:{enabled:true,mode:'replace'}}}));
+  const file=getContextFilePath(project,SESSION);
+  mkdirSync(path.dirname(file),{recursive:true});
+  writeFileSync(file,'prior private fixture context\n');
+  const before=dbBytes(root);
+  const out=runHook(copy,root,'prompt-submit',{session_id:SESSION,cwd:project,prompt:`Inspect ${SEED_WORD} deploys`});
+  assert.equal(out.status,0,out.stderr);
+  assert.equal(JSON.parse(out.stdout).hookSpecificOutput.additionalContext,'');
+  const metric=metricsLines(root).find(entry=>entry.hook==='prompt_submit');
+  assert.match(metric?.error ?? '',/schema migration required/);
+  assert.equal(readFileSync(file,'utf8').trim(),'<!-- ccmem: no relevant memories -->');
+  assertDbUnchanged(before,dbBytes(root));
+});
+
 test('a non-SQLite error while frozen is not blamed on the migration (spec §6 T7, R-N4)', (t) => {
   const copy = scriptsCopy(t);
   const { root, project } = frozenStore(t);

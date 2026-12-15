@@ -10,7 +10,7 @@ import {
   writeFileSync
 } from 'node:fs';
 import path from 'node:path';
-import { INJECTABLE_WHERE } from './injectable.mjs';
+import { INJECTABLE_WHERE, injectableWhere } from './injectable.mjs';
 import { renderRetrievedBlock, renderStableContext } from './render.mjs';
 
 const CONTEXT_DIR = '.ccmem';
@@ -233,10 +233,10 @@ export function selectStableRows(db, projectKey, { disableScopeIsolation = false
       `SELECT id, scope, content, pinned
        FROM memories
        WHERE id IN (SELECT value FROM json_each(?))
-       ${INJECTABLE_WHERE}
+       ${strictScope ? injectableWhere('',{bindAsOf:true}) : INJECTABLE_WHERE}
        ${strictScope ? `AND ((scope = 'global' AND project_key IS NULL) OR (scope = 'project' AND project_key = ?))
-       AND created_at <= ? AND (expires_at IS NULL OR expires_at > ?)` : ''}`
-    ).all(JSON.stringify(ids), ...(strictScope ? [projectKey,asOf,asOf] : [])).map((row) => [row.id, row])
+       AND created_at <= ?` : ''}`
+    ).all(JSON.stringify(ids), ...(strictScope ? [asOf,projectKey,asOf] : [])).map((row) => [row.id, row])
   );
   return ids.map((id) => byId.get(id)).filter(Boolean);
 }

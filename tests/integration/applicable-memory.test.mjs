@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { ensureSchema } from '../../scripts/lib/db.mjs';
-import { getContextFilePath } from '../../scripts/lib/context-file.mjs';
+import { getContextFilePath, selectStableRows } from '../../scripts/lib/context-file.mjs';
 import { selectTaskRecall } from '../../scripts/lib/recall-intent.mjs';
 
 const cli = fileURLToPath(new URL('../../scripts/cli.mjs', import.meta.url));
@@ -170,6 +170,78 @@ test('a zero replacement budget disables dynamic delivery, not stable delivery',
   const answer = runTurn(f,'Investigate RIVER_WRITE_364').file;
   assert.ok(answer.includes('Stable fixture convention survives zero dynamic budget'));
   assert.ok(!answer.includes(current));
+});
+
+function startReplacement(f, session_id = 'replacement-turn') {
+  return json(f.run(hook,['session-start','--agent','claude-code'],JSON.stringify({session_id,cwd:f.cwd})));
+}
+
+test('review replacement: failed feedback rolls back the receipt but does not swallow inline recall', t => {
+  const f = isolated(t);
+  f.seed(current);
+  f.db.exec(`CREATE TRIGGER no_feedback BEFORE INSERT ON memory_feedback BEGIN SELECT RAISE(ABORT, 'fixture feedback refusal'); END`);
+  f.db.close();
+  replacementConfig(f,{inline:true});
+  const {output,reply} = runTurn(f,'Inspect RIVER_WRITE_364');
+  const db=new DatabaseSync(f.path);
+  try {
+    assert.match(output.hookSpecificOutput.additionalContext,/RIVER_WRITE_364/);
+    assert.match(reply.stderr,/replacement recall bookkeeping unavailable/);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM recent_injections').get().n,0);
+  } finally { db.close(); }
+});
+
+test('review replacement: a refused session observation cannot retain dynamic content from the previous turn', t => {
+  const f = isolated(t);
+  f.seed(current);
+  f.db.close();
+  replacementConfig(f);
+  assert.ok(runTurn(f,'Inspect RIVER_WRITE_364').file.includes(current));
+  const db=new DatabaseSync(f.path);
+  db.exec(`CREATE TRIGGER no_session BEFORE UPDATE ON session_context BEGIN SELECT RAISE(ABORT, 'fixture session refusal'); END`);
+  db.close();
+  startReplacement(f);
+  assert.doesNotMatch(readFileSync(getContextFilePath(f.cwd,'replacement-turn'),'utf8'),/RIVER_WRITE_364/);
+});
+
+test('review replacement: an empty repeated inline start replaces the preceding stable receipt', t => {
+  const f = isolated(t);
+  const id=f.seed(current);
+  stableMembers(f,id);
+  f.db.close();
+  replacementConfig(f,{inline:true});
+  assert.match(startReplacement(f).hookSpecificOutput.additionalContext,/RIVER_WRITE_364/);
+  const db=new DatabaseSync(f.path);
+  const update=db.prepare("UPDATE injection_cache SET member_ids=? WHERE scope='global'");
+  update.run('[]');
+  assert.doesNotMatch(startReplacement(f).hookSpecificOutput.additionalContext,/RIVER_WRITE_364/);
+  update.run(JSON.stringify([id]));
+  db.close();
+  assert.match(runTurn(f,'Inspect RIVER_WRITE_364').output.hookSpecificOutput.additionalContext,/RIVER_WRITE_364/);
+});
+
+test('review replacement: stable and dynamic validity use the same supplied instant', t => {
+  const f = isolated(t);
+  const id=f.seed(current,{expiry:21});
+  stableMembers(f,id);
+  try {
+    assert.deepEqual(selectStableRows(f.db,'fixture',{strictScope:true,asOf:20}).map(row=>row.id),[id]);
+    assert.deepEqual(selectStableRows(f.db,'fixture',{strictScope:true,asOf:21}).map(row=>row.id),[]);
+  } finally { f.db.close(); }
+});
+
+test('review replacement: an indented code fence cannot hide a subsequent real task', t => {
+  const f = isolated(t);
+  f.seed(current); f.db.close(); replacementConfig(f);
+  assert.match(runTurn(f,'    ```\n\nInspect RIVER_WRITE_364').file,/RIVER_WRITE_364/);
+});
+
+test('review replacement: tabs advance indentation to a code block, not a user task', t => {
+  const f = isolated(t);
+  f.seed(current); f.db.close(); replacementConfig(f);
+  const answer=runTurn(f,'   \tInspect RIVER_WRITE_364');
+  assert.doesNotMatch(answer.file,/RIVER_WRITE_364/);
+  assert.match(runTurn(f,'Inspect RIVER_WRITE_364').file,/RIVER_WRITE_364/);
 });
 
 test('ranked export limits only current, scoped, literally evidenced rows and never reads config', t => {

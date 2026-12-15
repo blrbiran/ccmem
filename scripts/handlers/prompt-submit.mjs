@@ -1,5 +1,5 @@
 import { proposalNotice } from '../daemon/backend-state.mjs';
-import { openDb } from '../lib/db.mjs';
+import { openDb, runInTransaction } from '../lib/db.mjs';
 import { inferPositiveFeedback, inferPrevTurnOutcome } from '../lib/feedback.mjs';
 import { loadConfig, replacementRecallEnabled } from '../lib/config.mjs';
 import { boundedInlineContext, buildStableSection, clearContextFile, contextFileName, selectStableRows, writeContextFile } from '../lib/context-file.mjs';
@@ -151,7 +151,13 @@ export async function handlePromptSubmit(hookData, deps = {}) {
           try {
             notice = proposalNotice(db);
           } catch (error) {
-            if (!replace && frozen && error?.errcode !== undefined) throw error;
+            if (frozen && error?.errcode !== undefined) {
+              if (replace) {
+                try { clearContextFile(hookData.cwd,hookData.session_id); }
+                catch { process.stderr.write('ccmem: replacement context clear failed\n'); }
+              }
+              throw error;
+            }
             process.stderr.write(replace ? 'ccmem: llm proposal lookup unavailable\n' : `ccmem: llm proposal lookup failed (${error.message})\n`);
           }
         }
@@ -189,7 +195,7 @@ export async function handlePromptSubmit(hookData, deps = {}) {
       }
     }
 
-    if (hookData.session_id && injectedRows.length && !disableScopeIsolation && !frozen) {
+    const recordInjection = () => {
       const injectedIds = injectedRows.map((row) => row.id);
       const promptIdx = getNextPromptIdx(db, hookData.session_id);
       writeRecentInjection(
@@ -219,6 +225,14 @@ export async function handlePromptSubmit(hookData, deps = {}) {
           recorded_at
         ) VALUES (?, 'user_prompt_submit', ?, 'unknown', ?, ?)`
       ).run(hookData.session_id, JSON.stringify(injectedIds), agent, Date.now());
+    };
+    if (hookData.session_id && injectedRows.length && !disableScopeIsolation && !frozen) {
+      if (replace) {
+        try { runInTransaction(db,recordInjection); }
+        catch { process.stderr.write('ccmem: replacement recall bookkeeping unavailable\n'); }
+      } else {
+        recordInjection();
+      }
     }
 
     if (useFileBased) {

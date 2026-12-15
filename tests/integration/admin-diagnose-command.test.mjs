@@ -988,8 +988,13 @@ test('cli admin diagnose --injections prints injection observability summary', a
   assert.match(output, /Volume/);
   assert.match(output, /Top 10 most injected/);
   assert.match(output, /Low-quality injections/);
-  assert.match(output, /Cache efficiency \(v0\.10 file-based injection\)/);
-  assert.match(output, /injection mode:\s+file-based/);
+  // Ruling: Orca session 0e0391 authorized necessary criteria changes. These
+  // hook counters show local delivery, not a provider cache measurement.
+  assert.match(output, /Local context delivery/);
+  assert.match(output, /additionalContext empty:/);
+  assert.match(output, /context file writes:/);
+  assert.match(output, /provider cache:\s+unmeasured/);
+  assert.doesNotMatch(output, /cache impact:/);
   assert.match(output, /Never injected \(30d, active\): 1 memories/);
   assert.match(output, new RegExp(`m${memA.id}`));
   assert.match(output, new RegExp(`m${memB.id}`));

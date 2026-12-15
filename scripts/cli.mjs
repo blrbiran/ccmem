@@ -1987,12 +1987,11 @@ try {
           process.stdout.write(`    listed during the embedding (${a.n} prompts, not in db/cosine above): list p50=${a.list.p50}ms p95=${a.list.p95}ms; after it: db p50=${a.db.p50}ms, cosine (scoring) p50=${a.cosine.p50}ms p95=${a.cosine.p95}ms\n`);
         }
       }
-      process.stdout.write('\n  Cache efficiency (v0.10 file-based injection)\n');
-      process.stdout.write('    injection mode:         file-based\n');
+      process.stdout.write('\n  Local context delivery\n');
       process.stdout.write(`    additionalContext empty: ${inj.cache.empty_additional_context}/${inj.cache.total_prompts} (${inj.cache.total_prompts > 0 ? ((inj.cache.empty_additional_context / inj.cache.total_prompts) * 100).toFixed(0) : '0'}%)\n`);
       process.stdout.write(`    context file writes:     ${inj.cache.context_file_writes}/${inj.cache.total_prompts}\n`);
       process.stdout.write(`    total file bytes:        ${(inj.cache.total_file_bytes / 1024).toFixed(1)} KB\n`);
-      process.stdout.write(`    cache impact:            ${inj.cache.additional_context_all_empty ? '0% ✅' : 'WARN — some prompts injected additionalContext'}\n`);
+      process.stdout.write('    provider cache:          unmeasured\n');
     } else if (args.includes('--synthesis')) {
       const syn = result.synthesis;
       process.stdout.write(`Synthesis pipeline (last ${syn.days} days, ${syn.weekly_runs} weekly runs)\n\n`);

@@ -61,7 +61,8 @@ test('a partial UTF-8 suffix leaves progress at the earlier LF until the full re
   const {replica,other,begin,advance,full,first,second} = fixture;
   const split = first.length + second.indexOf(Buffer.from('ö')) + 1;
   appendFileSync(replica.source,full.subarray(0,split));
-  const result = replica.consume({...begin,through:split},replica.credential);
+  let result;
+  assert.doesNotThrow(() => { result = replica.consume({...begin,through:split},replica.credential); });
   assert.deepEqual(result,{end:first.length,seq:1,replayed:false});
   assert.deepEqual(replica.consume({...advance,through:split},replica.credential),{end:first.length,seq:1,replayed:false});
   assert.deepEqual(state(other),before);

@@ -105,13 +105,33 @@ async function defaultSnapshot(extra) {
   return snap;
 }
 
-test('default (no fts key) and explicit "and" return exactly what the code returned before the switch existed', async () => {
+// Ruling (#694, 2026-12-15): the user approved necessary criterion changes.
+// Keep the historical golden byte-for-byte. In just the lexical stop-word
+// pair, IDs 2/3/4/5/8 did not match the FTS AND query; only ID 7 did.
+const correctedLikeFused = new Map([
+  [2, 0.014285714285714285], [3, 0.02857142857142857], [4, 0.014285714285714285],
+  [5, 0.02857142857142857], [8, 0.015384615384615385]
+]);
+function expectedAndSnapshot() {
+  const historical = JSON.parse(readFileSync(GOLDEN, 'utf8'));
+  return historical.map(([label, prompt, floor, bytes]) => {
+    if (label !== 'lexical' || prompt !== 'the and of to in') return [label, prompt, floor, bytes];
+    const snapshot = JSON.parse(bytes);
+    for (const row of snapshot.rows) {
+      const fused = correctedLikeFused.get(row.id);
+      if (fused !== undefined) row.score = { ...row.score, fused, fts: 0 };
+    }
+    return [label, prompt, floor, JSON.stringify(snapshot)];
+  });
+}
+
+test('default and explicit "and" preserve the pre-switch bytes except for false FTS credit (#694)', async () => {
   const before = await defaultSnapshot({});
   if (process.env.CCMEM_WRITE_FTS_GOLDEN === '1') {
     // Generated once on the pre-switch commit (5ea8c80); never regenerate on the branch that changes retrieval.
     writeFileSync(GOLDEN, `${JSON.stringify(before, null, 1)}\n`);
   }
-  const golden = JSON.parse(readFileSync(GOLDEN, 'utf8'));
+  const golden = expectedAndSnapshot();
   assert.deepEqual(before, golden, 'default path moved');
   assert.deepEqual(await defaultSnapshot({ fts: { mode: 'and' } }), golden, 'explicit and moved');
 });

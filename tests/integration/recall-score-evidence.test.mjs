@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ensureSchema } from '../../scripts/lib/db.mjs';
 import { ftsSearch, retrieveMemories } from '../../scripts/lib/retrieval.mjs';
@@ -8,6 +11,11 @@ import { getProvider } from '../../scripts/lib/embedding/provider.mjs';
 import { vecToBlob } from '../../scripts/lib/embedding/cosine.mjs';
 
 const PROJECT = 'synthetic/signals';
+// Provider signature resolution consults the local store even with a frozen
+// query vector. Isolate it for direct node --test as well as the suite runner.
+const providerRoot = mkdtempSync(join(tmpdir(), 'ccmem-score-evidence-'));
+process.env.CCMEM_DATA_ROOT = providerRoot;
+test.after(() => rmSync(providerRoot, { recursive: true, force: true }));
 const PROMPT = 'amber semaphore';
 const config = {
   embedding: { enabled: false },
@@ -63,7 +71,7 @@ test('an empty FTS pool leaves valid LIKE candidates at zero FTS evidence', asyn
 });
 
 const hybrid = {
-  embedding: { enabled: true, provider: 'openai', openai_api_key: 'synthetic', openai_base_url: 'http://127.0.0.1:1', openai_model: 'text-embedding-3-small' },
+  embedding: { enabled: true, provider: 'openai', openai_api_key: 'synthetic', openai_base_url: 'http://127.0.0.1:1', openai_model: 'text-embedding-3-small', openai_dim: 3 },
   retrieval: { ...config.retrieval, like_fallback: { enabled: false } }
 };
 const vector = new Float32Array([1, 0, 0]);

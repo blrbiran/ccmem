@@ -462,7 +462,14 @@ export function selectApplicableMemories(db, { projectKey, clauses, forRun, asOf
 }
 
 const isShortHan = word => /^\p{Script=Han}{2}$/u.test(word);
-const applicableTokens = text => tokenize(text).map(word => word.replace(/\.+$/u, ''));
+function applicableTokens(text) {
+  return tokenize(text).map(word => {
+    // Inspect the suffix once; never retry a suffix regex at interior dots.
+    let end = word.length;
+    while (end > 0 && word.charCodeAt(end - 1) === 46) end--;
+    return word.slice(0, end);
+  });
+}
 
 /** Applicable-only punctuation normalization preserves interior dots and the legacy tokenizer. */
 export function applicableWords(text) {

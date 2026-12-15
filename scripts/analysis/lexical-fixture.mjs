@@ -2,6 +2,8 @@ import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { ensureSchema, hasUsableFts } from '../lib/db.mjs';
 import { retrieveWithIntent, selectTaskRecall } from '../lib/recall-intent.mjs';
+import { LIFECYCLE_FIXTURE_VERSION, replayLifecycleFixture } from './lifecycle-fixture.mjs';
+import { LifecycleFixtureError } from './lifecycle-replica.mjs';
 
 export const EVAL_USAGE = 'ccmem eval replay --bundle <synthetic-json> --json';
 const MAX_BYTES = 1024 * 1024;
@@ -117,12 +119,23 @@ export async function runFixtureReplay(args, io = process) {
   }
   try {
     const bundle = readFixture(args[2]);
-    validate(bundle);
-    const result = await replay(bundle);
+    let result;
+    if (bundle?.version === LIFECYCLE_FIXTURE_VERSION) {
+      const inheritedFts = process.env.CCMEM_DISABLE_FTS5;
+      try {
+        delete process.env.CCMEM_DISABLE_FTS5;
+        result = replayLifecycleFixture(bundle);
+      } finally {
+        if (inheritedFts !== undefined) process.env.CCMEM_DISABLE_FTS5 = inheritedFts;
+      }
+    } else {
+      validate(bundle);
+      result = await replay(bundle);
+    }
     io.stdout.write(`${JSON.stringify(result)}\n`);
     return result.passed ? 0 : 1;
   } catch (error) {
-    if (!(error instanceof InvalidFixture)) throw error;
+    if (!(error instanceof InvalidFixture || error instanceof LifecycleFixtureError)) throw error;
     io.stderr.write(`ccmem: E_EVAL_BUNDLE: ${error.message}\n`);
     return 2;
   }

@@ -1,3 +1,4 @@
+import { writeMemoryRow } from '../memory-row.mjs';
 import { writeAudit } from '../audit.mjs';
 import { loadConfig } from '../config.mjs';
 import { findNearDuplicate } from '../dedup.mjs';
@@ -150,73 +151,33 @@ export async function insertMemory(db, {
       expireReason = 'default_ttl';
     }
   }
-  let result;
-  try {
-    result = db.prepare(
-      `INSERT INTO memories (
-        scope,
-        project_key,
-        type,
-        content,
-        temporal_type,
-        expires_at,
-        expire_reason,
-        summary_meta,
-        embedding,
-        embedding_sig,
-        pinned,
-        source,
-        trust_score,
-        consolidation_depth,
-        parent_ids,
-        status,
-        tags,
-        decay_status,
-        quarantined_at,
-        last_touched_at,
-        origin_agent,
-        session_id,
-        transcript_path,
-        created_at,
-        updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      resolvedScope,
-      resolvedProjectKey,
-      resolvedType,
-      content,
-      resolvedTemporalType,
-      expiryAt,
-      expireReason,
-      resolvedSummaryMeta,
-      embedding,
-      embeddingSig,
-      Number(pinned) ? 1 : 0,
-      source,
-      trustScore,
-      resolvedDepth,
-      resolvedParentIds,
-      status,
-      JSON.stringify(resolvedTags),
-      resolvedDecayStatus,
-      resolvedQuarantinedAt,
-      touchedAt,
-      originAgent ?? null,
-      typeof provenance?.sessionId === 'string' && provenance.sessionId ? provenance.sessionId : null,
-      typeof provenance?.transcriptPath === 'string' && provenance.transcriptPath ? provenance.transcriptPath : null,
-      now,
-      now
-    );
-  } catch (error) {
-    error.ccmemInsertFailure = true;
-    throw error;
-  }
-
-  if (Number(result.changes) !== 1) {
-    throw Object.assign(new Error('ccmem: memory insert did not write a row'), { code: 'CCMEM_NO_INSERT' });
-  }
-
-  const id = Number(result.lastInsertRowid);
+  const id = writeMemoryRow(db, {
+    scope: resolvedScope,
+    project_key: resolvedProjectKey,
+    type: resolvedType,
+    content,
+    temporal_type: resolvedTemporalType,
+    expires_at: expiryAt,
+    expire_reason: expireReason,
+    summary_meta: resolvedSummaryMeta,
+    embedding,
+    embedding_sig: embeddingSig,
+    pinned: Number(pinned) ? 1 : 0,
+    source,
+    trust_score: trustScore,
+    consolidation_depth: resolvedDepth,
+    parent_ids: resolvedParentIds,
+    status,
+    tags: JSON.stringify(resolvedTags),
+    decay_status: resolvedDecayStatus,
+    quarantined_at: resolvedQuarantinedAt,
+    last_touched_at: touchedAt,
+    origin_agent: originAgent ?? null,
+    session_id: typeof provenance?.sessionId === 'string' && provenance.sessionId ? provenance.sessionId : null,
+    transcript_path: typeof provenance?.transcriptPath === 'string' && provenance.transcriptPath ? provenance.transcriptPath : null,
+    created_at: now,
+    updated_at: now
+  });
   rebuildInjectionCache(db, resolvedScope === 'global' ? null : resolvedProjectKey);
 
   if (resolvedDecayStatus === 'quarantine') {

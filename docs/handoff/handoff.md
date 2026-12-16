@@ -552,7 +552,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-16，会话 `26bcf944`：Orca #694 A 已快进本地 main：从同一确定 Git 对象取闭合、原决定和最后落地选择；保公共列表、既有 v1、冻结包及默认 unary。真 v1 用合成库配对，本仓产品零改动。另用本仓现有 CLI 对私有副本验证：把 schema 标记从 24 模拟提升到 124，旧 `upsert` 仍能替代、`withdraw` 仍能归档（`/tmp/orca694-legacy-admission-mpp16w3n/result.json`）；版本号不是撤权。B 仍缺来源顺序、持久接纳、旧入口及通用 `revert` 排他；旧覆盖／丢回执无恢复未修，不开第二 writer。#656 保同步，#686 独立，#635/#661/#693 等脱敏 verdict。前轮离线见证见 §1，Pi、私有质量、真实投递及 cache 边界不变。详 Orca §3 最新及 `2026-12-16-landed-decision-publication-design.md`。
+- 2026-12-17，会话 `93b2c0`：Orca #694 A 的固定 Git 源、既有 v1、冻结包和默认 unary 不变。取前轮已在 main 的 v1 真实命令，对九个合成库做离线验证；按行围栏确能拒所测旧 `upsert`／`withdraw`，且无关键可写。但旧 `save --replaces` 对受管行 exit 1 后，另一连接及真 `export --json --current-for-run` 仍看见新普通行和旧纠正同时存活。判定原行围栏不足，不接 B、不启第二 writer；旧 `revert`、旧句柄、维护、正式回退未证。前轮的 schema 24→124 仍可写的反例也成立。先设计旧写权与可见性一起收口；#656 保同步、#686 独立、#635/#661/#693 等脱敏 verdict。详 Orca `docs/research/2026-12-17-correction-writer-negative-qualification.md`、最新交接。本仓仅该交接，无真实库、安装、服务、默认或 provider/cache 操作。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

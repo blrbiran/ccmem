@@ -34,11 +34,13 @@ function validateEvent(event, seq) {
     requireFixture(objectWith(event,['kind','text']) && text(event.text,8192), 'invalid other event');
     return;
   }
-  const replace = event?.kind === 'replace';
-  requireFixture((replace || event?.kind === 'assert') &&
-    objectWith(event,replace ? ['kind','fact','content','previous'] : ['kind','fact','content']) &&
-    typeof event.fact === 'string' && FACT_KEY.test(event.fact) && text(event.content,500) &&
-    (!replace || (Number.isSafeInteger(event.previous) && event.previous > 0 && event.previous < seq)), 'invalid fact event');
+  const kind = event?.kind;
+  const revert = kind === 'revert';
+  const hasPrevious = revert || kind === 'replace';
+  const keys = ['kind','fact',...(revert ? [] : ['content']),...(hasPrevious ? ['previous'] : [])];
+  requireFixture((hasPrevious || kind === 'assert') && objectWith(event,keys) &&
+    typeof event.fact === 'string' && FACT_KEY.test(event.fact) && (revert || text(event.content,500)) &&
+    (!hasPrevious || (Number.isSafeInteger(event.previous) && event.previous > 0 && event.previous < seq)), 'invalid fact event');
 }
 
 export function encodeLifecycleRecords(records) {
@@ -94,21 +96,31 @@ function decodeWindow(bytes) {
 
 function applyFact(db, {seq,event}, stream, asOf) {
   if (event.kind === 'other') return;
-  const current = db.prepare(`SELECT i.seq, i.memory_id FROM lifecycle_identity i
+  const current = db.prepare(`SELECT i.seq, i.memory_id, i.kind, i.previous FROM lifecycle_identity i
     JOIN memories m ON m.id = i.memory_id WHERE i.fact = ? AND m.scope = 'project'
     AND m.project_key = ? AND m.status = 'active' LIMIT 2`).all(event.fact,stream.project);
   requireFixture(event.kind === 'assert' ? current.length === 0 :
     current.length === 1 && current[0].seq === event.previous, 'unexpected current revision');
 
+  let content = event.content;
+  if (event.kind === 'revert') {
+    requireFixture(current[0].kind === 'replace', 'revert target is not a replacement');
+    const original = db.prepare(`SELECT m.content FROM lifecycle_identity i JOIN memories m ON m.id = i.memory_id
+      WHERE i.seq = ? AND i.fact = ? AND m.scope = 'project' AND m.project_key = ?
+      AND m.status = 'superseded' AND m.superseded_by = ?`).get(current[0].previous,event.fact,stream.project,current[0].memory_id);
+    requireFixture(original, 'replacement predecessor unavailable');
+    content = original.content;
+  }
   const id = writeMemoryRow(db, {
-    scope:'project', project_key:stream.project, type:'rule', content:event.content,
+    scope:'project', project_key:stream.project, type:'rule', content,
     temporal_type:null, expires_at:null, expire_reason:null, summary_meta:null, embedding:null, embedding_sig:null,
     pinned:0, source:'user_explicit', trust_score:1, consolidation_depth:0, parent_ids:null, status:'active', tags:'[]',
     decay_status:'active', quarantined_at:null, last_touched_at:asOf, origin_agent:null, session_id:stream.session,
     transcript_path:null, created_at:asOf, updated_at:asOf
   });
   if (current.length) supersedeInTxn(db,{oldId:current[0].memory_id,newId:id,by:'lifecycle-fixture'});
-  db.prepare('INSERT INTO lifecycle_identity (seq,fact,memory_id) VALUES (?,?,?)').run(seq,event.fact,id);
+  db.prepare('INSERT INTO lifecycle_identity (seq,fact,memory_id,kind,previous) VALUES (?,?,?,?,?)')
+    .run(seq,event.fact,id,event.kind,event.previous ?? null);
 }
 
 /** Isolated evaluator store. The controller owns the seal, never the consume request. */
@@ -132,7 +144,8 @@ export function openLifecycleReplica({stream, sourceBytes, asOf}) {
     db.exec(`CREATE TABLE lifecycle_progress (at_byte INTEGER NOT NULL, seq INTEGER NOT NULL);
       INSERT INTO lifecycle_progress VALUES (0,0);
       CREATE TABLE lifecycle_identity (
-        seq INTEGER PRIMARY KEY, fact TEXT NOT NULL, memory_id INTEGER UNIQUE NOT NULL REFERENCES memories(id));
+        seq INTEGER PRIMARY KEY, fact TEXT NOT NULL, memory_id INTEGER UNIQUE NOT NULL REFERENCES memories(id),
+        kind TEXT NOT NULL, previous INTEGER REFERENCES lifecycle_identity(seq));
       CREATE TABLE lifecycle_receipt (
         start_byte INTEGER NOT NULL, end_byte INTEGER NOT NULL, digest TEXT NOT NULL, seq INTEGER NOT NULL,
         PRIMARY KEY(start_byte,end_byte));`);

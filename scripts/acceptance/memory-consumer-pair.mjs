@@ -34,7 +34,8 @@ const stream = {project:'fixture.invalid/demo', session:'paired-qualification', 
 const earlier = 'Draw from amber bins for SHELF_ORDER_821.';
 const current = 'Draw from green bins for SHELF_ORDER_821.';
 const lines = encodeLifecycleRecords([{kind:'other',text:'z'.repeat(4200)},
-  {kind:'assert',fact:'sort',content:earlier}, {kind:'replace',fact:'sort',previous:2,content:current}]);
+  {kind:'assert',fact:'sort',content:earlier}, {kind:'replace',fact:'sort',previous:2,content:current},
+  {kind:'revert',fact:'sort',previous:3}]);
 const all = Buffer.concat(lines);
 const replica = openLifecycleReplica({stream,sourceBytes:all,asOf:1000});
 const configured = (ranked, dataRoot) => ({ ...env, CCMEM_DATA_ROOT:dataRoot,
@@ -54,8 +55,9 @@ try {
   assert(oldBundle.bundle?.text.includes(earlier));
   assert.equal(oldBundle.bundle.sha256,sha(oldBundle.bundle.text));
   const frozen = JSON.stringify(oldBundle);
-  writeFileSync(replica.source,all);
-  replica.consume({stream,from:oldEnd,through:all.length},replica.credential);
+  const correctedEnd = oldEnd + lines[2].length;
+  writeFileSync(replica.source,all.subarray(0,correctedEnd));
+  replica.consume({stream,from:oldEnd,through:correctedEnd},replica.credential);
   const snapshot = readFileSync(replica.database);
   const newBundle = await pack(true,dataRoot,'Inspect SHELF_ORDER_821');
   assert(newBundle.bundle?.text.includes(current));
@@ -63,6 +65,19 @@ try {
   assert.equal(newBundle.bundle.format,'ccloop-memory-v1');
   assert.equal(JSON.stringify(oldBundle),frozen);
   assert.deepEqual(readFileSync(replica.database),snapshot);
+
+  const frozenCorrected = JSON.stringify(newBundle);
+  writeFileSync(replica.source,all);
+  replica.consume({stream,from:correctedEnd,through:all.length},replica.credential);
+  const revertedSnapshot = readFileSync(replica.database);
+  const restored = await pack(true,dataRoot,'Inspect SHELF_ORDER_821');
+  assert.deepEqual(restored.bundle?.ids,[3]);
+  assert.equal(restored.bundle.text,oldBundle.bundle.text);
+  assert.equal(restored.bundle.sha256,sha(restored.bundle.text));
+  assert.equal(JSON.stringify(oldBundle),frozen);
+  assert.equal(JSON.stringify(newBundle),frozenCorrected);
+  assert.deepEqual(await pack(true,dataRoot,'Inspect UNRELATED_SORT_945'),{bundle:null});
+  assert.deepEqual(readFileSync(replica.database),revertedSnapshot);
 
   const fixtureRoot = join(root,'fixture'); mkdirSync(fixtureRoot,{mode:0o700});
   defineCfg(fixtureRoot,false);
@@ -132,7 +147,7 @@ try {
     correctEmpty:report.filter(row => !row.expectedUnavailable && row.gold.length === 0 && !row[arm].unavailable && row[arm].ids.length === 0).length,
     unavailable:report.filter(row => row[arm].unavailable).length
   }]));
-  console.log(JSON.stringify({node:process.version, frozenProducerBytes:true, currentRevisionAfterCorrection:true, readStoreUnchanged:true, stats, report},null,2));
+  console.log(JSON.stringify({node:process.version, frozenProducerBytes:true, currentRevisionAfterCorrection:true, distinctRevisionAfterRevert:true, readStoreUnchanged:true, stats, report},null,2));
 } finally {
   try { replica.close(); } finally { rmSync(root,{recursive:true,force:true}); }
 }

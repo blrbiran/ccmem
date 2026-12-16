@@ -48,6 +48,7 @@ test('the first reversal creates a new row with the exact previous value and rep
       [4,c.content,'superseded',5],[5,b.content,'active',null]]);
     assert.equal(after.audit.length,3);
     assert.equal(after.receipts.length,2);
+    assert.deepEqual({...after.progress},{at_byte:last.through,seq:5});
     assert.deepEqual(replica.consume(last,replica.credential),{...out,replayed:true});
     assert.deepEqual(state(other),after);
   });

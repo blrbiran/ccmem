@@ -64,7 +64,13 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-16（Orca 会话 `724800`）—— #694/#699：Pi 当前任务延续候选
+### 1.最新 2026-12-16（Orca 会话 `0531dc`）—— #694/#703：离线撤回产生新版本
+
+- `feat(eval): qualify reversal as a new memory revision (#694 #703)`、`test(eval): witness the reversal cursor from a second connection (#703)` 已在本地 main。复用 `ccmem-lifecycle-fixture-v1` 及其 owner-fenced SQLite 事务。A→B→无关 X→C，撤回 C 恢复 B 的内容为新行；历史 A/B/C 保留，X 不受影响。预期当前版本、同事实前驱、事务失败和回执重放各有判据，既有 fixtures 不变。设计 `docs/superpowers/specs/2026-12-16-correction-withdrawal-evidence-design.md` 独立复审后写同名计划并实现，独立代码复审补持久游标。
+- 门：以 `test(eval): witness the reversal cursor from a second connection (#703)` 的两份独立冻结候选／实际合后 clone，Node 24.22.3 `TMPDIR=/tmp CCMEM_INSTALL_NODE_PATH=<Node24> npm test -- --test-concurrency=1 --test-reporter=dot` 均 1,934 过、0 跳、exit 0。六条 clone 变异各见红、双 diff 0 B。Node 22.23.4／24.22.3 从 Orca 根经 `node --disable-warning=ExperimentalWarning --import tsx <ccmem>/scripts/acceptance/memory-consumer-pair.mjs <ccmem> <Orca>` 都确认撤回后的新包 ID、两个已生成包不变、离题空、读库不改；不是 A2 派发、真 provider 或缓存。
+- 生产 v1 的迟到覆盖未修：其 stdin 无权威源序，不能用进程锁、到达时间或可移动的 ref 补出顺序。续证来源、耐久接纳与 #656 旧入口排他；#686 保独立磁盘候选。Pi 1.7.0 公共扩展接口静态核实缺共同请求标识，原 #699 候选拒合不动。#696/#697 等两组具名私有输入与落盘目录；#700 改写、#701 新宿主及缓存、#704 生产自动整理未验。无换装、付费、迁移或默认变化。
+
+### 1.上一轮 2026-12-16（Orca 会话 `724800`）—— #694/#699：Pi 当前任务延续候选
 
 - 候选 `feature/694-task-lineage-724800`，主题 `feat(memory): bind Pi continuations to an observed active task (#694 #699)`：从 Pi 唯一匹配的交互输入绑定当前会话、目录、leaf，再有界向上取当前任务；旧分支、竞争输入、带图、编辑／压缩屏障或不明来源不猜。只在现有 `applicable.mode: replace`＋stock 文件投递时，给当轮有界隐藏回应；不会把由旧任务挑出的字节写进共享文件，不把 hook 返回说成模型读到。默认与其它宿主不变。设计先独立审、修订后写计划，均在候选 `docs/superpowers/` 下；审阅处置、红绿与验证见该树 `.superpowers/sdd/2026-12-16-pi-task-lineage/`。
 - Node 22.23.4 的现有真 CLI 与 Orca 合成配对两次同字节；较早的两版 Node 定向都绿。保留冻结门首跑的 13 个 `ERR_MODULE_NOT_FOUND`（最初把共享规则放在 `integrations/`，正好暴露复制 `scripts/` 的旧库和 warm fixture 不闭合），用 `fix(memory): keep continuation policy in the scripts runtime closure (#694)` 改模块归属，不改原判据。
@@ -546,7 +552,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-16，会话 `724800`：#694/#699 的 Pi 延续读取保留为候选，真实候选宿主运行需 Pi 包具名授权；真 CLI 的合成回放与旧 stock Pi 文件证明见 §1。Orca 冻结包、pin、默认 unary 不变；私有评测、cache 与生产自动替代仍未验。#686 磁盘候选、#656 保同步；#646 V2 与列表分开，#678 从迟到写接，#635/#661/#693 等 verdict，#662 只读、#593 不应用 stash。详 §1 与 Orca §3 最新。
+- 2026-12-16，会话 `0531dc`：#694 离线撤回及真 CLI 产包对照见 §1。Pi 1.7.0 缺请求归属，原候选不合；真新宿主需具名包授权。Orca 修 #543 看板重复诊断，冻结包、pin、默认 unary 不变；#646 V2 与列表分开，#678 接迟到写。私有基线、改写收益、cache、生产自动替代均未验。#686 磁盘候选、#656 保同步；#635/#661/#693 等 verdict，#662 只读，#593 不应用 stash。详 Orca §3 最新。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

@@ -64,7 +64,14 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-16（Orca 会话 `0531dc`）—— #694/#703：离线撤回产生新版本
+### 1.最新 2026-12-17（Orca 会话 `d7b3d5`）—— #686：重试已选中的 B 保留回退边
+
+- `fix(release): preserve the previous deployment on selection retry (#686)` 已快进本地 main。保留原 v1 可识别的 A→B 盘面与回退证据。硬中断发生在替代 supervisor 已读到 B plist、CLI 尚未返回时，重复普通 `use B` 不再重写盘面、收据或备份；实际 `rollback` 把三面切回 A。残缺、`.next`、路线或 plist 漂移拒改。显式重载失败不单独把 plist 补偿回 A；不把 disk 选择称为运行态加载。
+- 冻结候选 Node 22.23.4／24.22.3 发布三文件各 125/125，Node 24 完整门 1,952/1,952 过，0 跳；14 条隔离变异具名见红。实际本地 main 另建 `.worktrees/feedback-merged-686-d7b3d5`，Node 24.22.3 `sh scripts/run-tests.sh --test-concurrency=1 --test-reporter=spec tests/integration/admin-release-{command,inspect,use}.test.mjs` 同三文件 125/125、0 跳、exit 0（`.git/686-merged.log`），是合后定向；全套见 `/private/tmp/ccmem-686-qualification.ECzggA/full24-final.log`。设计追加 `2026-12-13-recoverable-deployment-design.md`，计划 `2026-12-17-release-selection-retry.md`。
+- **#694 当前 CLI**：`fix(memory): make explicit save replacement atomic (#694)` 等值整合进本地 main。准备、embedding 在锁外；短同步事务同查替换资格、插入、退役、审计和受影响缓存更新。失败不宣称保存，后置可选近重失败只告警。既有前置 Tier 1.5 未改，维护记录不属于替换事务；自动审查拒绝跳过预检一次，未重试。私有真 CLI、独立 SQLite 与序列化导出证明触发器回滚及离线并发败方不残留，冻结 Node 24 全套 1,943/1,943、0 跳，Node 22 新 CLI 9/9（`/tmp/ccmem-694-atomic.4lyfrh/`）。首个组合合后门 1,960 过／1 红：本会话 runner 的 `umask 077` 将夹具创建的 0640 模式掩为 0600，原判据未改；同树 `umask 022` 定向 plist 56/56，随后实际 main 同一检出 Node 24.22.3 `npm test -- --test-concurrency=2 --test-reporter=spec` 1,961/1,961、零跳、exit 0（`.worktrees/feedback-merged-694-d7b3d5/.git/694-merged-normal-umask.log`）。
+- 仍开：选择提交前可恢复 intent、真实 loaded argv/route/ready、迟到 supervisor 和排他。旧 managed 候选不合；#694 B 不开，#656 保同步，已安装的旧 CLI 不受新事务约束。未部署、未动真库或服务，无 provider/cache 测量。Orca 交接 §3.最新有跨仓状态。
+
+### 1.上一轮 2026-12-16（Orca 会话 `0531dc`）—— #694/#703：离线撤回产生新版本
 
 - `feat(eval): qualify reversal as a new memory revision (#694 #703)`、`test(eval): witness the reversal cursor from a second connection (#703)` 已在本地 main。复用 `ccmem-lifecycle-fixture-v1` 及其 owner-fenced SQLite 事务。A→B→无关 X→C，撤回 C 恢复 B 的内容为新行；历史 A/B/C 保留，X 不受影响。预期当前版本、同事实前驱、事务失败和回执重放各有判据，既有 fixtures 不变。设计 `docs/superpowers/specs/2026-12-16-correction-withdrawal-evidence-design.md` 独立复审后写同名计划并实现，独立代码复审补持久游标。
 - 门：以 `test(eval): witness the reversal cursor from a second connection (#703)` 的两份独立冻结候选／实际合后 clone，Node 24.22.3 `TMPDIR=/tmp CCMEM_INSTALL_NODE_PATH=<Node24> npm test -- --test-concurrency=1 --test-reporter=dot` 均 1,934 过、0 跳、exit 0。六条 clone 变异各见红、双 diff 0 B。Node 22.23.4／24.22.3 从 Orca 根经 `node --disable-warning=ExperimentalWarning --import tsx <ccmem>/scripts/acceptance/memory-consumer-pair.mjs <ccmem> <Orca>` 都确认撤回后的新包 ID、两个已生成包不变、离题空、读库不改；不是 A2 派发、真 provider 或缓存。
@@ -552,7 +559,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-17，会话 `93b2c0`：Orca #694 A 的固定 Git 源、既有 v1、冻结包和默认 unary 不变。取前轮已在 main 的 v1 真实命令，对九个合成库做离线验证；按行围栏确能拒所测旧 `upsert`／`withdraw`，且无关键可写。但旧 `save --replaces` 对受管行 exit 1 后，另一连接及真 `export --json --current-for-run` 仍看见新普通行和旧纠正同时存活。判定原行围栏不足，不接 B、不启第二 writer；旧 `revert`、旧句柄、维护、正式回退未证。前轮的 schema 24→124 仍可写的反例也成立。先设计旧写权与可见性一起收口；#656 保同步、#686 独立、#635/#661/#693 等脱敏 verdict。详 Orca `docs/research/2026-12-17-correction-writer-negative-qualification.md`、最新交接。本仓仅该交接，无真实库、安装、服务、默认或 provider/cache 操作。
+- 2026-12-17，会话 `d7b3d5`：Orca #694 A 固定 Git 源、v1、`work.memory`、冻结包、精确 S14/default unary 不变。留存旧 `save --replaces` 的半提交反例仍有效；本轮只把当前 CLI 替换命令收进一次事务。#694 B 仍不开，#656 继续同步，下一片先证整代 writer 的有效权限与唯一可见当前值。#686 磁盘已完成选择重试已修、未部署，受管恢复/进程待验；#635/#661/#693 等脱敏 verdict。详 Orca `docs/research/2026-12-17-correction-writer-negative-qualification.md`、Orca 最新交接和本仓 §1.最新。无真实库、服务、安装、默认或 provider/cache 操作。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

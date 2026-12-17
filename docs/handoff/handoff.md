@@ -64,7 +64,12 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-17（Orca 会话 `d7b3d5`）—— #686：重试已选中的 B 保留回退边
+### 1.最新 2026-12-17（Orca 会话 `2ccd35ef`）—— #686：保留中断首次选择的证据
+
+- `fix(release): preserve interrupted first selection evidence (#686)` 已快进本地 main。`release use` 与 `rollback` 在改路由、收据或 supervisor 前拒绝仍存在的 `.next`；不能查证不存在也拒绝。旧 v1 残留没有可验证的前后像和制品归属，**不自动删除或恢复**；已提交选择的重试仍保留回退边。设计 `docs/superpowers/specs/2026-12-17-interrupted-selection-preservation-design.md`，计划 `docs/superpowers/plans/2026-12-17-interrupted-selection-preservation.md`。
+- 独立复审无阻断，候选 Node 22.23.4／24.22.3 发布三文件各 134/134；Node 24.22.3 全套 1,970/1,970、零跳。四条独立变异见红，双 diff 0 B（`.worktrees/686-first-selection-20261217/.git/686-proof/`）。实际合后独立 clone、Node 24.22.3 `sh scripts/run-tests.sh --test-concurrency=2 --test-reporter=dot tests/integration/admin-release-command.test.mjs tests/integration/admin-release-inspect.test.mjs tests/integration/admin-release-use.test.mjs` 134/134、exit 0（`.worktrees/686-selection-postmerge.lkZcUh/affected.log`），不是合后全套。未部署，尚无受管 intent 统一恢复、真实 loaded route/ready、迟到 supervisor 或旧写者排他证明。#694 B 仍不开，#656 保同步。
+
+### 1.上一轮 2026-12-17（Orca 会话 `d7b3d5`）—— #686：重试已选中的 B 保留回退边
 
 - `fix(release): preserve the previous deployment on selection retry (#686)` 已快进本地 main。保留原 v1 可识别的 A→B 盘面与回退证据。硬中断发生在替代 supervisor 已读到 B plist、CLI 尚未返回时，重复普通 `use B` 不再重写盘面、收据或备份；实际 `rollback` 把三面切回 A。残缺、`.next`、路线或 plist 漂移拒改。显式重载失败不单独把 plist 补偿回 A；不把 disk 选择称为运行态加载。
 - 冻结候选 Node 22.23.4／24.22.3 发布三文件各 125/125，Node 24 完整门 1,952/1,952 过，0 跳；14 条隔离变异具名见红。实际本地 main 另建 `.worktrees/feedback-merged-686-d7b3d5`，Node 24.22.3 `sh scripts/run-tests.sh --test-concurrency=1 --test-reporter=spec tests/integration/admin-release-{command,inspect,use}.test.mjs` 同三文件 125/125、0 跳、exit 0（`.git/686-merged.log`），是合后定向；全套见 `/private/tmp/ccmem-686-qualification.ECzggA/full24-final.log`。设计追加 `2026-12-13-recoverable-deployment-design.md`，计划 `2026-12-17-release-selection-retry.md`。
@@ -559,7 +564,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-17，会话 `d7b3d5`：Orca #694 A 固定 Git 源、v1、`work.memory`、冻结包、精确 S14/default unary 不变。留存旧 `save --replaces` 的半提交反例仍有效；本轮只把当前 CLI 替换命令收进一次事务。#694 B 仍不开，#656 继续同步，下一片先证整代 writer 的有效权限与唯一可见当前值。#686 磁盘已完成选择重试已修、未部署，受管恢复/进程待验；#635/#661/#693 等脱敏 verdict。详 Orca `docs/research/2026-12-17-correction-writer-negative-qualification.md`、Orca 最新交接和本仓 §1.最新。无真实库、服务、安装、默认或 provider/cache 操作。
+- 2026-12-17，会话 `2ccd35ef`：Orca 的预算预览／停点资格不改 `work.memory`、冻结包或精确 S14/default unary，结果见 Orca §3.最新。#686 本轮只保全中断首次选择的旧 `.next`；已完成选择重试仍保留回退边，受管恢复／进程待验，见本仓 §1.最新。旧 `save --replaces` 半提交反例仍成立（Orca `docs/research/2026-12-17-correction-writer-negative-qualification.md`）；#694 A 固定 Git 源，B 不开，#656 保同步，#635/#661/#693 等脱敏 verdict。未改真实库、服务、安装或 provider/cache。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

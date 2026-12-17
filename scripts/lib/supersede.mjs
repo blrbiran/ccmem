@@ -7,8 +7,8 @@ import { rebuildInjectionCache } from './injection-cache.mjs';
 // contradiction resolver -- goes through here, so the scope rule, the guarded write and the `memory_replaced` audit
 // that `revert` reads back are written one way.
 
-function refused(message) {
-  return Object.assign(new Error(`ccmem: refused supersede (${message})`), { exitCode: 64, code: 'CCMEM_REPLACES_REFUSED' });
+function refused(message, reason) {
+  return Object.assign(new Error(`ccmem: refused supersede (${message})`), { exitCode: 64, code: 'CCMEM_REPLACES_REFUSED', ...(reason ? { reason } : {}) });
 }
 
 /**
@@ -40,7 +40,7 @@ export function supersedeInTxn(db, { oldId, newId, by, alertId = null }) {
   }
   const newRow = db.prepare(`SELECT id, scope, project_key FROM memories WHERE id = ? ${injectableWhere()}`).get(newNum);
   if (!newRow) {
-    throw refused(`replacement m${newNum} is not an injectable memory`);
+    throw refused(`replacement m${newNum} is not an injectable memory`, 'replacement_not_injectable');
   }
   if (!scopeAllows(oldRow, newRow)) {
     throw refused(`m${newNum} (${newRow.scope}${newRow.project_key ? ` ${newRow.project_key}` : ''}) may not replace m${oldNum} (${oldRow.scope}${oldRow.project_key ? ` ${oldRow.project_key}` : ''})`);

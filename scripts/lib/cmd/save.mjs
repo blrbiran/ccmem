@@ -1,6 +1,7 @@
 import { writeMemoryRow } from '../memory-row.mjs';
 import { writeAudit } from '../audit.mjs';
 import { loadConfig } from '../config.mjs';
+import { runInTransaction } from '../db.mjs';
 import { findNearDuplicate } from '../dedup.mjs';
 import { blobToVec, vecToBlob } from '../embedding/cosine.mjs';
 import { getProvider } from '../embedding/provider.mjs';
@@ -8,7 +9,7 @@ import { currentEmbeddingSig } from '../embedding/signature.mjs';
 import { rebuildInjectionCache } from '../injection-cache.mjs';
 import { resolveProjectKey } from '../project-key.mjs';
 import { evaluateTier1, evaluateTier2, evaluateTier3 } from '../threat-scan.mjs';
-import { scopeAllows, supersedeMemory } from '../supersede.mjs';
+import { scopeAllows, supersedeInTxn } from '../supersede.mjs';
 import { maybeRunTier15 } from '../tier15.mjs';
 import { deriveTrust } from '../trust.mjs';
 import { inferType } from '../type-heuristic.mjs';
@@ -40,7 +41,7 @@ async function buildEmbedding(content, cfg) {
   }
 }
 
-export async function insertMemory(db, {
+function prepareMemory({
   cwd,
   content,
   scope = 'project',
@@ -113,94 +114,142 @@ export async function insertMemory(db, {
   // re-applies; no caller sets it.
   const trustScore = deriveTrust({ source, tags: resolvedTags }, cfg);
 
-  const embedding = embeddingBlob !== undefined
-    ? embeddingBlob
-    : (resolvedDecayStatus === 'quarantine' || !embedSync ? null : await buildEmbedding(content, cfg));
-  // Record what produced the vector (provider:model:dim), not just that a
-  // vector exists — this is what lets the cosine lane tell "comparable" from
-  // "silently wrong" later. Every path that lands a value in `embedding`
-  // (buildEmbedding here, or a caller-supplied embeddingBlob) funnels through
-  // this one INSERT, so this is the single place that needs to set it.
-  const embeddingSig = embedding != null ? currentEmbeddingSig(getProvider(cfg), cfg) : null;
-  const now = Date.now();
-  // #570: `Number(null)` is 0 (finite), so the old isFinite test stored epoch 0 for every caller that omitted it.
-  const touchedAt = lastTouchedAt == null ? now : Number(lastTouchedAt);
-  const resolvedDepth = Number.isFinite(Number(consolidationDepth)) ? Number(consolidationDepth) : 0;
-  const resolvedParentIds = Array.isArray(parentIds) && parentIds.length ? JSON.stringify(parentIds.map((id) => Number(id))) : null;
-  const resolvedSummaryMeta = typeof summaryMeta === 'string' && summaryMeta.trim() ? summaryMeta : null;
-  const resolvedTemporalType = ['permanent', 'temporary', 'time-bound'].includes(temporalType) ? temporalType : null;
-  // #568: permanent (no decay) and an explicit expiry are different promises about the same row; refuse the combination.
-  const resolvedExpiresAt = Number.isFinite(expiresAt) ? Number(expiresAt) : null;
-  if (resolvedExpiresAt !== null && resolvedTemporalType === 'permanent') {
-    throw Object.assign(new Error('ccmem: refused save (permanent memory cannot also expire)'), { exitCode: 64 });
-  }
-  // #568: every time-bound row gets a date when it is written, and expire_reason records the basis. An explicit date
-  // (`save --expires`) carries no reason (NULL = explicit); a pinned row is `kept` (never dated); otherwise the model's
-  // clamped day count (`model`) or the configured default (`default_ttl`, when > 0).
-  let expiryAt = resolvedExpiresAt;
-  let expireReason = null;
-  if (resolvedTemporalType === 'time-bound' && expiryAt === null) {
-    const ttlDays = Number(cfg.expiry?.time_bound_default_days ?? 30);
-    if (Number(pinned)) {
-      expireReason = 'kept';
-    } else if (expiresInDays != null && Number.isFinite(Number(expiresInDays))) {
-      expiryAt = now + clampModelDays(expiresInDays) * DAY_MS;
-      expireReason = 'model';
-    } else if (Number.isFinite(ttlDays) && ttlDays > 0) {
-      expiryAt = now + ttlDays * DAY_MS;
-      expireReason = 'default_ttl';
+  function prepared(embedding) {
+    // Record what produced each vector (provider:model:dim), including a caller-supplied embeddingBlob.
+    const embeddingSig = embedding != null ? currentEmbeddingSig(getProvider(cfg), cfg) : null;
+    const now = Date.now();
+    // #570: `Number(null)` is 0 (finite), so the old isFinite test stored epoch 0 for callers that omit it.
+    const touchedAt = lastTouchedAt == null ? now : Number(lastTouchedAt);
+    const resolvedDepth = Number.isFinite(Number(consolidationDepth)) ? Number(consolidationDepth) : 0;
+    const resolvedParentIds = Array.isArray(parentIds) && parentIds.length ? JSON.stringify(parentIds.map((id) => Number(id))) : null;
+    const resolvedSummaryMeta = typeof summaryMeta === 'string' && summaryMeta.trim() ? summaryMeta : null;
+    const resolvedTemporalType = ['permanent', 'temporary', 'time-bound'].includes(temporalType) ? temporalType : null;
+    // #568: permanent (no decay) and an explicit expiry are different promises about the same row.
+    const resolvedExpiresAt = Number.isFinite(expiresAt) ? Number(expiresAt) : null;
+    if (resolvedExpiresAt !== null && resolvedTemporalType === 'permanent') {
+      throw Object.assign(new Error('ccmem: refused save (permanent memory cannot also expire)'), { exitCode: 64 });
     }
-  }
-  const id = writeMemoryRow(db, {
-    scope: resolvedScope,
-    project_key: resolvedProjectKey,
-    type: resolvedType,
-    content,
-    temporal_type: resolvedTemporalType,
-    expires_at: expiryAt,
-    expire_reason: expireReason,
-    summary_meta: resolvedSummaryMeta,
-    embedding,
-    embedding_sig: embeddingSig,
-    pinned: Number(pinned) ? 1 : 0,
-    source,
-    trust_score: trustScore,
-    consolidation_depth: resolvedDepth,
-    parent_ids: resolvedParentIds,
-    status,
-    tags: JSON.stringify(resolvedTags),
-    decay_status: resolvedDecayStatus,
-    quarantined_at: resolvedQuarantinedAt,
-    last_touched_at: touchedAt,
-    origin_agent: originAgent ?? null,
-    session_id: typeof provenance?.sessionId === 'string' && provenance.sessionId ? provenance.sessionId : null,
-    transcript_path: typeof provenance?.transcriptPath === 'string' && provenance.transcriptPath ? provenance.transcriptPath : null,
-    created_at: now,
-    updated_at: now
-  });
-  rebuildInjectionCache(db, resolvedScope === 'global' ? null : resolvedProjectKey);
-
-  if (resolvedDecayStatus === 'quarantine') {
-    writeAudit(db, 'security_quarantine_in', id, {
+    // #568: an explicit date carries no reason; a pin is kept; otherwise use the model's clamped days or default TTL.
+    let expiryAt = resolvedExpiresAt;
+    let expireReason = null;
+    if (resolvedTemporalType === 'time-bound' && expiryAt === null) {
+      const ttlDays = Number(cfg.expiry?.time_bound_default_days ?? 30);
+      if (Number(pinned)) {
+        expireReason = 'kept';
+      } else if (expiresInDays != null && Number.isFinite(Number(expiresInDays))) {
+        expiryAt = now + clampModelDays(expiresInDays) * DAY_MS;
+        expireReason = 'model';
+      } else if (Number.isFinite(ttlDays) && ttlDays > 0) {
+        expiryAt = now + ttlDays * DAY_MS;
+        expireReason = 'default_ttl';
+      }
+    }
+    const row = {
+      scope: resolvedScope,
+      project_key: resolvedProjectKey,
+      type: resolvedType,
+      content,
+      temporal_type: resolvedTemporalType,
+      expires_at: expiryAt,
+      expire_reason: expireReason,
+      summary_meta: resolvedSummaryMeta,
+      embedding,
+      embedding_sig: embeddingSig,
+      pinned: Number(pinned) ? 1 : 0,
+      source,
+      trust_score: trustScore,
+      consolidation_depth: resolvedDepth,
+      parent_ids: resolvedParentIds,
+      status,
+      tags: JSON.stringify(resolvedTags),
+      decay_status: resolvedDecayStatus,
+      quarantined_at: resolvedQuarantinedAt,
+      last_touched_at: touchedAt,
+      origin_agent: originAgent ?? null,
+      session_id: typeof provenance?.sessionId === 'string' && provenance.sessionId ? provenance.sessionId : null,
+      transcript_path: typeof provenance?.transcriptPath === 'string' && provenance.transcriptPath ? provenance.transcriptPath : null,
+      created_at: now,
+      updated_at: now
+    };
+    const quarantineAudit = resolvedDecayStatus === 'quarantine' ? {
       reason: 'tier3_at_write',
       suspicion_score: t2.score,
       evidence: t2.evidence,
       source: 'heuristic',
       pattern_version: cfg.security.scan_patterns_version
-    });
+    } : null;
+    return { row, quarantineAudit };
   }
 
+  if (embeddingBlob !== undefined) return prepared(embeddingBlob);
+  if (resolvedDecayStatus === 'quarantine' || !embedSync) return prepared(null);
+  return buildEmbedding(content, cfg).then(prepared);
+}
+
+function refuseReplacement(id, reason) {
+  throw Object.assign(new Error(`ccmem: refused save (--replaces m${id}: ${reason})`), { exitCode: 64, code: 'CCMEM_REPLACES_REFUSED' });
+}
+
+function checkReplacementTarget(db, id, replacement) {
+  const old = db.prepare('SELECT scope, project_key, status FROM memories WHERE id = ?').get(id);
+  if (!old || old.status !== 'active') {
+    refuseReplacement(id, old ? `status is ${old.status}` : 'no such memory');
+  }
+  if (!scopeAllows(old, replacement)) {
+    refuseReplacement(id, `a ${replacement.scope} memory here may not replace a ${old.scope} memory${old.project_key ? ` of ${old.project_key}` : ''}`);
+  }
+}
+
+function writePreparedMemory(db, { row, quarantineAudit }, replaces = null) {
+  const id = writeMemoryRow(db, row);
+  let affectedScope = row;
+  if (replaces !== null) {
+    try {
+      affectedScope = supersedeInTxn(db, { oldId: replaces, newId: id, by: 'user' });
+    } catch (error) {
+      if (error?.code === 'CCMEM_REPLACES_REFUSED' && error.reason === 'replacement_not_injectable') {
+        refuseReplacement(replaces, 'replacement is not an injectable memory');
+      }
+      throw error;
+    }
+  }
+  // A valid replacement affects at most the old project plus the global cache, which is always rebuilt.
+  rebuildInjectionCache(db, affectedScope.scope === 'global' ? null : affectedScope.project_key);
+  if (quarantineAudit) writeAudit(db, 'security_quarantine_in', id, quarantineAudit);
   return {
     id,
-    scope: resolvedScope,
-    project_key: resolvedProjectKey,
-    type: resolvedType,
-    decay_status: resolvedDecayStatus,
-    embedded: embedding != null,
-    source,
-    consolidation_depth: resolvedDepth,
-    parent_ids: resolvedParentIds
+    scope: row.scope,
+    project_key: row.project_key,
+    type: row.type,
+    decay_status: row.decay_status,
+    embedded: row.embedding != null,
+    source: row.source,
+    consolidation_depth: row.consolidation_depth,
+    parent_ids: row.parent_ids
   };
+}
+
+export async function insertMemory(db, options) {
+  // Non-embedding inserts historically persist before yielding; keep that timing for existing callers.
+  const prepared = prepareMemory(options);
+  return writePreparedMemory(db, prepared instanceof Promise ? await prepared : prepared);
+}
+
+function nearDuplicateOf(db, content, saved) {
+  const cfg = loadConfig();
+  if (cfg?.dedup?.enabled === false || saved.decay_status === 'quarantine') return null;
+  const blob = saved.embedded ? db.prepare('SELECT embedding FROM memories WHERE id = ?').get(saved.id)?.embedding : null;
+  const match = findNearDuplicate(db, {
+    content,
+    scope: saved.scope,
+    projectKey: saved.project_key,
+    contentVec: blob ? blobToVec(blob) : null,
+    excludeIds: [saved.id]
+  }, cfg);
+  if (!match) return null;
+  return match.lane === 'cosine'
+    ? { id: match.id, metric: 'cosine', score: match.cosine }
+    : { id: match.id, metric: 'jaccard', score: match.jaccard };
 }
 
 /**
@@ -214,58 +263,27 @@ export async function cmdSave(db, { cwd, content, scope = 'project', type = null
     maybeRunTier15(db);
   } catch {}
 
-  let replaced = null;
-  if (replaces !== null) {
-    replaced = db.prepare('SELECT id, scope, project_key, status FROM memories WHERE id = ?').get(replaces);
-    if (!replaced || replaced.status !== 'active') {
-      throw Object.assign(new Error(`ccmem: refused save (--replaces m${replaces}: ${replaced ? `status is ${replaced.status}` : 'no such memory'})`), { exitCode: 64, code: 'CCMEM_REPLACES_REFUSED' });
-    }
-    // Fact supersession R1.4: the scope rule is checked before the insert, so a refused replace leaves no orphan row.
-    const newScope = scope === 'global' ? 'global' : 'project';
-    if (!scopeAllows(replaced, { scope: newScope, project_key: newScope === 'global' ? null : resolveProjectKey(cwd) })) {
-      throw Object.assign(new Error(`ccmem: refused save (--replaces m${replaces}: a ${newScope} memory here may not replace a ${replaced.scope} memory${replaced.project_key ? ` of ${replaced.project_key}` : ''})`), { exitCode: 64, code: 'CCMEM_REPLACES_REFUSED' });
-    }
+  const options = { cwd, content, scope, type, expiresAt };
+  if (replaces === null) {
+    const saved = await insertMemory(db, options);
+    return { ...saved, near_duplicate: nearDuplicateOf(db, content, saved), replaced_id: null };
   }
 
-  const saved = await insertMemory(db, {
-    cwd,
-    content,
-    scope,
-    type,
-    // #568: pass the parsed expiry through; insertMemory refuses permanent+expiry at its single INSERT.
-    ...(expiresAt === null ? {} : { expiresAt }),
-    source: 'user_explicit',
-    embedSync: true
+  // Refuse obvious invalid targets before doing any embedding work. This is not the write guard.
+  const requestedScope = scope === 'global' ? 'global' : 'project';
+  const projectKey = requestedScope === 'global' ? null : resolveProjectKey(cwd);
+  checkReplacementTarget(db, replaces, { scope: requestedScope, project_key: projectKey });
+  const prepared = await prepareMemory({ ...options, projectKey });
+  // The existing Tier 1.5 prelude is independent. The replacement transaction is synchronous and owns only this write.
+  const saved = runInTransaction(db, () => {
+    checkReplacementTarget(db, replaces, prepared.row);
+    return writePreparedMemory(db, prepared, replaces);
   });
 
-  if (replaced) {
-    try {
-      supersedeMemory(db, { oldId: replaced.id, newId: saved.id, by: 'user' });
-    } catch (error) {
-      if (error?.code !== 'CCMEM_REPLACES_REFUSED') {
-        throw error;
-      }
-      throw Object.assign(new Error(`ccmem: saved memory #${saved.id}, but m${replaced.id} was not replaced: ${error.message.replace(/^ccmem: /, '')}`), { exitCode: 1 });
-    }
+  try {
+    return { ...saved, near_duplicate: nearDuplicateOf(db, content, saved), replaced_id: Number(replaces) };
+  } catch (error) {
+    // The replacement has committed; an advisory query failure must not look like a failed write.
+    return { ...saved, near_duplicate: null, replaced_id: Number(replaces), near_duplicate_warning: String(error?.message ?? error) };
   }
-
-  const cfg = loadConfig();
-  let nearDuplicate = null;
-  if (cfg?.dedup?.enabled !== false && saved.decay_status !== 'quarantine') {
-    const blob = saved.embedded ? db.prepare('SELECT embedding FROM memories WHERE id = ?').get(saved.id)?.embedding : null;
-    const match = findNearDuplicate(db, {
-      content,
-      scope: saved.scope,
-      projectKey: saved.project_key,
-      contentVec: blob ? blobToVec(blob) : null,
-      excludeIds: [saved.id]
-    }, cfg);
-    if (match) {
-      nearDuplicate = match.lane === 'cosine'
-        ? { id: match.id, metric: 'cosine', score: match.cosine }
-        : { id: match.id, metric: 'jaccard', score: match.jaccard };
-    }
-  }
-
-  return { ...saved, near_duplicate: nearDuplicate, replaced_id: replaced ? Number(replaced.id) : null };
 }

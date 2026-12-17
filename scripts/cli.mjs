@@ -1036,6 +1036,8 @@ try {
       if (result.near_duplicate) {
         const { id, metric, score } = result.near_duplicate;
         process.stderr.write(`ccmem: near-duplicate of m${id} (${metric} ${score.toFixed(2)})\n`);
+      } else if (result.near_duplicate_warning) {
+        process.stderr.write(`ccmem: near-duplicate check failed (${result.near_duplicate_warning})\n`);
       }
     }
   } else if (verb === 'list') {

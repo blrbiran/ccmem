@@ -2396,10 +2396,18 @@ try {
 } catch (error) {
   // #525: an unexpected error printed a bare Node stack trace. Say what failed and where to look; the stack only on
   // request (CCMEM_DEBUG=1).
-  process.stderr.write(`ccmem: ${error?.message ?? String(error)}\n`);
-  // A config error names the file and the fault, and diagnose reads the same config, so it would only repeat it.
-  if (!(error instanceof ConfigError)) {
-    process.stderr.write('ccmem: run `ccmem admin diagnose` to check the database, the daemon and the installs (CCMEM_DEBUG=1 shows the stack)\n');
+  const message = error?.message ?? String(error);
+  const releaseMutation = verb === 'admin' && args[0] === 'release' && ['use', 'rollback'].includes(args[1]);
+  if (releaseMutation && message === 'release-selection-pending') {
+    process.stderr.write(`ccmem: ${message}: ensure no release operation is active; preserve release-state.json.next, the selection receipt and backups for reconciliation in the same data root.\n`);
+  } else if (releaseMutation && message === 'release-selection-pending-unreadable') {
+    process.stderr.write(`ccmem: ${message}: check access to the selected data root; preserve any release-state.json.next, selection receipt and backups.\n`);
+  } else {
+    process.stderr.write(`ccmem: ${message}\n`);
+    // A config error names the file and the fault, and diagnose reads the same config, so it would only repeat it.
+    if (!(error instanceof ConfigError)) {
+      process.stderr.write('ccmem: run `ccmem admin diagnose` to check the database, the daemon and the installs (CCMEM_DEBUG=1 shows the stack)\n');
+    }
   }
   if (process.env.CCMEM_DEBUG === '1' && error?.stack) process.stderr.write(`${error.stack}\n`);
   process.exitCode = 1;

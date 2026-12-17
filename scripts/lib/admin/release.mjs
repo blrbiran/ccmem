@@ -353,6 +353,17 @@ function statePath() {
   return path.join(getDataRoot(), 'release-state.json');
 }
 
+async function assertNoPendingSelection(nextState) {
+  // Legacy residue cannot distinguish an interrupted route change from a write with no routed effects.
+  try {
+    await lstat(nextState);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return;
+    throw new Error('release-selection-pending-unreadable');
+  }
+  throw new Error('release-selection-pending');
+}
+
 function selectionTime(state) {
   const time = typeof state.at === 'string' ? Date.parse(state.at) : NaN;
   return Number.isFinite(time) && new Date(time).toISOString() === state.at ? time : null;
@@ -588,9 +599,9 @@ export async function cmdAdminReleaseUse(id, { restart = false, now = Date.now()
   const pluginTarget = await linkTargetOrNull(plugin);
   const binTarget = await linkTargetOrNull(bin);
   const nextState = `${statePath()}.next`;
+  await assertNoPendingSelection(nextState);
   const recorded = readRecordedSelection();
   if (recorded?.current === id) {
-    if (await preflightStat(nextState, lstat, 'release-selection-pending')) throw new Error('release-selection-pending');
     assertRollbackRoutes(recorded, routes);
     if (pluginTarget !== dir || binTarget !== releaseBin) throw new Error('release-selection-drift');
     const backup = await rollbackBackupPath(recorded);
@@ -662,6 +673,7 @@ export async function cmdAdminReleaseUse(id, { restart = false, now = Date.now()
 
 /** `release rollback`: restore the deployment the last `use` recorded, then forget it (one step). */
 export async function cmdAdminReleaseRollback({ restart = false } = {}) {
+  await assertNoPendingSelection(`${statePath()}.next`);
   if (!existsSync(statePath())) throw new Error('release-no-previous');
   const state = JSON.parse(await readFile(statePath(), 'utf8'));
   if (state?.schema !== STATE_SCHEMA || !state.previous) throw new Error('release-no-previous');

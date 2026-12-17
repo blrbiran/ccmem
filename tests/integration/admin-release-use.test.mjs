@@ -380,6 +380,135 @@ exit 1
   assert.match(retry.stdout, /already selected on disk.*running state unknown/);
 });
 
+// Preload only in the disposable CLI process; the real rename is performed for the after-image cut.
+function runWithDiskFault(w, args, fault) {
+  const preload = `
+    import fs from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    const fault = ${JSON.stringify(fault)};
+    const rename = fs.rename;
+    fs.rename = async (from, to) => {
+      if (to === fault.file && fault.cut === 'before') process.kill(process.pid, 'SIGKILL');
+      await rename(from, to);
+      if (to === fault.file && fault.cut === 'after') process.kill(process.pid, 'SIGKILL');
+    };
+    const lstat = fs.lstat;
+    fs.lstat = async (file, ...args) => {
+      if (file === fault.file && fault.lookupError) {
+        throw Object.assign(new Error('private-fixture-error-detail'), { code: fault.lookupError });
+      }
+      return lstat(file, ...args);
+    };
+    syncBuiltinESMExports();
+  `;
+  const url = `data:text/javascript,${encodeURIComponent(preload)}`;
+  return spawnSync(process.execPath, ['--no-warnings', '--import', url, CLI, 'admin', 'release', ...args], {
+    cwd: w.root, env: w.env, encoding: 'utf8', timeout: 10_000
+  });
+}
+
+function assertPendingRefusal(w, result, before, reason = /^ccmem: release-selection-pending\b:/m) {
+  assert.ok(isDeepStrictEqual(fileSnapshot(w.root), before), 'a fresh command must preserve interrupted selection evidence and all three routes');
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, reason);
+  assert.doesNotMatch(result.stderr, /admin diagnose|private-fixture-error-detail/);
+  assert.equal(result.stdout, '');
+  assert.ok(!existsSync(w.log));
+}
+
+function assertInterruptedSelection(w, previous, previousPlist) {
+  const pending = JSON.parse(readFileSync(`${w.state}.next`, 'utf8'));
+  assert.equal(pending.current, w.b.id);
+  assert.equal(pending.previous.plugin.target, previous);
+  assert.equal(pending.previous.bin.target, path.join(previous, 'bin', 'ccmem'));
+  assert.deepEqual(readFileSync(pending.previous.plist.backup), previousPlist);
+  assert.ok(!existsSync(w.log));
+}
+
+for (const [label, atPlist, cut, changedPlist, changedLinks, thirdLink] of [
+  ['before any route edit', true, 'before', false, false, false],
+  ['after the plist write', true, 'after', true, false, false],
+  ['before selection commit', false, 'before', true, true, false],
+  ['with an unknown third route', true, 'after', true, false, true]
+]) {
+  // Without the use preflight a new CLI process can overwrite the pending predecessor and commit the mixed routes.
+  test(`legacy interruption: first use refuses ${label}`, async () => {
+    const w = await preflightWorld();
+    const previousPlist = readFileSync(w.plist);
+    const stopped = runWithDiskFault(w, ['use', w.b.id], { file: atPlist ? w.plist : w.state, cut });
+    assert.ifError(stopped.error);
+    assert.equal(stopped.signal, 'SIGKILL', stopped.stderr);
+    assert.ok(!existsSync(w.state), 'the first formal selection must not yet exist');
+    assertInterruptedSelection(w, w.checkout, previousPlist);
+    assert.equal(readFileSync(w.plist, 'utf8'), changedPlist
+      ? plistText(path.join(w.b.dir, 'scripts', 'daemon', 'main.mjs'), w.root)
+      : previousPlist.toString('utf8'));
+    const links = changedLinks ? w.b.dir : w.checkout;
+    assert.equal(readlinkSync(w.pluginLink), links);
+    assert.equal(readlinkSync(w.binLink), path.join(links, 'bin', 'ccmem'));
+    if (thirdLink) {
+      unlinkSync(w.binLink);
+      symlinkSync('./unknown-third-bin', w.binLink);
+    }
+    const before = fileSnapshot(w.root);
+    assertPendingRefusal(w, w.run('use', w.b.id), before);
+  });
+}
+
+for (const verb of ['use', 'rollback']) {
+  // Without the respective preflight, use discards the pending edge and rollback consumes A's formal receipt.
+  test(`legacy interruption: ${verb} preserves A's receipt and the pending B edge`, async () => {
+    const w = await preflightWorld({ withA: true });
+    const initialPlist = readFileSync(w.plist);
+    const selected = w.run('use', w.a.id);
+    assert.equal(selected.status, 0, selected.stderr);
+    const originalSelection = readFileSync(w.state);
+    const originalBackup = JSON.parse(originalSelection).previous.plist.backup;
+    const aPlist = readFileSync(w.plist);
+    const stopped = runWithDiskFault(w, ['use', w.b.id], { file: w.state, cut: 'before' });
+    assert.ifError(stopped.error);
+    assert.equal(stopped.signal, 'SIGKILL', stopped.stderr);
+    assertSelectedDisk(w, w.b);
+    assert.deepEqual(readFileSync(w.state), originalSelection);
+    assert.deepEqual(readFileSync(originalBackup), initialPlist);
+    assertInterruptedSelection(w, w.a.dir, aPlist);
+    const before = fileSnapshot(w.root);
+    const args = verb === 'use' ? ['use', w.b.id] : ['rollback'];
+    assertPendingRefusal(w, w.run(...args, '--restart'), before);
+  });
+}
+
+test('legacy interruption: rollback without a formal record still notices a dangling pending leaf', async () => {
+  const w = await preflightWorld();
+  symlinkSync('./missing', `${w.state}.next`);
+  const before = fileSnapshot(w.root);
+  assertPendingRefusal(w, w.run('rollback', '--restart'), before);
+});
+
+test('legacy interruption: a lookup error is not evidence of absence', async () => {
+  const w = await preflightWorld();
+  const before = fileSnapshot(w.root);
+  const result = runWithDiskFault(w, ['use', w.b.id, '--restart'], { file: `${w.state}.next`, lookupError: 'EACCES' });
+  assertPendingRefusal(w, result, before, /^ccmem: release-selection-pending-unreadable\b:/m);
+});
+
+test('legacy interruption: with no residue, disk-only A to B retry keeps the rollback edge', async () => {
+  const w = await preflightWorld({ withA: true });
+  for (const release of [w.a, w.b]) {
+    const selected = w.run('use', release.id);
+    assert.equal(selected.status, 0, selected.stderr);
+    assertSelectedDisk(w, release);
+  }
+  const before = selectionSnapshot(w);
+  const retry = w.run('use', w.b.id);
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.ok(isDeepStrictEqual(selectionSnapshot(w), before));
+  const rolled = w.run('rollback');
+  assert.equal(rolled.status, 0, rolled.stderr);
+  assertSelectedDisk(w, w.a);
+  assert.ok(!existsSync(w.log));
+});
+
 for (const [label, alter, reason] of [
   ['a dangling .next leaf', w => symlinkSync(path.join(w.root, 'absent'), `${w.state}.next`), /release-selection-pending/],
   ['a drifted plugin link', w => { unlinkSync(w.pluginLink); symlinkSync(w.checkout, w.pluginLink); }, /release-selection-drift/],

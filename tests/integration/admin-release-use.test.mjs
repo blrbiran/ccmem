@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -41,6 +43,7 @@ function sourceTree(marker) {
 }
 
 function plistText(mainPath, store = dataRoot) {
+  const xml = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   return `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
   <key>ProgramArguments</key>
@@ -48,10 +51,10 @@ function plistText(mainPath, store = dataRoot) {
     <string>/usr/local/bin/node</string>
     <string>--no-warnings</string>
     <string>--experimental-sqlite</string>
-    <string>${mainPath}</string>
+    <string>${xml(mainPath)}</string>
   </array>
   <key>EnvironmentVariables</key><dict>
-    <key>CCMEM_DATA_ROOT</key><string>${store}</string>
+    <key>CCMEM_DATA_ROOT</key><string>${xml(store)}</string>
   </dict>
 </dict></plist>
 `;
@@ -87,8 +90,10 @@ function world(store = dataRoot) {
     CCMEM_LAUNCHAGENT_DIR: laDir,
     CCMEM_LAUNCHCTL_BIN: fakeCtl
   };
-  const run = (...args) => spawnSync(process.execPath, ['--no-warnings', '--experimental-sqlite', CLI, 'admin', 'release', ...args], { cwd: store, env, encoding: 'utf8' });
-  return { checkout, pluginLink, binLink, plist, log, env, run };
+  const argv = ['--no-warnings', '--experimental-sqlite', CLI, 'admin', 'release'];
+  const run = (...args) => spawnSync(process.execPath, [...argv, ...args], { cwd: store, env, encoding: 'utf8', timeout: 10_000 });
+  const start = (...args) => spawn(process.execPath, [...argv, ...args], { cwd: store, env, stdio: ['ignore', 'pipe', 'inherit'] });
+  return { checkout, pluginLink, binLink, plist, log, env, run, start };
 }
 
 test('use B then rollback returns plugin, bin and plist to A (A->B->A drill)', async () => {
@@ -206,15 +211,18 @@ test('test mode refuses the default installation paths before touching anything'
   assert.match(r.stderr, /release-link-not-symlink/);
 });
 
-async function preflightWorld() {
-  const root = mkdtempSync(path.join(dataRoot, 'preflight-'));
+async function preflightWorld({ withA = false, prefix = 'preflight-' } = {}) {
+  const root = mkdtempSync(path.join(dataRoot, prefix));
   const w = world(root);
   w.env.HOME = mkdtempSync(path.join(root, 'home-'));
+  w.env.CCMEM_CONFIG_PATH = path.join(root, 'config.json');
+  writeFileSync(w.env.CCMEM_CONFIG_PATH, '{"embedding":{"enabled":false}}', { mode: 0o600 });
   const previous = process.env.CCMEM_DATA_ROOT;
   process.env.CCMEM_DATA_ROOT = root;
   try {
-    const b = await cmdAdminReleaseBuild({ repoRoot: sourceTree('preflight'), now: 1_900_000_009_000, label: 'b' });
-    return { ...w, root, b, state: path.join(root, 'release-state.json'), backups: path.join(root, 'release-backups') };
+    const a = withA ? await cmdAdminReleaseBuild({ repoRoot: sourceTree('A'), now: 1_900_000_008_000, label: 'a' }) : null;
+    const b = await cmdAdminReleaseBuild({ repoRoot: sourceTree('B'), now: 1_900_000_009_000, label: 'b' });
+    return { ...w, root, a, b, state: path.join(root, 'release-state.json'), backups: path.join(root, 'release-backups') };
   } finally {
     process.env.CCMEM_DATA_ROOT = previous;
   }
@@ -283,6 +291,203 @@ function activateFixture(w) {
   assert.equal(receipt.schema, 'ccmem-release-state-v1');
   return receipt;
 }
+
+function assertSelectedDisk(w, release) {
+  assert.equal(readlinkSync(w.pluginLink), release.dir);
+  assert.equal(readlinkSync(w.binLink), path.join(release.dir, 'bin', 'ccmem'));
+  assert.equal(readFileSync(w.plist, 'utf8'), plistText(path.join(release.dir, 'scripts', 'daemon', 'main.mjs'), w.root));
+}
+
+function selectionSnapshot(w) {
+  return [w.pluginLink, w.binLink, w.plist, w.state, w.backups].map(file => [lstatSync(file).ino, fileSnapshot(file)]);
+}
+
+async function waitForFixture(file) {
+  const deadline = Date.now() + 8_000;
+  while (!existsSync(file) && Date.now() < deadline) await delay(20);
+  assert.ok(existsSync(file), `fixture did not publish ${path.basename(file)}`);
+}
+
+// Without the completed-selection branch, a new process records B as its own predecessor.
+test('completed retry after a CLI hard cut preserves the exact A edge and rolls back to A', async () => {
+  const w = await preflightWorld({ withA: true });
+  const selected = w.run('use', w.a.id);
+  assert.equal(selected.status, 0, selected.stderr);
+  assertSelectedDisk(w, w.a);
+  const expectedA = readFileSync(w.plist);
+
+  const ctl = w.env.CCMEM_LAUNCHCTL_BIN;
+  const control = path.dirname(ctl);
+  const observe = path.join(control, 'observed');
+  const release = path.join(control, 'continue');
+  const ended = path.join(control, 'ended');
+  writeFileSync(ctl, `#!/bin/sh
+set -eu
+umask 077
+root=\${0%/*}
+printf '%s\\n' "$*" >> "$root/launchctl.log"
+case "$1" in
+  bootout) exit 0 ;;
+  bootstrap) /bin/cp "$3" "$root/observed.tmp"; /bin/mv "$root/observed.tmp" "$root/observed" ;;
+  *) exit 1 ;;
+esac
+for i in $(/usr/bin/seq 1 500); do
+  if test -e "$root/continue"; then : > "$root/ended"; exit 0; fi
+  /bin/sleep 0.02
+done
+exit 1
+`);
+  const child = w.start('use', w.b.id, '--restart');
+  const closed = once(child, 'close');
+  let stdout = '';
+  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+  try {
+    await waitForFixture(observe);
+    assert.equal(readFileSync(observe, 'utf8'), plistText(path.join(w.b.dir, 'scripts', 'daemon', 'main.mjs'), w.root));
+    assertSelectedDisk(w, w.b);
+    const first = JSON.parse(readFileSync(w.state, 'utf8'));
+    assert.equal(first.current, w.b.id);
+    assert.equal(first.previous.plugin.target, w.a.dir);
+    assert.equal(first.previous.bin.target, path.join(w.a.dir, 'bin', 'ccmem'));
+    assert.deepEqual(readFileSync(first.previous.plist.backup), expectedA);
+    assert.ok(!existsSync(`${w.state}.next`));
+    assert.equal(child.exitCode, null);
+    assert.ok(child.kill('SIGKILL'));
+    assert.deepEqual(await closed, [null, 'SIGKILL']);
+    assert.equal(stdout, '');
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    writeFileSync(release, 'continue', { mode: 0o600 });
+    await closed;
+    if (existsSync(observe)) await waitForFixture(ended);
+  }
+
+  const before = selectionSnapshot(w);
+  const calls = readFileSync(w.log, 'utf8');
+  assert.equal(calls.trim().split('\n').length, 2);
+  const retry = w.run('use', w.b.id);
+  assert.equal(retry.status, 0, retry.stderr);
+  const after = selectionSnapshot(w);
+  assert.equal(readFileSync(w.log, 'utf8'), calls);
+  assertSelectedDisk(w, w.b);
+  const rolled = w.run('rollback');
+  assert.equal(rolled.status, 0, rolled.stderr);
+  const restored = readlinkSync(w.pluginLink);
+  assert.equal(restored, w.a.dir, 'rollback after the interrupted retry must restore A, not B');
+  assertSelectedDisk(w, w.a);
+  assert.ok(!existsSync(w.state));
+  assert.ok(isDeepStrictEqual(after, before), 'retry must not rewrite the receipt, backup inventory or routes');
+  assert.match(retry.stdout, /already selected on disk.*running state unknown/);
+});
+
+for (const [label, alter, reason] of [
+  ['a dangling .next leaf', w => symlinkSync(path.join(w.root, 'absent'), `${w.state}.next`), /release-selection-pending/],
+  ['a drifted plugin link', w => { unlinkSync(w.pluginLink); symlinkSync(w.checkout, w.pluginLink); }, /release-selection-drift/],
+  ['a drifted bin link', w => { unlinkSync(w.binLink); symlinkSync(path.join(w.checkout, 'bin', 'ccmem'), w.binLink); }, /release-selection-drift/],
+  ['a drifted plist data route with the same B main', w => {
+    const text = readFileSync(w.plist, 'utf8');
+    writeFileSync(w.plist, text.replace(`<string>${w.root}</string>`, `<string>${path.join(w.root, 'other-store')}</string>`));
+  }, /release-selection-drift/],
+  ['a receipt belonging to another route', (w, receipt) => {
+    receipt.previous.bin.path = path.join(w.root, 'another-bin');
+    writeFileSync(w.state, JSON.stringify(receipt));
+  }, /release-rollback-route-mismatch/],
+  ['a missing A backup', (w, receipt) => unlinkSync(receipt.previous.plist.backup), /release-backup-missing/],
+  ['a missing prior link target', w => renameSync(w.checkout, `${w.checkout}-moved`), /release-target-missing/],
+  ['a symlinked selection leaf', w => { renameSync(w.state, `${w.state}.displaced`); symlinkSync(`${w.state}.displaced`, w.state); }, /release-selection-invalid/],
+  ['an oversized selection leaf', w => writeFileSync(w.state, ' '.repeat(256 * 1024 + 1)), /release-selection-invalid/],
+  ['a malformed selection leaf', w => writeFileSync(w.state, '{'), /release-selection-invalid/],
+  ['a BOM-prefixed receipt the legacy rollback cannot parse', w => writeFileSync(w.state, `\ufeff${readFileSync(w.state, 'utf8')}`), /release-selection-invalid/]
+]) {
+  test(`completed retry refuses ${label} without further effects`, async () => {
+    const w = await preflightWorld();
+    const receipt = activateFixture(w);
+    alter(w, receipt);
+    if (label.startsWith('a drifted plist')) {
+      const before = fileSnapshot(w.root);
+      const result = w.run('use', w.b.id);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, reason);
+      assert.ok(isDeepStrictEqual(fileSnapshot(w.root), before));
+    }
+    assertPreflightRefused(w, ['use', w.b.id], reason);
+  });
+}
+
+for (const fails of [false, true]) {
+  test(`completed retry with explicit reload ${fails ? 'failure' : 'success'} retains B on disk and the A edge`, async () => {
+    const w = await preflightWorld({ withA: true });
+    const first = w.run('use', w.a.id);
+    assert.equal(first.status, 0, first.stderr);
+    const staged = w.run('use', w.b.id);
+    assert.equal(staged.status, 0, staged.stderr);
+    if (fails) {
+      const ctl = w.env.CCMEM_LAUNCHCTL_BIN;
+      writeFileSync(ctl, `${readFileSync(ctl, 'utf8')}test "$1" != bootstrap\n`);
+    }
+    const before = selectionSnapshot(w);
+    const retried = w.run('use', w.b.id, '--restart');
+    const after = selectionSnapshot(w);
+    assert.equal(retried.status, fails ? 1 : 0, retried.stderr);
+    assert.match(fails ? retried.stderr : retried.stdout, fails ? /release-selected-reload-failed.*running state unknown/ : /reload requested.*running state unknown/);
+    assertSelectedDisk(w, w.b);
+    assert.ok(isDeepStrictEqual(after, before), 'explicit reload must not write deployment metadata or restore only A plist');
+    const [bootout, bootstrap, ...extra] = readFileSync(w.log, 'utf8').trim().split('\n');
+    assert.match(bootout, /^bootout gui\/\d+ /);
+    assert.match(bootstrap, /^bootstrap gui\/\d+ /);
+    assert.deepEqual(extra, []);
+    assert.equal(w.run('rollback').status, 0);
+    assertSelectedDisk(w, w.a);
+  });
+}
+
+test('a new release cannot replace a structurally incomplete v1 receipt', async () => {
+  const w = await preflightWorld({ withA: true });
+  const receipt = activateFixture(w);
+  receipt.previous = {};
+  writeFileSync(w.state, JSON.stringify(receipt));
+  assertPreflightRefused(w, ['use', w.a.id], /release-selection-invalid/);
+});
+
+test('completed retry accepts a large but otherwise eligible legacy plist', async () => {
+  const w = await preflightWorld();
+  const prefix = `<!--${'x'.repeat(256 * 1024)}-->\n`;
+  const old = readFileSync(w.plist, 'utf8').replace('<plist', `${prefix}<plist`);
+  writeFileSync(w.plist, old);
+  const used = w.run('use', w.b.id);
+  assert.equal(used.status, 0, used.stderr);
+  const expected = plistText(path.join(w.b.dir, 'scripts', 'daemon', 'main.mjs'), w.root).replace('<plist', `${prefix}<plist`);
+  assert.equal(readFileSync(w.plist, 'utf8'), expected);
+  const before = selectionSnapshot(w);
+  const retried = w.run('use', w.b.id);
+  assert.equal(retried.status, 0, retried.stderr);
+  assert.ok(isDeepStrictEqual(selectionSnapshot(w), before));
+  const rolled = w.run('rollback');
+  assert.equal(rolled.status, 0, rolled.stderr);
+  assert.equal(readFileSync(w.plist, 'utf8'), old);
+});
+
+test('completed retry confirms a read-only plist but refuses a reload when rollback cannot replace it', { skip: requiresNonRoot }, async () => {
+  const w = await preflightWorld();
+  chmodSync(w.plist, 0o400);
+  activateFixture(w);
+  const before = fileSnapshot(w.root);
+  const retried = w.run('use', w.b.id);
+  assert.equal(retried.status, 0, retried.stderr);
+  assert.ok(isDeepStrictEqual(fileSnapshot(w.root), before));
+  assertPreflightRefused(w, ['use', w.b.id], /release-plist-not-writable/);
+});
+
+test('release switch and completed retry use literal plist paths containing a dollar replacement token', async () => {
+  const w = await preflightWorld({ prefix: 'literal-$&-' });
+  const used = w.run('use', w.b.id);
+  assert.equal(used.status, 0, used.stderr);
+  assertSelectedDisk(w, w.b);
+  const before = selectionSnapshot(w);
+  const retried = w.run('use', w.b.id);
+  assert.equal(retried.status, 0, retried.stderr);
+  assert.ok(isDeepStrictEqual(selectionSnapshot(w), before));
+});
 
 // Each alteration leaves the v1 receipt intact unless the receipt itself is the bad input.
 // Skipping one guard either writes through another route or loses the only usable rollback record.
@@ -413,6 +618,10 @@ test('v1 rollback re-creates a missing plist and preserves a relative and an abs
   symlinkSync(relative, w.pluginLink);
   unlinkSync(w.binLink);
   const v1 = activateFixture(w);
+  const disk = selectionSnapshot(w);
+  const confirmation = w.run('use', w.b.id);
+  assert.equal(confirmation.status, 0, confirmation.stderr);
+  assert.ok(isDeepStrictEqual(selectionSnapshot(w), disk));
   unlinkSync(w.plist);
   const result = w.run('rollback', '--restart');
   assert.equal(result.status, 0, result.stderr);

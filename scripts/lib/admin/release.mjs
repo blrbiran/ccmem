@@ -1,3 +1,4 @@
+import { constants as bufferLimits } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { accessSync, constants, closeSync, lstatSync, openSync, readFileSync as readFileSyncSync } from 'node:fs';
 import { copyFile, lstat, mkdir, readFile, readdir, readlink, rename, rm, rmdir, stat, symlink, unlink, writeFile } from 'node:fs/promises';
@@ -8,6 +9,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { getDataRoot } from '../paths.mjs';
+import { readRegularBytes } from './release-file.mjs';
 
 /** Read a plist without following a symlink; a symlinked plist is refused (writing through it would replace the link). */
 function readPlistText(plist) {
@@ -344,11 +346,42 @@ export async function cmdAdminStoreBackup(db, { dbPath, now = Date.now() } = {})
 // --- release use / rollback (spec 2026-12-10-release-use-design.md) -----------------------------------------------
 
 const STATE_SCHEMA = 'ccmem-release-state-v1';
+const MAX_SELECTION_BYTES = 256 * 1024;
 export const LAUNCHD_LABEL = 'com.ccmem.daemon';
 
 function statePath() {
   return path.join(getDataRoot(), 'release-state.json');
 }
+
+function selectionTime(state) {
+  const time = typeof state.at === 'string' ? Date.parse(state.at) : NaN;
+  return Number.isFinite(time) && new Date(time).toISOString() === state.at ? time : null;
+}
+
+function validPreviousTarget(target) {
+  return target === null || (typeof target === 'string' && target.length > 0);
+}
+
+function readRecordedSelection() {
+  try {
+    const bytes = readRegularBytes(statePath(), MAX_SELECTION_BYTES);
+    // Keep a BOM visible to JSON.parse, just as in rollback's UTF-8 read.
+    const state = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
+    const previous = state?.previous;
+    const absolute = file => typeof file === 'string' && path.isAbsolute(file);
+    if (state?.schema !== STATE_SCHEMA || !isCanonicalReleaseId(state.current) || selectionTime(state) === null ||
+        !absolute(previous?.plugin?.path) || !validPreviousTarget(previous.plugin.target) ||
+        !absolute(previous?.bin?.path) || !validPreviousTarget(previous.bin.target) ||
+        !absolute(previous?.plist?.path) || !absolute(previous.plist.backup)) {
+      throw new Error('invalid selection shape');
+    }
+    return state;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw new Error('release-selection-invalid');
+  }
+}
+
 export function pluginLinkPath() {
   return process.env.CCMEM_PLUGIN_LINK ?? path.join(os.homedir(), '.claude', 'plugins', 'ccmem');
 }
@@ -416,11 +449,27 @@ async function preflightReleaseRoutes({ plugin, bin, plist }, { rollback = false
   return entry;
 }
 
-async function rollbackBackupPath(state) {
-  const time = typeof state.at === 'string' ? Date.parse(state.at) : NaN;
-  if (!Number.isFinite(time) || new Date(time).toISOString() !== state.at) {
-    throw new Error('release-rollback-backup-mismatch');
+function assertRollbackRoutes(state, routes) {
+  for (const [name, file] of Object.entries(routes)) {
+    if (state.previous[name]?.path !== file) throw new Error('release-rollback-route-mismatch');
   }
+}
+
+async function rollbackLinks(previous, routes) {
+  const links = [[routes.plugin, previous.plugin.target], [routes.bin, previous.bin.target]];
+  for (const [file, target] of links) {
+    if (target === null) continue;
+    if (!validPreviousTarget(target)) throw new Error('release-no-previous');
+    // Resolve relative targets as the filesystem will after restoration. Join without folding '..' across symlinks.
+    const location = path.isAbsolute(target) ? target : `${path.dirname(file)}${path.sep}${target}`;
+    if (!(await stat(location).catch(() => null))) throw new Error(`release-target-missing:${JSON.stringify(file)}`);
+  }
+  return links;
+}
+
+async function rollbackBackupPath(state) {
+  const time = selectionTime(state);
+  if (time === null) throw new Error('release-rollback-backup-mismatch');
   const root = path.join(getDataRoot(), 'release-backups');
   const backup = path.join(root, `${time}.plist`);
   // A v1 record is a claim; neither the backup directory nor the filename comes from it.
@@ -454,7 +503,7 @@ function rewritePlistMain(text, newMain) {
   const pattern = /<string>([^<]*scripts\/daemon\/main\.mjs)<\/string>/g;
   const matches = [...text.matchAll(pattern)];
   if (matches.length !== 1) throw new Error(`release-plist-ambiguous:${matches.length}`);
-  return text.replace(pattern, `<string>${escapeXml(newMain)}</string>`);
+  return text.replace(pattern, () => `<string>${escapeXml(newMain)}</string>`);
 }
 
 async function writeFileAtomic(target, text, mode = 0o644) {
@@ -505,11 +554,19 @@ async function reloadDaemon(plistPath, fallbackPlist) {
   }
 }
 
+function readRetryPlist(file) {
+  try {
+    // The legacy writer accepts plists larger than the receipt limit.
+    return readRegularBytes(file, bufferLimits.MAX_LENGTH - 1);
+  } catch {
+    throw new Error('release-selection-plist-unreadable');
+  }
+}
+
 /**
- * `release use <id>`: verify the release, back up and rewrite the plist, switch the two symlinks, then commit the state
- * atomically. A refusal or a failure before the state commit leaves the previous deployment (and the old state) intact; a
- * failure during the switch restores what it changed, or keeps the state so `rollback` can still reach the previous
- * deployment.
+ * `release use <id>`: verify the release, back up and rewrite the plist, switch the two symlinks, then publish selection.
+ * A repeat may confirm an existing disk selection without creating a new rollback edge. This is not recovery from
+ * partial writes or proof that the daemon loaded that selection.
  */
 export async function cmdAdminReleaseUse(id, { restart = false, now = Date.now() } = {}) {
   const { dir, info } = await readBuild(id);
@@ -530,8 +587,30 @@ export async function cmdAdminReleaseUse(id, { restart = false, now = Date.now()
   const plistMode = (await preflightReleaseRoutes(routes)).mode & 0o777;
   const pluginTarget = await linkTargetOrNull(plugin);
   const binTarget = await linkTargetOrNull(bin);
-  const newText = rewritePlistMain(readPlistText(plist), releaseMain);
+  const nextState = `${statePath()}.next`;
+  const recorded = readRecordedSelection();
+  if (recorded?.current === id) {
+    if (await preflightStat(nextState, lstat, 'release-selection-pending')) throw new Error('release-selection-pending');
+    assertRollbackRoutes(recorded, routes);
+    if (pluginTarget !== dir || binTarget !== releaseBin) throw new Error('release-selection-drift');
+    const backup = await rollbackBackupPath(recorded);
+    await rollbackLinks(recorded.previous, routes);
+    const expected = rewritePlistMain(readRetryPlist(backup).toString('utf8'), releaseMain);
+    if (!readRetryPlist(plist).equals(Buffer.from(expected))) throw new Error('release-selection-drift');
+    if (restart) {
+      // Unlike a disk-only confirmation, reloading requires the operator still be able to roll back the plist.
+      preflightAccess(plist, constants.W_OK, 'release-plist-not-writable');
+      try {
+        // This confirms B, not a new A -> B switch. Restoring only the historical A plist would break the selection.
+        await reloadDaemon(plist, null);
+      } catch {
+        throw new Error('release-selected-reload-failed: disk selection unchanged; running state unknown');
+      }
+    }
+    return { id, dir, plugin, bin, plist, restarted: restart, alreadySelected: true };
+  }
 
+  const newText = rewritePlistMain(readPlistText(plist), releaseMain);
   const backups = path.join(getDataRoot(), 'release-backups');
   await mkdir(backups, { recursive: true, mode: 0o700 });
   const plistBackup = path.join(backups, `${now}.plist`);
@@ -546,7 +625,6 @@ export async function cmdAdminReleaseUse(id, { restart = false, now = Date.now()
       plist: { path: plist, backup: plistBackup }
     }
   };
-  const nextState = `${statePath()}.next`;
   await writeFile(nextState, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
 
   try {
@@ -589,19 +667,10 @@ export async function cmdAdminReleaseRollback({ restart = false } = {}) {
   if (state?.schema !== STATE_SCHEMA || !state.previous) throw new Error('release-no-previous');
   const routes = releaseRoutes();
   const previous = state.previous;
-  for (const [name, file] of Object.entries(routes)) {
-    if (previous[name]?.path !== file) throw new Error('release-rollback-route-mismatch');
-  }
+  assertRollbackRoutes(state, routes);
   await preflightReleaseRoutes(routes, { rollback: true });
   const backup = await rollbackBackupPath(state);
-  const links = [[routes.plugin, previous.plugin.target], [routes.bin, previous.bin.target]];
-  for (const [file, target] of links) {
-    if (target === null) continue;
-    if (typeof target !== 'string' || !target) throw new Error('release-no-previous');
-    // Resolve relative targets as the filesystem will after restoration. Join without folding '..' across symlinks.
-    const location = path.isAbsolute(target) ? target : `${path.dirname(file)}${path.sep}${target}`;
-    if (!(await stat(location).catch(() => null))) throw new Error(`release-target-missing:${JSON.stringify(file)}`);
-  }
+  const links = await rollbackLinks(previous, routes);
 
   await copyFile(backup, routes.plist);
   for (const [file, target] of links) {

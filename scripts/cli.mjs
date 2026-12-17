@@ -1709,7 +1709,11 @@ try {
     const restart = args.includes('--restart');
     if (args[1] === 'use') {
       const result = await cmdAdminReleaseUse(args[2], { restart });
-      process.stdout.write(`ccmem: release ${result.id} in use (plugin -> ${result.plugin}, bin -> ${result.bin}, plist ${result.plist}${result.restarted ? ', restarted' : ''})\n`);
+      if (result.alreadySelected) {
+        process.stdout.write(`ccmem: release ${result.id} already selected on disk; rollback unchanged${result.restarted ? '; reload requested' : ''}; running state unknown\n`);
+      } else {
+        process.stdout.write(`ccmem: release ${result.id} in use (plugin -> ${result.plugin}, bin -> ${result.bin}, plist ${result.plist}${result.restarted ? ', restarted' : ''})\n`);
+      }
       if (!result.restarted) process.stdout.write(`ccmem: reload the daemon with: launchctl bootout gui/$(id -u) ${result.plist} && launchctl bootstrap gui/$(id -u) ${result.plist}\n`);
     } else {
       const result = await cmdAdminReleaseRollback({ restart });

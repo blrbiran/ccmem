@@ -1,4 +1,5 @@
-import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, lstatSync, opendirSync, realpathSync, statSync } from 'node:fs';
+import { readRegularBytes } from './release-file.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
 import { verifyReleaseForInspection, isCanonicalReleaseId, LAUNCHD_LABEL, binLinkPath, launchAgentPath, pluginLinkPath } from './release.mjs';
@@ -68,27 +69,6 @@ function readBounded(file) {
     return { ok: true, text };
   } catch (error) {
     return { ok: false, reason: error.code === 'EFBIG' ? 'route-oversize' : 'route-unreadable' };
-  }
-}
-
-function readRegularBytes(file, limit) {
-  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const before = fstatSync(fd);
-    if (!before.isFile() || before.nlink !== 1) throw new Error('unsupported leaf');
-    if (before.size > limit) throw Object.assign(new Error('size limit'), { code: 'EFBIG' });
-    const bytes = Buffer.alloc(before.size + 1);
-    let total = 0;
-    while (total < bytes.length) {
-      const n = readSync(fd, bytes, total, bytes.length - total, null);
-      if (n === 0) break;
-      total += n;
-    }
-    const after = fstatSync(fd);
-    if (total !== before.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) throw new Error('leaf changed');
-    return bytes.subarray(0, total);
-  } finally {
-    closeSync(fd);
   }
 }
 

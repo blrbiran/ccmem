@@ -564,7 +564,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-17，会话 `2ccd35ef`：Orca 的预算预览／停点资格不改 `work.memory`、冻结包或精确 S14/default unary，结果见 Orca §3.最新。#686 本轮只保全中断首次选择的旧 `.next`；已完成选择重试仍保留回退边，受管恢复／进程待验，见本仓 §1.最新。旧 `save --replaces` 半提交反例仍成立（Orca `docs/research/2026-12-17-correction-writer-negative-qualification.md`）；#694 A 固定 Git 源，B 不开，#656 保同步，#635/#661/#693 等脱敏 verdict。未改真实库、服务、安装或 provider/cache。
+- 2026-12-18，会话 `ac5a8726`：Orca 的额度读侧不改 `work.memory`、冻结包或精确 S14／默认 unary。#686 独立 worktree `.worktrees/686-managed-recovery-spec-20261218` 留有 `2026-12-18-managed-disk-recovery` 评审更正、计划和 SQLite 请求／收据 oracle；预登记私有作用域的候选，不是实际 CLI、三路恢复、运行态加载或旧写者排他。旧 `.next` 保全、同 ID 重试保回退边仍见 §1.最新；原 v1 半提交反例不失效，#694 B 不开，#656 保同步，#635/#661/#693 等受影响库脱敏 verdict。未动真实库、服务、安装或 provider/cache；进度见本仓 §1 和 Orca §3.最新。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

@@ -96,6 +96,8 @@ function normalizeSynthesizedArray(parsed, { skipTruncate = false, maxContentCha
         ...(completed ? { completed } : {}),
         ...(nextSteps ? { next_steps: nextSteps } : {}),
         ...(temporalType ? { temporal_type: temporalType } : {}),
+        // #568: the model's day count for a time-bound item; summarize-pending passes it on and insertMemory clamps it.
+        ...(Number.isInteger(item?.expires_in_days) ? { expires_in_days: item.expires_in_days } : {}),
         ...(sameAs !== null ? { same_as: sameAs } : {}),
         ...(replaces !== null ? { replaces } : {}),
         ...(kind ? { kind } : {})

@@ -5,6 +5,7 @@ import { trigramJaccard } from './dedup.mjs';
 import { blobToVec, cosineSimilarity } from './embedding/cosine.mjs';
 import { INJECTABLE_WHERE } from './injectable.mjs';
 import { scopeAllows } from './supersede.mjs';
+import { timeBoundExpiry } from './cmd/save.mjs';
 
 // Write-time convergence, slice S1 (spec docs/superpowers/specs/2026-12-18-write-time-convergence-design.md §3.1,
 // §3.4; plan docs/superpowers/plans/2026-12-18-converge-s1-shadow.md). The summarize task shows the model the memories
@@ -115,14 +116,19 @@ function replaceGate(entry, target, { scope, projectKey, snapshotObservedAt }) {
 /**
  * Review B1: a restatement is suppressed only when the target carries the item's claim everywhere and for as long as the
  * item would have: a global target, or a project target of the item's own project when the item is project-scoped (a
- * global item restating a project row would otherwise never reach the other projects); a target that does not expire,
- * unless the item is itself time-bound; and a claim row, not an episode or a consolidated summary. Null when it covers.
+ * global item restating a project row would otherwise never reach the other projects); a target that does not expire, or
+ * -- for a time-bound item -- one that expires no earlier than the item would (now + its expires_in_days, else the default
+ * TTL, exactly as insertMemory would date it); and a claim row, not an episode or a consolidated summary. Null when it
+ * covers.
  */
-function coverGap(target, item, { scope, projectKey }) {
+function coverGap(target, item, { scope, projectKey, cfg }) {
   const scopeCovers = target.scope === 'global'
     || (target.scope === 'project' && scope === 'project' && (target.project_key ?? null) === (projectKey ?? null));
   if (!scopeCovers) return 'scope';
-  if (target.expires_at != null && item.temporal_type !== 'time-bound') return 'lifetime';
+  if (target.expires_at != null) {
+    const itemExpiry = item.temporal_type === 'time-bound' ? timeBoundExpiry(cfg, item.expires_in_days, Date.now()) : null;
+    if (!itemExpiry || Number(target.expires_at) < itemExpiry.at) return 'lifetime';
+  }
   if (target.type === 'episode' || target.type === 'consolidated') return 'type';
   return null;
 }
@@ -176,7 +182,7 @@ export function classifyOp(db, item, { shown, contentVec, sig, cfg, scope, proje
     return { ...decision, valid: false, reason: 'dissimilar_target' };
   }
   if (op === 'same') {
-    const gap = coverGap(target, item, { scope, projectKey });
+    const gap = coverGap(target, item, { scope, projectKey, cfg });
     if (gap) {
       return { ...decision, valid: false, reason: gap };
     }

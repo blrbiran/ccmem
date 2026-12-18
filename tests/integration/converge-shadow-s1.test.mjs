@@ -374,11 +374,30 @@ test('B1: a same_as target must cover the item -- scope, lifetime and type -- or
   assert.equal(shadow.details.reason, 'type');
   assert.equal(shadow.details.outcome, 'inserted');
 
-  // A global target covers a project item, and a time-bound item may restate an expiring row.
+  // A time-bound item may restate an expiring row only if the row outlives it: the item's own date would be now + its
+  // expires_in_days (or the 30-day default TTL), and a row that expires first would take the claim with it.
+  session('s-life-short');
+  const soon = mem(T_TEXT, { sessionId: 's-life-short', expiresAt: Date.now() + 86400000 });
+  run = await extract('s-life-short', { items: [item(R_TEXT, { same_as: soon, temporal_type: 'time-bound', expires_in_days: 7 })] });
+  [shadow] = audits('converge_shadow', run.id);
+  // mutation: let any time-bound item restate any expiring row -> restated
+  assert.equal(shadow.details.reason, 'lifetime');
+  assert.equal(shadow.details.outcome, 'inserted');
+  session('s-life-ttl');
+  const tenDays = mem(T_TEXT, { sessionId: 's-life-ttl', expiresAt: Date.now() + 10 * 86400000 });
+  run = await extract('s-life-ttl', { items: [item(R_TEXT, { same_as: tenDays, temporal_type: 'time-bound' })] });
+  // mutation: ignore the default TTL (treat an undated time-bound item as covered) -> restated
+  assert.equal(audits('converge_shadow', run.id)[0].details.reason, 'lifetime', 'the 30-day default outlives a 10-day row');
+
+  // A global target covers a project item, and a time-bound item may restate a row that outlives it.
   session('s-cover-ok');
-  const globalRow = mem(T_TEXT, { sessionId: 's-cover-ok', scope: 'global', expiresAt: Date.now() + 86400000 });
+  const globalRow = mem(T_TEXT, { sessionId: 's-cover-ok', scope: 'global', expiresAt: Date.now() + 40 * 86400000 });
   run = await extract('s-cover-ok', { items: [item(R_TEXT, { same_as: globalRow, temporal_type: 'time-bound' })] });
   assert.equal(audits('converge_shadow', run.id)[0].details.outcome, 'restated');
+  session('s-cover-model');
+  const twoWeeks = mem(T_TEXT, { sessionId: 's-cover-model', expiresAt: Date.now() + 14 * 86400000 });
+  run = await extract('s-cover-model', { items: [item(R_TEXT, { same_as: twoWeeks, temporal_type: 'time-bound', expires_in_days: 7 })] });
+  assert.equal(audits('converge_shadow', run.id)[0].details.outcome, 'restated', 'a 14-day row outlives a 7-day item');
 });
 
 test('S1-review: a classification error is fail-open -- the item is written as today and the audit says why (C7)', async () => {

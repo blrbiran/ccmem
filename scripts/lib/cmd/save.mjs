@@ -22,6 +22,19 @@ function clampModelDays(days) {
   return Math.min(MODEL_EXPIRY_MAX_DAYS, Math.max(1, Math.round(Number(days))));
 }
 
+/**
+ * #568: the date an unpinned, undated time-bound row gets at insert -- the model's clamped day count, else the default
+ * TTL -- as { at, reason }, or null when neither applies (TTL 0). Also what write-time convergence compares a restated
+ * row's expiry against.
+ */
+export function timeBoundExpiry(cfg, expiresInDays, now) {
+  if (expiresInDays != null && Number.isFinite(Number(expiresInDays))) {
+    return { at: now + clampModelDays(expiresInDays) * DAY_MS, reason: 'model' };
+  }
+  const ttlDays = Number(cfg?.expiry?.time_bound_default_days ?? 30);
+  return Number.isFinite(ttlDays) && ttlDays > 0 ? { at: now + ttlDays * DAY_MS, reason: 'default_ttl' } : null;
+}
+
 function uniqueTags(tags) {
   return [...new Set((tags ?? []).map((tag) => String(tag)))];
 }
@@ -133,15 +146,12 @@ function prepareMemory({
     let expiryAt = resolvedExpiresAt;
     let expireReason = null;
     if (resolvedTemporalType === 'time-bound' && expiryAt === null) {
-      const ttlDays = Number(cfg.expiry?.time_bound_default_days ?? 30);
+      const dated = timeBoundExpiry(cfg, expiresInDays, now);
       if (Number(pinned)) {
         expireReason = 'kept';
-      } else if (expiresInDays != null && Number.isFinite(Number(expiresInDays))) {
-        expiryAt = now + clampModelDays(expiresInDays) * DAY_MS;
-        expireReason = 'model';
-      } else if (Number.isFinite(ttlDays) && ttlDays > 0) {
-        expiryAt = now + ttlDays * DAY_MS;
-        expireReason = 'default_ttl';
+      } else if (dated) {
+        expiryAt = dated.at;
+        expireReason = dated.reason;
       }
     }
     const row = {

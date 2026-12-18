@@ -33,6 +33,7 @@ process.env.CCMEM_CLAUDE_P_ARGS_JSON = JSON.stringify([FAKE]);
 process.env.CCMEM_FAKE_RECORD = RECORD;
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
+const { seedSummarizeTask } = await import('../helpers/summarize-task.mjs');
 const { runSummarizePending } = await import('../../scripts/daemon/tasks/summarize-pending.mjs');
 const db = openDb();
 test.after(() => db.close());
@@ -78,18 +79,8 @@ async function promptFor(entries, agent = 'claude-code') {
   const sessionId = `s-host-${seq}`;
   const transcriptPath = path.join(dataRoot, `${sessionId}.jsonl`);
   writeFileSync(transcriptPath, entries.map((entry) => `${JSON.stringify(entry)}\n`).join(''));
-  db.prepare(
-    `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at)
-     VALUES (?, 'demo/repo', 0, 3, 0, ?, ?)`
-  ).run(sessionId, entries.length, Date.now());
   rmSync(RECORD, { force: true });
-  const taskId = Number(db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status) VALUES ('summarize_pending', ?, ?, ?, 'running')`
-  ).run(JSON.stringify({
-    session_id: sessionId, transcript_path: transcriptPath, last_message_seq: entries.length,
-    snapshot_observed_at: Date.now(), agent, origin_agent: agent
-  }), Date.now(), Date.now()).lastInsertRowid);
-  await runSummarizePending(db, db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId));
+  await runSummarizePending(db, seedSummarizeTask(db, { sessionId, transcriptPath, agent }));
   return JSON.parse(readFileSync(RECORD, 'utf8')).stdin;
 }
 

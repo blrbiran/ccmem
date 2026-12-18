@@ -26,7 +26,7 @@
  * CCMEM_COMPARE_WORKER; the parent sets that variable only after approval.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -187,16 +187,16 @@ async function runWorker(job) {
     const stats = computeSessionStats(job.transcript, job.agent);
     const seq = countTranscriptLines(job.transcript, job.agent);
 
-    // What the Stop hook records before it queues the task.
+    // What the Stop hook records before it queues the task. The cursor is left unseeded (NULL), so the one call reads
+    // the trailing chunk-sized span of the transcript -- one comparable call per backend, as a legacy session's first
+    // task would (transcript cursor spec R2.3).
     db.prepare(
-      `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at, agent)
-       VALUES (?, ?, ?, ?, 0, ?, ?, ?)`
-    ).run(job.sessionId, resolveProjectKey(process.cwd()), stats.toolCalls, stats.messageCount, seq, Date.now(), job.agent);
-    await runSummarizePending(db, {
-      id: 0,
-      type: 'summarize_pending',
-      payload: JSON.stringify({ session_id: job.sessionId, transcript_path: job.transcript, last_message_seq: seq, agent: job.agent })
-    });
+      `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at, agent,
+         transcript_path, transcript_agent, target_byte, observed_byte)
+       VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, NULL)`
+    ).run(job.sessionId, resolveProjectKey(process.cwd()), stats.toolCalls, stats.messageCount, seq, Date.now(), job.agent,
+      job.transcript, job.agent, statSync(job.transcript).size);
+    await runSummarizePending(db, { id: 0, type: 'summarize_pending', payload: JSON.stringify({ session_id: job.sessionId }) });
 
     const memories = db.prepare(
       `SELECT scope, type, content, tags, quarantined_at FROM memories WHERE id > ? ORDER BY id`

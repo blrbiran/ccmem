@@ -17,7 +17,7 @@ process.env.CCMEM_TEST_MODE = '1';
 process.env.CCMEM_DATA_ROOT = dataRoot;
 test.after(() => rmSync(dataRoot, { recursive: true, force: true }));
 
-const { parseTranscript, parseTranscriptWindow, parseTranscriptByteRange, countTranscriptLines, computeSessionStats } = await import('../../scripts/lib/transcript.mjs');
+const { parseTranscript, parseTranscriptWindow, readTranscriptRange, countTranscriptLines, computeSessionStats } = await import('../../scripts/lib/transcript.mjs');
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { handleStop } = await import('../../scripts/handlers/stop.mjs');
 const { runSummarizePending } = await import('../../scripts/daemon/tasks/summarize-pending.mjs');
@@ -149,10 +149,6 @@ test('oversized transcript window and replay both omit a valid unterminated fina
   assert.equal(window.entries.some((entry) => entry.message?.content === 'valid but unterminated'), false);
   assert.equal(window.completeLinesOnly, true);
   assert.equal(window.complete, true);
-  assert.deepEqual(
-    parseTranscriptByteRange(file, 'claude-code', window.startByte, window.endByte, window.completeLinesOnly),
-    window.entries
-  );
 });
 
 test('requested transcript window limits above the default are capped at 2 MiB', () => {
@@ -198,10 +194,6 @@ test('a complete full-file window includes a valid final record without a newlin
   assert.equal(window.complete, true);
   assert.equal(window.completeLinesOnly, false);
   assert.deepEqual(window.entries, [{ type: 'user', message: { content: 'final record' } }]);
-  assert.deepEqual(
-    parseTranscriptByteRange(file, 'claude-code', window.startByte, window.endByte, window.completeLinesOnly),
-    window.entries
-  );
 });
 
 test('byte range parser keeps in-range records and excludes appended out-of-range records', () => {
@@ -209,13 +201,14 @@ test('byte range parser keeps in-range records and excludes appended out-of-rang
   const appended = `${JSON.stringify({ type: 'assistant', message: { content: 'OUT_OF_RANGE_SENTINEL' } })}${JSONL_NEWLINE}`;
   const file = writeTemp('exact-byte-range.jsonl', inRange + appended);
 
-  const entries = parseTranscriptByteRange(file, 'claude-code', 0, Buffer.byteLength(inRange), false);
+  const entries = readTranscriptRange(file, 'claude-code', 0, Buffer.byteLength(inRange)).lines.map((line) => line.entry);
 
   assert.deepEqual(entries, [{ type: 'user', message: { content: 'IN_RANGE_SENTINEL' } }]);
   assert.equal(entries.some((entry) => entry.message.content === 'OUT_OF_RANGE_SENTINEL'), false);
 });
 
-test('OMP range preserves the snapshot branch after a later branch switch', () => {
+// Transcript cursor R2.5: a range observes the lines appended in it, whatever branch they are on.
+test('OMP range reads the lines in its bytes after a later branch switch', () => {
   const root = `${JSON.stringify({ type: 'model_change', id: 'root', parentId: null })}${JSONL_NEWLINE}`;
   const snapshotLeaf = `${JSON.stringify({
     type: 'message', id: 'snapshot', parentId: 'root', message: { role: 'assistant', content: 'snapshot branch' }
@@ -227,7 +220,7 @@ test('OMP range preserves the snapshot branch after a later branch switch', () =
     type: 'message', id: 'appended', parentId: 'root', message: { role: 'assistant', content: 'appended branch' }
   })}${JSONL_NEWLINE}`);
 
-  const captured = parseTranscriptByteRange(file, 'omp', 0, endByte, false);
+  const captured = readTranscriptRange(file, 'omp', 0, endByte).lines.map((line) => line.entry);
   const current = parseTranscript(file, 'omp');
 
   assert.deepEqual(captured, [{ type: 'assistant', message: { content: 'snapshot branch' } }]);
@@ -449,25 +442,25 @@ test('summarize: a codex session is summarized from the codex parser and stored 
   try {
     const task = withDb((db) => {
       db.prepare(
-        `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at, agent)
-         VALUES (?, 'demo/repo', 2, 6, 0, 6, ?, 'codex')`
-      ).run(sessionId, Date.now());
+        `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at, agent,
+           transcript_path, transcript_agent, target_byte)
+         VALUES (?, 'demo/repo', 2, 6, 0, 6, ?, 'codex', ?, 'codex', ?)`
+      ).run(sessionId, Date.now(), CODEX_FIXTURE, fs.statSync(CODEX_FIXTURE).size);
       db.prepare(
         `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
          VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-      ).run(JSON.stringify({
-        session_id: sessionId,
-        transcript_path: CODEX_FIXTURE,
-        last_message_seq: 6,
-        agent: 'codex',
-        llm_output: JSON.stringify({
-          synthesized: [{ content: 'This repository builds with pnpm, never npm or yarn.', type: 'rule', scope: 'project', tags: ['build'] }]
-        })
-      }), Date.now(), Date.now());
+      ).run(JSON.stringify({ session_id: sessionId }), Date.now(), Date.now());
       return db.prepare(`SELECT * FROM tasks WHERE type = 'summarize_pending' ORDER BY id DESC LIMIT 1`).get();
     });
 
-    await withDbAsync((db) => runSummarizePending(db, task));
+    const prompts = [];
+    const callModel = async (prompt) => {
+      prompts.push(prompt);
+      return JSON.stringify({
+        synthesized: [{ content: 'This repository builds with pnpm, never npm or yarn.', type: 'rule', scope: 'project', tags: ['build'] }]
+      });
+    };
+    await withDbAsync((db) => runSummarizePending(db, task, { callModel }));
 
     withDb((db) => {
       const audit = db.prepare(
@@ -475,9 +468,9 @@ test('summarize: a codex session is summarized from the codex parser and stored 
          AND json_extract(details, '$.session_id') = ?`
       ).get(sessionId);
       assert.ok(audit, 'summary was not applied');
-      const excerpt = JSON.parse(audit.details).transcript_excerpt;
-      assert.match(excerpt, /switch the build to pnpm/);
-      assert.equal(excerpt.includes('AGENTS.md'), false);
+      assert.equal(prompts.length, 1);
+      assert.match(prompts[0], /switch the build to pnpm/);
+      assert.equal(prompts[0].includes('AGENTS.md'), false);
       const row = db.prepare('SELECT origin_agent FROM memories WHERE content = ?').get('This repository builds with pnpm, never npm or yarn.');
       assert.equal(row?.origin_agent, 'codex');
     });

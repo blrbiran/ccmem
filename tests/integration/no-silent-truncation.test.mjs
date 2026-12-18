@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -14,6 +14,7 @@ test.after(() => rmSync(dataRoot, { recursive: true, force: true }));
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { runSummarizePending } = await import('../../scripts/daemon/tasks/summarize-pending.mjs');
+const { callClaudeP } = await import('../../scripts/daemon/claude-p.mjs');
 const { runTask } = await import('../../scripts/daemon/loop.mjs');
 const { insertMemory } = await import('../../scripts/lib/cmd/save.mjs');
 
@@ -42,25 +43,28 @@ function seedTask(db, { sessionId, synthesized, refinerOutputs }) {
     `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: SENTENCE.repeat(10) }] } })}\n` +
       `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'acknowledged' }] } })}\n`
   );
+  // Transcript cursor: the session's transcript and target live on session_context; the queued row names the session.
   db.prepare(
-    `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at)
-     VALUES (?, 'demo/repo', 0, 3, 0, 2, ?)`
-  ).run(sessionId, Date.now());
+    `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at,
+       transcript_path, transcript_agent, target_byte, observed_byte)
+     VALUES (?, 'demo/repo', 0, 3, 0, 2, ?, ?, 'claude-code', ?, 0)`
+  ).run(sessionId, Date.now(), transcriptPath, statSync(transcriptPath).size);
   db.prepare(
     `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
      VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(
-    JSON.stringify({
-      session_id: sessionId,
-      transcript_path: transcriptPath,
-      last_message_seq: 2,
-      llm_output: JSON.stringify({ synthesized }),
-      ...(refinerOutputs ? { refiner_llm_outputs: refinerOutputs } : {})
-    }),
-    Date.now(),
-    Date.now()
-  );
-  return db.prepare(`SELECT * FROM tasks WHERE type = 'summarize_pending' ORDER BY id DESC LIMIT 1`).get();
+  ).run(JSON.stringify({ session_id: sessionId }), Date.now(), Date.now());
+  const task = db.prepare(`SELECT * FROM tasks WHERE type = 'summarize_pending' ORDER BY id DESC LIMIT 1`).get();
+  // R5.9: the model seam answers the extraction, then the refiner's calls in order. With refiner outputs given, running
+  // out of them is a failure; without, the refiner reaches the real bridge (an exhausted backend in one test).
+  const answers = [JSON.stringify({ synthesized }), ...(refinerOutputs ?? [])];
+  task.deps = {
+    callModel: async (prompt, opts) => {
+      if (answers.length) return answers.shift();
+      if (refinerOutputs) throw new Error('mock outputs exhausted');
+      return callClaudeP(prompt, opts);
+    }
+  };
+  return task;
 }
 
 async function withConfig(summarizeOverrides, fn) {
@@ -118,7 +122,7 @@ test('summary fields are not sliced', async () => {
           learned
         }]
       });
-      await runSummarizePending(db, task);
+      await runSummarizePending(db, task, task.deps);
 
       const rows = rowsContaining(db, 'marker-fields');
       assert.equal(rows.length, 1);
@@ -141,7 +145,7 @@ test('refine failure keeps the memory out and audits the full text', async () =>
         synthesized: [{ content, type: 'rule', scope: 'project', tags: [] }],
         refinerOutputs: [JSON.stringify({ content: tooLong }), JSON.stringify({ content: tooLong })]
       });
-      await runSummarizePending(db, task);
+      await runSummarizePending(db, task, task.deps);
 
       assert.deepEqual(rowsContaining(db, 'marker-refine'), [], 'no truncated fragment may be stored');
       const audits = rejectAudits(db, 's-refine');
@@ -167,7 +171,7 @@ test('a too-long first rewrite is re-asked once and the fitting rewrite is store
         synthesized: [{ content, type: 'rule', scope: 'project', tags: [] }],
         refinerOutputs: [JSON.stringify({ content: tooLong }), JSON.stringify({ content: fits })]
       });
-      await runSummarizePending(db, task);
+      await runSummarizePending(db, task, task.deps);
 
       const rows = rowsContaining(db, 'marker-retry');
       assert.equal(rows.length, 1);
@@ -188,7 +192,7 @@ test('refiner disabled stores nothing truncated', async () => {
         sessionId: 's-disabled',
         synthesized: [{ content, type: 'rule', scope: 'project', tags: [] }]
       });
-      await runSummarizePending(db, task);
+      await runSummarizePending(db, task, task.deps);
 
       assert.deepEqual(rowsContaining(db, 'marker-disabled'), [], 'no truncated fragment may be stored');
       const audits = rejectAudits(db, 's-disabled');
@@ -209,7 +213,7 @@ test('json-string content is unwrapped', async () => {
         sessionId: 's-unwrap',
         synthesized: [{ content: '{"content":"Only clean up X"}', type: 'rule', scope: 'project', tags: [] }]
       });
-      await runSummarizePending(db, task);
+      await runSummarizePending(db, task, task.deps);
 
       const rows = rowsContaining(db, 'Only clean up X');
       assert.equal(rows.length, 1);
@@ -257,10 +261,12 @@ test('SQLite insert failures fail the task and audit only safe error codes', asy
       db.exec(`CREATE TRIGGER reject_summary_insert BEFORE INSERT ON memories
         BEGIN SELECT RAISE(ABORT, 'synthetic sqlite failure'); END`);
 
-      await runTask(db, task, runSummarizePending);
+      await runTask(db, task, (loopDb, row) => runSummarizePending(loopDb, row, task.deps));
       const taskFailure = db.prepare('SELECT status, error_excerpt FROM tasks WHERE id = ?').get(task.id);
-      assert.equal(taskFailure.status, 'failed');
-      assert.match(taskFailure.error_excerpt, /sqlite_code=ERR_SQLITE_ERROR.*sqlite_errcode=1811/);
+      // Transcript cursor R5.2b: a fault while applying a chunk is counted against it (the task re-queues the session);
+      // the row settles 'skipped' with the safe error, which the health read counts as a failure.
+      assert.equal(taskFailure.status, 'skipped');
+      assert.match(taskFailure.error_excerpt, /^skipped: chunk_retry: .*sqlite_code=ERR_SQLITE_ERROR.*sqlite_errcode=1811/);
       assert.equal(taskFailure.error_excerpt.includes(content), false);
       assert.equal(taskFailure.error_excerpt.includes('synthetic sqlite failure'), false);
       const failure = db.prepare(
@@ -293,7 +299,7 @@ test('a summarize dedupe remains an ordinary skipped item', async () => {
         cwd: process.cwd(), content, scope: 'project', projectKey: 'demo/repo',
         source: 'auto_inferred', embedSync: false
       });
-      await runSummarizePending(db, task);
+      await runSummarizePending(db, task, task.deps);
 
       const audit = db.prepare(
         `SELECT details FROM audit_log WHERE action = 'summarize_pending_applied'
@@ -323,7 +329,7 @@ test('a SQLite insert ignored by a trigger is a no-write skip, not an inserted m
       });
       db.exec(`CREATE TRIGGER ignore_summary_insert BEFORE INSERT ON memories
         BEGIN SELECT RAISE(IGNORE); END`);
-      await runSummarizePending(db, task);
+      await runSummarizePending(db, task, task.deps);
 
       const audit = db.prepare(
         `SELECT details FROM audit_log WHERE action = 'summarize_pending_applied'
@@ -350,7 +356,7 @@ test('an exhausted backend during the refine leaves the task to be retried, not 
           sessionId: 's-exhausted',
           synthesized: [{ content, type: 'rule', scope: 'project', tags: [] }]
         });
-        await runTask(db, task, runSummarizePending);
+        await runTask(db, task, (loopDb, row) => runSummarizePending(loopDb, row, task.deps));
 
         assert.deepEqual(rejectAudits(db, 's-exhausted'), [], 'an unanswered refine is not a rejection');
         assert.deepEqual(rowsContaining(db, 'marker-exhausted'), []);

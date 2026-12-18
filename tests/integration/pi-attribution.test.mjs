@@ -22,6 +22,7 @@ process.env.CCMEM_DATA_ROOT = dataRoot;
 process.env.CCMEM_CONFIG_PATH = configPath;
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
+const { modelAnswering, seedSummarizeTask } = await import('../helpers/summarize-task.mjs');
 const { insertMemory } = await import('../../scripts/lib/cmd/save.mjs');
 const { rebuildInjectionCache } = await import('../../scripts/lib/injection-cache.mjs');
 const { runSummarizePending } = await import('../../scripts/daemon/tasks/summarize-pending.mjs');
@@ -158,52 +159,43 @@ test('an unrecognised --agent: Claude Code output byte for byte, a stderr warnin
   assert.deepEqual(after.context, [{ agent: null }], 'the origin the daemon derives is NULL');
 });
 
-async function summarize(sessionId, payload) {
-  const task = withDb((db) => {
-    db.prepare(
-      `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status) VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-    ).run(JSON.stringify({ session_id: sessionId, last_message_seq: 5, ...payload }), Date.now(), Date.now());
-    return db.prepare("SELECT * FROM tasks WHERE type = 'summarize_pending' ORDER BY id DESC LIMIT 1").get();
-  });
+// Transcript cursor: the daemon reads the parser (transcript_agent) and the attribution (agent) from session_context;
+// the queued row names only the session.
+async function summarize(sessionId, { transcriptPath, parser, attribution, output }) {
   const db = openDb();
   try {
-    await runSummarizePending(db, task);
+    const callModel = modelAnswering(output);
+    await runSummarizePending(db, seedSummarizeTask(db, { sessionId, transcriptPath, agent: attribution, parser }), { callModel });
+    return callModel.prompts;
   } finally {
     db.close();
   }
 }
 
-test('the daemon honours payload.origin_agent and never writes a value the CHECK would reject (#577)', async () => {
+test('the daemon stores the session\'s attribution as origin and never a value the CHECK would reject (#577)', async () => {
   const llm = (content) => JSON.stringify({ synthesized: [{ content, type: 'rule', scope: 'project', tags: ['test'] }] });
   const originOf = (content) => withDb((db) => {
     const row = db.prepare('SELECT origin_agent FROM memories WHERE content = ?').get(content);
     return row ? { ...row } : row;
   });
 
-  // A bogus-agent stop: parser claude-code, origin null. mutation: ignore `'origin_agent' in payload` -> 'claude-code', red
+  // A bogus-agent stop: parser claude-code, attribution NULL. mutation: fall back to the parser -> 'claude-code', red
   const claudeTranscript = path.join(dataRoot, 'bogus-transcript.jsonl');
-  writeFileSync(claudeTranscript, `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'Always run the linter before committing.' } })}\n`
+  writeFileSync(claudeTranscript, `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'Always run the linter before committing. '.repeat(6) } })}\n`
     + `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'Noted.' } })}\n`);
-  await summarize('daemon-bogus', { transcript_path: claudeTranscript, agent: 'claude-code', origin_agent: null, llm_output: llm('Run the linter before every commit here.') });
+  await summarize('daemon-bogus', { transcriptPath: claudeTranscript, parser: 'claude-code', attribution: null, output: llm('Run the linter before every commit here.') });
   assert.deepEqual(originOf('Run the linter before every commit here.'), { origin_agent: null });
 
-  // A pi stop: the pi parser reads the excerpt, the memory is stored with origin 'pi' (migration 024).
-  await summarize('daemon-pi', { transcript_path: PI_FIXTURE, agent: 'pi', origin_agent: 'pi', llm_output: llm('This repo tests with node --test.') });
+  // A pi stop: the pi parser reads the excerpt, the memory is stored with origin 'pi' (migration 024). A byte range
+  // observes every appended line whatever branch it is on (spec R2.5), so only the injected custom_message stays out.
+  const [prompt] = await summarize('daemon-pi', { transcriptPath: PI_FIXTURE, parser: 'pi', attribution: 'pi', output: llm('This repo tests with node --test.') });
   assert.deepEqual(originOf('This repo tests with node --test.'), { origin_agent: 'pi' });
-  const excerpt = withDb((db) => JSON.parse(db.prepare(
-    "SELECT details FROM audit_log WHERE action = 'summarize_pending_applied' AND json_extract(details, '$.session_id') = 'daemon-pi'"
-  ).get().details).transcript_excerpt);
-  assert.match(excerpt, /Use node --test from now on/);
-  assert.equal(excerpt.includes('INJECTED-PI'), false);
-  assert.equal(excerpt.includes('ABANDONED'), false);
+  assert.match(prompt, /Use node --test from now on/);
+  assert.equal(prompt.includes('INJECTED-PI'), false);
 
-  // A payload with no origin_agent key (queued by an older build) keeps today's meaning, mapped through the CHECK set:
-  // codex stays codex, pi stays pi; an id outside the CHECK set is stored NULL instead of failing the insert.
-  await summarize('daemon-old-codex', { transcript_path: path.join(ROOT, 'tests/fixtures/transcripts/codex-rollout.jsonl'), agent: 'codex', llm_output: llm('Old build codex memory.') });
-  assert.deepEqual(originOf('Old build codex memory.'), { origin_agent: 'codex' });
-  await summarize('daemon-old-pi', { transcript_path: PI_FIXTURE, agent: 'pi', llm_output: llm('Old build pi memory.') });
-  assert.deepEqual(originOf('Old build pi memory.'), { origin_agent: 'pi' });
+  await summarize('daemon-codex', { transcriptPath: path.join(ROOT, 'tests/fixtures/transcripts/codex-rollout.jsonl'), parser: 'codex', attribution: 'codex', output: llm('Codex session memory.') });
+  assert.deepEqual(originOf('Codex session memory.'), { origin_agent: 'codex' });
   // mutation: drop storableAgent at the daemon write -> the CHECK rejects 'gemini', no row, red
-  await summarize('daemon-old-gemini', { transcript_path: claudeTranscript, agent: 'gemini', llm_output: llm('Old build gemini memory.') });
-  assert.deepEqual(originOf('Old build gemini memory.'), { origin_agent: null });
+  await summarize('daemon-gemini', { transcriptPath: claudeTranscript, parser: 'claude-code', attribution: 'gemini', output: llm('Release notes are drafted before the version bump.') });
+  assert.deepEqual(originOf('Release notes are drafted before the version bump.'), { origin_agent: null });
 });

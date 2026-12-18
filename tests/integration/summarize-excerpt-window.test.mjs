@@ -10,6 +10,7 @@ process.env.CCMEM_DATA_ROOT = dataRoot;
 test.after(() => rmSync(dataRoot, { recursive: true, force: true }));
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
+const { modelAnswering, seedSummarizeTask } = await import('../helpers/summarize-task.mjs');
 const { DEFAULT_CONFIG } = await import('../../scripts/lib/config.mjs');
 const { runSummarizePending } = await import('../../scripts/daemon/tasks/summarize-pending.mjs');
 
@@ -19,7 +20,7 @@ const { runSummarizePending } = await import('../../scripts/daemon/tasks/summari
  * would stay green even if the task kept slicing to a hard-coded constant --
  * which is exactly the bug being removed here. So both assertions read the
  * excerpt that was actually handed to the LLM, out of the audit row that
- * records it.
+ * records its size.
  */
 const LONG_LINE = 'The team keeps every verification run unfiltered so exit codes survive. ';
 
@@ -32,34 +33,19 @@ function seedSession(db, { sessionId, transcriptPath, joinedChars }) {
     `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: filler }] } })}\n` +
       `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'acknowledged' }] } })}\n`
   );
-  db.prepare(
-    `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at)
-     VALUES (?, 'demo/repo', 0, 3, 0, 2, ?)`
-  ).run(sessionId, Date.now());
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(
-    JSON.stringify({
-      session_id: sessionId,
-      transcript_path: transcriptPath,
-      last_message_seq: 2,
-      llm_output: JSON.stringify({
-        synthesized: [{
-          content: 'This project keeps verification runs unfiltered so exit codes survive.',
-          type: 'rule',
-          scope: 'project',
-          tags: ['verification']
-        }]
-      })
-    }),
-    Date.now(),
-    Date.now()
-  );
-  return db.prepare(`SELECT * FROM tasks WHERE type = 'summarize_pending' ORDER BY id DESC LIMIT 1`).get();
+  const task = seedSummarizeTask(db, { sessionId, transcriptPath, status: 'queued' });
+  task.callModel = modelAnswering({
+    synthesized: [{
+      content: 'This project keeps verification runs unfiltered so exit codes survive.',
+      type: 'rule',
+      scope: 'project',
+      tags: ['verification']
+    }]
+  });
+  return task;
 }
 
-function excerptSentFor(db, sessionId) {
+function charsSentFor(db, sessionId) {
   const row = db.prepare(
     `SELECT details FROM audit_log
      WHERE action = 'summarize_pending_applied'
@@ -67,7 +53,9 @@ function excerptSentFor(db, sessionId) {
      ORDER BY id DESC LIMIT 1`
   ).get(sessionId);
   assert.ok(row, `no summarize_pending_applied audit row for ${sessionId}`);
-  return JSON.parse(row.details).transcript_excerpt;
+  // Transcript cursor R5.7: the applied audit records the size of the new text it sent (one turn longer than a chunk
+  // is cut head+tail to exactly the chunk size), not the text itself.
+  return JSON.parse(row.details).chars;
 }
 
 async function withConfig(overrides, fn) {
@@ -94,11 +82,11 @@ test('the excerpt handed to the LLM is as wide as the shipped default', async ()
       const task = seedSession(db, {
         sessionId,
         transcriptPath: path.join(dataRoot, 'excerpt-default.jsonl'),
-        joinedChars: 20_000
+        joinedChars: 40_000
       });
-      await runSummarizePending(db, task);
+      await runSummarizePending(db, task, { callModel: task.callModel });
 
-      assert.equal(excerptSentFor(db, sessionId).length, DEFAULT_CONFIG.summarize.transcript_excerpt_max);
+      assert.equal(charsSentFor(db, sessionId), DEFAULT_CONFIG.summarize.transcript_excerpt_max);
     });
   } finally {
     db.close();
@@ -113,11 +101,11 @@ test('the excerpt width follows config, so a rollback needs no code change', asy
       const task = seedSession(db, {
         sessionId,
         transcriptPath: path.join(dataRoot, 'excerpt-override.jsonl'),
-        joinedChars: 20_000
+        joinedChars: 40_000
       });
-      await runSummarizePending(db, task);
+      await runSummarizePending(db, task, { callModel: task.callModel });
 
-      assert.equal(excerptSentFor(db, sessionId).length, 1500);
+      assert.equal(charsSentFor(db, sessionId), 1500);
     });
   } finally {
     db.close();

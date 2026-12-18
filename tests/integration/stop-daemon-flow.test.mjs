@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, existsSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { raceLoop } from '../helpers/loop-timeout.mjs';
@@ -184,8 +184,9 @@ function runUntilFirstTask(db) {
 
   return raceLoop(
     mainLoop(db, () => stop, async (loopDb, task) => {
-      await dispatchTask(loopDb, task);
+      const result = await dispatchTask(loopDb, task);
       stop = true;
+      return result;
     })
   );
 }
@@ -196,7 +197,7 @@ function runUntilFailure(db) {
   return raceLoop(
     mainLoop(db, () => stop, async (loopDb, task) => {
       stop = true;
-      await dispatchTask(loopDb, task);
+      return dispatchTask(loopDb, task);
     })
   );
 }
@@ -749,7 +750,8 @@ test('stop hook wake lets mainLoop dispatch summarize_pending stub', async () =>
   assert.equal(task.status, 'success');
   assert.equal(audit.action, 'summarize_pending_stub');
   assert.equal(details.session_id, 's-flow');
-  assert.equal(details.transcript_entry_count, 2);
+  // Transcript cursor: the stub names the byte range it covered (the whole file here) instead of an entry count.
+  assert.deepEqual([details.from_byte, details.to_byte], [0, statSync(transcript).size]);
   assert.match(details.transcript_excerpt, /user: remember my preference/);
   assert.match(details.transcript_excerpt, /assistant: I will remember that\./);
 
@@ -898,7 +900,7 @@ test('stop hook wake accepts Claude json result envelopes for schema-structured 
   db.close();
 });
 
-test('stop hook wake summarizes from the transcript tail so long sessions still insert memories', async () => {
+test('stop hook wake summarizes a long session from its cursor so it still inserts memories', async () => {
   const db = openDb();
   const transcript = path.join(process.env.CCMEM_DATA_ROOT, 'stop-daemon-bridge-tail.jsonl');
   const script = path.join(process.env.CCMEM_DATA_ROOT, 'stop-daemon-bridge-tail.mjs');
@@ -935,7 +937,9 @@ test('stop hook wake summarizes from the transcript tail so long sessions still 
   assert.equal(task.status, 'success');
   assert.equal(details.session_id, 's-flow-bridge-tail');
   assert.equal(details.inserted_count, 1);
-  assert.match(details.transcript_excerpt, /remember my preference/);
+  // R5.7: the applied audit names the range and hashes the excerpt instead of storing it; the bridge script answers
+  // only when the prompt carried the preference (buildBridgeScriptSchemaTailOnly).
+  assert.equal(details.to_byte, statSync(transcript).size);
   assert.equal(memory.content, 'Bridge remembered from tail');
 
   db.close();
@@ -982,7 +986,7 @@ test('stop hook wake handles string user transcript content', async () => {
   db.close();
 });
 
-test('stop hook wake preserves task failure when configured claude bridge exits non-zero', async () => {
+test('stop hook wake keeps the error when the configured claude bridge exits non-zero', async () => {
   const db = openDb();
   const transcript = path.join(process.env.CCMEM_DATA_ROOT, 'stop-daemon-bridge-fail.jsonl');
   const script = path.join(process.env.CCMEM_DATA_ROOT, 'stop-daemon-bridge-fail.mjs');
@@ -1008,8 +1012,10 @@ test('stop hook wake preserves task failure when configured claude bridge exits 
   const audit = getLatestAudit(db, 'summarize_pending_applied');
 
   assert.equal(existsSync(wakePath), true);
-  assert.equal(task.status, 'failed');
-  assert.match(task.error_excerpt, /claude -p exit 12: stop bridge failed/);
+  // Transcript cursor R5.2b: the chunk's own failure is counted by the task (which re-queues the session), so the row
+  // settles 'skipped' with the error kept.
+  assert.equal(task.status, 'skipped');
+  assert.match(task.error_excerpt, /^skipped: chunk_retry: claude -p exit 12: stop bridge failed/);
   assert.equal(memory.n, 0);
   assert.equal(audit, undefined);
 

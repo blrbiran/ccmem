@@ -1756,6 +1756,12 @@ const LEGACY_EXTRACTION_SKIP_SQL = `(typeof(error_excerpt) = 'text'
   AND substr(CAST(error_excerpt AS BLOB), 1, octet_length($skipPrefix)) = CAST($skipPrefix AS BLOB)
   AND substr(CAST(error_excerpt AS BLOB), -octet_length($skipSuffix)) = CAST($skipSuffix AS BLOB))`;
 const LEGACY_EXTRACTION_SKIP_PARAMS = { $skipPrefix: EXTRACTION_SKIP_PREFIX, $skipSuffix: LEGACY_EXTRACTION_SKIP_SUFFIX };
+// Transcript cursor R5.2b: a chunk's own failure settles 'skipped: chunk_retry: <error>' (or chunk_failed at the limit)
+// because the task re-queues itself; it is still a failure, so the health read counts it as one. A short chunk waiting
+// for more text ('skipped: deferred:...') is neither a failure nor a skip (R3.2).
+const CHUNK_FAILURE_SQL = `(status = 'skipped' AND (coalesce(error_excerpt, '') LIKE 'skipped: chunk\\_retry%' ESCAPE '\\'
+  OR coalesce(error_excerpt, '') LIKE 'skipped: chunk\\_failed%' ESCAPE '\\'))`;
+const DEFERRED_SQL = `(coalesce(error_excerpt, '') LIKE 'skipped: deferred:%')`;
 
 export function describeExtractionHealth(db, now = Date.now(), scanRows = EXTRACTION_SCAN_ROWS) {
   const since = now - 24 * 60 * 60 * 1000;
@@ -1767,20 +1773,21 @@ export function describeExtractionHealth(db, now = Date.now(), scanRows = EXTRAC
   ).get(floor);
   const failed24h = db.prepare(
     `SELECT COUNT(*) AS n FROM tasks
-     WHERE id > ? AND type = 'summarize_pending' AND status = 'failed' AND finished_at >= ?
-       AND NOT ${LEGACY_EXTRACTION_SKIP_SQL}`
+     WHERE id > ? AND type = 'summarize_pending' AND finished_at >= ?
+       AND ((status = 'failed' AND NOT ${LEGACY_EXTRACTION_SKIP_SQL}) OR ${CHUNK_FAILURE_SQL})`
   ).get(LEGACY_EXTRACTION_SKIP_PARAMS, floor, since);
   const lastFailed = db.prepare(
     `SELECT error_excerpt FROM tasks
-     WHERE id > ? AND type = 'summarize_pending' AND status = 'failed'
-       AND NOT ${LEGACY_EXTRACTION_SKIP_SQL}
+     WHERE id > ? AND type = 'summarize_pending'
+       AND ((status = 'failed' AND NOT ${LEGACY_EXTRACTION_SKIP_SQL}) OR ${CHUNK_FAILURE_SQL})
      ORDER BY id DESC LIMIT 1`
   ).get(LEGACY_EXTRACTION_SKIP_PARAMS, floor);
   // A skip means nothing was extracted, whether stored explicitly or as a legacy surrogate.
   const skipped24h = db.prepare(
     `SELECT COUNT(*) AS n FROM tasks
      WHERE id > ? AND type = 'summarize_pending' AND finished_at >= ?
-       AND (status = 'skipped' OR (status = 'failed' AND ${LEGACY_EXTRACTION_SKIP_SQL}))`
+       AND ((status = 'skipped' AND NOT ${CHUNK_FAILURE_SQL} AND NOT ${DEFERRED_SQL})
+         OR (status = 'failed' AND ${LEGACY_EXTRACTION_SKIP_SQL}))`
   ).get(LEGACY_EXTRACTION_SKIP_PARAMS, floor, since);
   // The audit also covers bad payloads that older builds recorded as successes.
   const badPayload24h = db.prepare(

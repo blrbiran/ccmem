@@ -98,40 +98,6 @@ export function parseTranscriptWindow(transcriptPath, agent = 'claude-code', max
   }
 }
 
-export function parseTranscriptByteRange(transcriptPath, agent = 'claude-code', startByte, endByte, completeLinesOnly = false) {
-  if (
-    !transcriptPath ||
-    !Number.isSafeInteger(startByte) ||
-    !Number.isSafeInteger(endByte) ||
-    startByte < 0 ||
-    endByte < startByte
-  ) {
-    return [];
-  }
-
-  let fd;
-  try {
-    fd = fs.openSync(transcriptPath, 'r');
-  } catch (error) {
-    if (error.code === 'ENOENT') return [];
-    throw error;
-  }
-
-  try {
-    const buffer = Buffer.alloc(endByte - startByte);
-    const bytesRead = buffer.length ? fs.readSync(fd, buffer, 0, buffer.length, startByte) : 0;
-    const data = buffer.subarray(0, bytesRead);
-    if (completeLinesOnly) {
-      const completeThrough = data.lastIndexOf(0x0a);
-      const complete = completeThrough < 0 ? Buffer.alloc(0) : data.subarray(0, completeThrough + 1);
-      return parseLines(complete.toString('utf8').split('\n'), transcriptPath, agent);
-    }
-    return parseLines(data.toString('utf8').split('\n'), transcriptPath, agent);
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
 const RANGE_MAX_LINE_BYTES = 4 * 1024 * 1024;
 const RANGE_BUFFER_BYTES = 1 << 20;
 const FINGERPRINT_BYTES = 4096;
@@ -159,13 +125,17 @@ function rangeEntry(text, agent) {
  * past its newline -- the next cursor value. A line without its newline before `endByte` is not returned. A line longer
  * than `maxLineBytes` is skipped by discarding bytes to its newline (never held whole) and counted in `oversizedLines`.
  * omp/pi ranges observe appended lines whatever branch they are on: no active-branch walk.
- * Returns { lines: [{ entry, endByte, timestamp }], endByte (end of the last complete line read, >= startByte),
+ * Returns { lines: [{ entry, startByte, endByte, timestamp }], endByte (end of the last complete line read, >= startByte),
  * oversizedLines, missing (no file, or a .zst rollout), size (the file's size) }.
+ * With `onLine`, nothing is collected: it is called for every complete line, `entry` null when the line holds none,
+ * and returning false stops the read before that line (endByte stays at the previous line's end), so a caller that
+ * needs only the next chunk never reads past it.
  */
 export function readTranscriptRange(transcriptPath, agent, startByte, endByte, {
   io = fs,
   maxLineBytes = RANGE_MAX_LINE_BYTES,
-  bufferBytes = RANGE_BUFFER_BYTES
+  bufferBytes = RANGE_BUFFER_BYTES,
+  onLine = null
 } = {}) {
   const result = { lines: [], endByte: startByte, oversizedLines: 0, missing: false, size: 0 };
   if (!transcriptPath || (agent === 'codex' && transcriptPath.endsWith('.zst'))) {
@@ -186,7 +156,8 @@ export function readTranscriptRange(transcriptPath, agent, startByte, endByte, {
     let pendingBytes = 0;
     let discarding = false;
     let position = startByte;
-    while (position < end) {
+    let stopped = false;
+    while (position < end && !stopped) {
       const bytesRead = io.readSync(fd, buffer, 0, Math.min(buffer.length, end - position), position);
       if (bytesRead <= 0) break;
       let from = 0;
@@ -195,22 +166,33 @@ export function readTranscriptRange(transcriptPath, agent, startByte, endByte, {
         const at = buffer.subarray(from, bytesRead).indexOf(0x0a);
         if (at < 0) break;
         const lineEnd = position + from + at + 1;
+        let parsed = null;
+        let oversized = discarding;
         if (!discarding) {
           const tail = buffer.subarray(from, from + at);
           if (pendingBytes + tail.length > maxLineBytes) {
-            result.oversizedLines += 1;
+            oversized = true;
           } else {
-            const parsed = rangeEntry((pending.length ? Buffer.concat([...pending, tail]) : tail).toString('utf8'), agent);
-            if (parsed) result.lines.push({ entry: parsed.entry, endByte: lineEnd, timestamp: parsed.timestamp });
+            parsed = rangeEntry((pending.length ? Buffer.concat([...pending, tail]) : tail).toString('utf8'), agent);
           }
         }
+        const line = { entry: parsed?.entry ?? null, startByte: result.endByte, endByte: lineEnd, timestamp: parsed?.timestamp ?? null };
+        if (onLine) {
+          if (onLine(line) === false) {
+            stopped = true;
+            break;
+          }
+        } else if (line.entry) {
+          result.lines.push(line);
+        }
+        if (oversized && !discarding) result.oversizedLines += 1;
         result.endByte = lineEnd;
         pending = [];
         pendingBytes = 0;
         discarding = false;
         from += at + 1;
       }
-      if (from < bytesRead && !discarding) {
+      if (!stopped && from < bytesRead && !discarding) {
         const rest = bytesRead - from;
         if (pendingBytes + rest > maxLineBytes) {
           // Too long to hold: drop what we have and discard to this line's newline.

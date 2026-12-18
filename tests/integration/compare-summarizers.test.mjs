@@ -61,7 +61,7 @@ writeFileSync(CODEX_TRANSCRIPT, [
   { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'The build keeps failing on CI because someone used npm install and the lockfile drifted.' }] } },
   { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'I switched the scripts to pnpm and regenerated pnpm-lock.yaml so CI and local builds agree.' }] } },
   { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Good. From now on always use pnpm here, and lint before committing.' }] } }
-].map((line) => JSON.stringify(line)).join('\n'));
+].map((line) => `${JSON.stringify(line)}\n`).join(''));
 
 const OMP_TRANSCRIPT = path.join(work, 'omp.jsonl');
 writeFileSync(OMP_TRANSCRIPT, [
@@ -70,7 +70,7 @@ writeFileSync(OMP_TRANSCRIPT, [
   { type: 'message', id: 'a', parentId: null, message: { role: 'user', content: 'The config loader only reads JSON; a YAML file broke the release last week.' } },
   { type: 'message', id: 'b', parentId: 'a', message: { role: 'assistant', content: [{ type: 'text', text: 'Converted config.yaml to config.json and added a check that rejects YAML config files in CI.' }] } },
   { type: 'message', id: 'c', parentId: 'b', message: { role: 'user', content: 'Thanks, keep every config file in JSON from now on please.' } }
-].map((line) => JSON.stringify(line)).join('\n'));
+].map((line) => `${JSON.stringify(line)}\n`).join(''));
 
 function run(args) {
   const env = { ...process.env, CCMEM_FAKE_MARKER: MARKER };

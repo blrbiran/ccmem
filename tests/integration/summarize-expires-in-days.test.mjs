@@ -20,6 +20,7 @@ writeFileSync(path.join(dataRoot, 'config.json'), JSON.stringify({
 test.after(() => rmSync(dataRoot, { recursive: true, force: true }));
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
+const { modelAnswering, seedSummarizeTask } = await import('../helpers/summarize-task.mjs');
 const { runSummarizePending } = await import('../../scripts/daemon/tasks/summarize-pending.mjs');
 const db = openDb();
 test.after(() => db.close());
@@ -30,17 +31,7 @@ async function extract(sessionId, items) {
   writeFileSync(transcriptPath,
     `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'The freeze lasts until the release ships next week; hold every merge until then.' } })}\n` +
     `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'Understood: no merges during the release freeze, which ends next week.' } })}\n`);
-  db.prepare(
-    `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at)
-     VALUES (?, 'demo/repo', 0, 3, 0, 2, ?)`
-  ).run(sessionId, Date.now());
-  const taskId = Number(db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status) VALUES ('summarize_pending', ?, ?, ?, 'running')`
-  ).run(JSON.stringify({
-    session_id: sessionId, transcript_path: transcriptPath, last_message_seq: 2, snapshot_observed_at: Date.now(),
-    agent: 'claude-code', llm_output: JSON.stringify({ synthesized: items })
-  }), Date.now(), Date.now()).lastInsertRowid);
-  await runSummarizePending(db, db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId));
+  await runSummarizePending(db, seedSummarizeTask(db, { sessionId, transcriptPath }), { callModel: modelAnswering({ synthesized: items }) });
   return db.prepare('SELECT content, expires_at, expire_reason, created_at FROM memories WHERE session_id = ? ORDER BY id').all(sessionId);
 }
 

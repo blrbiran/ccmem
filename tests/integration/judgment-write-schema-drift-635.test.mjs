@@ -29,6 +29,7 @@ process.env.CCMEM_CONFIG_PATH = configPath;
 test.after(() => rmSync(dataRoot, { recursive: true, force: true }));
 
 const { getDbPath, openDb, ensureSchema } = await import('../../scripts/lib/db.mjs');
+const { modelAnswering, seedSummarizeTask } = await import('../helpers/summarize-task.mjs');
 const { runSummarizePending } = await import('../../scripts/daemon/tasks/summarize-pending.mjs');
 
 // The tester's table: the design doc's DDL, comments included, plus the agent column migration 024 leaves at the end.
@@ -102,17 +103,14 @@ async function extractWithJudgment(db, sessionId) {
   writeFileSync(transcriptPath,
     `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Keep verification runs unfiltered. '.repeat(10) }] } })}\n` +
     `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'acknowledged' }] } })}\n`);
-  db.prepare(`INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at)
-              VALUES (?, 'demo/repo', 0, 3, 0, 2, ?)`).run(sessionId, now);
   const llmOutput = JSON.stringify({
     synthesized: [{ content: `marker-635 a memory the extraction saves ${seq}`, type: 'rule', scope: 'project', tags: [], learned: 'x' }],
     used_memory_ids: [memId]
   });
-  const taskId = Number(db.prepare(`INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status) VALUES ('summarize_pending', ?, ?, ?, 'running')`).run(
-    JSON.stringify({ session_id: sessionId, transcript_path: transcriptPath, last_message_seq: 2, snapshot_observed_at: now, origin_agent: 'codex', llm_output: llmOutput }),
-    now, now).lastInsertRowid);
+  const task = seedSummarizeTask(db, { sessionId, transcriptPath, agent: 'codex', parser: 'claude-code', updatedAt: now });
+  const taskId = task.id;
   // Resolving is what the daemon loop turns into `success`; a throw is `failed` (a CHECK error is not retryable).
-  await runSummarizePending(db, db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId));
+  await runSummarizePending(db, task, { callModel: modelAnswering(llmOutput) });
   return { taskId, memId };
 }
 

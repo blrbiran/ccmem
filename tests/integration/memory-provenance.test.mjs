@@ -70,15 +70,12 @@ test('a summarized memory carries the session and transcript of the run (#446)',
   writeFileSync(transcriptPath, [
     line('user', `remember the deploy order: ${'blue then green. '.repeat(12)}`),
     line('assistant', `deploy order noted: ${'blue then green. '.repeat(12)}`),
-  ].join('\n'));
+  ].join('\n') + '\n');
   const { buildSummarizePrompt: _b, runSummarizePending } = await import('../../scripts/daemon/tasks/summarize-pending.mjs');
   const sessionId = 'sess-prov-1';
-  db.prepare(`INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at, agent, transcript_path)
-    VALUES (?, 'p', 0, 2, 0, 2, ?, 'claude-code', ?)`).run(sessionId, Date.now(), transcriptPath);
-  const payload = JSON.stringify({ session_id: sessionId, transcript_path: transcriptPath, last_message_seq: 2,
-    llm_output: JSON.stringify([{ content: 'deploy order is blue then green', type: 'fact', scope: 'global', tags: ['deploy'], learned: 'deploy order is blue then green' }]) });
-  const id = Number(db.prepare(`INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status, started_at) VALUES ('summarize_pending', ?, ?, ?, 'running', ?) RETURNING id`).get(payload, Date.now(), Date.now(), Date.now()).id);
-  await runSummarizePending(db, db.prepare('SELECT * FROM tasks WHERE id=?').get(id));
+  const { modelAnswering, seedSummarizeTask } = await import('../helpers/summarize-task.mjs');
+  const task = seedSummarizeTask(db, { sessionId, transcriptPath, projectKey: 'p' });
+  await runSummarizePending(db, task, { callModel: modelAnswering(JSON.stringify([{ content: 'deploy order is blue then green', type: 'fact', scope: 'global', tags: ['deploy'], learned: 'deploy order is blue then green' }])) });
   const row = db.prepare("SELECT session_id, transcript_path, summary_meta FROM memories WHERE content LIKE 'deploy order is blue%' ORDER BY id DESC LIMIT 1").get();
   // mutation: drop `provenance` from the insert call -> both NULL while the columns exist, red
   assert.equal(row.session_id, sessionId);

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -87,14 +87,16 @@ async function extract(sessionId, { output, snapshotAt, originAgent = 'codex' })
   const transcriptPath = path.join(dataRoot, `${sessionId}.jsonl`);
   rmSync(RECORD, { force: true });
   process.env.CCMEM_FAKE_OUTPUT = typeof output === 'string' ? output : JSON.stringify({ type: 'result', structured_output: output });
+  // Transcript cursor: each extraction reads the whole transcript again from a fresh cursor; the snapshot time is the
+  // last hook's (the fixture lines carry no timestamp, I5's fallback) and the origin is the session's attribution.
+  db.prepare(
+    `UPDATE session_context SET transcript_path = ?, transcript_agent = 'claude-code', agent = ?, target_byte = ?,
+       observed_byte = 0, observed_fp = NULL, observed_tail = NULL, observed_failures = 0, updated_at = ?
+     WHERE session_id = ?`
+  ).run(transcriptPath, originAgent, statSync(transcriptPath).size, snapshotAt ?? Date.now(), sessionId);
   const taskId = Number(db.prepare(
     `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status) VALUES ('summarize_pending', ?, ?, ?, 'running')`
-  ).run(JSON.stringify({
-    session_id: sessionId, transcript_path: transcriptPath, last_message_seq: 2,
-    // A distinct seq per task: the store keeps one summarize task per (session, seq).
-    seq_nonce: seq,
-    snapshot_observed_at: snapshotAt, agent: 'claude-code', origin_agent: originAgent
-  }), Date.now(), Date.now()).lastInsertRowid);
+  ).run(JSON.stringify({ session_id: sessionId }), Date.now(), Date.now()).lastInsertRowid);
   await runSummarizePending(db, db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId));
   db.prepare("UPDATE tasks SET status = 'success' WHERE id = ?").run(taskId);
   return JSON.parse(readFileSync(RECORD, 'utf8'));

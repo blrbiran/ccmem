@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { modelAnswering, seedSummarizeTask } from '../helpers/summarize-task.mjs';
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url)).replace(/\/$/, '');
 
 const dataRoot = mkdtempSync(path.join(tmpdir(), 'ccmem-admin-diagnose-'));
@@ -1169,18 +1170,8 @@ test('summarize-pending accepts 500-char outputs under v0.11 parsing rules', asy
       `{"type":"user","message":{"role":"user","content":[{"type":"text","text":${JSON.stringify('durable convention '.repeat(20))}}]}}\n` +
       `{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n`
     );
-    db.prepare(
-      `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at)
-       VALUES ('s-summary-v011', 'demo/repo', 0, 3, 0, 2, ?)`
-    ).run(Date.now());
-    db.prepare(
-      `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-       VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-    ).run(JSON.stringify({
-      session_id: 's-summary-v011',
-      transcript_path: transcriptPath,
-      last_message_seq: 2,
-      llm_output: JSON.stringify({
+    const task = seedSummarizeTask(db, { sessionId: 's-summary-v011', transcriptPath, status: 'queued' });
+    const callModel = modelAnswering({
         synthesized: [{
           // exactly max_chars_per_memory: stored whole, no refine needed.
           // Over-limit content is never sliced to fit (spec A2); that path is
@@ -1190,12 +1181,9 @@ test('summarize-pending accepts 500-char outputs under v0.11 parsing rules', asy
           scope: 'project',
           tags: ['summary']
         }]
-      })
-    }), Date.now(), Date.now());
-
-    const task = db.prepare(`SELECT * FROM tasks WHERE type = 'summarize_pending' ORDER BY id DESC LIMIT 1`).get();
+      });
     const { runSummarizePending } = await import('../../scripts/daemon/tasks/summarize-pending.mjs');
-    await runSummarizePending(db, task);
+    await runSummarizePending(db, task, { callModel });
     const saved = db.prepare(`SELECT content FROM memories ORDER BY id DESC LIMIT 1`).get();
 
     assert.equal(Boolean(saved), true);
@@ -1232,18 +1220,8 @@ test('summarize-pending writes summary_meta into memories', async () => {
     `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"investigated auth retry timeout and bounded it"}]}}\n` +
     `{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n`
   );
-  db.prepare(
-    `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at)
-     VALUES ('s-summary-meta', 'demo/repo', 0, 3, 0, 2, ?)`
-  ).run(Date.now());
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-     VALUES ('summarize_pending', ?, ?, ?, 'queued')`
-  ).run(JSON.stringify({
-    session_id: 's-summary-meta',
-    transcript_path: transcriptPath,
-    last_message_seq: 2,
-    llm_output: JSON.stringify({
+  const task = seedSummarizeTask(db, { sessionId: 's-summary-meta', transcriptPath, status: 'queued' });
+  const callModel = modelAnswering({
       synthesized: [{
         content: 'Investigated auth retries and closed the timeout gap',
         type: 'episode',
@@ -1255,12 +1233,9 @@ test('summarize-pending writes summary_meta into memories', async () => {
         next_steps: 'dogfood with live endpoint',
         temporal_type: 'permanent'
       }]
-    })
-  }), Date.now(), Date.now());
-
-  const task = db.prepare(`SELECT * FROM tasks WHERE type = 'summarize_pending' ORDER BY id DESC LIMIT 1`).get();
+    });
   const { runSummarizePending } = await import('../../scripts/daemon/tasks/summarize-pending.mjs');
-  await runSummarizePending(db, task);
+  await runSummarizePending(db, task, { callModel });
   const saved = db.prepare(`SELECT summary_meta, temporal_type FROM memories WHERE summary_meta IS NOT NULL ORDER BY id DESC LIMIT 1`).get();
 
   assert.equal(Boolean(saved), true);

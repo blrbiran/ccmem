@@ -26,6 +26,7 @@ process.env.CCMEM_CONFIG_PATH = configPath;
 test.after(() => rmSync(dataRoot, { recursive: true, force: true }));
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
+const { modelAnswering, seedSummarizeTask } = await import('../helpers/summarize-task.mjs');
 const { runSummarizePending } = await import('../../scripts/daemon/tasks/summarize-pending.mjs');
 const { insertMemory } = await import('../../scripts/lib/cmd/save.mjs');
 
@@ -36,12 +37,9 @@ function seedTask(db, sessionId, synthesized) {
   writeFileSync(transcriptPath,
     `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Keep verification runs unfiltered. '.repeat(10) }] } })}\n` +
     `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'acknowledged' }] } })}\n`);
-  db.prepare(`INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at)
-              VALUES (?, 'demo/repo', 0, 3, 0, 2, ?)`).run(sessionId, Date.now());
-  db.prepare(`INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status) VALUES ('summarize_pending', ?, ?, ?, 'queued')`).run(
-    JSON.stringify({ session_id: sessionId, transcript_path: transcriptPath, last_message_seq: 2, llm_output: JSON.stringify({ synthesized }) }),
-    Date.now(), Date.now());
-  return db.prepare(`SELECT * FROM tasks WHERE type = 'summarize_pending' ORDER BY id DESC LIMIT 1`).get();
+  const task = seedSummarizeTask(db, { sessionId, transcriptPath, status: 'queued' });
+  task.callModel = modelAnswering({ synthesized });
+  return task;
 }
 
 test('a refusal by a save gate is audited as refused, not as a fault (#496)', async () => {
@@ -49,7 +47,7 @@ test('a refusal by a save gate is audited as refused, not as a fault (#496)', as
   try {
     const task = seedTask(db, 's-496-refused', [{ content: 'marker-496 refused item', type: 'rule', scope: 'project', tags: [], learned: 'z' }]);
     const insert = async () => { throw Object.assign(new Error('ccmem: rejected save (tier1)'), { exitCode: 64 }); };
-    await runSummarizePending(db, task, { insert });
+    await runSummarizePending(db, task, { insert, callModel: task.callModel });
     const row = JSON.parse(db.prepare(`SELECT details FROM audit_log WHERE action = 'summarize_pending_insert_error' AND json_extract(details, '$.session_id') = 's-496-refused'`).get().details);
     // mutation: always write kind 'error' -> red
     assert.equal(row.kind, 'refused');
@@ -71,7 +69,7 @@ test('an unexpected insert error is audited by class, kept apart from skips, and
       if (args.content === SECRET) throw new TypeError(`cannot read properties of undefined (${SECRET})`);
       return insertMemory(database, args);
     };
-    await runSummarizePending(db, task, { insert });
+    await runSummarizePending(db, task, { insert, callModel: task.callModel });
 
     const rows = db.prepare(`SELECT details FROM audit_log WHERE action = 'summarize_pending_insert_error' AND json_extract(details, '$.session_id') = 's-496'`).all().map((row) => JSON.parse(row.details));
     // mutation: drop the writeAudit in the generic catch -> no row, red

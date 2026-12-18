@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { statSync } from 'node:fs';
 import { storableAgent } from '../../lib/agents.mjs';
 import { callClaudeP } from '../claude-p.mjs';
 import { writeAudit } from '../../lib/audit.mjs';
@@ -8,14 +10,23 @@ import { cleanTranscript } from '../../lib/transcript-cleaner.mjs';
 import { checkQuality } from '../../lib/quality-gate.mjs';
 import { parseLlmJson, parseRawLlmOutput } from '../../lib/llm-parse.mjs';
 import { insertMemory } from '../../lib/cmd/save.mjs';
-import { parseTranscript, parseTranscriptByteRange } from '../../lib/transcript.mjs';
+import { fingerprintBefore, readTranscriptRange } from '../../lib/transcript.mjs';
 import { conversationText } from '../../lib/transcripts/conversation.mjs';
 import { loadConfig } from '../../lib/config.mjs';
 import { refineContentToLimit } from '../../lib/content-refiner.mjs';
 import { classifyOp, convergeMode, readShownSet, restateInShadow, writeShadowAudit } from '../../lib/converge.mjs';
 import { currentEmbeddingSig } from '../../lib/embedding/signature.mjs';
+import { ensureSummarizeQueued } from './summarize-queue.mjs';
 
-const TRANSCRIPT_EXCERPT_MAX_FALLBACK = 4000;
+// Transcript cursor spec (2026-12-18, rev1 as amended by Rev2-Rev5): the sizes every decision below is made in.
+const CHUNK_CHARS_FALLBACK = 16000; // R4.3: summarize.transcript_excerpt_max, conversation characters per chunk
+const CONTEXT_TAIL_MAX = 1000; // R4.4: the stored context of the next chunk
+const SEED_WINDOW_BYTES = 8 * 1024 * 1024; // R4.5: the legacy/reset seed walk reads at most this much once
+const CHUNK_FAILURE_LIMIT = 3; // R5.2: failed attempts at one cursor before the chunk becomes a recorded gap
+const CHUNK_RETRY_BASE_MS = 60_000; // R5.2b: 60 s x 2^(failures-1)
+const QUIET_FLUSH_MS = 10 * 60_000; // R2.4/R3.2: a short chunk waits for more text this long after the last hook
+const CONTEXT_LABEL = 'CONTEXT (already processed; do not extract from it)';
+const PARSERS = new Set(['claude-code', 'codex', 'omp', 'pi']);
 export const SUMMARIZE_PENDING_JSON_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -186,33 +197,121 @@ function recordJudgment(db, { sessionId, agent, snapshotAt, judgedIds, usedIds }
   }
 }
 
-function readTranscriptExcerpt(transcriptPath, lastMessageSeq, maxChars, agent, transcriptWindow) {
-  const limit = Number.isFinite(maxChars) && maxChars > 0 ? maxChars : TRANSCRIPT_EXCERPT_MAX_FALLBACK;
-  // lastMessageSeq counts entries of this same parser's output (see
-  // countTranscriptLines), so the slice lines up for every agent.
-  const entries = (transcriptWindow
-    ? parseTranscriptByteRange(
-        transcriptPath,
-        agent,
-        transcriptWindow.startByte,
-        transcriptWindow.endByte,
-        transcriptWindow.completeLinesOnly
-      )
-    : parseTranscript(transcriptPath, agent)
-  ).slice(0, lastMessageSeq);
-  const lines = entries
-    .map((entry) => {
-      // #746: only the user's prompts and the agent's prose are extraction input (one boundary per host).
-      const turn = conversationText(entry, agent);
-      return turn ? `${turn.role}: ${turn.text}` : null;
-    })
-    .filter(Boolean);
+// I2: a single entry longer than a chunk keeps its head and its tail around a marker (the #699 head+tail shape), never
+// split inside a surrogate pair.
+function headTail(text, max) {
+  if (text.length <= max) return text;
+  const omitted = text.length - max;
+  const marker = `\n[… ${omitted} chars omitted …]\n`;
+  const keep = Math.max(0, max - marker.length);
+  let headEnd = Math.ceil(keep / 2);
+  let tailStart = text.length - Math.floor(keep / 2);
+  if (/[\uD800-\uDBFF]/.test(text[headEnd - 1] ?? '')) headEnd -= 1;
+  if (/[\uDC00-\uDFFF]/.test(text[tailStart] ?? '')) tailStart += 1;
+  return `${text.slice(0, headEnd)}${marker}${text.slice(tailStart)}`;
+}
 
-  const joined = lines.join('\n');
+const renderTurn = (turn) => `${turn.role}: ${turn.text}`;
+
+/**
+ * I2/R4.1/R4.2: the next chunk -- the complete entries from `from` onward, rendered through conversationText and cut at
+ * an entry boundary once the next turn would pass `limit` characters. Lines that are not conversation (tool calls and
+ * results, hook context, ...) are consumed into the chunk that precedes the next turn, so a chunk's byte range always
+ * ends where the next one starts. One turn longer than `limit` is a chunk on its own, cut head+tail.
+ */
+function readChunk(path, parser, from, end, limit) {
+  const turns = [];
+  let chars = 0;
+  let full = false;
+  let lastTimestamp = null;
+  const read = readTranscriptRange(path, parser, from, end, {
+    onLine: ({ entry, timestamp }) => {
+      const turn = entry ? conversationText(entry, parser) : null;
+      if (!turn) return true;
+      if (full) return false;
+      const rendered = renderTurn(turn);
+      const added = rendered.length + (turns.length ? 1 : 0);
+      if (turns.length && chars + added > limit) return false;
+      turns.push(rendered);
+      chars += added;
+      if (timestamp !== null) lastTimestamp = timestamp;
+      if (chars >= limit) full = true;
+      return true;
+    }
+  });
+  const joined = turns.join('\n');
   return {
-    entryCount: entries.length,
-    excerpt: joined.length <= limit ? joined : joined.slice(-limit)
+    text: turns.length === 1 ? headTail(joined, limit) : joined,
+    turns: turns.length,
+    full,
+    to: read.endByte,
+    lastTimestamp,
+    oversizedLines: read.oversizedLines,
+    missing: read.missing
   };
+}
+
+/**
+ * R2.3/R4.5/R5.5: where a session with no usable cursor starts -- the start of the longest trailing span of
+ * [target - 8 MiB, target) whose rendered text is still one chunk (what the old tail window read); the window's first
+ * line boundary when the whole window fits. Returns the byte
+ * and the text just before it (the context a legacy seed keeps; a reset clears it).
+ */
+function seedCursor(path, parser, target, limit) {
+  const windowStart = Math.max(0, target - SEED_WINDOW_BYTES);
+  const turns = [];
+  let boundary = windowStart === 0 ? 0 : null;
+  readTranscriptRange(path, parser, windowStart, target, {
+    onLine: ({ entry, startByte, endByte }) => {
+      if (boundary === null) {
+        // The window may open mid-line: the first line is only a boundary.
+        boundary = endByte;
+        return true;
+      }
+      const turn = entry ? conversationText(entry, parser) : null;
+      if (turn) turns.push({ rendered: renderTurn(turn), startByte });
+      return true;
+    }
+  });
+  // The longest trailing span that is still one chunk (at least the last turn).
+  let chars = 0;
+  let first = turns.length;
+  while (first > 0 && (first === turns.length || chars + turns[first - 1].rendered.length + 1 <= limit)) {
+    first -= 1;
+    chars += turns[first].rendered.length + 1;
+  }
+  if (first === 0) return { byte: boundary ?? target, tail: '' };
+  const before = turns.slice(0, first).map((turn) => turn.rendered).join('\n');
+  return { byte: turns[first].startByte, tail: before.slice(-CONTEXT_TAIL_MAX) };
+}
+
+const sha256 = (text) => createHash('sha256').update(text).digest('hex');
+const errorMessage = (error) => String(error?.message ?? error).replace(/\s+/g, ' ').trim().slice(0, 150);
+
+// R5.2: what is the backend's state rather than the chunk's -- the loop's backoff marks handle it and it never counts.
+function isBackendState(error) {
+  return error?.backendUnavailable != null || error?.exhaustion != null || Number(error?.retryAfter) > 0;
+}
+
+function inTransaction(db, work) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = work();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw error;
+  }
+}
+
+/** I1: the only write that moves a cursor, always in the transaction of the audit that records why. */
+function moveCursor(db, sessionId, { to, path, tail }) {
+  db.prepare(
+    `UPDATE session_context
+     SET observed_byte = ?, observed_fp = ?, observed_tail = ?, observed_failures = 0
+     WHERE session_id = ?`
+  ).run(to, fingerprintBefore(path, to), tail, sessionId);
 }
 
 // `converge` (shadow mode, non-empty shown set only): { sessionEntries } -- this session's own rows, listed in full.
@@ -240,7 +339,7 @@ function convergeSection(converge) {
   ];
 }
 
-export function buildSummarizePrompt(transcript, usedCandidates = [], converge = null) {
+export function buildSummarizePrompt(transcript, usedCandidates = [], converge = null, context = '') {
   const judging = usedCandidates.length > 0;
   return [
     'You are a memory extraction assistant.',
@@ -278,7 +377,18 @@ export function buildSummarizePrompt(transcript, usedCandidates = [], converge =
         ]
       : []),
     ...convergeSection(converge),
-    '',
+    ...(context
+      ? [
+          '',
+          `Text under ${CONTEXT_LABEL} was extracted from already; it is shown only so the new text reads in context.`,
+          'Extract nothing from it; extract only from the text under NEW TEXT.',
+          '',
+          `${CONTEXT_LABEL}:`,
+          context,
+          '',
+          'NEW TEXT:'
+        ]
+      : ['']),
     transcript
   ].join('\n');
 }
@@ -287,83 +397,10 @@ function hasConfiguredClaudeBridge() {
   return typeof process.env.CCMEM_CLAUDE_P_COMMAND === 'string' || typeof process.env.CCMEM_CLAUDE_P_ARGS_JSON === 'string';
 }
 
-function shouldUseClaudeBridge(payload) {
-  if (typeof payload.llm_output === 'string') {
-    return true;
-  }
-  if (hasConfiguredClaudeBridge()) {
-    return true;
-  }
-  return process.env.CCMEM_TEST_MODE !== '1';
-}
-
-function newerSnapshotClause(payload) {
-  const observedAt = Number(payload.snapshot_observed_at);
-  if (Number.isFinite(observedAt)) {
-    return {
-      sql: `(json_extract(payload, '$.snapshot_observed_at') > ?
-        OR (json_extract(payload, '$.snapshot_observed_at') = ? AND id > ?))`,
-      params: [observedAt, observedAt, payload.task_id]
-    };
-  }
-  return {
-    sql: `(json_extract(payload, '$.snapshot_observed_at') IS NOT NULL
-      OR (json_extract(payload, '$.snapshot_observed_at') IS NULL
-        AND (json_extract(payload, '$.last_message_seq') > ?
-          OR (json_extract(payload, '$.last_message_seq') = ? AND id > ?))))`,
-    params: [Number(payload.last_message_seq ?? 0), Number(payload.last_message_seq ?? 0), payload.task_id]
-  };
-}
-
-function olderSnapshotClause(payload) {
-  const observedAt = Number(payload.snapshot_observed_at);
-  if (Number.isFinite(observedAt)) {
-    return `(json_extract(payload, '$.snapshot_observed_at') IS NULL
-      OR json_extract(payload, '$.snapshot_observed_at') < ?
-      OR (json_extract(payload, '$.snapshot_observed_at') = ? AND id < ?))`;
-  }
-  return `(json_extract(payload, '$.snapshot_observed_at') IS NULL
-    AND json_extract(payload, '$.last_message_seq') < ?)`;
-}
-
-function olderSnapshotParams(taskId, payload) {
-  const observedAt = Number(payload.snapshot_observed_at);
-  if (Number.isFinite(observedAt)) {
-    return [observedAt, observedAt, taskId];
-  }
-  return [Number(payload.last_message_seq ?? 0)];
-}
-
-function supersedeIfNewerTaskExists(db, taskId, payload) {
-  const sessionId = payload.session_id;
-  const newer = newerSnapshotClause({ ...payload, task_id: taskId });
-  const row = db.prepare(
-    `SELECT id
-     FROM tasks
-     WHERE type = 'summarize_pending'
-       AND status IN ('queued', 'running')
-       AND json_extract(payload, '$.session_id') = ?
-       AND ${newer.sql}
-     LIMIT 1`
-  ).get(sessionId, ...newer.params);
-
-  if (!row) {
-    return false;
-  }
-
-  db.prepare(
-    `UPDATE tasks
-     SET status = 'superseded', finished_at = ?
-     WHERE id = ?`
-  ).run(Date.now(), taskId);
-  writeAudit(db, 'summarize_pending_superseded', null, {
-    task_id: taskId,
-    session_id: sessionId,
-    last_message_seq: payload.last_message_seq,
-    snapshot_observed_at: payload.snapshot_observed_at ?? null,
-    newer_task_id: row.id
-  });
-  return true;
+// R5.9: the model is a seam (tests pass `callModel`); without one the daemon calls claude -p unless it runs in test mode
+// with no bridge configured, which records a stub instead.
+function defaultModel() {
+  return hasConfiguredClaudeBridge() || process.env.CCMEM_TEST_MODE !== '1' ? callClaudeP : null;
 }
 
 function uniqueTags(tags) {
@@ -386,119 +423,112 @@ function buildSummaryMeta(item) {
   return Object.keys(meta).length ? JSON.stringify(meta) : null;
 }
 
-// `insert` is a seam for the failure tests (#496); the daemon leaves it at the default.
-// `classifyOp` / `readShownSet` are seams for the fail-open tests of convergence (C7), like `insert`.
+// `insert` is a seam for the failure tests (#496); `classifyOp` / `readShownSet` for the fail-open tests of convergence
+// (C7); `callModel` replaces the model (R5.9); `now` the clock. The daemon leaves them at their defaults.
 export async function runSummarizePending(db, task, {
   insert = insertMemory,
   classifyOp: classify = classifyOp,
-  readShownSet: readShown = readShownSet
+  readShownSet: readShown = readShownSet,
+  callModel = undefined,
+  now = Date.now
 } = {}) {
-  const parsedPayload = JSON.parse(task.payload ?? '{}');
-  // Transcript cursor (migration 025): a queued row carries { session_id } only; the transcript, its parser and the
-  // target live on session_context. Until the cursor task lands, the old excerpt reads the 2 MiB before the target.
-  const cursor = parsedPayload.session_id
-    ? db.prepare('SELECT transcript_path, transcript_agent, target_byte FROM session_context WHERE session_id = ?').get(parsedPayload.session_id)
-    : null;
-  const payload = {
-    ...parsedPayload,
-    transcript_path: parsedPayload.transcript_path ?? cursor?.transcript_path,
-    agent: parsedPayload.agent ?? cursor?.transcript_agent ?? undefined,
-    ...(parsedPayload.transcript_window || !Number.isSafeInteger(cursor?.target_byte) ? {} : {
-      transcript_window: { startByte: Math.max(0, cursor.target_byte - 2 * 1024 * 1024), endByte: cursor.target_byte, completeLinesOnly: true }
-    })
-  };
+  const payload = JSON.parse(task.payload ?? '{}');
   const sessionId = payload.session_id;
-  const transcriptPath = payload.transcript_path;
-  const lastMessageSeq = Number(payload.last_message_seq ?? Number.MAX_SAFE_INTEGER);
-  const now = Date.now();
+  const nowMs = now();
   const cfg = loadConfig();
-
-  if (!sessionId || !transcriptPath || !Number.isFinite(lastMessageSeq)) {
-    // Tester #496: this used to return silently, and the daemon then recorded the
-    // row 'success' -- counting an extraction that never happened. The sentinel is
-    // what makes the settle say 'skipped'; the audit keeps the row diagnosable.
+  const ctx = typeof sessionId === 'string' && sessionId !== ''
+    ? db.prepare(
+      `SELECT project_key, agent, updated_at, transcript_path, transcript_agent,
+              target_byte, observed_byte, observed_fp, observed_tail, observed_failures
+       FROM session_context WHERE session_id = ?`
+    ).get(sessionId)
+    : null;
+  if (!ctx || typeof ctx.transcript_path !== 'string' || ctx.transcript_path === '') {
+    // Tester #496: a row this task cannot read settles 'skipped' (never the success the health read counts) and the
+    // audit keeps it diagnosable.
     writeAudit(db, 'summarize_pending_bad_payload', null, { task_id: task.id });
     return { skipped: 'no-transcript' };
   }
+  const path = ctx.transcript_path;
+  const parser = PARSERS.has(ctx.transcript_agent) ? ctx.transcript_agent : 'claude-code';
+  // #577: the memory's origin is the session's attribution; only a value the origin_agent CHECK admits is written.
+  const originAgent = storableAgent(ctx.agent);
+  const configuredLimit = Number(cfg.summarize?.transcript_excerpt_max);
+  const limit = Number.isFinite(configuredLimit) && configuredLimit > 0 ? configuredLimit : CHUNK_CHARS_FALLBACK;
 
-  db.prepare(
-    `UPDATE tasks
-     SET status = 'superseded', finished_at = ?
-     WHERE type = 'summarize_pending'
-       AND status IN ('queued', 'running')
-       AND id <> ?
-       AND json_extract(payload, '$.session_id') = ?
-       AND ${olderSnapshotClause(payload)}`
-  ).run(now, task.id, sessionId, ...olderSnapshotParams(task.id, payload));
-
-  if (supersedeIfNewerTaskExists(db, task.id, payload)) {
-    return;
+  // R3.3: a range that can never be read ends as a recorded gap, so the session cannot wait on it forever.
+  let size = null;
+  try {
+    size = statSync(path).size;
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  const unreadable = parser === 'codex' && path.endsWith('.zst') ? 'zst' : (size === null ? 'missing_file' : null);
+  const target = Number.isSafeInteger(ctx.target_byte) ? ctx.target_byte : (size ?? 0);
+  if (unreadable) {
+    const from = ctx.observed_byte ?? 0;
+    if (target > from) {
+      inTransaction(db, () => {
+        writeAudit(db, 'observation_gap', null, { task_id: task.id, session_id: sessionId, reason: unreadable, from_byte: from, to_byte: target });
+        db.prepare(
+          `UPDATE session_context SET observed_byte = ?, observed_fp = NULL, observed_tail = NULL, observed_failures = 0
+           WHERE session_id = ?`
+        ).run(target, sessionId);
+      });
+    }
+    return { skipped: unreadable };
   }
 
-  const ctx = db.prepare(
-    `SELECT project_key, message_count, tool_calls, agent
-     FROM session_context
-     WHERE session_id = ?`
-  ).get(sessionId);
+  // The cursor: seeded for a legacy session (R2.3), reset for a rewritten file (I6/R5.5), else as stored.
+  let observed = ctx.observed_byte;
+  let tail = ctx.observed_tail ?? '';
+  if (observed === null) {
+    const seed = seedCursor(path, parser, Math.min(target, size), limit);
+    inTransaction(db, () => moveCursor(db, sessionId, { to: seed.byte, path, tail: seed.tail || null }));
+    observed = seed.byte;
+    tail = seed.tail;
+  } else {
+    const reason = size < observed ? 'file_shorter'
+      : target < observed ? 'target_below_cursor'
+        : ctx.observed_fp && fingerprintBefore(path, observed) !== ctx.observed_fp ? 'fingerprint'
+          : null;
+    if (reason) {
+      const seed = seedCursor(path, parser, Math.min(target, size), limit);
+      inTransaction(db, () => {
+        writeAudit(db, 'transcript_reset', null, { task_id: task.id, session_id: sessionId, reason, from_byte: observed, to_byte: seed.byte });
+        moveCursor(db, sessionId, { to: seed.byte, path, tail: null });
+      });
+      observed = seed.byte;
+      tail = '';
+    }
+  }
 
-  if (ctx && ctx.message_count < 2) {
-    writeAudit(db, 'summarize_pending_skipped', null, {
-      task_id: task.id,
-      session_id: sessionId,
-      reason: 'short_session'
+  const end = Math.min(target, size);
+  if (observed >= end) {
+    return { skipped: 'caught_up' };
+  }
+  const chunk = readChunk(path, parser, observed, end, limit);
+  const range = { from_byte: observed, to_byte: chunk.to };
+  if (chunk.to <= observed) {
+    // No complete line in the range yet: nothing to do until the file grows.
+    return { skipped: 'caught_up' };
+  }
+  // A cursor behind its range end is queued again (one chunk per task, R5.8); the loop interleaves other sessions.
+  const yieldRest = () => {
+    if (chunk.to < end) ensureSummarizeQueued(db, sessionId, { now: nowMs });
+  };
+  const advance = (action, details, nextTail = tail) => {
+    inTransaction(db, () => {
+      writeAudit(db, action, null, { task_id: task.id, session_id: sessionId, ...range, ...details });
+      moveCursor(db, sessionId, { to: chunk.to, path, tail: nextTail ? nextTail.slice(-CONTEXT_TAIL_MAX) : null });
     });
-    // Tester #496 (remaining): this used to return normally, so runTask recorded
-    // the row 'success' -- an extraction that never happened. Input this task
-    // could not use is a skip, and the sentinel is what makes the settle say so.
-    return { skipped: 'short_session' };
-  }
-
-  const window = payload.transcript_window;
-  if (window?.complete === false) {
-    writeAudit(db, 'summarize_pending_skipped', null, {
-      task_id: task.id,
-      session_id: sessionId,
-      reason: 'incomplete-snapshot'
-    });
-    // Tester #496 (remaining): the Stop hook could not read the whole snapshot it
-    // queued, so this run saw an unusable input. Skipped, never success.
-    return { skipped: 'incomplete-snapshot' };
-  }
-
-  // Tasks queued before the agent was recorded carry neither field: Claude Code.
-  const agent = payload.agent ?? ctx?.agent ?? 'claude-code';
-  // #577: the parser is `agent`; the memory's origin is the attribution the hook queued. A task from an older build has
-  // no origin_agent key and keeps today's meaning. Either way only a value the origin_agent CHECK admits is written.
-  const originAgent = storableAgent(Object.hasOwn(payload, 'origin_agent') ? payload.origin_agent : (parsedPayload.transcript_path ? agent : (ctx?.agent ?? agent)));
-  const transcript = readTranscriptExcerpt(
-    transcriptPath,
-    lastMessageSeq,
-    Number(cfg.summarize?.transcript_excerpt_max),
-    agent,
-    window
-  );
-  if (!transcript.excerpt) {
-    writeAudit(db, 'summarize_pending_skipped', null, {
-      task_id: task.id,
-      session_id: sessionId,
-      reason: 'empty_transcript'
-    });
-    // Tester #496 (remaining): an empty excerpt is missing input, not an
-    // extraction -- it must settle skipped, not success.
-    return { skipped: 'empty_transcript' };
-  }
+    yieldRest();
+  };
 
   const cleanerCfg = cfg.summarize?.transcript_cleaner ?? {};
-  const cleanerEnabled = cleanerCfg.enabled !== false;
-  const cleanedResult = cleanerEnabled
-    ? cleanTranscript(transcript.excerpt, cleanerCfg)
-    : {
-        cleaned: transcript.excerpt,
-        rules_hit: [],
-        before: transcript.excerpt.length,
-        after: transcript.excerpt.length
-      };
-
+  const cleanedResult = chunk.text && cleanerCfg.enabled !== false
+    ? cleanTranscript(chunk.text, cleanerCfg)
+    : { cleaned: chunk.text, rules_hit: [], before: chunk.text.length, after: chunk.text.length };
   if (cleanedResult.rules_hit.length > 0) {
     writeAudit(db, 'transcript_cleaned', null, {
       session_id: sessionId,
@@ -510,299 +540,325 @@ export async function runSummarizePending(db, task, {
         : 0
     });
   }
-
+  if (!cleanedResult.cleaned.trim()) {
+    // I3/R3.3: no conversation in the range (tool traffic only, or text the cleaner removed): skip it explicitly.
+    advance('summarize_pending_skipped', { reason: 'empty_range', oversized_lines: chunk.oversizedLines }, tail);
+    return { skipped: 'empty_range' };
+  }
   const minAfterClean = Number(cfg.summarize?.min_transcript_after_clean ?? 200);
-  if (cleanedResult.cleaned.length < (Number.isFinite(minAfterClean) ? minAfterClean : 200)) {
-    writeAudit(db, 'summarize_skipped_empty_after_clean', null, {
-      session_id: sessionId,
-      after_chars: cleanedResult.cleaned.length
+  const minimum = Number.isFinite(minAfterClean) ? minAfterClean : 200;
+  const lastHookAt = Number(ctx.updated_at) || 0;
+  if (cleanedResult.cleaned.length < minimum && !chunk.full && nowMs - lastHookAt < QUIET_FLUSH_MS) {
+    // R2.4/R3.2: a short turn waits for more text; once the session has been quiet for 10 minutes it is extracted as it
+    // is, so a one-line preference is never lost. Settled 'deferred:...', which the health read does not count.
+    ensureSummarizeQueued(db, sessionId, { scheduledFor: lastHookAt + QUIET_FLUSH_MS, now: nowMs });
+    writeAudit(db, 'summarize_pending_deferred', null, {
+      task_id: task.id, session_id: sessionId, reason: 'short_chunk', ...range, chars: cleanedResult.cleaned.length
     });
-    // Tester #496 (remaining): the cleaner left too little to extract from; no
-    // model call is made, so this is a skip with a named reason, not a success.
-    return { skipped: 'empty-after-clean' };
+    return { skipped: 'deferred:short_chunk' };
   }
 
-  const observedAt = Number(payload.snapshot_observed_at);
-  const snapshotAt = Number.isFinite(observedAt) ? observedAt : now;
-  const usedCandidates = readUsedCandidates(db, sessionId, snapshotAt);
-  // Write-time convergence (§3.1/§3.4). `off` leaves this task exactly as it was; so does shadow with nothing shown.
-  const converge = convergeMode(cfg);
-  let shownSet = { shown: new Map(), sessionEntries: [] };
-  if (converge.mode === 'shadow') {
-    try {
-      shownSet = readShown(db, { sessionId, usedCandidates, cfg });
-    } catch {
-      // C7: convergence never fails the task; with nothing shown the call is today's.
-    }
-  }
-  const converging = shownSet.shown.size > 0;
-  let llmOutput = null;
-  if (shouldUseClaudeBridge(payload)) {
-    const judgedSchema = usedCandidates.length ? SUMMARIZE_PENDING_JUDGED_JSON_SCHEMA : SUMMARIZE_PENDING_JSON_SCHEMA;
-    const convergeSchema = usedCandidates.length ? SUMMARIZE_PENDING_JUDGED_CONVERGE_JSON_SCHEMA : SUMMARIZE_PENDING_CONVERGE_JSON_SCHEMA;
-    llmOutput = await callClaudeP(
-      buildSummarizePrompt(cleanedResult.cleaned, usedCandidates, converging ? { sessionEntries: shownSet.sessionEntries } : null),
-      {
-        taskType: 'summarize_pending',
-        jsonSchema: converging ? convergeSchema : judgedSchema,
-        mockOutput: payload.llm_output
-      }
-    );
-  }
-
-  if (supersedeIfNewerTaskExists(db, task.id, payload)) {
-    return;
-  }
-
-  if (!llmOutput) {
-    writeAudit(db, 'summarize_pending_stub', null, {
-      task_id: task.id,
-      session_id: sessionId,
-      last_message_seq: lastMessageSeq,
-      project_key: ctx?.project_key ?? null,
-      message_count: ctx?.message_count ?? null,
-      tool_calls: ctx?.tool_calls ?? null,
-      transcript_entry_count: transcript.entryCount,
-      transcript_excerpt: cleanedResult.cleaned
-    });
-    return;
-  }
-
-  const parsedItems = parseLlmJson(llmOutput, { skipTruncate: true });
-  const gateCfg = cfg.summarize?.quality_gate ?? {};
-  const gateEnabled = gateCfg.enabled !== false;
-  const items = [];
-
-  for (const item of parsedItems) {
-    const refined = await refineContentToLimit(item.content, {
-      enabled: cfg.summarize?.content_refiner?.enabled !== false,
-      maxChars: Number(cfg.save?.max_chars_per_memory ?? 500),
-      taskType: 'summarize_pending',
-      mockOutputs: payload.refiner_llm_outputs
-    });
-    if (!refined.ok) {
-      // Too long and not rewritable: keep it out of memory rather than store a
-      // slice, and keep the full text in the audit so nothing is lost (spec A2).
-      writeAudit(db, 'summarize_refine_rejected', null, {
-        session_id: sessionId,
-        reason: refined.reason,
-        content: refined.content
-      });
-      continue;
-    }
-    const normalizedItem = { ...item, content: refined.content };
-
-    if (!gateEnabled) {
-      items.push(normalizedItem);
-      continue;
-    }
-
-    const verdict = checkQuality(normalizedItem.content, gateCfg);
-    if (!verdict.pass) {
-      writeAudit(db, 'quality_gate_reject', null, {
-        reason: verdict.reason,
-        content_excerpt: String(normalizedItem.content ?? '').slice(0, 80)
-      });
-      continue;
-    }
-
-    items.push(normalizedItem);
-  }
-
-  const provider = getProvider(cfg);
-  if (provider) {
-    try {
-      await provider.load(cfg);
-    } catch {}
-  }
-
-  const insertedIds = [];
-  let skippedCount = 0;
-  let restatedCount = 0;
-  const shadow = converge.mode === 'shadow';
-  const sig = shadow && provider?.isLoaded() ? currentEmbeddingSig(provider, cfg) : null;
-  const snapshotObservedAt = Number(payload.snapshot_observed_at);
-  // §3.4: one converge_shadow audit per item that reaches this loop, naming its op, the checks and its one outcome.
-  // `nearest` is the best same-scope neighbour from dedup's own scan (Q5's histogram); null when there was none.
-  const recordShadow = (item, decision, outcome, { nearest = null, insertedId = null } = {}) => {
-    if (!shadow) {
-      return;
-    }
-    const { digest: _digest, ...op } = decision;
-    writeShadowAudit(db, {
-      task_id: task.id,
-      session_id: sessionId,
-      mode: converge.mode,
-      ...(converge.requested !== converge.mode ? { requested_mode: converge.requested } : {}),
-      shown_count: shownSet.shown.size,
-      item_type: item.type,
-      ...op,
-      outcome,
-      ...(insertedId !== null ? { inserted_id: insertedId } : {}),
-      nearest: nearest
-        ? { id: nearest.id, cosine: nearest.cosine, jaccard: nearest.jaccard, shown: shownSet.shown.has(nearest.id) }
-        : null
-    });
-  };
-
-  for (const item of items) {
-    let contentVec = null;
-    let embeddingBlob = null;
-
-    if (provider?.isLoaded()) {
+  // I5/R2.6: the chunk's time is its content's (its last entry's timestamp); the last hook's time is the fallback.
+  const snapshotAt = chunk.lastTimestamp ?? (lastHookAt || nowMs);
+  const nextTail = chunk.text.slice(-CONTEXT_TAIL_MAX);
+  const model = callModel === undefined ? defaultModel() : callModel;
+  try {
+    const usedCandidates = readUsedCandidates(db, sessionId, snapshotAt);
+    // Write-time convergence (§3.1/§3.4). `off` leaves this task exactly as it was; so does shadow with nothing shown.
+    const converge = convergeMode(cfg);
+    let shownSet = { shown: new Map(), sessionEntries: [] };
+    if (converge.mode === 'shadow') {
       try {
-        [contentVec] = await provider.embed([item.content], cfg);
-        embeddingBlob = contentVec ? vecToBlob(contentVec) : null;
+        shownSet = readShown(db, { sessionId, usedCandidates, cfg });
+      } catch {
+        // C7: convergence never fails the task; with nothing shown the call is today's.
+      }
+    }
+    const converging = shownSet.shown.size > 0;
+    let llmOutput = null;
+    if (model) {
+      const judgedSchema = usedCandidates.length ? SUMMARIZE_PENDING_JUDGED_JSON_SCHEMA : SUMMARIZE_PENDING_JSON_SCHEMA;
+      const convergeSchema = usedCandidates.length ? SUMMARIZE_PENDING_JUDGED_CONVERGE_JSON_SCHEMA : SUMMARIZE_PENDING_CONVERGE_JSON_SCHEMA;
+      // R3.4: the context block is never part of a size decision; it comes from the same filtered render.
+      llmOutput = await model(
+        buildSummarizePrompt(cleanedResult.cleaned, usedCandidates, converging ? { sessionEntries: shownSet.sessionEntries } : null, tail),
+        { taskType: 'summarize_pending', jsonSchema: converging ? convergeSchema : judgedSchema }
+      );
+    }
+    if (!llmOutput) {
+      // R5.9: no model configured -- the excerpt is kept in the stub audit and the cursor moves on.
+      advance('summarize_pending_stub', { project_key: ctx.project_key ?? null, transcript_excerpt: cleanedResult.cleaned }, nextTail);
+      return undefined;
+    }
+    const counts = await applyItems({ llmOutput, usedCandidates, converge, shownSet, snapshotAt });
+    // R2.2/R5.7: after the items, one small transaction records the chunk and moves the cursor. The excerpt itself is
+    // not stored again; its hash names it.
+    advance('summarize_pending_applied', {
+      chars: chunk.text.length,
+      context_chars: tail.length,
+      excerpt_sha256: sha256(cleanedResult.cleaned),
+      oversized_lines: chunk.oversizedLines,
+      ...counts
+    }, nextTail);
+    return undefined;
+  } catch (error) {
+    if (isBackendState(error)) throw error;
+    return countChunkFailure(error);
+  }
+
+  // R5.2/R5.2a/R5.2b: a failure that is the chunk's own (a timeout, a bad answer, a fault while applying) is counted at
+  // this cursor. Below the limit the session is queued again with a backoff mark; at the limit the chunk becomes a
+  // recorded gap and the session moves on. Never rethrown, so the loop adds no retry of its own.
+  function countChunkFailure(error) {
+    const failures = Number(db.prepare('SELECT observed_failures FROM session_context WHERE session_id = ?').get(sessionId)?.observed_failures ?? 0) + 1;
+    const message = errorMessage(error);
+    if (failures >= CHUNK_FAILURE_LIMIT) {
+      advance('observation_gap', { reason: 'chunk_failed', failures, error_class: error?.constructor?.name ?? typeof error }, nextTail);
+      return { skipped: `chunk_failed: ${message}` };
+    }
+    db.prepare('UPDATE session_context SET observed_failures = ? WHERE session_id = ?').run(failures, sessionId);
+    ensureSummarizeQueued(db, sessionId, {
+      scheduledFor: nowMs + CHUNK_RETRY_BASE_MS * 2 ** (failures - 1),
+      attempts: Number(task.attempts ?? 0) + 1,
+      mark: `chunk_retry:${failures}: ${message}`,
+      now: nowMs
+    });
+    return { skipped: `chunk_retry: ${message}` };
+  }
+
+  async function applyItems({ llmOutput, usedCandidates, converge, shownSet, snapshotAt }) {
+    const transcriptPath = path;
+    const parsedItems = parseLlmJson(llmOutput, { skipTruncate: true });
+    const gateCfg = cfg.summarize?.quality_gate ?? {};
+    const gateEnabled = gateCfg.enabled !== false;
+    const items = [];
+
+    for (const item of parsedItems) {
+      const refined = await refineContentToLimit(item.content, {
+        enabled: cfg.summarize?.content_refiner?.enabled !== false,
+        maxChars: Number(cfg.save?.max_chars_per_memory ?? 500),
+        taskType: 'summarize_pending',
+        call: model
+      });
+      if (!refined.ok) {
+        // Too long and not rewritable: keep it out of memory rather than store a
+        // slice, and keep the full text in the audit so nothing is lost (spec A2).
+        writeAudit(db, 'summarize_refine_rejected', null, {
+          session_id: sessionId,
+          reason: refined.reason,
+          content: refined.content
+        });
+        continue;
+      }
+      const normalizedItem = { ...item, content: refined.content };
+
+      if (!gateEnabled) {
+        items.push(normalizedItem);
+        continue;
+      }
+
+      const verdict = checkQuality(normalizedItem.content, gateCfg);
+      if (!verdict.pass) {
+        writeAudit(db, 'quality_gate_reject', null, {
+          reason: verdict.reason,
+          content_excerpt: String(normalizedItem.content ?? '').slice(0, 80)
+        });
+        continue;
+      }
+
+      items.push(normalizedItem);
+    }
+
+    const provider = getProvider(cfg);
+    if (provider) {
+      try {
+        await provider.load(cfg);
       } catch {}
     }
 
-    const scope = item.scope === 'global' ? 'global' : 'project';
-    const projectKey = scope === 'global' ? null : (ctx?.project_key ?? null);
-    let decision = { op: 'add', valid: true };
-    if (shadow) {
-      try {
-        decision = classify(db, item, { shown: shownSet.shown, contentVec, sig, cfg, scope, projectKey, snapshotObservedAt });
-      } catch {
-        // C7: a classification fault puts the item on today's path; the shadow audit names it.
-        decision = { op: 'add', valid: false, reason: 'classify_error' };
+    const insertedIds = [];
+    let skippedCount = 0;
+    let restatedCount = 0;
+    const shadow = converge.mode === 'shadow';
+    const sig = shadow && provider?.isLoaded() ? currentEmbeddingSig(provider, cfg) : null;
+    const snapshotObservedAt = snapshotAt;
+    // §3.4: one converge_shadow audit per item that reaches this loop, naming its op, the checks and its one outcome.
+    // `nearest` is the best same-scope neighbour from dedup's own scan (Q5's histogram); null when there was none.
+    const recordShadow = (item, decision, outcome, { nearest = null, insertedId = null } = {}) => {
+      if (!shadow) {
+        return;
       }
-      if (decision.op === 'same' && decision.valid) {
-        // §3.4: a validated restatement is audit-only in shadow -- the new prompt asks the model to return restatements
-        // it may have omitted before, so inserting them would make shadow write more rows than off.
-        const refused = restateInShadow(db, {
-          targetId: decision.target_id,
-          digest: decision.digest,
-          item: { ...item, scope },
-          provenance: {
-            task_id: task.id,
-            session_id: sessionId,
-            transcript_path: transcriptPath,
-            snapshot_observed_at: snapshotAt
-          }
-        });
-        if (refused === null) {
-          restatedCount += 1;
-          recordShadow(item, decision, 'restated');
-          continue;
-        }
-        decision = { ...decision, valid: false, reason: refused };
-      }
-    }
-    const duplicate = dedupCheck(db, {
-      content: item.content,
-      scope,
-      projectKey,
-      contentVec
-    }, cfg);
-    if (duplicate.duplicate) {
-      skippedCount += 1;
-      recordShadow(item, decision, 'skipped_duplicate', { nearest: duplicate.nearest });
-      continue;
-    }
+      const { digest: _digest, ...op } = decision;
+      writeShadowAudit(db, {
+        task_id: task.id,
+        session_id: sessionId,
+        mode: converge.mode,
+        ...(converge.requested !== converge.mode ? { requested_mode: converge.requested } : {}),
+        shown_count: shownSet.shown.size,
+        item_type: item.type,
+        ...op,
+        outcome,
+        ...(insertedId !== null ? { inserted_id: insertedId } : {}),
+        nearest: nearest
+          ? { id: nearest.id, cosine: nearest.cosine, jaccard: nearest.jaccard, shown: shownSet.shown.has(nearest.id) }
+          : null
+      });
+    };
 
-    try {
-      const inserted = await insert(db, {
-        cwd: process.cwd(),
+    for (const item of items) {
+      let contentVec = null;
+      let embeddingBlob = null;
+
+      if (provider?.isLoaded()) {
+        try {
+          [contentVec] = await provider.embed([item.content], cfg);
+          embeddingBlob = contentVec ? vecToBlob(contentVec) : null;
+        } catch {}
+      }
+
+      const scope = item.scope === 'global' ? 'global' : 'project';
+      const projectKey = scope === 'global' ? null : (ctx?.project_key ?? null);
+      let decision = { op: 'add', valid: true };
+      if (shadow) {
+        try {
+          decision = classify(db, item, { shown: shownSet.shown, contentVec, sig, cfg, scope, projectKey, snapshotObservedAt, processedAt: nowMs });
+        } catch {
+          // C7: a classification fault puts the item on today's path; the shadow audit names it.
+          decision = { op: 'add', valid: false, reason: 'classify_error' };
+        }
+        if (decision.op === 'same' && decision.valid) {
+          // §3.4: a validated restatement is audit-only in shadow -- the new prompt asks the model to return restatements
+          // it may have omitted before, so inserting them would make shadow write more rows than off.
+          const refused = restateInShadow(db, {
+            targetId: decision.target_id,
+            digest: decision.digest,
+            item: { ...item, scope },
+            provenance: {
+              task_id: task.id,
+              session_id: sessionId,
+              transcript_path: transcriptPath,
+              snapshot_observed_at: snapshotAt
+            }
+          });
+          if (refused === null) {
+            restatedCount += 1;
+            recordShadow(item, decision, 'restated');
+            continue;
+          }
+          decision = { ...decision, valid: false, reason: refused };
+        }
+      }
+      const duplicate = dedupCheck(db, {
         content: item.content,
         scope,
-        type: item.type,
-        source: 'auto_inferred',
         projectKey,
-        tags: uniqueTags(item.tags),
-        embedSync: false,
-        embeddingBlob,
-        summaryMeta: buildSummaryMeta(item),
-        temporalType: item.temporal_type ?? null,
-        // #568: the model's day count dates a time-bound row only; for any other type it means nothing.
-        ...(item.temporal_type === 'time-bound' && item.expires_in_days != null ? { expiresInDays: item.expires_in_days } : {}),
-        originAgent,
-        // Tester #446: the row names the session and transcript it came from, so a later calibration
-        // task can check it against what was actually said (and say so when the transcript is gone).
-        provenance: { sessionId, transcriptPath }
-      });
-      insertedIds.push(inserted.id);
-      recordShadow(item, decision, 'inserted', { nearest: duplicate.nearest, insertedId: inserted.id });
-    } catch (error) {
-      if (error?.code === 'CCMEM_NO_INSERT') {
+        contentVec
+      }, cfg);
+      if (duplicate.duplicate) {
         skippedCount += 1;
-        recordShadow(item, decision, 'insert_refused', { nearest: duplicate.nearest });
+        recordShadow(item, decision, 'skipped_duplicate', { nearest: duplicate.nearest });
         continue;
       }
-      if (error?.ccmemInsertFailure === true && Number.isInteger(error.errcode) && error.errcode > 0) {
-        const sqliteCode = typeof error.code === 'string' ? error.code : 'unknown';
-        const safeError = Object.assign(
-          new Error(`SQLite insert failed (sqlite_code=${sqliteCode}, sqlite_errcode=${error.errcode})`),
-          { code: sqliteCode, errcode: error.errcode }
-        );
-        try {
-          writeAudit(db, 'summarize_pending_insert_failed', null, {
-            task_id: task.id,
-            session_id: sessionId,
-            sqlite_code: sqliteCode,
-            sqlite_errcode: error.errcode
-          });
-        } catch {
+
+      try {
+        const inserted = await insert(db, {
+          cwd: process.cwd(),
+          content: item.content,
+          scope,
+          type: item.type,
+          source: 'auto_inferred',
+          projectKey,
+          tags: uniqueTags(item.tags),
+          embedSync: false,
+          embeddingBlob,
+          summaryMeta: buildSummaryMeta(item),
+          temporalType: item.temporal_type ?? null,
+          // #568: the model's day count dates a time-bound row only; for any other type it means nothing.
+          ...(item.temporal_type === 'time-bound' && item.expires_in_days != null ? { expiresInDays: item.expires_in_days } : {}),
+          originAgent,
+          // Tester #446: the row names the session and transcript it came from, so a later calibration
+          // task can check it against what was actually said (and say so when the transcript is gone).
+          provenance: { sessionId, transcriptPath }
+        });
+        insertedIds.push(inserted.id);
+        recordShadow(item, decision, 'inserted', { nearest: duplicate.nearest, insertedId: inserted.id });
+      } catch (error) {
+        if (error?.code === 'CCMEM_NO_INSERT') {
+          skippedCount += 1;
+          recordShadow(item, decision, 'insert_refused', { nearest: duplicate.nearest });
+          continue;
+        }
+        if (error?.ccmemInsertFailure === true && Number.isInteger(error.errcode) && error.errcode > 0) {
+          const sqliteCode = typeof error.code === 'string' ? error.code : 'unknown';
+          const safeError = Object.assign(
+            new Error(`SQLite insert failed (sqlite_code=${sqliteCode}, sqlite_errcode=${error.errcode})`),
+            { code: sqliteCode, errcode: error.errcode }
+          );
+          try {
+            writeAudit(db, 'summarize_pending_insert_failed', null, {
+              task_id: task.id,
+              session_id: sessionId,
+              sqlite_code: sqliteCode,
+              sqlite_errcode: error.errcode
+            });
+          } catch {
+            throw safeError;
+          }
           throw safeError;
         }
-        throw safeError;
-      }
-      // #496 residual: any other error used to be counted as a skip and nothing else -- a bug here lost memories with no
-      // trace. The row names the error class and code only (a message can quote the memory); diagnose counts them.
-      // `refused` is a save gate saying no (exit code 64: tier-1 content gate, permanent-with-expiry); `error` is
-      // anything else, i.e. a fault.
-      try {
-        writeAudit(db, 'summarize_pending_insert_error', null, {
-          task_id: task.id,
-          session_id: sessionId,
-          kind: error?.exitCode === 64 ? 'refused' : 'error',
-          error_class: error?.constructor?.name ?? typeof error,
-          error_code: typeof error?.code === 'string' ? error.code : null
-        });
-      } catch {
-        // The skip is still counted below; an audit write that fails must not fail the task's other items.
-      }
-      skippedCount += 1;
-      recordShadow(item, decision, error?.exitCode === 64 ? 'insert_refused' : 'insert_error', { nearest: duplicate.nearest });
-    }
-  }
-
-  const usedIds = usedCandidates.length ? readUsedIds(llmOutput, usedCandidates) : null;
-  if (usedIds) {
-    // #635: the judgment is bookkeeping about memories already saved above. Its write failing (a store whose
-    // memory_feedback carries a CHECK no migration wrote refused every one) must not fail the task those memories came
-    // from (#444). The audit records the error class and codes, not the error message.
-    try {
-      recordJudgment(db, {
-        sessionId,
-        agent: originAgent,
-        snapshotAt,
-        judgedIds: usedCandidates.map((candidate) => candidate.id),
-        usedIds
-      });
-    } catch (error) {
-      try {
-        writeAudit(db, 'summarize_pending_judgment_failed', null, {
-          task_id: task.id,
-          session_id: sessionId,
-          error_class: error?.constructor?.name ?? typeof error,
-          sqlite_code: typeof error?.code === 'string' ? error.code : null,
-          sqlite_errcode: Number.isInteger(error?.errcode) ? error.errcode : null
-        });
-      } catch {
-        // An audit write that fails as well leaves the task's outcome to the inserts, as above.
+        // #496 residual: any other error used to be counted as a skip and nothing else -- a bug here lost memories with no
+        // trace. The row names the error class and code only (a message can quote the memory); diagnose counts them.
+        // `refused` is a save gate saying no (exit code 64: tier-1 content gate, permanent-with-expiry); `error` is
+        // anything else, i.e. a fault.
+        try {
+          writeAudit(db, 'summarize_pending_insert_error', null, {
+            task_id: task.id,
+            session_id: sessionId,
+            kind: error?.exitCode === 64 ? 'refused' : 'error',
+            error_class: error?.constructor?.name ?? typeof error,
+            error_code: typeof error?.code === 'string' ? error.code : null
+          });
+        } catch {
+          // The skip is still counted below; an audit write that fails must not fail the task's other items.
+        }
+        skippedCount += 1;
+        recordShadow(item, decision, error?.exitCode === 64 ? 'insert_refused' : 'insert_error', { nearest: duplicate.nearest });
       }
     }
-  }
 
-  writeAudit(db, 'summarize_pending_applied', null, {
-    task_id: task.id,
-    session_id: sessionId,
-    last_message_seq: lastMessageSeq,
-    inserted_count: insertedIds.length,
-    skipped_count: skippedCount,
-    // Only when convergence ran: an `off` task writes today's fields exactly.
-    ...(shadow ? { restated_count: restatedCount } : {}),
-    transcript_entry_count: transcript.entryCount,
-    transcript_excerpt: cleanedResult.cleaned
-  });
+    const usedIds = usedCandidates.length ? readUsedIds(llmOutput, usedCandidates) : null;
+    if (usedIds) {
+      // #635: the judgment is bookkeeping about memories already saved above. Its write failing (a store whose
+      // memory_feedback carries a CHECK no migration wrote refused every one) must not fail the task those memories came
+      // from (#444). The audit records the error class and codes, not the error message.
+      try {
+        recordJudgment(db, {
+          sessionId,
+          agent: originAgent,
+          snapshotAt,
+          judgedIds: usedCandidates.map((candidate) => candidate.id),
+          usedIds
+        });
+      } catch (error) {
+        try {
+          writeAudit(db, 'summarize_pending_judgment_failed', null, {
+            task_id: task.id,
+            session_id: sessionId,
+            error_class: error?.constructor?.name ?? typeof error,
+            sqlite_code: typeof error?.code === 'string' ? error.code : null,
+            sqlite_errcode: Number.isInteger(error?.errcode) ? error.errcode : null
+          });
+        } catch {
+          // An audit write that fails as well leaves the task's outcome to the inserts, as above.
+        }
+      }
+    }
+
+    return {
+      inserted_count: insertedIds.length,
+      skipped_count: skippedCount,
+      // Only when convergence ran: an `off` task writes today's fields exactly.
+      ...(shadow ? { restated_count: restatedCount } : {})
+    };
+  }
 }

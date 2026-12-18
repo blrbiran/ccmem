@@ -28,6 +28,7 @@ const { ensureSummarizeQueued } = await import('../../scripts/daemon/tasks/summa
 // Spec 2026-12-02-unhealthy-backend-failover: a backend's non-quota streak now moves work to another backend; the tests
 // here each exercise one call path, so no streak may carry from one test into the next.
 beforeEach(() => {
+  resetClaudeBridgeEnv();
   const db = openDb();
   try {
     db.prepare(`DELETE FROM config_kv WHERE key LIKE 'llm_backend.%'`).run();
@@ -85,7 +86,8 @@ function runUntilFirstDispatch(db) {
   return raceLoop(
     mainLoop(db, () => stop, async (loopDb, task) => {
       stop = true;
-      await dispatchTask(loopDb, task);
+      // Forward the result as scripts/daemon/main.mjs does: a skip only settles 'skipped' if runTask receives it.
+      return dispatchTask(loopDb, task);
     })
   );
 }
@@ -557,13 +559,7 @@ test('dispatchTask can use configured claude bridge command', async () => {
       '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  insertSessionContext(db, 's-bridge', 'demo/repo', 1, 3, 0, 2, now);
-
-  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
-    session_id: 's-bridge',
-    transcript_path: transcript,
-    last_message_seq: 2
-  }), now - 1000, now - 1000);
+  seedCursorSession(db, 's-bridge', transcript);
 
   useClaudeBridgeScript(script);
 
@@ -595,220 +591,6 @@ test('dispatchTask can use configured claude bridge command', async () => {
 });
 
 
-test('dispatchTask supersedes a stale summarize_pending bridge result when a newer seq appears during the bridge wait and later applies the newer seq', async () => {
-  const db = openDb();
-  resetRuntimeTables(db);
-  const now = Date.now();
-  const transcript = path.join(process.env.CCMEM_DATA_ROOT, 'summarize-bridge-stale.jsonl');
-  const script = path.join(process.env.CCMEM_DATA_ROOT, 'claude-task-stale-bridge.mjs');
-  const release = path.join(process.env.CCMEM_DATA_ROOT, 'claude-task-stale-bridge.release');
-
-  writeFileSync(
-    script,
-    [
-      "import { existsSync } from 'node:fs';",
-      "const release = process.argv[2];",
-      "const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));",
-      "process.stdin.resume();",
-      "while (!existsSync(release)) {",
-      "  await sleep(10);",
-      "}",
-      "process.stdout.write(JSON.stringify([{content:'stale bridge result',type:'rule',scope:'project',tags:['stale-bridge']}]))"
-    ].join('\n')
-  );
-
-  writeFileSync(
-    transcript,
-    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
-  );
-
-  insertSessionContext(db, 's-bridge-stale', 'demo/repo', 1, 3, 0, 2, now);
-
-  const inserted = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
-    session_id: 's-bridge-stale',
-    transcript_path: transcript,
-    last_message_seq: 2
-  }), now - 1000, now - 1000);
-
-  setClaudeBridgeEnv({
-    CCMEM_ENABLE_REAL_CLAUDE_P: '1',
-    CCMEM_CLAUDE_P_COMMAND: process.execPath,
-    CCMEM_CLAUDE_P_ARGS_JSON: JSON.stringify([script, release])
-  });
-
-  const queuedTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(inserted.lastInsertRowid));
-  const runPromise = runTask(db, queuedTask, dispatchTask);
-
-  await new Promise((resolve, reject) => {
-    const started = Date.now();
-    const timer = setInterval(() => {
-      const running = db.prepare(`SELECT status FROM tasks WHERE id = ?`).get(queuedTask.id);
-      if (running?.status === 'running') {
-        clearInterval(timer);
-        resolve();
-        return;
-      }
-
-      if (Date.now() - started > 1000) {
-        clearInterval(timer);
-        reject(new Error('bridge task did not enter running state'));
-      }
-    }, 10);
-  });
-
-  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
-    session_id: 's-bridge-stale',
-    transcript_path: transcript,
-    last_message_seq: 3,
-    llm_output: JSON.stringify([{ content: 'fresh bridge result', type: 'rule', scope: 'project', tags: ['fresh-bridge'] }])
-  }), now + 1, now + 1);
-
-  writeFileSync(release, 'ok');
-
-  try {
-    await runPromise;
-
-    const freshTask = db.prepare(
-      `SELECT *
-       FROM tasks
-       WHERE type = 'summarize_pending'
-         AND json_extract(payload, '$.session_id') = 's-bridge-stale'
-         AND json_extract(payload, '$.last_message_seq') = 3`
-    ).get();
-    await runTask(db, freshTask, dispatchTask);
-  } finally {
-    resetClaudeBridgeEnv();
-  }
-
-  const rows = db.prepare(
-    `SELECT status, json_extract(payload, '$.last_message_seq') AS last_message_seq
-     FROM tasks
-     WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = 's-bridge-stale'
-     ORDER BY id ASC`
-  ).all();
-  const stale = db.prepare(
-    `SELECT COUNT(*) AS n
-     FROM memories
-     WHERE source = 'auto_inferred' AND content = 'stale bridge result'`
-  ).get();
-  const fresh = db.prepare(
-    `SELECT content, source, tags
-     FROM memories
-     WHERE source = 'auto_inferred' AND content = 'fresh bridge result'
-     ORDER BY id DESC
-     LIMIT 1`
-  ).get();
-  const applied = db.prepare(
-    `SELECT action, details
-     FROM audit_log
-     WHERE action = 'summarize_pending_applied'
-     ORDER BY id DESC
-     LIMIT 1`
-  ).get();
-  const appliedDetails = JSON.parse(applied.details);
-  const audit = db.prepare(
-    `SELECT action, details
-     FROM audit_log
-     WHERE action = 'summarize_pending_superseded'
-     ORDER BY id DESC
-     LIMIT 1`
-  ).get();
-  const details = JSON.parse(audit.details);
-
-  assert.equal(existsSync(release), true);
-  assert.deepEqual(rows.map((row) => [row.status, row.last_message_seq]), [
-    ['superseded', 2],
-    ['success', 3]
-  ]);
-  assert.equal(stale.n, 0);
-  assert.equal(fresh.content, 'fresh bridge result');
-  assert.equal(fresh.source, 'auto_inferred');
-  assert.deepEqual(JSON.parse(fresh.tags), ['fresh-bridge']);
-  assert.equal(audit.action, 'summarize_pending_superseded');
-  assert.equal(details.last_message_seq, 2);
-  assert.equal(applied.action, 'summarize_pending_applied');
-  assert.equal(appliedDetails.session_id, 's-bridge-stale');
-  assert.equal(appliedDetails.last_message_seq, 3);
-  assert.equal(appliedDetails.inserted_count, 1);
-
-  db.close();
-});
-
-test('dispatchTask re-applies the same summarize_pending seq after a prior bridge run completed', async () => {
-  const db = openDb();
-  resetRuntimeTables(db);
-  const now = Date.now();
-  const transcript = path.join(process.env.CCMEM_DATA_ROOT, 'summarize-bridge-completed-retry.jsonl');
-
-  writeFileSync(
-    transcript,
-    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
-  );
-
-  insertSessionContext(db, 's-bridge-completed-retry', 'demo/repo', 1, 3, 0, 2, now);
-
-  const first = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
-    session_id: 's-bridge-completed-retry',
-    transcript_path: transcript,
-    last_message_seq: 2,
-    llm_output: JSON.stringify([{ content: 'bridge replay result', type: 'rule', scope: 'project', tags: ['bridge-retry'] }])
-  }), now - 2000, now - 2000);
-
-  const firstTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(first.lastInsertRowid));
-  await runTask(db, firstTask, dispatchTask);
-
-  const second = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
-    session_id: 's-bridge-completed-retry',
-    transcript_path: transcript,
-    last_message_seq: 2,
-    llm_output: JSON.stringify([{ content: 'bridge replay result', type: 'rule', scope: 'project', tags: ['bridge-retry'] }])
-  }), now - 1000, now - 1000);
-
-  const secondTask = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(second.lastInsertRowid));
-  await runTask(db, secondTask, dispatchTask);
-
-  const rows = db.prepare(
-    `SELECT status, json_extract(payload, '$.last_message_seq') AS last_message_seq
-     FROM tasks
-     WHERE type = 'summarize_pending'
-       AND json_extract(payload, '$.session_id') = 's-bridge-completed-retry'
-     ORDER BY id ASC`
-  ).all();
-  const memories = db.prepare(
-    `SELECT content, source, tags
-     FROM memories
-     WHERE source = 'auto_inferred' AND content = 'bridge replay result'
-     ORDER BY id ASC`
-  ).all();
-  const audits = db.prepare(
-    `SELECT details
-     FROM audit_log
-     WHERE action = 'summarize_pending_applied'
-       AND json_extract(details, '$.session_id') = 's-bridge-completed-retry'
-     ORDER BY id ASC`
-  ).all();
-
-  assert.deepEqual(rows.map((row) => [row.status, row.last_message_seq]), [
-    ['success', 2],
-    ['success', 2]
-  ]);
-  assert.equal(memories.length, 1);
-  for (const memory of memories) {
-    assert.equal(memory.source, 'auto_inferred');
-    assert.deepEqual(JSON.parse(memory.tags), ['bridge-retry']);
-  }
-  assert.equal(audits.length, 2);
-  assert.deepEqual(audits.map((audit) => JSON.parse(audit.details).inserted_count), [1, 0]);
-  for (const audit of audits) {
-    const details = JSON.parse(audit.details);
-    assert.equal(details.last_message_seq, 2);
-  }
-
-  db.close();
-});
-
 test('dispatchTask registers generated child session ids in blacklist for summarize_pending bridge runs', async () => {
   const db = openDb();
   resetRuntimeTables(db);
@@ -827,13 +609,7 @@ test('dispatchTask registers generated child session ids in blacklist for summar
       '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  insertSessionContext(db, 's-bridge-child-blacklist', 'demo/repo', 1, 3, 0, 2, now);
-
-  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
-    session_id: 's-bridge-child-blacklist',
-    transcript_path: transcript,
-    last_message_seq: 2
-  }), now - 1000, now - 1000);
+  seedCursorSession(db, 's-bridge-child-blacklist', transcript);
 
   useClaudeBridgeScript(script);
 
@@ -872,7 +648,7 @@ test('dispatchTask registers generated child session ids in blacklist for summar
 });
 
 
-test('dispatchTask marks task failed when configured claude bridge exits non-zero', async () => {
+test('dispatchTask counts a non-zero bridge exit against the chunk and keeps the error', async () => {
   const db = openDb();
   resetRuntimeTables(db);
   const now = Date.now();
@@ -886,13 +662,7 @@ test('dispatchTask marks task failed when configured claude bridge exits non-zer
       '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  insertSessionContext(db, 's-bridge-fail', 'demo/repo', 1, 3, 0, 2, now);
-
-  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
-    session_id: 's-bridge-fail',
-    transcript_path: transcript,
-    last_message_seq: 2
-  }), now - 1000, now - 1000);
+  seedCursorSession(db, 's-bridge-fail', transcript);
 
   useClaudeBridgeScript(script);
 
@@ -914,8 +684,10 @@ test('dispatchTask marks task failed when configured claude bridge exits non-zer
      WHERE source = 'auto_inferred'`
   ).get();
 
-  assert.equal(task.status, 'failed');
-  assert.match(task.error_excerpt, /claude -p exit 9: task bridge failed/);
+  // Transcript cursor R5.2b: a failure that is the chunk's own is counted by the task, which re-queues the session; the
+  // row settles 'skipped' with the error, and the health read counts it as a failure.
+  assert.equal(task.status, 'skipped');
+  assert.match(task.error_excerpt, /^skipped: chunk_retry: claude -p exit 9: task bridge failed/);
   assert.equal(memory.n, 0);
   db.close();
 });
@@ -936,6 +708,13 @@ function summarizeRows(db, sessionId) {
   return db.prepare(
     `SELECT * FROM tasks WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = ? ORDER BY id ASC`
   ).all(sessionId);
+}
+
+// The model answers `output` verbatim: a stand-in `claude` on the real bridge (the payload seams went with the payload).
+function useModelOutput(name, output) {
+  const script = path.join(process.env.CCMEM_DATA_ROOT, `${name}.mjs`);
+  writeFileSync(script, `process.stdin.resume();process.stdin.on('end',()=>process.stdout.write(${JSON.stringify(output)}));`);
+  useClaudeBridgeScript(script);
 }
 
 const LINE = (role, text) => `${JSON.stringify({ type: role, message: { role, content: [{ type: 'text', text }] } })}\n`;
@@ -970,11 +749,12 @@ const RETRY_KINDS = [
   ['too many requests', "process.stderr.write('too many requests');process.exit(29);", 60_000],
   ['a second-based retry-after', "process.stderr.write('429 rate limit; retry-after: 2s');process.exit(29);", 2_000],
   ['a minute-based retry-after', "process.stderr.write('429 rate limit; retry-after: 2m');process.exit(29);", 120_000],
-  ['a backend that exits non-zero', "process.stderr.write('task bridge failed');process.exit(9);", 60_000],
-  ['a timeout', 'process.stdin.resume();setTimeout(() => {}, 1000);', 60_000, { timeoutMs: 100 }]
+  // R5.2: these are the chunk's own failures -- counted by the task, which queues its own retry (60 s x 2^(n-1)).
+  ['a backend that exits non-zero', "process.stderr.write('task bridge failed');process.exit(9);", 60_000, { counted: true }],
+  ['a timeout', 'process.stdin.resume();setTimeout(() => {}, 1000);', 60_000, { timeoutMs: 100, counted: true }]
 ];
 
-for (const [kind, failing, delay, { timeoutMs } = {}] of RETRY_KINDS) {
+for (const [kind, failing, delay, { timeoutMs, counted = false } = {}] of RETRY_KINDS) {
   test(`summarize_pending after ${kind}: one queued retry, a Stop never shortens it, the retry applies the newer text once`, async () => {
     const db = openDb();
     resetRuntimeTables(db);
@@ -997,12 +777,13 @@ for (const [kind, failing, delay, { timeoutMs } = {}] of RETRY_KINDS) {
     }
 
     const [failed, retry] = summarizeRows(db, sessionId);
-    assert.equal(failed.status, 'failed');
+    assert.equal(failed.status, counted ? 'skipped' : 'failed');
+    if (counted) assert.match(failed.error_excerpt, /^skipped: chunk_retry: /);
     assert.equal(retry.status, 'queued');
     assert.deepEqual(JSON.parse(retry.payload), { session_id: sessionId });
     assert.equal(retry.scheduled_for - retry.enqueued_at, delay);
     // mutation: insert the retry without a backoff mark -> the Stop below pulls it forward, red
-    assert.match(retry.error_excerpt, /^retry: /);
+    assert.match(retry.error_excerpt, counted ? /^chunk_retry:1: / : /^retry: /);
 
     // A Stop while the retry waits: more text and a later target, the same row, the same backoff.
     appendFileSync(transcript, LINE('user', 'and this follow-up too'));
@@ -1020,7 +801,7 @@ process.stdout.write(JSON.stringify([{ content: 'retry result for ${slug}', type
       resetClaudeBridgeEnv();
     }
 
-    assert.deepEqual(summarizeRows(db, sessionId).map((row) => row.status), ['failed', 'success']);
+    assert.deepEqual(summarizeRows(db, sessionId).map((row) => row.status), [counted ? 'skipped' : 'failed', 'success']);
     assert.match(readFileSync(record, 'utf8'), /and this follow-up too/, 'the retry read the newer target');
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM memories WHERE content = ?').get(`retry result for ${slug}`).n, 1);
     assert.equal(db.prepare(
@@ -1041,9 +822,7 @@ test('dispatchTask skips summarize_pending when transcript excerpt is empty', as
     '{"type":"user","message":{"role":"user","content":[{"type":"image","source":"ignored"}]}}\n'
   );
 
-  insertSessionContext(db, 's-empty', 'demo/repo', 0, 3, 0, 1, now);
-
-  insertQueuedTask(db, 'summarize_pending', JSON.stringify({ session_id: 's-empty', transcript_path: transcript, last_message_seq: 1 }), now - 1000, now - 1000);
+  seedCursorSession(db, 's-empty', transcript);
 
   let stop = false;
 
@@ -1075,68 +854,13 @@ test('dispatchTask skips summarize_pending when transcript excerpt is empty', as
   // never extracted anything; the task must not read as a success.
   assert.equal(task.status, 'skipped');
   assert.equal(audit.action, 'summarize_pending_skipped');
-  assert.equal(details.reason, 'empty_transcript');
+  assert.equal(details.reason, 'empty_range');
   assert.equal(details.session_id, 's-empty');
   const settled = db.prepare(
     `SELECT error_excerpt FROM tasks
      WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = 's-empty'`
   ).get();
-  assert.match(String(settled.error_excerpt), /skipped: empty_transcript/);
-  db.close();
-});
-
-test('dispatchTask skips summarize_pending when session is too short', async () => {
-  const db = openDb();
-  resetRuntimeTables(db);
-  const now = Date.now();
-  const transcript = path.join(process.env.CCMEM_DATA_ROOT, 'short.jsonl');
-
-  writeFileSync(
-    transcript,
-    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}\n'
-  );
-
-  insertSessionContext(db, 's-short', 'demo/repo', 0, 1, 0, 1, now);
-
-  insertQueuedTask(db, 'summarize_pending', JSON.stringify({ session_id: 's-short', transcript_path: transcript, last_message_seq: 1 }), now - 1000, now - 1000);
-
-  let stop = false;
-
-  await raceLoop(
-    mainLoop(db, () => stop, async (loopDb, task) => {
-      // Forward the dispatcher's result, as scripts/daemon/main.mjs does: a skip
-      // sentinel only becomes the terminal 'skipped' status if runTask receives it.
-      const result = await dispatchTask(loopDb, task);
-      stop = true;
-      return result;
-    })
-  );
-
-  const task = db.prepare(
-    `SELECT status
-     FROM tasks
-     WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = 's-short'`
-  ).get();
-  const audit = db.prepare(
-    `SELECT action, details
-     FROM audit_log
-     WHERE action = 'summarize_pending_skipped'
-     ORDER BY id DESC
-     LIMIT 1`
-  ).get();
-  const details = JSON.parse(audit.details);
-
-  // Ruling: tester #496 (remaining) — a session too short to extract from is
-  // missing input; the row must settle skipped with the reason on it.
-  assert.equal(task.status, 'skipped');
-  assert.equal(audit.action, 'summarize_pending_skipped');
-  assert.equal(details.reason, 'short_session');
-  assert.equal(details.session_id, 's-short');
-  const settled = db.prepare(
-    `SELECT error_excerpt FROM tasks
-     WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = 's-short'`
-  ).get();
-  assert.match(String(settled.error_excerpt), /skipped: short_session/);
+  assert.match(String(settled.error_excerpt), /skipped: empty_range/);
   db.close();
 });
 
@@ -1178,48 +902,6 @@ test('dispatchTask marks bad summarize payload via audit', async () => {
 // normally -- an incomplete snapshot, an excerpt the cleaner emptied out -- and
 // the daemon recorded each as 'success'. They are all skips with a named reason,
 // and none of them is the success a health read treats as "extraction worked".
-test('dispatchTask settles an incomplete-snapshot summarize_pending as skipped (#496)', async () => {
-  const db = openDb();
-  resetRuntimeTables(db);
-  const now = Date.now();
-  const transcript = path.join(process.env.CCMEM_DATA_ROOT, 'incomplete-snapshot.jsonl');
-  writeFileSync(
-    transcript,
-    `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'remember my preference' }] } })}\n`
-  );
-  insertSessionContext(db, 's-incomplete', 'demo/repo', 0, 3, 0, 1, now);
-  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
-    session_id: 's-incomplete',
-    transcript_path: transcript,
-    last_message_seq: 1,
-    transcript_window: { startByte: 0, endByte: 10, completeLinesOnly: false, complete: false }
-  }), now - 1000, now - 1000);
-
-  let stop = false;
-  await raceLoop(
-    mainLoop(db, () => stop, async (loopDb, task) => {
-      const result = await dispatchTask(loopDb, task);
-      stop = true;
-      return result;
-    })
-  );
-
-  const task = db.prepare(
-    `SELECT status, error_excerpt
-     FROM tasks
-     WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = 's-incomplete'`
-  ).get();
-  const audit = db.prepare(
-    `SELECT details FROM audit_log
-     WHERE action = 'summarize_pending_skipped' ORDER BY id DESC LIMIT 1`
-  ).get();
-
-  assert.equal(task.status, 'skipped');
-  assert.match(String(task.error_excerpt), /skipped: incomplete-snapshot/);
-  assert.equal(JSON.parse(audit.details).reason, 'incomplete-snapshot');
-  db.close();
-});
-
 test('dispatchTask settles an excerpt the cleaner leaves too short as skipped, not success (#496)', async () => {
   const db = openDb();
   resetRuntimeTables(db);
@@ -1229,8 +911,7 @@ test('dispatchTask settles an excerpt the cleaner leaves too short as skipped, n
     transcript,
     `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'a short note' }] } })}\n`
   );
-  insertSessionContext(db, 's-clean', 'demo/repo', 0, 3, 0, 1, now);
-  insertQueuedTask(db, 'summarize_pending', JSON.stringify({ session_id: 's-clean', transcript_path: transcript, last_message_seq: 1 }), now - 1000, now - 1000);
+  seedCursorSession(db, 's-clean', transcript);
 
   // The excerpt exists but is shorter than the post-clean floor, so the task
   // stops before any model call. This is the path that used to return 'success'.
@@ -1257,12 +938,13 @@ test('dispatchTask settles an excerpt the cleaner leaves too short as skipped, n
   ).get();
   const audit = db.prepare(
     `SELECT action, details FROM audit_log
-     WHERE action = 'summarize_skipped_empty_after_clean' ORDER BY id DESC LIMIT 1`
+     WHERE action = 'summarize_pending_deferred' ORDER BY id DESC LIMIT 1`
   ).get();
 
+  // Transcript cursor R2.4/R3.2: a short chunk waits for more text (or a quiet session) instead of being dropped.
   assert.equal(task.status, 'skipped');
-  assert.match(String(task.error_excerpt), /skipped: empty-after-clean/);
-  assert.ok(audit, 'the empty-after-clean audit row is still written');
+  assert.match(String(task.error_excerpt), /skipped: deferred:short_chunk/);
+  assert.ok(audit, 'the deferral is audited');
   assert.equal(JSON.parse(audit.details).session_id, 's-clean');
   db.close();
 });
@@ -1282,13 +964,8 @@ test('dispatchTask keeps a zero-item model output as a benign success (#496)', a
     '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember my preference"}]}}\n' +
       '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
-  insertSessionContext(db, 's-no-new', 'demo/repo', 1, 3, 0, 2, now);
-  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
-    session_id: 's-no-new',
-    transcript_path: transcript,
-    last_message_seq: 2,
-    llm_output: JSON.stringify({ synthesized: [] })
-  }), now - 1000, now - 1000);
+  seedCursorSession(db, 's-no-new', transcript);
+  useModelOutput(`model-s-no-new`, JSON.stringify({ synthesized: [] }));
 
   let stop = false;
   await raceLoop(
@@ -3137,14 +2814,8 @@ test('dispatchTask applies parsed llm output into memories', async () => {
       '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
-  insertSessionContext(db, 's-apply', 'demo/repo', 1, 3, 0, 2, now);
-
-  insertQueuedTask(db, 'summarize_pending', JSON.stringify({
-    session_id: 's-apply',
-    transcript_path: transcript,
-    last_message_seq: 2,
-    llm_output: llmOutput
-  }), now - 1000, now - 1000);
+  seedCursorSession(db, 's-apply', transcript);
+  useModelOutput(`model-s-apply`, llmOutput);
 
   let stop = false;
 

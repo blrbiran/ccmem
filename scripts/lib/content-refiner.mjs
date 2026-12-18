@@ -30,7 +30,9 @@ export async function refineContentToLimit(content, {
   enabled = true,
   maxChars = 500,
   taskType = 'summarize_pending',
-  mockOutputs = null
+  mockOutputs = null,
+  // The model seam summarize passes (its callModel); everything else calls claude -p.
+  call = callClaudeP
 } = {}) {
   const source = String(content ?? '').trim();
   if (source.length <= maxChars) {
@@ -51,7 +53,7 @@ export async function refineContentToLimit(content, {
     return String(mocks.shift());
   };
   const ask = async (instruction) => {
-    const raw = await callClaudeP([
+    const raw = await call([
       instruction,
       'Return strict JSON only: {"content":"..."}',
       '',

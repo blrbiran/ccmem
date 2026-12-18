@@ -101,14 +101,18 @@ function readTarget(db, id) {
  * The would-be result of `replace` under C4/C5/C6 (S2 enforces it; S1 only records it). The first failing check names
  * the result; `pass` means S2 would retire the target.
  */
-function replaceGate(entry, target, { scope, projectKey, snapshotObservedAt }) {
+function replaceGate(entry, target, { scope, projectKey, snapshotObservedAt, processedAt }) {
+  // Transcript cursor R3.5: a target this session's earlier chunk inserted was written at processing time, after a
+  // backlog's later chunk was spoken; cursor order already guarantees that chunk is newer, so it is compared by
+  // processing time. Any other target keeps content time.
+  const at = entry.lane === 'session' && Number.isFinite(processedAt) ? processedAt : snapshotObservedAt;
   if (!entry.full) return 'truncated_target';
   if (Number(target.pinned) === 1) return 'pinned';
   if (target.source === 'user_explicit') return 'user_explicit';
   if (tagList(target.tags).includes('orca-correction')) return 'orca_correction';
   if (!scopeAllows(target, { scope, project_key: projectKey })) return 'scope';
   if (target.type === 'episode' || target.type === 'consolidated') return 'type';
-  if (!(Number.isFinite(snapshotObservedAt) && snapshotObservedAt > Number(target.created_at))) return 'chronology';
+  if (!(Number.isFinite(at) && at > Number(target.created_at))) return 'chronology';
   if (!target.injectable || contentDigest(target.content) !== entry.digest) return 'target_changed';
   return 'pass';
 }
@@ -150,7 +154,7 @@ function dedupLevel(target, { scope, projectKey }, cosine, jaccard, cfg) {
  * for an op that names a shown id near the item. A `same` must also be covered by its target (B1), and one naming an
  * injected memory must be a dedup-level match (S2). For `replace` the would-be gate is attached as well.
  */
-export function classifyOp(db, item, { shown, contentVec, sig, cfg, scope, projectKey, snapshotObservedAt }) {
+export function classifyOp(db, item, { shown, contentVec, sig, cfg, scope, projectKey, snapshotObservedAt, processedAt }) {
   const hasSame = item.same_as != null;
   const hasReplaces = item.replaces != null;
   if (!hasSame && !hasReplaces) {
@@ -191,7 +195,7 @@ export function classifyOp(db, item, { shown, contentVec, sig, cfg, scope, proje
     }
   }
   if (op === 'replace') {
-    decision.gate = replaceGate(entry, target, { scope, projectKey, snapshotObservedAt });
+    decision.gate = replaceGate(entry, target, { scope, projectKey, snapshotObservedAt, processedAt });
   }
   return { ...decision, valid: true, digest: entry.digest };
 }

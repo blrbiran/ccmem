@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { ensureSchema } from '../../scripts/lib/db.mjs';
 import { cmdRevert } from '../../scripts/lib/cmd/revert.mjs';
 import { selectTaskRecall } from '../../scripts/lib/recall-intent.mjs';
+import { modelAnswering, seedSummarizeTask } from '../helpers/summarize-task.mjs';
 import { supersedeInTxn } from '../../scripts/lib/supersede.mjs';
 import { runSummarizePending } from '../../scripts/daemon/tasks/summarize-pending.mjs';
 
@@ -27,12 +28,9 @@ test('summarization keeps an explicit middle rule the old tail window dropped', 
   const entries=['A synthetic session starts.',oldRule,'Ordinary progress without a durable observation. '.repeat(160),'Final synthetic acknowledgment.'];
   writeFileSync(transcript,entries.map((text,i)=>JSON.stringify({type:i===3?'assistant':'user',message:{role:i===3?'assistant':'user',content:[{type:'text',text}]}})).join('\n')+'\n',{mode:0o600});
   const db=new DatabaseSync(':memory:'); t.after(()=>db.close()); ensureSchema(db);
-  db.prepare('INSERT INTO session_context(session_id,project_key,tool_calls,message_count,duration_ms,last_seq,updated_at) VALUES (?,?,0,4,0,4,1)').run('synthetic-middle',scope);
-  const payload=JSON.stringify({session_id:'synthetic-middle',transcript_path:transcript,last_message_seq:4,llm_output:'{"synthesized":[]}'});
-  const result=db.prepare("INSERT INTO tasks(type,payload,scheduled_for,enqueued_at,status) VALUES ('summarize_pending',?,1,1,'queued')").run(payload);
-  await runSummarizePending(db,db.prepare('SELECT * FROM tasks WHERE id=?').get(result.lastInsertRowid));
-  const {details}=db.prepare("SELECT details FROM audit_log WHERE action='summarize_pending_applied'").get();
-  const {transcript_excerpt:excerpt}=JSON.parse(details);
+  const callModel=modelAnswering('{"synthesized":[]}');
+  await runSummarizePending(db,seedSummarizeTask(db,{sessionId:'synthetic-middle',transcriptPath:transcript,projectKey:scope}),{callModel});
+  const [excerpt]=callModel.prompts;
   assert.ok(excerpt.includes(entries[3]));
   assert.ok(excerpt.includes(oldRule));
 });

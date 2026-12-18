@@ -10,23 +10,16 @@ const repoRoot = path.resolve(__dirname, '../..');
 const { DEFAULT_CONFIG } = await import('../../scripts/lib/config.mjs');
 
 /**
- * How much of the session transcript summarize_pending is allowed to look at.
+ * How much conversation text one summarize_pending call reads (one chunk of the transcript cursor).
  *
- * WHY this matters, not just what it does (Rule 9): the window is a TAIL, and
- * consecutive calls on one session almost never overlap -- measured over 99
- * sessions / 768 production calls, the new text between adjacent calls has
- * p50 = 3541 chars and only 4.6% of calls saw a gap under 1000. So a 1000-char
- * window did not merely truncate; it left 85% of the transcript unread by any
- * call, permanently.
- *
- * Widening was measured, not assumed (handoff XXXIII, 18 paired endpoints,
- * production-shaped inputs, arm = production flags):
- *   - distinct KEPT ideas per call 6.00 -> 9.11 (paired Wilcoxon p = 0.000412)
- *   - keep-rate 91.7% -> 92.1%: the extra memories are not dilution
- *   - $/kept idea $0.02452 -> $0.02473, i.e. the same unit price
- * Dropping back toward 1000 would trade away half the yield for no unit-price
- * gain, which is why the floor -- not the exact value -- is what is asserted.
- * Raising it further is a judgement call this test must not block.
+ * WHY this matters, not just what it does (Rule 9): the window used to be a TAIL, and consecutive calls on one session
+ * almost never overlapped -- measured over 99 sessions / 768 production calls, the new text between adjacent calls had
+ * p50 = 3541 chars -- so a narrow window left most of the transcript unread by any call. Widening was measured, not
+ * assumed (handoff XXXIII, 18 paired endpoints): distinct KEPT ideas per call 6.00 -> 9.11 (paired Wilcoxon
+ * p = 0.000412) at the same $/kept idea. Since the transcript cursor (spec 2026-12-18 R4.3) the value is the chunk
+ * size over the unread prefix, 16,000 conversation characters by default (97.8 % of measured turns in one call);
+ * dropping back toward 1000 would multiply calls per turn and split turns mid-thought, which is why the measured
+ * floor -- not the exact value -- is what is asserted.
  */
 const MEASURED_WINDOW_CHARS = 4000;
 

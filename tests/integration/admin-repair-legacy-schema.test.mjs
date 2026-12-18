@@ -751,14 +751,12 @@ test('repaired_copies_accept_future_writes_and_preserve_empty_sequences', async 
     VALUES ('global', 'rule', 'fixture injected memory', 'auto_inferred', 0.5, 'active', 'active', 0, ?, ?, ?, '[]')`).run(now, now, now).lastInsertRowid);
   db.prepare(`INSERT INTO recent_injections (session_id, prompt_idx, inject_source, mem_ids, created_at, agent)
     VALUES (?, 1, 'user_prompt_submit', ?, ?, 'codex')`).run(sessionId, JSON.stringify([memId]), now - 1000);
-  db.prepare(`INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at)
-    VALUES (?, 'synthetic/project', 0, 3, 0, 2, ?)`).run(sessionId, now);
   const transcript = path.join(f.dir, `${sessionId}.jsonl`);
   writeFileSync(transcript, `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Keep verification runs unfiltered. '.repeat(10) }] } })}\n${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'acknowledged' } })}\n`, { mode: 0o600, flag: 'wx' });
   const judgment = JSON.stringify({ synthesized: [{ content: 'A synthetic rule for the repair acceptance test', type: 'rule', scope: 'project', tags: [], learned: 'x' }], used_memory_ids: [memId] });
-  const task = JSON.stringify({ session_id: sessionId, transcript_path: transcript, last_message_seq: 2, snapshot_observed_at: now, origin_agent: 'codex', llm_output: judgment });
-  db.prepare("INSERT INTO tasks (id, type, payload, scheduled_for, enqueued_at, status) VALUES (100, 'summarize_pending', ?, 1, 1, 'running')").run(task);
-  await runSummarizePending(db, db.prepare('SELECT * FROM tasks WHERE id = 100').get());
+  const { modelAnswering, seedSummarizeTask } = await import('../helpers/summarize-task.mjs');
+  const task = seedSummarizeTask(db, { sessionId, transcriptPath: transcript, agent: 'codex', parser: 'claude-code', projectKey: 'synthetic/project', updatedAt: now, id: 100 });
+  await runSummarizePending(db, task, { callModel: modelAnswering(judgment) });
   assert.deepEqual(db.prepare(`SELECT outcome, injected_ids, agent FROM memory_feedback
     WHERE session_id = ? AND injection_source = 'summarize_pending' ORDER BY outcome`).all(sessionId).map((row) => ({ ...row })), [
     { outcome: 'judged_by_extraction', injected_ids: JSON.stringify([memId]), agent: 'codex' },

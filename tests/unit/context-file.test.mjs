@@ -64,7 +64,7 @@ test('writeContextFile creates .ccmem/context.md with content hash header', () =
 test('writeContextFile reports only retrieved IDs rendered after stable deduplication and trimming (#566)', () => {
   const cwd = mkdtempSync(path.join(tmpdir(), 'ccmem-context-file-'));
   try {
-    const rows = makeRows(['Unique stable rule', 'Unique retrieved fact', 'x'.repeat(10000)]);
+    const rows = makeRows(['Unique stable rule', 'Unique retrieved fact', 'x'.repeat(MAX_CONTEXT_FILE_BYTES)]); // #744: larger than the one file budget
     const options = { stableRows: [{ ...rows[0], scope: 'global', type: 'rule' }] };
     const { result } = captureStderr(() => writeContextFile(cwd, rows, null, null, options));
     const text = readFileSync(getContextFilePath(cwd), 'utf8');
@@ -163,7 +163,8 @@ test('writeContextFile warns when .git/info/exclude cannot be updated and .ccmem
   }
 });
 
-test('writeContextFile truncates oversized payloads to 8KB and warns', () => {
+// #744: the retrieved rows share one budget with the stable section, the file cap (no separate 8 KB retrieved cap).
+test('writeContextFile keeps oversized payloads within the file cap and warns', () => {
   const cwd = mkdtempSync(path.join(tmpdir(), 'ccmem-context-file-'));
 
   try {
@@ -173,9 +174,9 @@ test('writeContextFile truncates oversized payloads to 8KB and warns', () => {
     const text = readFileSync(filePath, 'utf8');
 
     assert.equal(result.written, true);
-    assert.equal(result.bytes <= 8192, true);
-    assert.equal(Buffer.byteLength(text, 'utf8') <= 8192, true);
-    assert.match(stderr, /context-unknown\.md exceeded 8192B, trimmed to /);
+    assert.equal(result.bytes <= MAX_CONTEXT_FILE_BYTES, true);
+    assert.equal(Buffer.byteLength(text, 'utf8') <= MAX_CONTEXT_FILE_BYTES, true);
+    assert.match(stderr, /context-unknown\.md would exceed 12288B, skipped \d+ of 10 mems/);
     assert.match(text, /^<!-- content-hash: [a-f0-9]{8} -->\n/);
   } finally {
     rmSync(cwd, { recursive: true, force: true });

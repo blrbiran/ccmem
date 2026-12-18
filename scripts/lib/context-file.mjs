@@ -20,10 +20,6 @@ export const MAX_CONTEXT_FILE_BYTES = 12288;
 export const STABLE_SECTION_MAX_BYTES = 4096;
 // Project lines reserved inside the stable section before globals fill it.
 export const PROJECT_STABLE_SHARE_BYTES = 2048;
-// Retrieved rows keep the 8 KB they had before the stable section moved into
-// this file, measured the same way as then: hash line + retrieved block.
-const RETRIEVED_MAX_BYTES = MAX_CONTEXT_FILE_BYTES - STABLE_SECTION_MAX_BYTES;
-const HASH_LINE_BYTES = Buffer.byteLength('<!-- content-hash: 00000000 -->\n', 'utf8');
 const EXCLUDE_RULE = '.ccmem/';
 const GITDIR_PREFIX = 'gitdir:';
 const GITIGNORE_HINT = 'ccmem: hint — add .ccmem/ to .gitignore to exclude context cache\n';
@@ -163,36 +159,19 @@ function buildHashedContent(stableText, rows, notice = null) {
   };
 }
 
-function fitsCaps(candidate, rows) {
-  const retrievedBytes = rows.length ? HASH_LINE_BYTES + Buffer.byteLength(renderRetrievedBlock(rows), 'utf8') : 0;
-  return retrievedBytes <= RETRIEVED_MAX_BYTES
-    && Buffer.byteLength(candidate.fullContent, 'utf8') <= MAX_CONTEXT_FILE_BYTES;
-}
-
-function truncateRows(rows, stableText, notice) {
-  const working = [...rows];
-  let notices = 0;
-
-  while (working.length > 1) {
-    const candidate = buildHashedContent(stableText, working, notice);
-    if (fitsCaps(candidate, working)) {
-      return { ...candidate, rows: working, notices };
-    }
-    working.pop();
-    notices += 1;
+// #744: one budget, the file cap, measured on the formatter's own output. Rows are taken in rank order and each is
+// written whole or not at all: a row that does not fit is skipped and the fill goes on with the next (the stable
+// section's rule, buildStableSection). Retrieved rows number at most inject.max_per_prompt, so re-rendering per
+// candidate stays a handful of renders.
+function fitRetrievedRows(rows, stableText, notice) {
+  const kept = [];
+  let skipped = 0;
+  for (const row of rows) {
+    const candidate = buildHashedContent(stableText, [...kept, row], notice);
+    if (Buffer.byteLength(candidate.fullContent, 'utf8') <= MAX_CONTEXT_FILE_BYTES) kept.push(row);
+    else skipped += 1;
   }
-
-  while (working[0]?.content?.length) {
-    const candidate = buildHashedContent(stableText, working, notice);
-    if (fitsCaps(candidate, working)) {
-      return { ...candidate, rows: working, notices };
-    }
-    working[0] = { ...working[0], content: working[0].content.slice(0, -1) };
-    notices += 1;
-  }
-
-  const fallback = buildHashedContent(stableText, working, notice);
-  return { ...fallback, rows: working, notices };
+  return { ...buildHashedContent(stableText, kept, notice), rows: kept, skipped };
 }
 
 function parseMemberIds(memberIds) {
@@ -451,7 +430,7 @@ function recordWriteHistory(db, sessionId, contentHash, content, bytes, written)
 }
 
 // #453 (injection.inline_bounded): the most a hook may inline. The texts inlined are the file's own
-// capped sections (stable <= STABLE_SECTION_MAX_BYTES, retrieved <= RETRIEVED_MAX_BYTES), so this cannot
+// capped sections (stable <= STABLE_SECTION_MAX_BYTES, the whole file <= MAX_CONTEXT_FILE_BYTES), so this cannot
 // be reached today; it is checked on the final string so a later change to those builders cannot bring
 // back the unbounded 1.9 MB SessionStart output (codex-omp spec §5.2).
 export const INLINE_MAX_BYTES = MAX_CONTEXT_FILE_BYTES;
@@ -482,9 +461,9 @@ export function writeContextFile(cwd, rows, sessionId = null, db = null, { stabl
   const filePath = getContextFilePath(cwd, sessionId);
   const stable = preparedStable ?? buildStableSection(projectKey, stableRows);
   const stableIds = new Set(deliveredStableIds === null ? stable.ids : stable.ids.filter((id) => deliveredStableIds.has(id)));
-  const truncated = truncateRows(rows.filter((row) => !stableIds.has(row.id)).slice(0,retrievedLimit), stable.text, notice);
-  if (truncated.notices > 0) {
-    process.stderr.write(`ccmem: ${contextFileName(sessionId)} exceeded ${RETRIEVED_MAX_BYTES}B, trimmed to ${truncated.rows.length} mems\n`);
+  const truncated = fitRetrievedRows(rows.filter((row) => !stableIds.has(row.id)).slice(0,retrievedLimit), stable.text, notice);
+  if (truncated.skipped > 0) {
+    process.stderr.write(`ccmem: ${contextFileName(sessionId)} would exceed ${MAX_CONTEXT_FILE_BYTES}B, skipped ${truncated.skipped} of ${truncated.skipped + truncated.rows.length} mems\n`);
   }
 
   const sections = {

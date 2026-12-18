@@ -349,3 +349,9 @@ The reviewer measured structure only (no prompt contents) over the 40 newest >20
 - `scanTranscript` is deleted; `admin cron run` calls `ensureSummarizeQueued`.
 
 **R5.9 (N1, N3)** The model call goes through a `deps.callModel` seam of `runSummarizePending` (the `payload.llm_output` / `refiner_llm_outputs` test seams go with the payload; tests pass the seam). With no model configured (stub), the chunk is recorded as a stub audit and the cursor advances. Accepted: the legacy seed re-reads up to one chunk the old tail had already covered; dedup absorbs any repeat.
+
+## Rev5 re-review (2026-12-19): "implementable"; two Should-fix and three Nits folded in here without another review
+
+- **R5.2a (SF1) The failing task itself ends a dead chunk.** The counted failure is handled in `runSummarizePending`'s own catch. On the 3rd failure at one `observed_byte` that task writes the `chunk_failed` gap, advances the cursor to the chunk's `to_byte`, calls `ensureSummarizeQueued`, and returns normally (settles `skipped:'chunk_failed'`); it does not throw, so the loop schedules no 4th call.
+- **R5.2b (SF2) The cursor owns retry for summarize.** Every counted failure below 3 re-enqueues through `ensureSummarizeQueued(sid, { scheduledFor: now + backoff })` (backoff 60 s × 2^(failures−1)) and returns `skipped:'chunk_retry'`; the loop's `isRetryableTaskError`/`RETRY_ATTEMPTS_MAX` no longer terminate a summarize task. Backend-unavailable and exhaustion keep the loop's existing backoff marks (R3.1) and do not count.
+- **N1** `<bash-input>` joins R5.3's dropped prefixes. **N2** R5.1 also requires `!attachment.isMeta`. **N3** Criteria: after the 3rd failure the fake backend's call count stops growing; an ended session (no further Stop) drains its backlog after a non-retryable error.

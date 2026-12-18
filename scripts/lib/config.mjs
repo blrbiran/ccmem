@@ -6,11 +6,23 @@ export function replacementRecallEnabled(config, mode) {
   return mode === 'active' && applicable?.enabled === true && applicable.mode === 'replace';
 }
 
+/**
+ * #701: the two inline channels, each on only with file-based injection. `inline_stable` (SessionStart inlines the
+ * capped stable section once) and `inline_retrieved` (each prompt inlines its retrieved rows) are independent; a
+ * switch left null follows the legacy `inline_bounded`, which turned both on, so existing configs are unchanged.
+ */
+export function inlineSwitches(config) {
+  const injection = config.injection ?? {};
+  const on = (value) => injection.file_based !== false && (typeof value === 'boolean' ? value : injection.inline_bounded === true);
+  return { stable: on(injection.inline_stable), retrieved: on(injection.inline_retrieved) };
+}
+
 export const DEFAULT_CONFIG = {
   version: '0.14',
   inject: { max_per_prompt: 6 },
   save: { max_chars_per_memory: 500 },
-  injection: { file_based: true, inline_bounded: false },
+  // #701: inline_stable / inline_retrieved switch the two inline channels independently; null follows inline_bounded.
+  injection: { file_based: true, inline_bounded: false, inline_stable: null, inline_retrieved: null },
   eval: {
     disable_scope_isolation: false
   },

@@ -141,6 +141,43 @@ test('switch off (absent or false): both hooks emit exactly what they emit today
   }
 });
 
+// #701: the two inline channels are switched independently; inline_bounded alone still sets both (tests above).
+test('inline_stable alone inlines the stable section at session start and keeps retrieved rows in the file', async () => {
+  seed();
+  writeConfig({ inline_stable: true });
+  const start = await sessionStart();
+  // mutation: make inlineSwitches().stable read inline_retrieved -> the read instruction comes back, red
+  assert.match(start.additionalContext, /^## ccmem context\n=== ccmem: stable context ===/);
+  const prompt = await promptSubmit();
+  // mutation: make inlineSwitches().retrieved read inline_stable -> the retrieved block is inlined, red
+  assert.equal(prompt.additionalContext, '');
+  assert.equal(prompt._metricFields.additional_context_empty, true);
+  assert.match(readFileSync(getContextFilePath(CWD, SESSION_ID), 'utf8'), /zebrafish research notes/);
+});
+
+test('inline_retrieved alone inlines each prompt\'s retrieved rows and keeps the read instruction at session start', async () => {
+  seed();
+  writeConfig({ inline_retrieved: true });
+  const start = await sessionStart();
+  assert.equal(start.additionalContext, buildReadInstruction(SESSION_ID, 'claude-code'));
+  const prompt = await promptSubmit();
+  assert.match(prompt.additionalContext, /^## ccmem context\n=== ccmem: retrieved for current prompt ===/);
+  assert.match(prompt.additionalContext, /zebrafish research notes/);
+});
+
+test('an explicit channel switch overrides inline_bounded for that channel only', async () => {
+  seed();
+  writeConfig({ inline_bounded: true, inline_retrieved: false });
+  const start = await sessionStart();
+  assert.match(start.additionalContext, /^## ccmem context\n=== ccmem: stable context ===/);
+  // mutation: let inline_bounded win over an explicit false -> the retrieved block is inlined, red
+  assert.equal((await promptSubmit()).additionalContext, '');
+  seed();
+  writeConfig({ inline_bounded: true, inline_stable: false });
+  assert.equal((await sessionStart()).additionalContext, buildReadInstruction(SESSION_ID, 'claude-code'));
+  assert.match((await promptSubmit()).additionalContext, /retrieved for current prompt/);
+});
+
 test('the inline guard refuses anything over the bound and keeps the fallback', () => {
   assert.equal(INLINE_MAX_BYTES, MAX_CONTEXT_FILE_BYTES);
   const original = process.stderr.write.bind(process.stderr);

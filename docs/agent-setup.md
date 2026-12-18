@@ -54,7 +54,7 @@ ccmem uninstall omp
 ```
 
 - `install` writes `<agent dir>/extensions/ccmem.ts` and records it in `<dataRoot>/installs/omp.json`. The agent dir is `CCMEM_OMP_AGENT_DIR`, else OMP's own rules (a named `OMP_PROFILE`/`PI_PROFILE`, else `PI_CODING_AGENT_DIR`, else `~/<PI_CONFIG_DIR|.omp>/agent`). Install prints the path it used. A previous `ccmem.ts` is backed up as `ccmem.ts.bak.<ms>` next to it, and uninstall can leave another `.bak` if the loader was hand-edited.
-- Per prompt, the extension returns prompt-submit's context to OMP as a hidden message. That context is non-empty only with `injection.inline_bounded` on or `injection.file_based` off; with the defaults ccmem only rewrites the `.ccmem/` context file, as before.
+- Per prompt, the extension returns prompt-submit's context to OMP as a hidden message. That context is non-empty only with retrieved inlining on or `injection.file_based` off; with the defaults ccmem only rewrites the `.ccmem/` context file, as before. Inlining has two independent switches (#701): `injection.inline_stable` (SessionStart inlines the capped stable section once instead of the read instruction) and `injection.inline_retrieved` (each prompt inlines its retrieved rows). Each applies only with `file_based` on; left `null` (the default) it follows the legacy `injection.inline_bounded`, which turns both on.
 
 ### pi
 

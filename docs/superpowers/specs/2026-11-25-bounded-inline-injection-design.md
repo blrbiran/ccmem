@@ -93,3 +93,12 @@ Run on the **approved** hook path (#464 fixed), not the bypass path, both arms o
   section and stays within the bound while `injection_cache.rendered_text` is 2 MB and memories are large; prompt-submit
   output carries only gated rows within the retrieved bound; with the switch off (absent and explicit `false`), both
   outputs equal today's bytes.
+
+## Correction 2026-12-18 (#701, Orca session `c371d66d`): two independent switches
+
+The single switch is split. `injection.inline_stable` controls the SessionStart stable inline (and which stable rows a
+later prompt counts as delivered); `injection.inline_retrieved` controls the per-prompt retrieved inline. Both default to
+`null`, which follows `injection.inline_bounded`, so every existing configuration keeps its bytes; an explicit boolean
+overrides `inline_bounded` for its channel only. Neither applies with `file_based: false`. The resolver is
+`inlineSwitches()` in `scripts/lib/config.mjs`; the injection format is unchanged. Tests: the three #701 cases in
+`tests/integration/bounded-inline-injection.test.mjs`.

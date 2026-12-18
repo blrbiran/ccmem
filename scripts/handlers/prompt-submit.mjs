@@ -1,6 +1,6 @@
 import { proposalNotice } from '../daemon/backend-state.mjs';
 import { openDb, runInTransaction } from '../lib/db.mjs';
-import { loadConfig, replacementRecallEnabled } from '../lib/config.mjs';
+import { inlineSwitches, loadConfig, replacementRecallEnabled } from '../lib/config.mjs';
 import { boundedInlineContext, buildStableSection, clearContextFile, contextFileName, selectStableRows, writeContextFile } from '../lib/context-file.mjs';
 import { frozenError, frozenMetricFields } from '../lib/hook-safety.mjs';
 import { getMode } from '../lib/mode.mjs';
@@ -47,13 +47,13 @@ function deliveredInlineStableIds(db, sessionId) {
   }
 }
 
-function readReplacement(db, prompt, projectKey, {useFileBased, inlineBounded, sessionId, limit}) {
+function readReplacement(db, prompt, projectKey, {useFileBased, inlineStable, sessionId, limit}) {
   db.exec('SAVEPOINT ccmem_replacement_read');
   try {
     const asOf = Date.now();
     const preparedStable = useFileBased
       ? buildStableSection(projectKey, selectStableRows(db, projectKey, {strictScope:true,asOf})) : undefined;
-    const deliveredStableIds = inlineBounded ? deliveredInlineStableIds(db, sessionId) : null;
+    const deliveredStableIds = inlineStable ? deliveredInlineStableIds(db, sessionId) : null;
     const excludeIds = new Set(preparedStable?.ids.filter(id => deliveredStableIds === null || deliveredStableIds.has(id)));
     const rows = limit === 0 ? [] : selectTaskRecall(db, prompt, projectKey, {replacement:true, limit, excludeIds, asOf});
     return {rows, preparedStable, deliveredStableIds};
@@ -91,7 +91,8 @@ export async function handlePromptSubmit(hookData, deps = {}) {
     const replace = replacementRecallEnabled(config,mode);
     const disableScopeIsolation = !replace && config?.eval?.disable_scope_isolation === true;
     const useFileBased = config.injection?.file_based !== false;
-    const inlineBounded = useFileBased && config.injection?.inline_bounded === true;
+    // #701: stable inlined at session start decides which stable rows count as delivered; retrieved inlining is separate.
+    const { stable: inlineStable, retrieved: inlineBounded } = inlineSwitches(config);
     const prompt = String(hookData.prompt ?? '');
     const limit = config.inject?.max_per_prompt;
     let replacement;
@@ -101,7 +102,7 @@ export async function handlePromptSubmit(hookData, deps = {}) {
 
     if (replace) {
       try {
-        replacement = readReplacement(db,prompt,projectKey,{useFileBased,inlineBounded,sessionId:hookData.session_id,
+        replacement = readReplacement(db,prompt,projectKey,{useFileBased,inlineStable,sessionId:hookData.session_id,
           limit:Number.isSafeInteger(limit) && limit >= 0 ? Math.min(limit,6) : 6});
       } catch (error) {
         replacementFailure = error;
@@ -154,7 +155,7 @@ export async function handlePromptSubmit(hookData, deps = {}) {
         }
         if (rows.length || stableRows?.length || preparedStable?.ids.length || notice) {
           const deliveredStableIds = replace ? replacement.deliveredStableIds
-            : inlineBounded ? deliveredInlineStableIds(db,hookData.session_id) : null;
+            : inlineStable ? deliveredInlineStableIds(db,hookData.session_id) : null;
           const result = writeContextFile(hookData.cwd, rows, hookData.session_id, frozen ? null : db, {
             stableRows, projectKey, notice, deliveredStableIds, retrievedLimit, preparedStable
           });

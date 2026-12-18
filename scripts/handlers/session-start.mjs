@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 
 import { openDb } from '../lib/db.mjs';
-import { loadConfig, replacementRecallEnabled } from '../lib/config.mjs';
+import { inlineSwitches, loadConfig, replacementRecallEnabled } from '../lib/config.mjs';
 import { getMode } from '../lib/mode.mjs';
 import { resolveProjectKey } from '../lib/project-key.mjs';
 import { writeRecentInjection } from '../lib/recent-injections.mjs';
@@ -124,7 +124,7 @@ export async function handleSessionStart(hookData) {
     
 // #453: the capped stable section goes into additionalContext instead of a read instruction.
     // Off by default; see docs/superpowers/specs/2026-11-25-bounded-inline-injection-design.md.
-    const inlineBounded = useFileBased && config.injection?.inline_bounded === true;
+    const inlineBounded = inlineSwitches(config).stable;
     const scopeClause = disableScopeIsolation ? '' : "WHERE scope = 'global' OR scope = ?";
     const scopeParams = disableScopeIsolation ? [] : [`project:${projectKey}`];
     // File-based (default): the stable rules go into the context file, ranked

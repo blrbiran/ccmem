@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { normalizeCodexLine, parseCodexLines } from './transcripts/codex.mjs';
 import { normalizeOmpEntry, parseOmpLines, OMP_HEADER_TYPES } from './transcripts/omp.mjs';
@@ -124,6 +125,122 @@ export function parseTranscriptByteRange(transcriptPath, agent = 'claude-code', 
   } finally {
     fs.closeSync(fd);
   }
+}
+
+const RANGE_MAX_LINE_BYTES = 4 * 1024 * 1024;
+const RANGE_BUFFER_BYTES = 1 << 20;
+const FINGERPRINT_BYTES = 4096;
+
+// One complete line of a range read -> its per-agent entry, or null when it carries none.
+function rangeEntry(text, agent) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  let entry = parsed;
+  if (agent === 'codex') entry = normalizeCodexLine(parsed);
+  else if (isTreeSession(agent)) entry = OMP_HEADER_TYPES.has(parsed.type) ? null : normalizeOmpEntry(parsed);
+  if (!entry) return null;
+  const timestamp = Date.parse(parsed.timestamp);
+  return { entry, timestamp: Number.isFinite(timestamp) ? timestamp : null };
+}
+
+/**
+ * Transcript cursor spec R2.5/R4.5/R5.6: the complete lines of [startByte, endByte), streamed through one fixed buffer.
+ * `startByte` is a line boundary (cursor values are line ends). Each returned line carries `endByte`, the offset just
+ * past its newline -- the next cursor value. A line without its newline before `endByte` is not returned. A line longer
+ * than `maxLineBytes` is skipped by discarding bytes to its newline (never held whole) and counted in `oversizedLines`.
+ * omp/pi ranges observe appended lines whatever branch they are on: no active-branch walk.
+ * Returns { lines: [{ entry, endByte, timestamp }], endByte (end of the last complete line read, >= startByte),
+ * oversizedLines, missing (no file, or a .zst rollout), size (the file's size) }.
+ */
+export function readTranscriptRange(transcriptPath, agent, startByte, endByte, {
+  io = fs,
+  maxLineBytes = RANGE_MAX_LINE_BYTES,
+  bufferBytes = RANGE_BUFFER_BYTES
+} = {}) {
+  const result = { lines: [], endByte: startByte, oversizedLines: 0, missing: false, size: 0 };
+  if (!transcriptPath || (agent === 'codex' && transcriptPath.endsWith('.zst'))) {
+    return { ...result, missing: true };
+  }
+  let fd;
+  try {
+    fd = io.openSync(transcriptPath, 'r');
+  } catch (error) {
+    if (error.code === 'ENOENT') return { ...result, missing: true };
+    throw error;
+  }
+  try {
+    result.size = io.fstatSync(fd).size;
+    const end = Math.min(endByte, result.size);
+    const buffer = Buffer.alloc(Math.max(1, Math.min(bufferBytes, Math.max(0, end - startByte))));
+    let pending = [];
+    let pendingBytes = 0;
+    let discarding = false;
+    let position = startByte;
+    while (position < end) {
+      const bytesRead = io.readSync(fd, buffer, 0, Math.min(buffer.length, end - position), position);
+      if (bytesRead <= 0) break;
+      let from = 0;
+      for (;;) {
+        // Split on 0x0A over bytes: a multi-byte UTF-8 character never contains that byte.
+        const at = buffer.subarray(from, bytesRead).indexOf(0x0a);
+        if (at < 0) break;
+        const lineEnd = position + from + at + 1;
+        if (!discarding) {
+          const tail = buffer.subarray(from, from + at);
+          if (pendingBytes + tail.length > maxLineBytes) {
+            result.oversizedLines += 1;
+          } else {
+            const parsed = rangeEntry((pending.length ? Buffer.concat([...pending, tail]) : tail).toString('utf8'), agent);
+            if (parsed) result.lines.push({ entry: parsed.entry, endByte: lineEnd, timestamp: parsed.timestamp });
+          }
+        }
+        result.endByte = lineEnd;
+        pending = [];
+        pendingBytes = 0;
+        discarding = false;
+        from += at + 1;
+      }
+      if (from < bytesRead && !discarding) {
+        const rest = bytesRead - from;
+        if (pendingBytes + rest > maxLineBytes) {
+          // Too long to hold: drop what we have and discard to this line's newline.
+          result.oversizedLines += 1;
+          pending = [];
+          pendingBytes = 0;
+          discarding = true;
+        } else {
+          pending.push(Buffer.from(buffer.subarray(from, bytesRead)));
+          pendingBytes += rest;
+        }
+      }
+      position += bytesRead;
+    }
+    return result;
+  } finally {
+    io.closeSync(fd);
+  }
+}
+
+/** I6: sha256 (hex) of the up-to-4 KiB before `byte`; it tells a rewritten file from the one the cursor was set on. */
+export function fingerprintBefore(transcriptPath, byte, { io = fs } = {}) {
+  const hash = createHash('sha256');
+  const length = Math.max(0, Math.min(FINGERPRINT_BYTES, byte));
+  if (length > 0) {
+    const fd = io.openSync(transcriptPath, 'r');
+    try {
+      const buffer = Buffer.alloc(length);
+      const bytesRead = io.readSync(fd, buffer, 0, length, byte - length);
+      hash.update(buffer.subarray(0, bytesRead));
+    } finally {
+      io.closeSync(fd);
+    }
+  }
+  return hash.digest('hex');
 }
 
 // claude-code: the raw transcript entries, as before. codex / omp: normalized

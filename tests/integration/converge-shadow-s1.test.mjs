@@ -95,13 +95,22 @@ const EXCERPT = `user: ${USER_TEXT}\nassistant: ${ASSISTANT_TEXT}`;
 const SIG = 'ollama:fake:4';
 
 // Each test's session has its own project, so one test's rows are never another test's dedup neighbours.
-function mem(content, { sessionId = null, projectKey = `p-${sessionId}`, type = 'rule', pinned = 0, source = 'auto_inferred', tags = '[]', createdAt = Date.now() - 60000 } = {}) {
+function mem(content, { sessionId = null, projectKey = `p-${sessionId}`, scope = 'project', type = 'rule', pinned = 0, source = 'auto_inferred', tags = '[]', createdAt = Date.now() - 60000, expiresAt = null } = {}) {
   return Number(db.prepare(
     `INSERT INTO memories (scope, project_key, type, content, source, trust_score, status, decay_status, pinned,
-       last_touched_at, created_at, updated_at, tags, session_id, embedding, embedding_sig)
-     VALUES ('project', ?, ?, ?, ?, 0.5, 'active', 'active', ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(projectKey, type, content, source, pinned, createdAt, createdAt, createdAt, tags, sessionId,
-    vecToBlob(new Float32Array(vectorOf(content))), SIG).lastInsertRowid);
+       last_touched_at, created_at, updated_at, tags, session_id, embedding, embedding_sig, expires_at)
+     VALUES (?, ?, ?, ?, ?, 0.5, 'active', 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(scope, scope === 'global' ? null : projectKey, type, content, source, pinned, createdAt, createdAt, createdAt, tags, sessionId,
+    vecToBlob(new Float32Array(vectorOf(content))), SIG, expiresAt).lastInsertRowid);
+}
+
+let promptIdx = 0;
+function inject(sessionId, ids, createdAt = Date.now() - 30000) {
+  promptIdx += 1;
+  db.prepare(
+    `INSERT INTO recent_injections (session_id, prompt_idx, inject_source, mem_ids, created_at, agent)
+     VALUES (?, ?, 'user_prompt_submit', ?, ?, 'claude-code')`
+  ).run(sessionId, promptIdx, JSON.stringify(ids), createdAt);
 }
 
 function session(sessionId) {
@@ -120,7 +129,7 @@ function session(sessionId) {
 const item = (content, extra = {}) => ({ content, type: 'rule', scope: 'project', tags: [], learned: 'x', ...extra });
 
 let seq = 0;
-async function extract(sessionId, { items, snapshotAt = Date.now(), sql = null, taskId = null }) {
+async function extract(sessionId, { items, snapshotAt = Date.now(), sql = null, taskId = null, seams = {} }) {
   seq += 1;
   rmSync(RECORD, { force: true });
   process.env.CCMEM_FAKE_OUTPUT = JSON.stringify({ type: 'result', structured_output: { synthesized: items } });
@@ -131,7 +140,7 @@ async function extract(sessionId, { items, snapshotAt = Date.now(), sql = null, 
     session_id: sessionId, transcript_path: path.join(dataRoot, `${sessionId}.jsonl`), last_message_seq: 2,
     seq_nonce: seq, snapshot_observed_at: snapshotAt, agent: 'claude-code', origin_agent: 'claude-code'
   }), Date.now(), Date.now()).lastInsertRowid);
-  await runSummarizePending(db, db.prepare('SELECT * FROM tasks WHERE id = ?').get(id));
+  await runSummarizePending(db, db.prepare('SELECT * FROM tasks WHERE id = ?').get(id), seams);
   db.prepare("UPDATE tasks SET status = 'success' WHERE id = ?").run(id);
   delete process.env.CCMEM_FAKE_SQL;
   return { id, seen: JSON.parse(readFileSync(RECORD, 'utf8')) };
@@ -332,4 +341,112 @@ test('S1 a mode this slice does not implement runs shadow and says so', async (t
   assert.equal(shadow.details.mode, 'shadow');
   assert.equal(shadow.details.requested_mode, 'apply');
   assert.equal(db.prepare('SELECT status FROM memories WHERE id = ?').get(target).status, 'active');
+});
+
+// --- Review fixes (independent review of feat/converge-shadow-s1, 2026-12-18) ---
+
+test('B1: a same_as target must cover the item -- scope, lifetime and type -- or the item is written as today', async () => {
+  session('s-cover');
+  // A global item restating a project row would vanish from every other project if it were suppressed.
+  const projectRow = mem(T_TEXT, { sessionId: 's-cover' });
+  let run = await extract('s-cover', { items: [item(R_TEXT, { same_as: projectRow, scope: 'global' })] });
+  let [shadow] = audits('converge_shadow', run.id);
+  // mutation: drop the scope cover check -> restated, and no global row exists
+  assert.equal(shadow.details.reason, 'scope');
+  assert.equal(shadow.details.outcome, 'inserted');
+  assert.equal(db.prepare("SELECT count(*) AS n FROM memories WHERE scope = 'global' AND content = ?").get(R_TEXT).n, 1);
+
+  // A permanent item restating a row that will expire would expire with it.
+  session('s-life');
+  const expiring = mem(T_TEXT, { sessionId: 's-life', expiresAt: Date.now() + 86400000 });
+  run = await extract('s-life', { items: [item(R_TEXT, { same_as: expiring, temporal_type: 'permanent' })] });
+  [shadow] = audits('converge_shadow', run.id);
+  // mutation: drop the lifetime check -> restated
+  assert.equal(shadow.details.reason, 'lifetime');
+  assert.equal(shadow.details.outcome, 'inserted');
+
+  // An episode or a consolidated row is not a claim an extracted rule can be evidence for.
+  session('s-type');
+  const episode = mem(T_TEXT, { sessionId: 's-type', type: 'episode' });
+  run = await extract('s-type', { items: [item(R_TEXT, { same_as: episode })] });
+  [shadow] = audits('converge_shadow', run.id);
+  // mutation: drop the type check -> restated
+  assert.equal(shadow.details.reason, 'type');
+  assert.equal(shadow.details.outcome, 'inserted');
+
+  // A global target covers a project item, and a time-bound item may restate an expiring row.
+  session('s-cover-ok');
+  const globalRow = mem(T_TEXT, { sessionId: 's-cover-ok', scope: 'global', expiresAt: Date.now() + 86400000 });
+  run = await extract('s-cover-ok', { items: [item(R_TEXT, { same_as: globalRow, temporal_type: 'time-bound' })] });
+  assert.equal(audits('converge_shadow', run.id)[0].details.outcome, 'restated');
+});
+
+test('S1-review: a classification error is fail-open -- the item is written as today and the audit says why (C7)', async () => {
+  session('s-classify');
+  const target = mem(T_TEXT, { sessionId: 's-classify' });
+  const classifyOp = () => { throw new Error('target read failed'); };
+  // mutation: call classifyOp unguarded -> the task throws and nothing is applied
+  const { id } = await extract('s-classify', { items: [item(R_TEXT, { same_as: target })], seams: { classifyOp } });
+  const [shadow] = audits('converge_shadow', id);
+  assert.equal(shadow.details.reason, 'classify_error');
+  assert.equal(shadow.details.outcome, 'inserted');
+  assert.equal(applied(id).inserted_count, 1);
+});
+
+test('S1-review: a shown-set read error is fail-open -- today\'s prompt and writes', async () => {
+  session('s-shown-err');
+  mem(T_TEXT, { sessionId: 's-shown-err' });
+  const readShownSet = () => { throw new Error('shown set read failed'); };
+  // mutation: call readShownSet unguarded -> the task throws before the model is called
+  const { id, seen } = await extract('s-shown-err', { items: [item(N_TEXT)], seams: { readShownSet } });
+  assert.equal(seen.stdin, buildSummarizePrompt(EXCERPT));
+  assert.equal(applied(id).inserted_count, 1);
+});
+
+test('S2: with only injected memories shown, the prompt offers same_as, says a refinement is not same_as, and offers no replaces', async () => {
+  session('s-inj-prompt');
+  const shown = mem(T_TEXT, { projectKey: 'p-s-inj-prompt' });
+  inject('s-inj-prompt', [shown]);
+  const { seen } = await extract('s-inj-prompt', { items: [] });
+  assert.match(seen.stdin, /"same_as"/);
+  // mutation: drop the refinement instruction -> red
+  assert.match(seen.stdin, /adds detail to, narrows or corrects a listed memory, do not set "same_as"/);
+  assert.doesNotMatch(seen.stdin, /"replaces"/);
+  // the judged + converge schema: both the judgment field and the op fields
+  assert.deepEqual(seen.schema.properties.used_memory_ids, { type: 'array', items: { type: 'integer' } });
+  assert.deepEqual(seen.schema.properties.synthesized.items.properties.same_as, { type: 'integer' });
+});
+
+test('S2: an injected-lane same_as is suppressed only at dedup level; a paraphrase in the 0.75-0.85 band is written as today', async () => {
+  session('s-inj');
+  const shown = mem(T_TEXT, { projectKey: 'p-s-inj' });
+  inject('s-inj', [shown]);
+  let run = await extract('s-inj', { items: [item(R_TEXT, { same_as: shown })] });
+  let [shadow] = audits('converge_shadow', run.id);
+  // mutation: treat the injected lane like the session lane -> restated, the refinement is lost
+  assert.equal(shadow.details.target_lane, 'injected');
+  assert.equal(shadow.details.reason, 'injected_not_duplicate');
+  assert.equal(shadow.details.outcome, 'inserted');
+
+  session('s-inj-dup');
+  const dup = mem(T_TEXT, { projectKey: 'p-s-inj-dup' });
+  inject('s-inj-dup', [dup]);
+  run = await extract('s-inj-dup', { items: [item(T_TEXT, { same_as: dup })] });
+  [shadow] = audits('converge_shadow', run.id);
+  // mutation: never suppress an injected same_as -> skipped_duplicate (today's blind drop) instead of restated
+  assert.equal(shadow.details.outcome, 'restated');
+});
+
+test('N5: admin cron shows restated= for a shadow summarize run, and not for an off run', async (t) => {
+  const { cmdAdminCron } = await import('../../scripts/lib/admin/cron.mjs');
+  const summary = async () => JSON.stringify(await cmdAdminCron(db, { verb: 'list', verbose: true }));
+  session('s-cron');
+  await extract('s-cron', { items: [item(N_TEXT)] });
+  // mutation: drop restated= from the cron summary -> red
+  assert.match(await summary(), /inserted=1 skipped=0 restated=0/);
+  writeConfig({ mode: 'off' });
+  t.after(() => writeConfig(null));
+  session('s-cron-off');
+  await extract('s-cron-off', { items: [item(N_TEXT)] });
+  assert.match(await summary(), /inserted=1 skipped=0"/);
 });

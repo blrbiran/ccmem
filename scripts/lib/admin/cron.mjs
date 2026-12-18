@@ -101,7 +101,8 @@ function parseDetails(details) {
 function summarizeAudit(taskType, details) {
   switch (taskType) {
     case 'summarize_pending':
-      return `inserted=${Number(details.inserted_count ?? 0)} skipped=${Number(details.skipped_count ?? 0)}`;
+      // restated= only when convergence ran (spec 2026-12-18 §3.4); an `off` task reads as before.
+      return `inserted=${Number(details.inserted_count ?? 0)} skipped=${Number(details.skipped_count ?? 0)}${details.restated_count != null ? ` restated=${Number(details.restated_count)}` : ''}`;
     case 'weekly_synthesis':
       return `proposed=${Number(details.synth_proposed ?? 0)} accepted=${Number(details.synth_accepted ?? 0)} rejected=${Number(details.synth_rejected ?? 0)} llm_calls=${Number(details.llm_calls ?? 0)}`;
     case 'security_audit':

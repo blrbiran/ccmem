@@ -210,7 +210,7 @@ async function runWorker(job) {
     ).all(auditsBefore).map((row) => {
       const details = row.details ? JSON.parse(row.details) : {};
       const reason = row.action === 'summarize_pending_applied'
-        ? `inserted ${details.inserted_count}, skipped ${details.skipped_count} as duplicates or unwritable`
+        ? `inserted ${details.inserted_count}, skipped ${details.skipped_count} as duplicates or unwritable${details.restated_count != null ? `, restated ${details.restated_count}` : ''}`
         : details.reason ?? null;
       return { action: row.action, reason };
     });

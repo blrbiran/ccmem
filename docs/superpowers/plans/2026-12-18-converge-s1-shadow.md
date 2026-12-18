@@ -31,7 +31,7 @@ keeps the weekly audit until shadow's histogram is read).
   shown (C4). Anything else takes today's path and the audit names the reason (`not_shown`, `dissimilar_target`,
   `target_changed`, `both_ops`). Witnesses: an id not shown → inserted; a dissimilar shown target → inserted;
   target edited between show and apply → inserted. One mutation per check.
-- **I5 Shadow is write-neutral or better.** Inserts in shadow ≤ inserts in `off` on the same fixture; every item that
+- **I5 Shadow writes no more rows than off on the fixture.** Inserts in shadow ≤ inserts in `off` on the same fixture (a fixture result, not a claim about live traffic); every item that
   reaches the write loop has exactly one outcome (`inserted`, `skipped_duplicate`, `restated`, `insert_refused`,
   `insert_error`) and exactly one `converge_shadow` audit. Witness: a mixed fixture run under both modes.
 - **I6 Replace is recorded, never written.** A `replaces` op is validated and its would-be gate result recorded (shown
@@ -63,3 +63,18 @@ keeps the weekly audit until shadow's histogram is read).
 7. Tests (`tests/integration/converge-shadow-s1.test.mjs`) first, red before step 5/6; then green; then the named
    mutations, each observed red and restored (`git diff --stat` byte counts).
 8. Gate: `npm test` (the repository runner), log in the worktree git dir, read in full.
+
+## Review corrections (independent review, 2026-12-18)
+
+- **B1 cover.** A `same_as` is suppressed only when the target covers the item: a global target, or a project target of
+  the item's own project for a project item; a non-expiring target unless the item is time-bound; not an `episode` or
+  `consolidated` row. Otherwise `valid: false` with `reason` `scope` / `lifetime` / `type`, and today's path.
+- **S1 fail-open.** `readShownSet` and `classifyOp` faults put the task / item on today's path (`classify_error`);
+  both are seams of `runSummarizePending`, like `insert`.
+- **S2 injected lane.** Whenever `same_as` is offered the prompt says a refinement is not `same_as`; an injected-lane
+  `same_as` (shown cut, no `replaces` on offer) is suppressed only at dedup level (dedup's scope isolation and
+  thresholds), else `injected_not_duplicate`.
+- **S3 cost.** I5 is a fixture result. Refinement (`refineContentToLimit`) still runs before classification, as it does
+  for every item today; a restatement over 500 characters the model now returns where it used to omit it costs one
+  refiner call that is then not written. Skipping refinement for to-be-suppressed items is not done: classification
+  needs the final content.

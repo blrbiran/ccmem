@@ -76,8 +76,8 @@ export const DEFAULT_CONFIG = {
     trigram_size: 3,
     cosine_threshold: 0.85
   },
-  // Write-time convergence (spec 2026-12-18-write-time-convergence-design.md §3.4). `off` is exactly the pre-convergence
-  // extraction (prompt included); `shadow` shows the model this session's own rows, records one converge_shadow audit
+  // Write-time convergence (spec 2026-12-18-write-time-convergence-design.md §3.4). `off` is the pre-convergence
+  // extraction, prompt included (only the Q4 instruction-file strip applies in every mode); `shadow` shows the model this session's own rows, records one converge_shadow audit
   // per item and turns a validated same_as into a memory_restated audit instead of a new row; every other write is
   // today's. S1 implements no `apply`: any other value runs shadow and the audit names the requested mode.
   converge: {

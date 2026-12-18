@@ -232,6 +232,7 @@ function convergeSection(converge) {
     '',
     'Every m<id> listed above is a memory that is already stored. For each memory you extract:',
     '  - if it says what a listed memory already says, still return it, with "same_as" set to that id;',
+    '  - "same_as" only when nothing in it is new: if it adds detail to, narrows or corrects a listed memory, do not set "same_as";',
     ...(entries.length
       ? [
           '  - if it is a newer, more complete or corrected version of a memory this session already saved, set "replaces"',
@@ -390,7 +391,12 @@ function buildSummaryMeta(item) {
 }
 
 // `insert` is a seam for the failure tests (#496); the daemon leaves it at the default.
-export async function runSummarizePending(db, task, { insert = insertMemory } = {}) {
+// `classifyOp` / `readShownSet` are seams for the fail-open tests of convergence (C7), like `insert`.
+export async function runSummarizePending(db, task, {
+  insert = insertMemory,
+  classifyOp: classify = classifyOp,
+  readShownSet: readShown = readShownSet
+} = {}) {
   const payload = JSON.parse(task.payload ?? '{}');
   const sessionId = payload.session_id;
   const transcriptPath = payload.transcript_path;
@@ -512,9 +518,14 @@ export async function runSummarizePending(db, task, { insert = insertMemory } = 
   const usedCandidates = readUsedCandidates(db, sessionId, snapshotAt);
   // Write-time convergence (§3.1/§3.4). `off` leaves this task exactly as it was; so does shadow with nothing shown.
   const converge = convergeMode(cfg);
-  const shownSet = converge.mode === 'shadow'
-    ? readShownSet(db, { sessionId, usedCandidates, cfg })
-    : { shown: new Map(), sessionEntries: [] };
+  let shownSet = { shown: new Map(), sessionEntries: [] };
+  if (converge.mode === 'shadow') {
+    try {
+      shownSet = readShown(db, { sessionId, usedCandidates, cfg });
+    } catch {
+      // C7: convergence never fails the task; with nothing shown the call is today's.
+    }
+  }
   const converging = shownSet.shown.size > 0;
   let llmOutput = null;
   if (shouldUseClaudeBridge(payload)) {
@@ -640,7 +651,12 @@ export async function runSummarizePending(db, task, { insert = insertMemory } = 
     const projectKey = scope === 'global' ? null : (ctx?.project_key ?? null);
     let decision = { op: 'add', valid: true };
     if (shadow) {
-      decision = classifyOp(db, item, { shown: shownSet.shown, contentVec, sig, cfg, scope, projectKey, snapshotObservedAt });
+      try {
+        decision = classify(db, item, { shown: shownSet.shown, contentVec, sig, cfg, scope, projectKey, snapshotObservedAt });
+      } catch {
+        // C7: a classification fault puts the item on today's path; the shadow audit names it.
+        decision = { op: 'add', valid: false, reason: 'classify_error' };
+      }
       if (decision.op === 'same' && decision.valid) {
         // §3.4: a validated restatement is audit-only in shadow -- the new prompt asks the model to return restatements
         // it may have omitted before, so inserting them would make shadow write more rows than off.

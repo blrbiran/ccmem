@@ -18,7 +18,7 @@ const OP_JACCARD_FLOOR = 0.3;
 const SESSION_CANDIDATES_DEFAULT = 30;
 const OP_FLOOR_DEFAULT = 0.75;
 
-/** `off` is exactly the pre-convergence path. S1 has no `apply`: any other value runs shadow, and says which it was asked. */
+/** `off` is the pre-convergence path (the Q4 instruction-file strip applies in every mode). S1 has no `apply`: any other value runs shadow, and says which it was asked. */
 export function convergeMode(cfg) {
   const requested = cfg?.converge?.mode ?? 'shadow';
   return { mode: requested === 'off' ? 'off' : 'shadow', requested };
@@ -90,7 +90,7 @@ function tagList(tags) {
 
 function readTarget(db, id) {
   return db.prepare(
-    `SELECT id, content, type, scope, project_key, pinned, source, tags, created_at, embedding, embedding_sig,
+    `SELECT id, content, type, scope, project_key, pinned, source, tags, created_at, expires_at, embedding, embedding_sig,
        (1 ${INJECTABLE_WHERE}) AS injectable
      FROM memories WHERE id = ?`
   ).get(id);
@@ -113,8 +113,36 @@ function replaceGate(entry, target, { scope, projectKey, snapshotObservedAt }) {
 }
 
 /**
+ * Review B1: a restatement is suppressed only when the target carries the item's claim everywhere and for as long as the
+ * item would have: a global target, or a project target of the item's own project when the item is project-scoped (a
+ * global item restating a project row would otherwise never reach the other projects); a target that does not expire,
+ * unless the item is itself time-bound; and a claim row, not an episode or a consolidated summary. Null when it covers.
+ */
+function coverGap(target, item, { scope, projectKey }) {
+  const scopeCovers = target.scope === 'global'
+    || (target.scope === 'project' && scope === 'project' && (target.project_key ?? null) === (projectKey ?? null));
+  if (!scopeCovers) return 'scope';
+  if (target.expires_at != null && item.temporal_type !== 'time-bound') return 'lifetime';
+  if (target.type === 'episode' || target.type === 'consolidated') return 'type';
+  return null;
+}
+
+/**
+ * Review S2: an injected memory was shown cut at 200 characters and with no `replaces` on offer, so a refinement of it
+ * can come back as `same_as`. Such a `same_as` is trusted only where today's dedup would have dropped the item anyway:
+ * dedup's scope isolation and dedup's thresholds.
+ */
+function dedupLevel(target, { scope, projectKey }, cosine, jaccard, cfg) {
+  const sameScope = target.scope === scope && (scope === 'global' || (target.project_key ?? null) === (projectKey ?? null));
+  const cosineThreshold = Number(cfg?.dedup?.cosine_threshold ?? 0.85);
+  const jaccardThreshold = Number(cfg?.dedup?.jaccard_threshold ?? 0.3);
+  return sameScope && ((cosine ?? 0) >= cosineThreshold || jaccard >= jaccardThreshold);
+}
+
+/**
  * The model's op for one item, checked against the shown set (C4) and the similarity floor (C4a). `valid` is true only
- * for an op that names a shown id near the item. For `replace` the would-be gate is attached as well.
+ * for an op that names a shown id near the item. A `same` must also be covered by its target (B1), and one naming an
+ * injected memory must be a dedup-level match (S2). For `replace` the would-be gate is attached as well.
  */
 export function classifyOp(db, item, { shown, contentVec, sig, cfg, scope, projectKey, snapshotObservedAt }) {
   const hasSame = item.same_as != null;
@@ -141,11 +169,20 @@ export function classifyOp(db, item, { shown, contentVec, sig, cfg, scope, proje
   const cosine = contentVec && sig && target.embedding && target.embedding_sig === sig
     ? cosineSimilarity(contentVec, blobToVec(target.embedding))
     : null;
-  const jaccard = trigramJaccard(item.content, target.content);
+  const jaccard = trigramJaccard(item.content, target.content, Number(cfg?.dedup?.trigram_size ?? 3));
   decision.target_cosine = cosine;
   decision.target_jaccard = jaccard;
   if (!((cosine ?? 0) >= opFloor(cfg) || jaccard >= OP_JACCARD_FLOOR)) {
     return { ...decision, valid: false, reason: 'dissimilar_target' };
+  }
+  if (op === 'same') {
+    const gap = coverGap(target, item, { scope, projectKey });
+    if (gap) {
+      return { ...decision, valid: false, reason: gap };
+    }
+    if (entry.lane === 'injected' && !dedupLevel(target, { scope, projectKey }, cosine, jaccard, cfg)) {
+      return { ...decision, valid: false, reason: 'injected_not_duplicate' };
+    }
   }
   if (op === 'replace') {
     decision.gate = replaceGate(entry, target, { scope, projectKey, snapshotObservedAt });

@@ -317,3 +317,35 @@ Human ruling (2026-12-19, same session): extraction input is the user's prompts 
 - New: `observed_tail` is the context of the next chunk and is cleared by a reset; mutation: read the prefix from the file → the I/O-seam byte count exceeds the chunk's range → red.
 - New: `target_byte` never decreases (a Stop whose window has no complete line).
 - The `summarize-host-instructions` integration test's assertion that hook context reaches the prompt is rewritten: hook context is not conversation.
+
+## Rev5 — independent review of rev4 (2026-12-19, Orca session `d82914f6`; verdict "revise and re-review", 2 Blocking, 6 Should-fix). Rules over rev1–rev4 where they differ.
+
+The reviewer measured structure only (no prompt contents) over the 40 newest >200 KB and 400 newest (60 days) local transcripts.
+
+**R5.1 (B1) Queued prompts are conversation.** A prompt the user types while the agent is working is recorded only as `type:'attachment'` with `attachment.type === 'queued_command'`, `commandMode === 'prompt'`, `origin.kind === 'human'` (10 of 10 sampled had no matching user entry; they are typically corrections). `conversationText` accepts exactly that attachment shape and reads `attachment.prompt` as user text, then applies rules 4–5. Every other attachment stays out. Criterion: a fixture with only the queued attachment reaches the prompt; mutation: drop the branch → red. Checked: no user text exists only in `api-request-blob`, so excluding the blob is right.
+
+**R5.2 (B2) A chunk that keeps failing cannot wedge a session.**
+- `session_context.observed_failures INTEGER NOT NULL DEFAULT 0` counts failed attempts at the current `observed_byte`; the cursor-advance transaction resets it.
+- A task failure that is not backend-unavailable or exhaustion (those are the backend's state, not the chunk's) increments it; a timeout counts.
+- At 3 the cursor advances past the chunk with `observation_gap {reason:'chunk_failed', from_byte, to_byte, failures}`; the loss is recorded, the session continues.
+- Criterion: an always-failing fake backend; after the third failure the cursor is past the chunk, one `chunk_failed` gap exists, and the next chunk is extracted.
+- `claude_p_timeout_per_task.summarize_pending` goes 120 s → 180 s because inputs grow up to 4×; the S1 week reports call duration p95 by chunk size.
+
+**R5.3 (S1, N2) Origin whitelist and non-conversation user text.** A user entry counts only when `origin` is absent or `origin.kind === 'human'` (sampled: human 132, peer 53, task-notification 43, plugin 5 — `peer` is another agent). Text whose remainder after rule 4 starts with `<task-notification>`, `<local-command-stdout>`, `<local-command-stderr>`, `<bash-stdout>` or `<bash-stderr>` is dropped; an assistant entry with `isApiErrorMessage` is dropped; `[Request interrupted by user]` is dropped; a slash-command entry (`<command-name>…`) keeps only the text inside `<command-args>`. `isMeta` showed no false positives; image parts were absent in the sample, and rule 3 takes text parts.
+
+**R5.4 (S2) The ccmem marker rule looks at the start, after stripping.** Rule 5 applies after rule 4 and drops an entry only when the remaining text *starts with* a ccmem marker. A user who pastes ccmem output into a prompt keeps the prompt. `transcripts/codex.mjs` and `transcripts/omp.mjs` change from `includes` to the same start-of-text test through the shared helper.
+
+**R5.5 (S3) One reset rule; the target follows a shrunk file.**
+- Stop: if the file size is below `target_byte`, it writes `target_byte = completeEnd` (the reset signal); otherwise `max(existing, completeEnd)`; with no complete line, unchanged. This replaces R4.6.
+- Reset (fingerprint mismatch, file shorter than `observed_byte`, or target below observed): reseed with the R4.5 walk (start of the trailing span reaching `transcript_excerpt_max` characters before `target_byte`, within 8 MiB), clear `observed_tail`, write `transcript_reset`. This one rule replaces I6's "`to_byte − one window`" and R3.3's "`observed = target`" for truncation. R3.3 still applies to a missing file and `.zst`.
+
+**R5.6 (S4) Bounded line memory.** A line longer than 4 MiB is skipped by discarding bytes to its newline, without accumulating or parsing it, and counted in the chunk audit as `oversized_lines`. The largest sampled conversation entry was 1.9 MB.
+
+**R5.7 (S5) The applied audit stops storing the excerpt.** `summarize_pending_applied` carries `from_byte`, `to_byte`, `chars`, `context_chars`, `excerpt_sha256`, `oversized_lines` and the counts; the excerpt text stays only in the stub audit (no model configured). The audit has no production reader and is not under retention.
+
+**R5.8 Simplifications adopted.**
+- `chunks_per_task` is removed: one chunk per task, then `ensureSummarizeQueued` and yield. At 16 K characters one chunk holds 97.8 % of turns, and one chunk per task is the fairest interleaving (the loop snapshots by `scheduled_for`).
+- `short_session` (`message_count < 2`) is removed: the conversation filter, the minimum and the quiet flush cover it. Stop's counts become diagnostics only.
+- `scanTranscript` is deleted; `admin cron run` calls `ensureSummarizeQueued`.
+
+**R5.9 (N1, N3)** The model call goes through a `deps.callModel` seam of `runSummarizePending` (the `payload.llm_output` / `refiner_llm_outputs` test seams go with the payload; tests pass the seam). With no model configured (stub), the chunk is recorded as a stub audit and the cursor advances. Accepted: the legacy seed re-reads up to one chunk the old tail had already covered; dedup absorbs any repeat.

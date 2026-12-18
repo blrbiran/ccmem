@@ -1,0 +1,268 @@
+# Transcript cursor: extract each part of a session once (#742 / #743, with #744)
+
+Status: draft rev1, 2026-12-18, Orca session `952abb46`, written against ccmem main after `fix(llm): run every claude -p call isolated from the interactive setup`.
+Human ruling (2026-12-18, the same session): adopt #743's direction. Write the spec now, have it independently reviewed, and implement after review. The S1 convergence shadow week restarts when the cursor ships, because it should measure the input it will live with.
+
+## 1. Problem
+
+`summarize_pending` extracts memories from a transcript snapshot taken at each Stop.
+
+**What a task reads.**
+- The Stop hook enqueues a row with `last_message_seq` and `transcript_window` (a 2 MB tail byte range, `scripts/handlers/stop.mjs:84-108`).
+- The task parses that range and keeps the **last** `summarize.transcript_excerpt_max` characters: `joined.slice(-limit)`, 4000 by default (`scripts/daemon/tasks/summarize-pending.mjs:189-219`).
+- Only text parts are kept (`transcript.mjs:161-163`).
+
+**Supersede.** A newer queued row for the same session supersedes an older one. This is checked twice:
+- before the model call (`summarize-pending.mjs:425`);
+- **after** it (`:544`). A Stop that arrives during the ~30 s call discards that call's paid result.
+
+**Measured (2026-12-18, read-only queries on `~/.claude/ccmem/global.db`, last 30 days):**
+- 386 `summarize_pending` tasks ended `superseded`. 120 of them ran longer than 5 s, so their model call was paid and then discarded.
+- p50 new text per turn was 3,541 characters (production measurement in `tests/unit/v015-transcript-excerpt-window.test.mjs:9-20`). So more than half of turns lose the start of their new text to the 4000-character tail.
+- The write-time convergence spec (`2026-12-18-write-time-convergence-design.md` §1.2) found 55–70% of near-duplicate neighbours come from the same session. The overlapping tail re-extracts text that was already extracted.
+
+**Stop hook cost.** Stop also streams the **whole** file once (`scanTranscript`, `stop.mjs:37-41`) only to store `message_count`/`last_seq`. Local transcripts over 1 MB: p50 1.8 MB, p90 10 MB, max 45 MB, at about 1.2 ms/MB. That is waste, not a latency emergency.
+
+**What changed today.** The `claude -p` isolation fix of 2026-12-18 removed the ~360K-token fixed context of every call. A call now costs roughly in proportion to its input. The old argument "one big call is cheaper than several small ones" no longer holds.
+
+## 2. Invariants
+
+- **I1. Each byte range is extracted once.**
+  - The cursor (`observed_byte`) advances only in the transaction that records the chunk's result (`summarize_pending_applied` audit plus inserted memories) or its explicit skip.
+  - A crash or a failed call leaves the cursor where it was. The retry re-reads the same range.
+  - Per-item idempotence on replay still comes from dedup and the convergence session lane, not from the cursor.
+- **I2. The window is the unread prefix, never the tail.**
+  - A chunk is the complete entries from `observed_byte` onward, rendered and cut at `transcript_excerpt_max` characters at an entry boundary.
+  - A single entry longer than that is cut head+tail with a `[… N chars omitted …]` marker; this is the existing #699 helper.
+- **I3. A skip advances explicitly.**
+  - An empty, short or filtered chunk writes its audit with the byte range and advances.
+- **I4. Bounded backlog, visible loss.**
+  - If `to_byte - observed_byte` exceeds the backlog cap, the cursor jumps to `to_byte - cap` and writes an `observation_gap` audit with the skipped bytes.
+  - The cap is 8 chunks' worth, measured in bytes: 8 × the bytes the last chunk consumed, at least 256 KiB.
+  - This jump is the only loss, and it is recorded.
+- **I5. Time comes from the content.**
+  - A chunk's `snapshot_observed_at` is its last entry's timestamp; the Stop time is the fallback.
+  - The #570 feedback watermark and convergence's ordering read it.
+- **I6. A rewritten file is not mistaken for the same file.**
+  - Stored beside the cursor: `observed_fp`, the sha256 of the up-to-4 KiB before `observed_byte`.
+  - If the file is shorter than the cursor, or the fingerprint differs, the cursor resets to `max(0, to_byte - one window)` and a `transcript_reset` audit is written. An identical copy on a new inode keeps its cursor.
+- **I7. Stop does O(tail) work.**
+  - No whole-file scan. Stop already parses a ≤2 MB tail for the L2/L2.5 inferences.
+  - It records `to_byte = endByte` of that window (complete lines only), and counts from that window. For a file up to 2 MB the counts equal today's.
+- **I8. One queued row per session.**
+  - A partial unique index on queued `summarize_pending` rows by `session_id`.
+  - A later Stop extends that row: `to_byte = max(to_byte, new end)`, `snapshot_observed_at` updated. It never adds a second row.
+  - A running row is never superseded. The next queued row continues from wherever the running one leaves the cursor.
+
+**Failing observation today.** Two Stops 10 s apart while a 30 s call runs: the first call's result is discarded, and an `audit summarize_pending_superseded` row is written after its usage was recorded in `daemon-cost.jsonl`.
+
+## 3. Design
+
+### 3.1 Data (migration 025, additive except one index swap)
+
+```sql
+ALTER TABLE session_context ADD COLUMN observed_byte INTEGER;   -- NULL: not initialised
+ALTER TABLE session_context ADD COLUMN observed_fp TEXT;        -- sha256 of ≤4 KiB before observed_byte
+DROP INDEX IF EXISTS uniq_tasks_summarize_session_seq;
+CREATE UNIQUE INDEX uniq_tasks_summarize_session_queued
+  ON tasks(json_extract(payload, '$.session_id'))
+  WHERE type = 'summarize_pending' AND status = 'queued';
+UPDATE tasks SET status = 'skipped', finished_at = <now>, error_excerpt = 'legacy-payload'
+  WHERE type = 'summarize_pending' AND status = 'queued' AND json_extract(payload, '$.to_byte') IS NULL;
+```
+
+The update runs before the index is created, because two legacy queued rows for one session would violate the new index. The migration goes through the existing `pendingMigration` path:
+- hooks stay read-only until `admin migrate` runs;
+- the daemon restarts (#581).
+
+Rollback: stop the daemon and restore the pre-migration backup that the migration path already takes. The new columns are ignored by older code.
+
+### 3.2 Stop
+
+1. Parse the tail window (unchanged).
+2. Compute counts from the window (I7).
+3. Upsert `session_context`, without touching the cursor columns.
+4. Upsert the queued task with payload `{ session_id, transcript_path, to_byte, agent, origin_agent, snapshot_observed_at }`, extending `to_byte` on conflict (I8).
+
+`last_message_seq` and `transcript_window` leave the payload. Fail-open stays: a failure here drops this Stop's schedule only.
+
+### 3.3 Task
+
+1. Read `observed_byte` and `observed_fp`.
+2. If not initialised, seed it:
+   - a session with an earlier Stop (`last_seq > 0`): seed at the start of the last chunk-sized span before `to_byte`. The first post-upgrade task then reads the same text the old tail would have, and older text is treated as already extracted;
+   - a new session: seed at 0.
+3. Check the fingerprint (I6).
+4. Apply the backlog cap (I4).
+5. Loop while `observed_byte < to_byte`:
+   - parse complete entries in `[observed_byte, to_byte)`;
+   - drop `isMeta` and `isCompactSummary` entries;
+   - strip host instructions (#698 Q4) and `<private>…</private>` spans;
+   - render the entries;
+   - take a chunk of at most `transcript_excerpt_max` characters, ending at an entry boundary;
+   - make one model call;
+   - in one transaction, insert the results (or record the skip), write the audit with `from_byte` and `to_byte`, and advance `observed_byte` and `observed_fp`.
+
+   The loop processes at most `chunks_per_task` (default 4) chunks, then yields: the queued row's `to_byte` still exceeds the cursor, so the task re-queues itself.
+6. The `short_session` skip uses the session's stored `message_count` as today.
+
+Removed:
+- `supersedeIfNewerTaskExists`, together with `newerSnapshotClause` and `olderSnapshotClause`;
+- the stale-retry clause in `loop.mjs:339-399` for this task type;
+- `uniq_tasks_summarize_session_seq`;
+- the `.slice(0, lastMessageSeq)` and `slice(-limit)` lines;
+- `scanTranscript`'s Stop call. `scanTranscript` itself goes if nothing else reads it; the admin cron path is rewritten to enqueue a `to_byte` row.
+
+### 3.4 Read side (#744, folded in because it is small)
+
+`context-file.mjs` `truncateRows`:
+- the char-by-char `slice(0, -1)` loop goes;
+- a row that does not fit is skipped whole, and filling continues with later, smaller rows;
+- the retrieved budget is what the total budget leaves after the stable block, instead of a second constant;
+- size is measured by the formatter's own output.
+
+In production this branch is unreachable, because a memory is at most 500 characters. The change removes an inconsistency, not a live bug.
+
+## 4. Alternatives
+
+- **A: keep the tail, add `last_observed_seq`.** Rejected. It keeps the supersede machinery, the head loss and the full scan.
+- **B: claude-mem's per-tool-call stream into a stateful model session.** Rejected. It needs an always-on worker, and it loses events when the worker is down, which claude-mem accepts (`SessionMessageBuffer.ts:64-84`). ccmem is daemon-optional and replayable.
+- **C: one call per drain over the whole unread range (no chunking).** Rejected as the default. Yield above 4,000 characters per call was never measured (v015 measured 1k–4k), and after the isolation fix a call no longer has a large fixed cost to amortise. `transcript_excerpt_max` stays the per-call size, and the per-chunk audit makes later tuning measurable.
+- **D: extract once at session end.** Rejected. Long sessions exceed the window, and memories would appear only after a session ends.
+
+## 5. Interaction with S1 convergence (#698)
+
+- Convergence keeps its role: it catches restatements across sessions, and makes a replayed chunk harmless.
+- Its spec §8 premise ("the 4,000-character tail window stays") becomes false. A named Correction is appended to that spec when this ships.
+- The S1 shadow observation week, which feeds the Q5 histogram and the S2 decision, restarts on the deploy date. Data from before the deploy is labelled tail-window input.
+
+## 6. Verification (each criterion red on the base first; Node 22 full suite plus a hook budget check)
+
+1. **No discarded result.** A fake model takes 2 s. A second Stop during the call. Both chunks' results are inserted, and there is no `superseded` row. Mutation: re-add the post-call supersede → red.
+2. **Unread prefix, not tail.** One turn writes 10,000 characters of new text. Three chunks are extracted in order, and their audits' byte ranges tile `[start, end)` with no gap or overlap. Mutation: take `slice(-limit)` → red.
+3. **Once only.** Three Stops with no new bytes enqueue nothing new and make no model call. Mutation: drop the `to_byte ≤ observed_byte` short-circuit → a call → red.
+4. **Crash replay.** Throwing after the model call and before the commit leaves `observed_byte` unchanged. The retry covers the same range.
+5. **Gap.** A backlog over the cap writes one `observation_gap` audit naming the skipped bytes, and the cursor lands at `to_byte - cap`.
+6. **Reset.** Rewriting the file with different content before the cursor triggers a reset and a `transcript_reset` audit. A byte-identical copy at a new inode keeps the cursor.
+7. **Seed.** An upgraded session with `last_seq > 0` extracts only the last chunk-sized span on its first task. A new session starts at 0.
+8. **Stop does no whole-file scan.** A 20 MB fixture Stop never calls `scanTranscript`; this is pinned with a spy. The hook stays inside its existing p50 budget (`hook-safety.mjs`).
+9. **Filters.** `isMeta`, `isCompactSummary` and `<private>` content never reach the prompt.
+10. **#744.** A row longer than the remaining budget is skipped whole, and a later smaller row still fits. No output row is a prefix of a stored memory.
+11. **Migration.** The old queued rows are settled `legacy-payload`. The new index rejects a second queued row for one session.
+
+## 7. Cost and risks
+
+- **Calls per turn.** A turn with more than 4,000 characters of new text now makes ⌈n/4000⌉ calls, where today it makes one call over the tail.
+  - After isolation, a call costs about its input: roughly 1.5k–2.5k tokens of prompt plus the chunk.
+  - The expected 30-day spend is far below today's. Measure it in `daemon-cost.jsonl` over the first week; report calls per day against the current ~113 per day.
+- **Test migration.** About 18 test files reference `last_message_seq`, `transcript_window` or supersede. Most are fixture construction and move to a `to_byte` builder.
+- **Other agents' transcripts.**
+  - **Codex** `.zst` rollouts parse to 0 entries today, and that does not change.
+  - **omp/pi** tree transcripts: a byte range observes the appended entries on whatever branch they are on. A branch switch re-observes nothing, which is the intended reading of "once".
+
+## Rev2: independent review of rev1 (2026-12-18, same session)
+
+The SQLite behaviour was checked on Node 22.13.1, 22.23.4 and 24.22.3. Where this section and rev1 differ, this section rules.
+
+**R2.1 The target lives in `session_context`, not in the task payload (the review's simpler design; fixes B2, S4, S6).**
+- Columns:
+  - `target_byte`: the newest complete-line end Stop has seen;
+  - `observed_byte`;
+  - `observed_fp`.
+- A queued row's payload is `{ session_id }` only. It never changes, so there is no max-merge, no stale payload and no legacy-payload branch.
+- One helper, `ensureSummarizeQueued(db, sessionId)`, does `INSERT … ON CONFLICT(<partial index>) DO NOTHING`. Every path that wants work done calls it:
+  - Stop;
+  - a retry;
+  - a task that yields after `chunks_per_task`;
+  - `admin cron run`;
+  - the reclaim of an orphaned running row;
+  - a daemon startup sweep that enqueues every session with `observed_byte < target_byte`.
+- No path ever does a plain INSERT or a status flip to `queued`. This is the fix for the retry that would otherwise hit the unique index and stop the daemon (loop.mjs:396-399, :589-591, :633-641).
+- The task reads `target_byte` fresh from `session_context` when it starts, and again before each chunk.
+
+**R2.2 At-least-once, stated honestly (fixes B1).**
+- Items commit as today: refine, embed, the convergence helpers and their own transactions are all unchanged.
+- After a chunk's items, one small transaction writes the `summarize_pending_applied` audit (with `from_byte`/`to_byte`) and advances `observed_byte`/`observed_fp`.
+- A crash between the two replays that chunk. Dedup, the convergence session lane and the exact-hash lane absorb a replayed item. This is the same guarantee replay has today, and criterion 4 tests it.
+- No write lock is held across a model call or an embedding.
+
+**R2.3 The seed is decided in the migration (fixes B3).**
+- `ADD COLUMN observed_byte INTEGER DEFAULT 0`, then `UPDATE session_context SET observed_byte = NULL` for the rows that exist at migration time.
+- A NULL row is legacy. Its first task seeds at the start of the trailing span whose rendered text reaches `transcript_excerpt_max` characters, measured by walking entries back from `target_byte` (bytes come from R2.5).
+- Every row created after the migration starts at 0. No hook changes.
+
+**R2.4 Short turns wait; chunks carry context (fixes B4).**
+- **Waiting.** A chunk whose rendered text is below `min_transcript_after_clean` (200) does not advance the cursor. It waits for more text. The startup sweep and a quiet-period flush (no Stop for 10 minutes) process it as-is, so a one-line preference such as "always use pnpm" is still extracted on its own.
+- **Context.** Each chunk is preceded by up to 1,000 characters of already-observed text in a block labelled `CONTEXT (already processed; do not extract from it)`. The prompt instruction names that block.
+
+**R2.5 Entries come with byte offsets, and ranges walk no branch tree (fixes S2, S3).**
+- A line iterator yields `{ entry, endByte }`. It normalizes per line with the existing `normalizeCodexLine` / `normalizeOmpEntry`.
+- A chunk ends at an entry's `endByte`.
+- For omp/pi, a range observes appended lines whatever branch they are on: `activeBranch` is not applied to ranges.
+- `parseTranscriptWindow` returns `completeEnd` (the byte after the last newline), and Stop stores that as the target. The task clamps to the last newline again before it reads.
+
+**R2.6 Time and chronology (fixes S5).**
+- A chunk's `snapshot_observed_at` is its last entry's timestamp. The codex/omp normalizers now carry timestamps through.
+- The convergence chronology gate (converge.mjs:111) compares against processing time, not content time, so a backlog's second chunk can still `replace` what its first chunk just inserted.
+- The #570 judgment watermark advances to the chunk's content time.
+
+**R2.7 The backlog cap is a fixed byte count (fixes S6).** `summarize.backlog_cap_bytes`, default 2 MiB: the Stop window, which the cursor can never see beyond anyway.
+
+**R2.8 The migration converts queued work instead of dropping it (fixes S1).**
+- Order:
+  1. For each session, the newest queued legacy row becomes `{ session_id }`, and `target_byte` takes its `transcript_window.endByte` (NULL meaning the end of the file at run time).
+  2. The other legacy queued rows are settled `superseded`, which both CHECK shapes accept.
+  3. Drop the old index.
+  4. Create the new one.
+- No `'skipped'` status is written, because the legacy CHECK rejects it.
+
+**R2.9 Verification corrections (S7).**
+- Criterion 8 counts the bytes read through the `io` seam that `parseTranscriptWindow` already takes. A 20 MB fixture's Stop reads at most 2 MiB plus one line.
+- Criterion 3 compares Stop's enqueue against the cursor: Stop enqueues nothing when `target_byte ≤ observed_byte`.
+- Criterion 4 also covers a daemon crash through the reclaim path.
+- New criteria:
+  - a retry while a queued row exists neither throws nor duplicates;
+  - a 50-character preference turn is extracted after the quiet flush;
+  - a backlog's second chunk can `replace` an item from its first chunk.
+- Criteria 4–7 are red on the base because the feature is absent, not because of a mutation.
+
+**R2.10 #744 is its own commit** with its own criterion: one greedy pass over measured row sizes, with a row that does not fit skipped whole. The retrieved budget uses the actual stable size; `RETRIEVED_MAX_BYTES` is already derived from it (context-file.mjs:25).
+
+**Implementation status (2026-12-18).** Not implemented in this session. The design changed materially in rev2, and the human's rule for this round is "spec → independent review → plan → implement". A rev2 re-review is the next step, then the plan.
+
+## Rev3 — second review ("no Blocking findings"; 2026-12-18). Rules over rev2 where they differ.
+
+- **R3.1 `ensureSummarizeQueued(db, sid, { scheduledFor?, attempts?, mark? })` is the one place that defines the schedule policy.**
+  - A retry or backoff merges as `scheduled_for = max`, `attempts = max`, and `error_excerpt = coalesce(new, old)`. This keeps `UNAVAILABLE_RETRY_MARK<n>`, `EXHAUSTED_RETRY_MARK<backend>:` and `RETRY_ATTEMPTS_MAX` working (loop.mjs:14, :396-426; backend-state.mjs:333-349).
+  - A plain Stop merges as `scheduled_for = min(existing, now)` only when the row carries no backoff mark. A Stop therefore never shortens a backoff.
+  - Retry and reclaim read only `payload.session_id`, never the whole legacy payload.
+- **R3.2 Quiet flush without a scanner.**
+  - A task that declines a non-empty chunk below the minimum re-enqueues through the helper with `scheduledFor = lastStopAt + 10 min`, and settles `deferred:short_chunk`. Health reads ignore that outcome (loop.mjs:498-516).
+  - When the deferred row runs, it flushes the chunk if no Stop arrived since; otherwise it defers again.
+  - The startup sweep's `observed_byte < target_byte` is NULL, and so excludes, a legacy row or a row with no target. That is intended.
+- **R3.3 A range always terminates.**
+  - An empty rendered range advances with a skip audit (rev1 I3).
+  - A missing file, a file truncated below the target, or a codex `.zst` rollout sets `observed = target` with a `transcript_reset` or `observation_gap` audit.
+  - "Wait" applies only to non-empty text below the minimum, and only until the flush.
+- **R3.4 The context prefix is excluded from every size decision.**
+  - The minimum check, the chunk cut and `cleanTranscript` metrics count only the new text.
+  - The prefix comes from the same filtered render (meta, compact summaries, host instructions and `<private>` removed).
+  - The `applied` audit carries `context_chars`.
+  - New criterion: private text and host instructions placed in the prefix never reach the prompt.
+- **R3.5 Chronology.** Processing time replaces content time only when the target was inserted by this session's earlier chunk; cursor order guarantees chronology there. Any other target keeps content time (converge.mjs:111). The #570 watermark stays monotonic (`max`, `recordJudgment` :168).
+- **R3.6 Legacy conversion SQL, inside the migration transaction, before the index swap:**
+  ```sql
+  UPDATE session_context SET target_byte = (
+    SELECT json_extract(t.payload, '$.transcript_window.endByte') FROM tasks t
+    WHERE t.type = 'summarize_pending' AND t.status = 'queued' AND json_extract(t.payload, '$.session_id') = session_context.session_id
+    ORDER BY t.enqueued_at DESC, t.id DESC LIMIT 1)
+  WHERE EXISTS (SELECT 1 FROM tasks t WHERE t.type = 'summarize_pending' AND t.status = 'queued' AND json_extract(t.payload, '$.session_id') = session_context.session_id);
+  UPDATE tasks SET status = 'superseded', finished_at = :now
+  WHERE type = 'summarize_pending' AND status = 'queued' AND id NOT IN (
+    SELECT max(id) FROM tasks WHERE type = 'summarize_pending' AND status = 'queued' GROUP BY json_extract(payload, '$.session_id'));
+  UPDATE tasks SET payload = json_object('session_id', json_extract(payload, '$.session_id'))
+  WHERE type = 'summarize_pending' AND status = 'queued';
+  ```
+- **Accepted.** A chatty session can occupy the serial daemon for up to `chunks_per_task` (4) calls per turn.
+
+**Status.** Spec reviewed twice: rev1 had blocking findings; rev2 and rev3 have none. The plan and implementation are the next session's first ccmem task.

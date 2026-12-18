@@ -68,7 +68,8 @@ test('replacement takes a current middle task without keeping the unrelated lega
   f.seed(head);
   f.seed(current);
   f.db.close();
-  const prompt = `${'HAZEL_ROUTE_408 '.repeat(145)}\nPlease investigate RIVER_WRITE_364\nEnd of report`;
+  // #699: retrieval reads head + tail of a long prompt, so the task sits in the unread middle.
+  const prompt = `${'HAZEL_ROUTE_408 '.repeat(145)}\nPlease investigate RIVER_WRITE_364\n${'HAZEL_ROUTE_408 '.repeat(70)}\nEnd of report`;
   replacementConfig(f,{enabled:false});
   const legacy = runTurn(f,prompt,'replacement-control').file;
   assert.ok(legacy.includes(head));
@@ -283,7 +284,8 @@ test('invalid stdin is refused before opening the store and never echoed in debu
 test('all four shared prompt-hook inputs acquire one exact cue without dropping baseline head context', t => {
   const f=isolated(t);
   f.seed(current); f.seed(head); f.db.close();
-  const prompt=`${'HAZEL_ROUTE_408 '.repeat(145)}\nPlease investigate RIVER_WRITE_364`;
+  // #699: retrieval reads head + tail of a long prompt, so the cue sits in the unread middle.
+  const prompt=`${'HAZEL_ROUTE_408 '.repeat(145)}\nPlease investigate RIVER_WRITE_364\n${'HAZEL_ROUTE_408 '.repeat(70)}`;
   const run=(agent, enabled, promptText, idx)=> {
     f.configAs(enabled);
     const session_id=`applicable-${agent}-${idx}`;
@@ -580,7 +582,8 @@ test('interactive augmentation uses the same clause order and keeps interactive-
   const ordinary = 'Amber semaphore for interactive repair';
   f.seed(ordinary, {tags:'["retrieval_only"]'});
   f.db.close();
-  const body = `${'puddle '.repeat(350)}\nInspect amber semaphore.\nInvestigate RIVER_WRITE_364`;
+  // #699: retrieval reads head + tail of a long prompt, so both clauses sit in the unread middle.
+  const body = `${'puddle '.repeat(350)}\nInspect amber semaphore.\nInvestigate RIVER_WRITE_364\n${'puddle '.repeat(160)}`;
   let seq = 0;
   const run = (text, enabled) => {
     f.configAs(enabled);

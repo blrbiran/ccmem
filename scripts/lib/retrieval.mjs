@@ -5,6 +5,24 @@ import { getProvider, getProviderWithCircuit, recordEmbedFailure, recordEmbedSuc
 import { currentEmbeddingSig } from './embedding/signature.mjs';
 import { currentVisibleMemoryWhere } from './injectable.mjs';
 
+export const QUERY_TEXT_MAX_CHARS = 2000;
+
+/**
+ * #699: the text a prompt is retrieved by, at most QUERY_TEXT_MAX_CHARS. A longer prompt keeps its head and its tail
+ * (a pasted log usually sits between the opening request and the closing ask), joined by one newline, never split
+ * inside a surrogate pair. A prompt within the budget is returned unchanged.
+ */
+export function retrievalQueryText(prompt) {
+  const text = String(prompt ?? '');
+  if (text.length <= QUERY_TEXT_MAX_CHARS) return text;
+  const half = (QUERY_TEXT_MAX_CHARS - 1) / 2;
+  let headEnd = Math.ceil(half);
+  let tailStart = text.length - Math.floor(half);
+  if (/[\uD800-\uDBFF]/.test(text[headEnd - 1])) headEnd -= 1;
+  if (/[\uDC00-\uDFFF]/.test(text[tailStart])) tailStart += 1;
+  return `${text.slice(0, headEnd)}\n${text.slice(tailStart)}`;
+}
+
 /**
  * Issue 414: a prompt is not an FTS5 query. These tokens are what the lexical paths search for; the
  * MATCH form below wraps each in a quoted literal, so characters with FTS meaning (`-`, `+`, `^`, `:`,
@@ -306,7 +324,7 @@ export function likeSearch(db, prompt, projectKey, limit, disableScopeIsolation 
 }
 
 export function legacySubstringSearch(db, prompt, projectKey, limit, disableScopeIsolation = false) {
-  const tokens = ftsTokens(String(prompt ?? '').slice(0, 2000));
+  const tokens = ftsTokens(retrievalQueryText(prompt));
   if (!tokens.length) {
     return [];
   }
@@ -769,7 +787,7 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
   // The JSON read API asks for fused-first so that --offset is a slice of the
   // score order; the agent path keeps pinned-first.
   const fusedFirst = options?.order === 'fused';
-  const promptText = String(prompt ?? '').slice(0, 2000);
+  const promptText = retrievalQueryText(prompt);
   const promptTokenList = tokenize(promptText);
   if (!promptTokenList.length) {
     return { rows: [], total: 0, queryVec: null, cosineContribution: null, timing: null };

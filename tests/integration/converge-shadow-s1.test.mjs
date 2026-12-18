@@ -183,8 +183,9 @@ test('S1 shadow: a restated session-own memory is shown in full, comes back same
   assert.equal(t.status, 'active');
 });
 
-test('S1 off: the same fixture is exactly today — today\'s prompt and schema, the paraphrase is inserted, no converge audit', async () => {
+test('S1 off: the same fixture is exactly today — today\'s prompt and schema, the paraphrase is inserted, no converge audit', async (t) => {
   writeConfig({ mode: 'off' });
+  t.after(() => writeConfig(null)); // a red assertion here must not leave later tests in off
   session('s-off');
   const target = mem(T_TEXT, { sessionId: 's-off' });
   const { id, seen } = await extract('s-off', { items: [item(R_TEXT, { same_as: target })] });
@@ -195,7 +196,6 @@ test('S1 off: the same fixture is exactly today — today\'s prompt and schema, 
   assert.equal(audits('converge_shadow', id).length, 0);
   assert.equal(db.prepare("SELECT count(*) AS n FROM audit_log WHERE action = 'memory_restated' AND json_extract(details, '$.task_id') = ?").get(id).n, 0);
   assert.equal(Object.hasOwn(applied(id), 'restated_count'), false, 'the applied audit keeps today\'s fields in off');
-  writeConfig(null);
 });
 
 test('S1 shadow with nothing shown is today\'s call byte for byte', async () => {
@@ -271,8 +271,12 @@ test('S1 every item has exactly one outcome and one shadow audit; shadow inserts
     return extract(sessionId, { items: [item(R_TEXT, { same_as: target }), item(N_TEXT), item(U_TEXT)] });
   };
   writeConfig({ mode: 'off' });
-  const off = await fixture('s-mix-off');
-  writeConfig(null);
+  let off;
+  try {
+    off = await fixture('s-mix-off');
+  } finally {
+    writeConfig(null);
+  }
   const shadowRun = await fixture('s-mix-shadow');
 
   assert.ok(applied(shadowRun.id).inserted_count <= applied(off.id).inserted_count);
@@ -318,8 +322,9 @@ test('S1 a failing shadow audit write fails neither the task nor its items (C7)'
   }
 });
 
-test('S1 a mode this slice does not implement runs shadow and says so', async () => {
+test('S1 a mode this slice does not implement runs shadow and says so', async (t) => {
   writeConfig({ mode: 'apply' });
+  t.after(() => writeConfig(null));
   session('s-apply');
   const target = mem(T_TEXT, { sessionId: 's-apply' });
   const { id } = await extract('s-apply', { items: [item(N_TEXT)] });
@@ -327,5 +332,4 @@ test('S1 a mode this slice does not implement runs shadow and says so', async ()
   assert.equal(shadow.details.mode, 'shadow');
   assert.equal(shadow.details.requested_mode, 'apply');
   assert.equal(db.prepare('SELECT status FROM memories WHERE id = ?').get(target).status, 'active');
-  writeConfig(null);
 });

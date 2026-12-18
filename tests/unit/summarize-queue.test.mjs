@@ -112,19 +112,24 @@ test('a summarize task whose error is not retryable is still re-queued: a sessio
   assert.equal(queued(s).length, 1);
 });
 
-test('the startup sweep queues every session behind its target, and no legacy or caught-up one', () => {
+test('the startup sweep queues every session behind its target or with a target to seed from, and no caught-up one', () => {
   const insert = db.prepare(
     `INSERT INTO session_context (session_id, updated_at, transcript_path, target_byte, observed_byte) VALUES (?, 1, '/t.jsonl', ?, ?)`
   );
   const behind = sid();
   const legacy = sid();
+  const legacyNoTarget = sid();
   const done = sid();
   insert.run(behind, 500, 100);
   insert.run(legacy, 500, null);
+  insert.run(legacyNoTarget, null, null);
   insert.run(done, 500, 500);
   sweepSummarizeBacklog(db);
   assert.equal(queued(behind).length, 1);
-  assert.equal(queued(legacy).length, 0);
+  // review SF2: a legacy session the migration gave a target (e.g. from a row that was running when the daemon
+  // stopped) is resumed; one without a target waits for its next Stop.
+  assert.equal(queued(legacy).length, 1);
+  assert.equal(queued(legacyNoTarget).length, 0);
   assert.equal(queued(done).length, 0);
 });
 
@@ -196,4 +201,16 @@ test('Stop reads the tail window only: a 20 MB transcript costs at most 2 MiB pl
   assert.ok(bytesRead <= 2 * 1024 * 1024 + Buffer.byteLength(chunk), `read ${bytesRead} bytes`);
   assert.equal(cursorOf(s).target_byte, statSync(file).size);
   truncateSync(file, 0);
+});
+
+test('review SF4: a summarize retry the loop schedules is capped at one hour', async () => {
+  const s = sid();
+  const now = Date.now();
+  const id = Number(db.prepare(
+    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status, attempts) VALUES ('summarize_pending', ?, ?, ?, 'queued', 20)`
+  ).run(JSON.stringify({ session_id: s }), now, now).lastInsertRowid);
+  await runTask(db, db.prepare('SELECT * FROM tasks WHERE id = ?').get(id), async () => { throw new Error('unexpected'); });
+  const [row] = queued(s);
+  // mutation: drop the cap -> 2^20 minutes, red
+  assert.ok(row.scheduled_for - row.enqueued_at <= 3_600_000, `${row.scheduled_for - row.enqueued_at} ms`);
 });

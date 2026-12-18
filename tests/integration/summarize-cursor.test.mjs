@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, copyFileSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, copyFileSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -243,6 +243,10 @@ test('criterion 7: a legacy session is seeded at the trailing chunk-sized span; 
   assert.ok(model.prompts[0].includes('LEGACY-7') && model.prompts[0].includes('LEGACY-5'));
   assert.equal(model.prompts[0].includes('LEGACY-0 '), false, 'older text counts as already extracted');
   assert.ok(model.prompts[0].includes('CONTEXT (already processed'), 'the text before the seed is the context');
+  // review nit: the seed's cursor move is audited like every other move.
+  const [seeded] = audits('summarize_pending_seeded', sessionId);
+  assert.equal(seeded.from_byte, 0);
+  assert.equal(seeded.to_byte, audits('summarize_pending_applied', sessionId)[0].from_byte);
   const fresh = await newSession(line('user', filler('FRESH', 400)));
   await drain(fresh.sessionId, { callModel: recorder().callModel });
   assert.equal(audits('summarize_pending_applied', fresh.sessionId)[0].from_byte, 0);
@@ -328,4 +332,46 @@ test('a missing transcript ends its range as a recorded gap instead of waiting f
   const [gap] = audits('observation_gap', sessionId);
   assert.equal(gap.reason, 'missing_file');
   assert.equal(cursor(sessionId).observed_byte, cursor(sessionId).target_byte);
+});
+
+test('review SF1: a short turn followed by one that does not fit is extracted now, not deferred (R2.4/R3.3)', async () => {
+  const { sessionId } = await newSession(line('user', 'Use pnpm.') + line('assistant', filler('BIG-REPLY', 15995)) + line('user', filler('AFTER', 400)));
+  const model = recorder();
+  const lastHook = Number(db.prepare('SELECT updated_at FROM session_context WHERE session_id = ?').get(sessionId).updated_at);
+  const task = await runQueued(sessionId, { callModel: model.callModel, now: () => lastHook + 1000 });
+  // mutation: stop before the next turn without marking the chunk full -> deferred:short_chunk, no call, red
+  assert.equal(task.status, 'success');
+  assert.equal(model.prompts.length, 1);
+  assert.ok(model.prompts[0].includes('Use pnpm.') && !model.prompts[0].includes('BIG-REPLY'));
+  assert.ok(queued(sessionId), 'the rest is queued');
+});
+
+test('review SF4: a fault before the chunk (an unreadable file) is counted too; the third ends the range as a gap', async () => {
+  const { sessionId, transcript } = await newSession(line('user', filler('LOCKED', 400)));
+  chmodSync(transcript, 0o000);
+  try {
+    const t0 = Date.now();
+    let task = await runQueued(sessionId, { callModel: recorder().callModel, now: () => t0 });
+    // mutation: let a pre-chunk error escape to the loop -> 'failed', nothing counted, red
+    assert.match(task.error_excerpt, /^skipped: chunk_retry: .*EACCES/);
+    assert.equal(cursor(sessionId).observed_failures, 1);
+    await runQueued(sessionId, { callModel: recorder().callModel, now: () => t0 });
+    task = await runQueued(sessionId, { callModel: recorder().callModel, now: () => t0 });
+    assert.match(task.error_excerpt, /^skipped: chunk_failed: /);
+    const [gap] = audits('observation_gap', sessionId);
+    assert.equal(gap.reason, 'chunk_failed');
+    assert.equal(cursor(sessionId).observed_byte, cursor(sessionId).target_byte);
+    assert.equal(queued(sessionId), undefined, 'no endless retry');
+  } finally {
+    chmodSync(transcript, 0o600);
+  }
+});
+
+test('review nit: a busy database is not the chunk\'s failure; it goes back to the loop uncounted', async () => {
+  const { sessionId } = await newSession(line('user', filler('BUSY', 400)));
+  const busy = async () => { throw Object.assign(new Error('database is locked'), { ccmemInsertFailure: true, errcode: 5, code: 'ERR_SQLITE_ERROR' }); };
+  const task = await runQueued(sessionId, { callModel: recorder(() => memory('Busy stores retry later.')).callModel, insert: busy });
+  assert.equal(task.status, 'failed');
+  assert.equal(cursor(sessionId).observed_failures, 0);
+  assert.ok(queued(sessionId), 'the loop queued the retry');
 });

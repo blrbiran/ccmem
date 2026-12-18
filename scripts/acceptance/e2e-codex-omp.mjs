@@ -307,7 +307,8 @@ async function main() {
   // context, developer items, tool output and bookkeeping lines are dropped.
   check(codexCtx?.message_count === 5 && codexCtx?.tool_calls === 1 && codexCtx?.last_seq === 5, 'the rollout is counted through the Codex parser: 5 entries, 1 tool call, injected context dropped');
   const codexTasks = query("SELECT payload FROM tasks WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = ?", codexSession).map((row) => JSON.parse(row.payload));
-  check(codexTasks.length === 1 && codexTasks[0].agent === 'codex' && codexTasks[0].transcript_path === rollout, 'one summarize_pending task queued with agent codex and the rollout path', JSON.stringify(codexTasks));
+  const codexCursor = query('SELECT transcript_agent, transcript_path FROM session_context WHERE session_id = ?', codexSession)[0];
+  check(codexTasks.length === 1 && codexCursor?.transcript_agent === 'codex' && codexCursor?.transcript_path === rollout, 'one summarize_pending task queued; the session records parser codex and the rollout path', JSON.stringify({ codexTasks, codexCursor }));
 
   const uninstall = runCli(['uninstall', 'codex'], cwd);
   check(uninstall.status === 0 && /back to what it was before install/.test(uninstall.stdout), 'ccmem uninstall codex restores the file', hookStatus(uninstall));
@@ -410,8 +411,9 @@ process.stdout.write(JSON.stringify(out));
   const ompCtx = query('SELECT session_id, agent, message_count FROM session_context WHERE session_id IN (?, ?) ORDER BY session_id', ompA, ompB);
   check(ompCtx.length === 2 && ompCtx.every((row) => row.agent === 'omp'), 'session_context.agent is omp for both sessions', JSON.stringify(ompCtx));
   check(ompCtx.find((row) => row.session_id === ompA)?.message_count === 4, 'the OMP session file is counted through the OMP parser: 4 messages');
-  const ompTasks = query("SELECT payload FROM tasks WHERE type = 'summarize_pending' AND json_extract(payload, '$.agent') = 'omp'").map((row) => JSON.parse(row.payload));
-  check(ompTasks.length === 1 && ompTasks[0].session_id === ompA && ompTasks[0].transcript_path === fileA, 'one summarize_pending task queued with agent omp and the session file', JSON.stringify(ompTasks));
+  const ompTasks = query("SELECT t.payload FROM tasks t JOIN session_context c ON c.session_id = json_extract(t.payload, '$.session_id') WHERE t.type = 'summarize_pending' AND c.transcript_agent = 'omp'").map((row) => JSON.parse(row.payload));
+  const ompCursor = query('SELECT transcript_path FROM session_context WHERE session_id = ?', ompA)[0];
+  check(ompTasks.length === 1 && ompTasks[0].session_id === ompA && ompCursor?.transcript_path === fileA, 'one summarize_pending task queued for the omp session; the session records its file', JSON.stringify({ ompTasks, ompCursor }));
   const skippedRows = query("SELECT session_id FROM session_context WHERE session_id LIKE 'sub-%' OR session_id LIKE 'print-%'");
   check(skippedRows.length === 0, 'subagent and print sessions left nothing in the database');
 

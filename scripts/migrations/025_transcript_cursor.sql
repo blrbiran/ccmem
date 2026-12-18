@@ -13,12 +13,13 @@
 --   observed_failures  failed attempts at the current observed_byte (3 = the chunk is skipped as a recorded gap);
 --   transcript_agent   the parser the Stop used (claude-code, codex, omp, pi); session_context.agent is attribution.
 -- A queued summarize_pending row's payload becomes { session_id } only. Each session's newest queued legacy row is
--- converted (its transcript_window.endByte becomes the target, NULL meaning the end of the file at run time), the
--- others are settled 'superseded' (a status both the legacy and the current tasks CHECK accept), and only then is the
+-- converted (its transcript_window.endByte becomes the target, NULL meaning the end of the file at run time; a running
+-- row's window counts too, and the daemon's startup sweep resumes such a session), the others are settled 'superseded' (a status both the legacy and the current tasks CHECK accept), and only then is the
 -- old (session, last_message_seq) index replaced by one unique queued row per session.
 -- Not additive (UPDATE, DROP INDEX): hooks stay read-only until `ccmem admin migrate` runs, with the daemon stopped.
 --
--- Rollback, either:
+-- Rollback, either -- prefer (1): after (2) the old code reads session_context.last_seq written by the new Stop, which
+-- counts only the tail window's entries, not the whole transcript as the old summarize expects:
 --   (1) stop every database client (daemon, hooks) and restore the pre-migration
 --       global.db.bak.<epoch> that `ccmem admin migrate` wrote; or
 --   (2) on a copy, with the daemon stopped -- queued summarize rows are settled (the old code cannot read a
@@ -52,21 +53,23 @@ ALTER TABLE session_context ADD COLUMN transcript_agent TEXT;
 -- Every session that exists now is legacy; a row inserted after this statement keeps the default 0.
 UPDATE session_context SET observed_byte = NULL;
 
--- R3.6: the newest queued legacy row of each session sets its target (and the parser it named).
+-- R3.6: each session's newest legacy row -- queued, or running when the daemon was stopped mid-task (SIGTERM does not
+-- wait) -- sets its target and parser: the highest-id queued row, the same row the conversion below keeps; a running
+-- row only when the session has no queued one.
 UPDATE session_context SET
   target_byte = (
     SELECT json_extract(t.payload, '$.transcript_window.endByte') FROM tasks t
-    WHERE t.type = 'summarize_pending' AND t.status = 'queued'
+    WHERE t.type = 'summarize_pending' AND t.status IN ('queued', 'running')
       AND json_extract(t.payload, '$.session_id') = session_context.session_id
-    ORDER BY t.enqueued_at DESC, t.id DESC LIMIT 1),
+    ORDER BY t.status = 'queued' DESC, t.id DESC LIMIT 1),
   transcript_agent = (
     SELECT json_extract(t.payload, '$.agent') FROM tasks t
-    WHERE t.type = 'summarize_pending' AND t.status = 'queued'
+    WHERE t.type = 'summarize_pending' AND t.status IN ('queued', 'running')
       AND json_extract(t.payload, '$.session_id') = session_context.session_id
-    ORDER BY t.enqueued_at DESC, t.id DESC LIMIT 1)
+    ORDER BY t.status = 'queued' DESC, t.id DESC LIMIT 1)
 WHERE EXISTS (
   SELECT 1 FROM tasks t
-  WHERE t.type = 'summarize_pending' AND t.status = 'queued'
+  WHERE t.type = 'summarize_pending' AND t.status IN ('queued', 'running')
     AND json_extract(t.payload, '$.session_id') = session_context.session_id);
 
 UPDATE tasks SET status = 'superseded', finished_at = strftime('%s','now') * 1000

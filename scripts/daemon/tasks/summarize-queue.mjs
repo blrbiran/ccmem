@@ -41,13 +41,15 @@ export function ensureSummarizeQueued(db, sessionId, { scheduledFor, attempts = 
 
 /**
  * R2.1: at daemon startup every session whose cursor is behind its target gets a queued row -- the reclaim of a task a
- * dead daemon left running, and any work whose row was lost, resume here. A legacy row (observed_byte NULL) or one with
- * no target compares as NULL and is left for its next Stop (R3.2).
+ * dead daemon left running, and any work whose row was lost, resume here. A legacy cursor (observed_byte NULL) with a
+ * target -- migration 025 set one from the session's queued or running legacy row -- is queued so its first task seeds
+ * it; a session with no target waits for its next Stop (R3.2).
  */
 export function sweepSummarizeBacklog(db, now = Date.now()) {
   const sessions = db.prepare(
     `SELECT session_id FROM session_context
-     WHERE observed_byte < target_byte AND transcript_path IS NOT NULL AND transcript_path <> ''`
+     WHERE (observed_byte < target_byte OR (observed_byte IS NULL AND target_byte IS NOT NULL))
+       AND transcript_path IS NOT NULL AND transcript_path <> ''`
   ).all();
   for (const { session_id: sessionId } of sessions) ensureSummarizeQueued(db, sessionId, { now });
   return sessions.length;

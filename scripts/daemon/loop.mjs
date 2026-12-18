@@ -378,7 +378,10 @@ function scheduleRetry(db, task, error, currentAttempt) {
     insertRetryTask(db, task, enqueuedAt, unavailableRetryDelayMs(waits), currentAttempt - 1, mark);
     return true;
   }
-  const delayMs = resolveRetryDelayMs(task, error, currentAttempt);
+  // A summarize retry never ends (above), so its backoff is capped like a backend wait: at most one row an hour.
+  const delayMs = summarize
+    ? Math.min(resolveRetryDelayMs(task, error, currentAttempt), UNAVAILABLE_RETRY_MAX_MS)
+    : resolveRetryDelayMs(task, error, currentAttempt);
   // A retry waiting on an exhausted backend is marked with it, so approving
   // a switch away from that backend can run it at once (approveProposal).
   const backend = exhausted ? String(error.exhaustion.backend ?? '') : '';

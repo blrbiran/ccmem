@@ -13,6 +13,7 @@ import { insertMemory } from '../../lib/cmd/save.mjs';
 import { fingerprintBefore, readTranscriptRange } from '../../lib/transcript.mjs';
 import { conversationText } from '../../lib/transcripts/conversation.mjs';
 import { loadConfig } from '../../lib/config.mjs';
+import { isDatabaseBusy } from '../../lib/db.mjs';
 import { refineContentToLimit } from '../../lib/content-refiner.mjs';
 import { classifyOp, convergeMode, readShownSet, restateInShadow, writeShadowAudit } from '../../lib/converge.mjs';
 import { currentEmbeddingSig } from '../../lib/embedding/signature.mjs';
@@ -231,7 +232,11 @@ function readChunk(path, parser, from, end, limit) {
       if (full) return false;
       const rendered = renderTurn(turn);
       const added = rendered.length + (turns.length ? 1 : 0);
-      if (turns.length && chars + added > limit) return false;
+      if (turns.length && chars + added > limit) {
+        // The next turn does not fit: more text exists before the target, so this chunk is complete (never deferred).
+        full = true;
+        return false;
+      }
       turns.push(rendered);
       chars += added;
       if (timestamp !== null) lastTimestamp = timestamp;
@@ -456,164 +461,197 @@ export async function runSummarizePending(db, task, {
   const configuredLimit = Number(cfg.summarize?.transcript_excerpt_max);
   const limit = Number.isFinite(configuredLimit) && configuredLimit > 0 ? configuredLimit : CHUNK_CHARS_FALLBACK;
 
-  // R3.3: a range that can never be read ends as a recorded gap, so the session cannot wait on it forever.
-  let size = null;
+  const model = callModel === undefined ? defaultModel() : callModel;
+  // What a counted failure records (R5.2): the range this attempt was working on, as far as it got before failing.
+  const attempt = { from: ctx.observed_byte ?? 0, to: Number.isSafeInteger(ctx.target_byte) ? ctx.target_byte : null, end: null, tail: ctx.observed_tail ?? '' };
   try {
-    size = statSync(path).size;
+    return await extractNextChunk();
   } catch (error) {
-    if (error?.code !== 'ENOENT') throw error;
-  }
-  const unreadable = parser === 'codex' && path.endsWith('.zst') ? 'zst' : (size === null ? 'missing_file' : null);
-  const target = Number.isSafeInteger(ctx.target_byte) ? ctx.target_byte : (size ?? 0);
-  if (unreadable) {
-    const from = ctx.observed_byte ?? 0;
-    if (target > from) {
-      inTransaction(db, () => {
-        writeAudit(db, 'observation_gap', null, { task_id: task.id, session_id: sessionId, reason: unreadable, from_byte: from, to_byte: target });
-        db.prepare(
-          `UPDATE session_context SET observed_byte = ?, observed_fp = NULL, observed_tail = NULL, observed_failures = 0
-           WHERE session_id = ?`
-        ).run(target, sessionId);
-      });
-    }
-    return { skipped: unreadable };
+    // The backend's state and a busy store are the loop's to retry (R3.1); everything else is this range's failure,
+    // counted -- including one before the chunk is known (an unreadable file, a failed seed), so nothing retries forever.
+    if (isBackendState(error) || isDatabaseBusy(error)) throw error;
+    return countFailure(error);
   }
 
-  // The cursor: seeded for a legacy session (R2.3), reset for a rewritten file (I6/R5.5), else as stored.
-  let observed = ctx.observed_byte;
-  let tail = ctx.observed_tail ?? '';
-  if (observed === null) {
-    const seed = seedCursor(path, parser, Math.min(target, size), limit);
-    inTransaction(db, () => moveCursor(db, sessionId, { to: seed.byte, path, tail: seed.tail || null }));
-    observed = seed.byte;
-    tail = seed.tail;
-  } else {
-    const reason = size < observed ? 'file_shorter'
-      : target < observed ? 'target_below_cursor'
-        : ctx.observed_fp && fingerprintBefore(path, observed) !== ctx.observed_fp ? 'fingerprint'
-          : null;
-    if (reason) {
+  async function extractNextChunk() {
+    // R3.3: a range that can never be read ends as a recorded gap, so the session cannot wait on it forever.
+    let size = null;
+    try {
+      size = statSync(path).size;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+    const unreadable = parser === 'codex' && path.endsWith('.zst') ? 'zst' : (size === null ? 'missing_file' : null);
+    const target = Number.isSafeInteger(ctx.target_byte) ? ctx.target_byte : (size ?? 0);
+    attempt.to = target;
+    attempt.end = Math.min(target, size ?? target);
+    if (unreadable) {
+      const from = ctx.observed_byte ?? 0;
+      if (target > from) {
+        inTransaction(db, () => {
+          writeAudit(db, 'observation_gap', null, { task_id: task.id, session_id: sessionId, reason: unreadable, from_byte: from, to_byte: target });
+          db.prepare(
+            `UPDATE session_context SET observed_byte = ?, observed_fp = NULL, observed_tail = NULL, observed_failures = 0
+             WHERE session_id = ?`
+          ).run(target, sessionId);
+        });
+      }
+      return { skipped: unreadable };
+    }
+
+    // The cursor: seeded for a legacy session (R2.3), reset for a rewritten file (I6/R5.5), else as stored.
+    let observed = ctx.observed_byte;
+    let tail = ctx.observed_tail ?? '';
+    if (observed === null) {
       const seed = seedCursor(path, parser, Math.min(target, size), limit);
       inTransaction(db, () => {
-        writeAudit(db, 'transcript_reset', null, { task_id: task.id, session_id: sessionId, reason, from_byte: observed, to_byte: seed.byte });
-        moveCursor(db, sessionId, { to: seed.byte, path, tail: null });
+        // Everything before the seed counts as extracted by the old tail window (R2.3); the move is audited.
+        writeAudit(db, 'summarize_pending_seeded', null, { task_id: task.id, session_id: sessionId, from_byte: 0, to_byte: seed.byte });
+        moveCursor(db, sessionId, { to: seed.byte, path, tail: seed.tail || null });
       });
       observed = seed.byte;
-      tail = '';
-    }
-  }
-
-  const end = Math.min(target, size);
-  if (observed >= end) {
-    return { skipped: 'caught_up' };
-  }
-  const chunk = readChunk(path, parser, observed, end, limit);
-  const range = { from_byte: observed, to_byte: chunk.to };
-  if (chunk.to <= observed) {
-    // No complete line in the range yet: nothing to do until the file grows.
-    return { skipped: 'caught_up' };
-  }
-  // A cursor behind its range end is queued again (one chunk per task, R5.8); the loop interleaves other sessions.
-  const yieldRest = () => {
-    if (chunk.to < end) ensureSummarizeQueued(db, sessionId, { now: nowMs });
-  };
-  const advance = (action, details, nextTail = tail) => {
-    inTransaction(db, () => {
-      writeAudit(db, action, null, { task_id: task.id, session_id: sessionId, ...range, ...details });
-      moveCursor(db, sessionId, { to: chunk.to, path, tail: nextTail ? nextTail.slice(-CONTEXT_TAIL_MAX) : null });
-    });
-    yieldRest();
-  };
-
-  const cleanerCfg = cfg.summarize?.transcript_cleaner ?? {};
-  const cleanedResult = chunk.text && cleanerCfg.enabled !== false
-    ? cleanTranscript(chunk.text, cleanerCfg)
-    : { cleaned: chunk.text, rules_hit: [], before: chunk.text.length, after: chunk.text.length };
-  if (cleanedResult.rules_hit.length > 0) {
-    writeAudit(db, 'transcript_cleaned', null, {
-      session_id: sessionId,
-      before_chars: cleanedResult.before,
-      after_chars: cleanedResult.after,
-      rules_hit: cleanedResult.rules_hit,
-      stripped_pct: cleanedResult.before > 0
-        ? Math.round((1 - (cleanedResult.after / cleanedResult.before)) * 100)
-        : 0
-    });
-  }
-  if (!cleanedResult.cleaned.trim()) {
-    // I3/R3.3: no conversation in the range (tool traffic only, or text the cleaner removed): skip it explicitly.
-    advance('summarize_pending_skipped', { reason: 'empty_range', oversized_lines: chunk.oversizedLines }, tail);
-    return { skipped: 'empty_range' };
-  }
-  const minAfterClean = Number(cfg.summarize?.min_transcript_after_clean ?? 200);
-  const minimum = Number.isFinite(minAfterClean) ? minAfterClean : 200;
-  const lastHookAt = Number(ctx.updated_at) || 0;
-  if (cleanedResult.cleaned.length < minimum && !chunk.full && nowMs - lastHookAt < QUIET_FLUSH_MS) {
-    // R2.4/R3.2: a short turn waits for more text; once the session has been quiet for 10 minutes it is extracted as it
-    // is, so a one-line preference is never lost. Settled 'deferred:...', which the health read does not count.
-    ensureSummarizeQueued(db, sessionId, { scheduledFor: lastHookAt + QUIET_FLUSH_MS, now: nowMs });
-    writeAudit(db, 'summarize_pending_deferred', null, {
-      task_id: task.id, session_id: sessionId, reason: 'short_chunk', ...range, chars: cleanedResult.cleaned.length
-    });
-    return { skipped: 'deferred:short_chunk' };
-  }
-
-  // I5/R2.6: the chunk's time is its content's (its last entry's timestamp); the last hook's time is the fallback.
-  const snapshotAt = chunk.lastTimestamp ?? (lastHookAt || nowMs);
-  const nextTail = chunk.text.slice(-CONTEXT_TAIL_MAX);
-  const model = callModel === undefined ? defaultModel() : callModel;
-  try {
-    const usedCandidates = readUsedCandidates(db, sessionId, snapshotAt);
-    // Write-time convergence (§3.1/§3.4). `off` leaves this task exactly as it was; so does shadow with nothing shown.
-    const converge = convergeMode(cfg);
-    let shownSet = { shown: new Map(), sessionEntries: [] };
-    if (converge.mode === 'shadow') {
-      try {
-        shownSet = readShown(db, { sessionId, usedCandidates, cfg });
-      } catch {
-        // C7: convergence never fails the task; with nothing shown the call is today's.
+      tail = seed.tail;
+    } else {
+      const reason = size < observed ? 'file_shorter'
+        : target < observed ? 'target_below_cursor'
+          : ctx.observed_fp && fingerprintBefore(path, observed) !== ctx.observed_fp ? 'fingerprint'
+            : null;
+      if (reason) {
+        const seed = seedCursor(path, parser, Math.min(target, size), limit);
+        inTransaction(db, () => {
+          writeAudit(db, 'transcript_reset', null, { task_id: task.id, session_id: sessionId, reason, from_byte: observed, to_byte: seed.byte });
+          moveCursor(db, sessionId, { to: seed.byte, path, tail: null });
+        });
+        observed = seed.byte;
+        tail = '';
       }
     }
-    const converging = shownSet.shown.size > 0;
-    let llmOutput = null;
-    if (model) {
-      const judgedSchema = usedCandidates.length ? SUMMARIZE_PENDING_JUDGED_JSON_SCHEMA : SUMMARIZE_PENDING_JSON_SCHEMA;
-      const convergeSchema = usedCandidates.length ? SUMMARIZE_PENDING_JUDGED_CONVERGE_JSON_SCHEMA : SUMMARIZE_PENDING_CONVERGE_JSON_SCHEMA;
-      // R3.4: the context block is never part of a size decision; it comes from the same filtered render.
-      llmOutput = await model(
-        buildSummarizePrompt(cleanedResult.cleaned, usedCandidates, converging ? { sessionEntries: shownSet.sessionEntries } : null, tail),
-        { taskType: 'summarize_pending', jsonSchema: converging ? convergeSchema : judgedSchema }
-      );
+
+    const end = Math.min(target, size);
+    if (observed >= end) {
+      return { skipped: 'caught_up' };
     }
-    if (!llmOutput) {
-      // R5.9: no model configured -- the excerpt is kept in the stub audit and the cursor moves on.
-      advance('summarize_pending_stub', { project_key: ctx.project_key ?? null, transcript_excerpt: cleanedResult.cleaned }, nextTail);
+    attempt.from = observed;
+    attempt.tail = tail;
+    const chunk = readChunk(path, parser, observed, end, limit);
+    const range = { from_byte: observed, to_byte: chunk.to };
+    attempt.to = chunk.to;
+    attempt.tail = chunk.text;
+    if (chunk.to <= observed) {
+      // No complete line in the range yet: nothing to do until the file grows.
+      return { skipped: 'caught_up' };
+    }
+    // A cursor behind its range end is queued again (one chunk per task, R5.8); the loop interleaves other sessions.
+    const yieldRest = () => {
+      if (chunk.to < end) ensureSummarizeQueued(db, sessionId, { now: nowMs });
+    };
+    const advance = (action, details, nextTail = tail) => {
+      inTransaction(db, () => {
+        writeAudit(db, action, null, { task_id: task.id, session_id: sessionId, ...range, ...details });
+        moveCursor(db, sessionId, { to: chunk.to, path, tail: nextTail ? nextTail.slice(-CONTEXT_TAIL_MAX) : null });
+      });
+      yieldRest();
+    };
+
+    const cleanerCfg = cfg.summarize?.transcript_cleaner ?? {};
+    const cleanedResult = chunk.text && cleanerCfg.enabled !== false
+      ? cleanTranscript(chunk.text, cleanerCfg)
+      : { cleaned: chunk.text, rules_hit: [], before: chunk.text.length, after: chunk.text.length };
+    if (cleanedResult.rules_hit.length > 0) {
+      writeAudit(db, 'transcript_cleaned', null, {
+        session_id: sessionId,
+        before_chars: cleanedResult.before,
+        after_chars: cleanedResult.after,
+        rules_hit: cleanedResult.rules_hit,
+        stripped_pct: cleanedResult.before > 0
+          ? Math.round((1 - (cleanedResult.after / cleanedResult.before)) * 100)
+          : 0
+      });
+    }
+    if (!cleanedResult.cleaned.trim()) {
+      // I3/R3.3: no conversation in the range (tool traffic only, or text the cleaner removed): skip it explicitly.
+      advance('summarize_pending_skipped', { reason: 'empty_range', oversized_lines: chunk.oversizedLines }, tail);
+      return { skipped: 'empty_range' };
+    }
+    const minAfterClean = Number(cfg.summarize?.min_transcript_after_clean ?? 200);
+    const minimum = Number.isFinite(minAfterClean) ? minAfterClean : 200;
+    const lastHookAt = Number(ctx.updated_at) || 0;
+    if (cleanedResult.cleaned.length < minimum && !chunk.full && nowMs - lastHookAt < QUIET_FLUSH_MS) {
+      // R2.4/R3.2: a short turn waits for more text; once the session has been quiet for 10 minutes it is extracted as it
+      // is, so a one-line preference is never lost. Settled 'deferred:...', which the health read does not count.
+      ensureSummarizeQueued(db, sessionId, { scheduledFor: lastHookAt + QUIET_FLUSH_MS, now: nowMs });
+      writeAudit(db, 'summarize_pending_deferred', null, {
+        task_id: task.id, session_id: sessionId, reason: 'short_chunk', ...range, chars: cleanedResult.cleaned.length
+      });
+      return { skipped: 'deferred:short_chunk' };
+    }
+
+    // I5/R2.6: the chunk's time is its content's (its last entry's timestamp); the last hook's time is the fallback.
+    const snapshotAt = chunk.lastTimestamp ?? (lastHookAt || nowMs);
+    const nextTail = chunk.text.slice(-CONTEXT_TAIL_MAX);
+    {
+      const usedCandidates = readUsedCandidates(db, sessionId, snapshotAt);
+      // Write-time convergence (§3.1/§3.4). `off` leaves this task exactly as it was; so does shadow with nothing shown.
+      const converge = convergeMode(cfg);
+      let shownSet = { shown: new Map(), sessionEntries: [] };
+      if (converge.mode === 'shadow') {
+        try {
+          shownSet = readShown(db, { sessionId, usedCandidates, cfg });
+        } catch {
+          // C7: convergence never fails the task; with nothing shown the call is today's.
+        }
+      }
+      const converging = shownSet.shown.size > 0;
+      let llmOutput = null;
+      if (model) {
+        const judgedSchema = usedCandidates.length ? SUMMARIZE_PENDING_JUDGED_JSON_SCHEMA : SUMMARIZE_PENDING_JSON_SCHEMA;
+        const convergeSchema = usedCandidates.length ? SUMMARIZE_PENDING_JUDGED_CONVERGE_JSON_SCHEMA : SUMMARIZE_PENDING_CONVERGE_JSON_SCHEMA;
+        // R3.4: the context block is never part of a size decision; it comes from the same filtered render.
+        llmOutput = await model(
+          buildSummarizePrompt(cleanedResult.cleaned, usedCandidates, converging ? { sessionEntries: shownSet.sessionEntries } : null, tail),
+          { taskType: 'summarize_pending', jsonSchema: converging ? convergeSchema : judgedSchema }
+        );
+      }
+      if (!llmOutput) {
+        // R5.9: no model configured -- the excerpt is kept in the stub audit and the cursor moves on.
+        advance('summarize_pending_stub', { project_key: ctx.project_key ?? null, transcript_excerpt: cleanedResult.cleaned }, nextTail);
+        return undefined;
+      }
+      const counts = await applyItems({ llmOutput, usedCandidates, converge, shownSet, snapshotAt });
+      // R2.2/R5.7: after the items, one small transaction records the chunk and moves the cursor. The excerpt itself is
+      // not stored again; its hash names it.
+      advance('summarize_pending_applied', {
+        chars: chunk.text.length,
+        context_chars: tail.length,
+        excerpt_sha256: sha256(cleanedResult.cleaned),
+        oversized_lines: chunk.oversizedLines,
+        ...counts
+      }, nextTail);
       return undefined;
     }
-    const counts = await applyItems({ llmOutput, usedCandidates, converge, shownSet, snapshotAt });
-    // R2.2/R5.7: after the items, one small transaction records the chunk and moves the cursor. The excerpt itself is
-    // not stored again; its hash names it.
-    advance('summarize_pending_applied', {
-      chars: chunk.text.length,
-      context_chars: tail.length,
-      excerpt_sha256: sha256(cleanedResult.cleaned),
-      oversized_lines: chunk.oversizedLines,
-      ...counts
-    }, nextTail);
-    return undefined;
-  } catch (error) {
-    if (isBackendState(error)) throw error;
-    return countChunkFailure(error);
   }
 
-  // R5.2/R5.2a/R5.2b: a failure that is the chunk's own (a timeout, a bad answer, a fault while applying) is counted at
-  // this cursor. Below the limit the session is queued again with a backoff mark; at the limit the chunk becomes a
-  // recorded gap and the session moves on. Never rethrown, so the loop adds no retry of its own.
-  function countChunkFailure(error) {
+  // R5.2/R5.2a/R5.2b: a failure that is the range's own (a timeout, a bad answer, a fault while reading or applying) is
+  // counted at this cursor. Below the limit the session is queued again with a backoff mark; at the limit the range
+  // becomes a recorded gap and the session moves on. Never rethrown, so the loop adds no retry of its own.
+  function countFailure(error) {
     const failures = Number(db.prepare('SELECT observed_failures FROM session_context WHERE session_id = ?').get(sessionId)?.observed_failures ?? 0) + 1;
     const message = errorMessage(error);
     if (failures >= CHUNK_FAILURE_LIMIT) {
-      advance('observation_gap', { reason: 'chunk_failed', failures, error_class: error?.constructor?.name ?? typeof error }, nextTail);
+      const to = Number.isSafeInteger(attempt.to) && attempt.to > attempt.from ? attempt.to : attempt.from;
+      inTransaction(db, () => {
+        writeAudit(db, 'observation_gap', null, {
+          task_id: task.id, session_id: sessionId, reason: 'chunk_failed', from_byte: attempt.from, to_byte: to,
+          failures, error_class: error?.constructor?.name ?? typeof error
+        });
+        let fp = null;
+        try { fp = fingerprintBefore(path, to); } catch {}
+        db.prepare(
+          `UPDATE session_context SET observed_byte = ?, observed_fp = ?, observed_tail = ?, observed_failures = 0
+           WHERE session_id = ?`
+        ).run(to, fp, attempt.tail ? attempt.tail.slice(-CONTEXT_TAIL_MAX) : null, sessionId);
+      });
+      if (attempt.end !== null && to < attempt.end) ensureSummarizeQueued(db, sessionId, { now: nowMs });
       return { skipped: `chunk_failed: ${message}` };
     }
     db.prepare('UPDATE session_context SET observed_failures = ? WHERE session_id = ?').run(failures, sessionId);

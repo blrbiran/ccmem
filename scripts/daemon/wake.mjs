@@ -13,8 +13,8 @@ let lastWakeTs = 0;
 // the main tick (scheduleCronTasks + the due query, a full scan of `tasks`) keeps its own pace.
 export const WAKE_POLL_MS = 3000;
 // Stop fires on every turn. Acting at the first Stop's mtime + 30 s lets the turns that follow
-// queue their newer snapshots, so runSummarizePending's ordering retires the older rows instead
-// of the daemon summarizing each snapshot as it lands.
+// move the session's target first, so one task reads them together instead of the daemon waking
+// for each turn as it lands (the session keeps one queued row either way).
 export const STOP_WAKE_DEBOUNCE_MS = 30000;
 
 export function touchWakeFile({ immediate = false } = {}) {

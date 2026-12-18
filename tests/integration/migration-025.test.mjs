@@ -53,7 +53,7 @@ test('migration 025 keeps one queued row per session, sets its target, and only 
   db.exec(documentedRollback());
   assert.equal(db.prepare('SELECT version FROM schema_meta').get().version, 24);
   const context = db.prepare('INSERT INTO session_context (session_id, project_key, updated_at, transcript_path) VALUES (?, ?, 1, ?)');
-  for (const session of ['s-a', 's-b', 's-idle']) context.run(session, 'demo/repo', `/t/${session}.jsonl`);
+  for (const session of ['s-a', 's-b', 's-idle', 's-run']) context.run(session, 'demo/repo', `/t/${session}.jsonl`);
   const task = db.prepare('INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status) VALUES (?, ?, ?, ?, ?)');
   const ids = {
     aOld: task.run('summarize_pending', legacyPayload('s-a', 3, 100, 'codex'), 10, 10, 'queued').lastInsertRowid,
@@ -62,6 +62,8 @@ test('migration 025 keeps one queued row per session, sets its target, and only 
     bOld: task.run('summarize_pending', legacyPayload('s-b', 1, 50), 10, 10, 'queued').lastInsertRowid,
     bNew: task.run('summarize_pending', legacyPayload('s-b', 2), 30, 30, 'queued').lastInsertRowid,
     done: task.run('summarize_pending', legacyPayload('s-idle', 9, 900), 5, 5, 'success').lastInsertRowid,
+    // A row that was running when the daemon stopped (SIGTERM does not wait): its session must keep a target.
+    runOnly: task.run('summarize_pending', legacyPayload('s-run', 7, 700, 'omp'), 5, 5, 'running').lastInsertRowid,
     other: task.run('vec_backfill', '{}', 5, 5, 'queued').lastInsertRowid
   };
   db.close();
@@ -95,6 +97,8 @@ test('migration 025 keeps one queued row per session, sets its target, and only 
   ).get(session) });
   assert.deepEqual(cursor('s-a'), { target_byte: 300, observed_byte: null, observed_fp: null, observed_tail: null, observed_failures: 0, transcript_agent: 'codex' });
   assert.deepEqual(cursor('s-b'), { target_byte: null, observed_byte: null, observed_fp: null, observed_tail: null, observed_failures: 0, transcript_agent: 'claude-code' });
+  // review SF2: the running row's window end is the target, so the startup sweep resumes the session.
+  assert.deepEqual(cursor('s-run'), { target_byte: 700, observed_byte: null, observed_fp: null, observed_tail: null, observed_failures: 0, transcript_agent: 'omp' });
   assert.deepEqual(cursor('s-idle'), { target_byte: null, observed_byte: null, observed_fp: null, observed_tail: null, observed_failures: 0, transcript_agent: null });
   // Every existing session is legacy (NULL); a session created after the migration starts at 0.
   after.prepare("INSERT INTO session_context (session_id, updated_at) VALUES ('s-new', 1)").run();

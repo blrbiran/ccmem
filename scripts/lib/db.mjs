@@ -50,9 +50,9 @@ export function getSchemaVersion(db) {
  * #581: the highest migration number shipped on disk. Compared against the daemon's startup
  * schema version so status can report a process that is behind the code it is running from.
  */
-export function latestMigrationVersion() {
+export function latestMigrationVersion(dir = MIGRATIONS_DIR) {
   let latest = 0;
-  for (const file of readdirSync(MIGRATIONS_DIR)) {
+  for (const file of readdirSync(dir)) {
     if (!/\.(sql|cjs)$/.test(file)) continue;
     const n = Number(file.split('_', 1)[0]);
     if (Number.isFinite(n) && n > latest) latest = n;

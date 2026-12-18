@@ -43,6 +43,17 @@ export function installLoader({ agent, agentDir, dataRoot, repoRoot, execPath, l
     if (manifest.target === target && manifest.content === content && before === content) {
       return { changed: false, diff: '', backup: null };
     }
+    // #686: ccmem still owns the bytes on disk and only the code route changed: rewrite in place, keep the backup.
+    if (manifest.target === target && before === manifest.content) {
+      writeManifest(dataRoot, agent, { ...manifest, content, installedAt: Date.now() });
+      try {
+        writeFile(target, content);
+      } catch (error) {
+        writeManifest(dataRoot, agent, manifest);
+        throw new Error(`writing ${target} failed (${error.message}); the previous ccmem loader is unchanged`);
+      }
+      return { changed: true, diff: lineDiff(before, content), backup: manifest.backup ?? null };
+    }
 
     throw new Error(
       `a ccmem install recorded in ${manifestPath(dataRoot, agent)} does not match what would be written now ` +

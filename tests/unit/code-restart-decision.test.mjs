@@ -45,3 +45,16 @@ test('self_restart_on_code_change false keeps report-only', () => {
   // mutation: ignore enabled -> restart true, red
   assert.equal(later.restart, false);
 });
+
+// #686: `current` moved to another (complete, published) tree. There is nothing to settle, but a migration the target
+// needs still holds the restart back.
+test('a root change restarts at once, unless the new tree needs a migration', () => {
+  const startup = { ...A, root: '/data/releases/a' };
+  const moved = codeRestartDecision({ ...base, startup, current: { root: '/data/releases/b' }, now: 0 });
+  // mutation: drop the root branch -> the root-only stamp compares as different code and waits to settle, red
+  assert.deepEqual(moved, { restart: true, reason: 'code-root-changed', seen: null });
+  const pending = codeRestartDecision({ ...base, startup, current: { root: '/data/releases/b' }, latestMigration: 25, now: 0 });
+  assert.deepEqual([pending.restart, pending.reason], [false, 'migration-pending']);
+  const same = codeRestartDecision({ ...base, startup, current: startup, now: 0 });
+  assert.equal(same.restart, false);
+});

@@ -20,6 +20,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { defaultDataRoot, defaultEvalDir, getEvalDir } from '../lib/paths.mjs';
 
 import { dedupe, readCandidates, readOrcaGoals, sampleCases, syntheticCases } from './eval-corpus/cases.mjs';
 import { buildSnapshot, ensurePrivateDir, resolveCaseProject, sha256File, writePrivate } from './eval-corpus/snapshot.mjs';
@@ -35,7 +36,7 @@ const opt = (name, fallback) => {
 const flag = (name) => argv.includes(`--${name}`);
 const SEEDS = [20261202, 20261203];
 
-const evalDir = () => process.env.CCMEM_EVAL_DIR ?? path.join(homedir(), '.claude', 'ccmem-eval');
+const evalDir = getEvalDir;
 const bundleDirOf = () => {
   const name = opt('name');
   if (!name || !/^[A-Za-z0-9._-]+$/.test(name)) throw new Error('usage: --name <bundle> (letters, digits, . _ -)');
@@ -50,7 +51,7 @@ async function build() {
   const n = Number(opt('n', 100));
   const seed = Number(opt('seed', 20261202));
   const projectsDir = opt('projects', path.join(homedir(), '.claude', 'projects'));
-  const sourceRoot = opt('source-root', path.join(homedir(), '.claude', 'ccmem'));
+  const sourceRoot = opt('source-root', defaultDataRoot());
   // --group picks the consumer and its default-vs-candidate arms (replay.mjs ARM_PAIRS); absent = the AND-vs-OR bundle.
   const group = opt('group');
   const arms = { hook: 'hook-replacement', 'orca-run': 'orca-ranked' }[group];
@@ -216,7 +217,7 @@ function gap2Paths() {
   }
   const home = homedir();
   const protectedPaths = [
-    ...['ccmem', 'ccmem-eval', 'projects'].map((leaf) => path.join(home, '.claude', leaf)),
+    defaultDataRoot(home), defaultEvalDir(home), path.join(home, '.claude', 'projects'),
     process.env.CCMEM_DATA_ROOT, process.env.CCMEM_CONFIG_PATH
   ].filter(Boolean).flatMap((p) => [path.resolve(p), canonicalIfPresent(p)]);
   const protectedAt = (target) => protectedPaths.some((p) => inside(p, target));

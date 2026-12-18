@@ -27,6 +27,7 @@ import { readFileSync, mkdtempSync, readdirSync, statSync, writeFileSync } from 
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { defaultDataRoot } from '../lib/paths.mjs';
 
 export class EvalBundleError extends Error {
   constructor(code, message) {
@@ -148,7 +149,7 @@ async function main() {
 
   // The design's isolation rule: an evaluation runs only in its own data root, and proves its own root unchanged.
   const root = process.env.CCMEM_DATA_ROOT;
-  if (!root || root === process.env.HOME || root.endsWith('/.claude/ccmem')) {
+  if (!root || root === process.env.HOME || path.resolve(root) === defaultDataRoot(path.dirname(path.dirname(path.resolve(root))))) {
     throw new EvalBundleError('E_EVAL_DATA_ROOT', 'CCMEM_DATA_ROOT must name an isolated directory, never the production store');
   }
   process.env.CCMEM_TEST_MODE = '1';

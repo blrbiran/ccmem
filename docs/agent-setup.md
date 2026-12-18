@@ -15,6 +15,10 @@ The `PATH` change above applies to the current shell.
 
 To load the Claude Code plugin from this checkout, run `claude --plugin-dir "$PWD"` while in the `ccmem` directory.
 
+For an installed setup, `ccmem install claude [--bin-link <path>]` links `~/.claude/plugins/ccmem` and the `ccmem` CLI
+(by default the `ccmem` first on `PATH` when it is a symlink, else `/usr/local/bin/ccmem`) to `<data root>/current`.
+If the CLI link's directory is not writable, it prints the `sudo ln -sfn` command to run first.
+
 ## What gets installed
 
 - Plugin manifest: `.claude-plugin/plugin.json`

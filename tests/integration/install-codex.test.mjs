@@ -215,10 +215,27 @@ test('install refuses to overwrite a hooks.json it cannot parse', () => {
   assert.equal(existsSync(path.join(dirs.dataRoot, 'installs', 'codex.json')), false);
 });
 
-test('install refuses when a recorded install differs from what would be written now', () => {
+// #686: a new code route is applied to ccmem's own groups where they stand (Codex keys trust by group index).
+// mutation: drop the in-place branch -> the second install throws, red
+test('install rewrites its recorded groups in place for a new code route', () => {
   const dirs = freshDirs();
   install(dirs);
   const target = path.join(dirs.codexHome, 'hooks.json');
+  const moved = installCodex({ codexHome: dirs.codexHome, dataRoot: dirs.dataRoot, repoRoot: '/opt/data/current', execPath: EXEC });
+  assert.equal(moved.changed, true);
+  const hooks = JSON.parse(readFileSync(target, 'utf8')).hooks;
+  assert.deepEqual(Object.values(hooks).flat().map((group) => group.hooks[0].command.split(' ')[3]),
+    ['/opt/data/current/scripts/hook.mjs', '/opt/data/current/scripts/hook.mjs', '/opt/data/current/scripts/hook.mjs']);
+  assert.equal(installCodex({ codexHome: dirs.codexHome, dataRoot: dirs.dataRoot, repoRoot: '/opt/data/current', execPath: EXEC }).changed, false);
+});
+
+test('install refuses when a recorded group was edited since install', () => {
+  const dirs = freshDirs();
+  install(dirs);
+  const target = path.join(dirs.codexHome, 'hooks.json');
+  const edited = JSON.parse(readFileSync(target, 'utf8'));
+  edited.hooks.Stop[0].hooks[0].timeout = 9;
+  writeFileSync(target, `${JSON.stringify(edited, null, 2)}\n`);
   const before = readFileSync(target);
   assert.throws(
     () => installCodex({ codexHome: dirs.codexHome, dataRoot: dirs.dataRoot, repoRoot: REPO, execPath: '/other/node' }),
@@ -408,7 +425,7 @@ test('ccmem install codex prints the diff and the trust instruction; uninstall u
   assert.equal(installed.status, 0, installed.stderr);
   assert.ok(installed.stdout.includes(TRUST_LINE), installed.stdout);
   assert.ok(installed.stdout.includes(EXEC_TRUST_LINE), installed.stdout);
-  assert.ok(installed.stdout.includes(`${process.execPath} --no-warnings --experimental-sqlite ${ROOT}/scripts/hook.mjs stop --agent codex`));
+  assert.ok(installed.stdout.includes(`${process.execPath} --no-warnings --experimental-sqlite ${dirs.dataRoot}/current/scripts/hook.mjs stop --agent codex`));
   assert.match(installed.stdout, /^\+ /m);
   assert.doesNotMatch(installed.stdout + installed.stderr, /trusted_hash|dangerously-bypass-hook-trust/);
 

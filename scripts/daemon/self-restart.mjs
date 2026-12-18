@@ -1,9 +1,10 @@
-import { readdirSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { readdirSync, realpathSync, statSync } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeAudit } from '../lib/audit.mjs';
 import { loadConfig } from '../lib/config.mjs';
 import { getSchemaVersion, latestMigrationVersion } from '../lib/db.mjs';
+import { getCurrentLink, getDataRoot } from '../lib/paths.mjs';
 
 // #581: the files whose bytes are the running daemon's code. Recorded as a stamp at startup so
 // status can tell when the running process predates the code on disk (a pure fix with no
@@ -12,6 +13,14 @@ import { getSchemaVersion, latestMigrationVersion } from '../lib/db.mjs';
 // loads -- scripts/daemon, scripts/lib, scripts/migrations and config.default.json -- and not
 // offline tools such as scripts/analysis.
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+function realpathOrNull(file) {
+  try {
+    return realpathSync(file);
+  } catch {
+    return null;
+  }
+}
 const STAMPED_DIRS = ['scripts/daemon', 'scripts/lib', 'scripts/migrations'];
 const STAMPED_FILES = ['config.default.json'];
 
@@ -43,7 +52,34 @@ export function daemonCodeStamp(root = REPO_ROOT) {
       // A file that vanished between the walk and the stat is simply not counted.
     }
   }
-  return count === 0 ? null : { mtime_ms: mtimeMs, size, files: count };
+  return count === 0 ? null : { mtime_ms: mtimeMs, size, files: count, root: realpathOrNull(root) ?? root };
+}
+
+/** #686: whether this process was started through `<dataRoot>/current` (argv keeps the link path; import.meta.url does not). */
+export function launchedViaCurrent(entry = process.argv[1], link = getCurrentLink()) {
+  return typeof entry === 'string' && (entry === link || entry.startsWith(`${link}${sep}`));
+}
+
+/** The stamp a daemon records at startup: its loaded code plus whether a release switch should move it. */
+export function startupCodeStamp(entry = process.argv[1]) {
+  const stamp = daemonCodeStamp();
+  return stamp === null ? null : { ...stamp, via_current: launchedViaCurrent(entry) };
+}
+
+/**
+ * The tree a daemon with this startup stamp should be running now: `realpath(current)` when it was started through
+ * current, else the tree it loaded (#581's original rule, so a legacy plist naming a checkout never restart-loops on a
+ * `current` that points elsewhere). Null when current does not resolve.
+ */
+export function liveCodeRoot(startup) {
+  if (startup?.via_current) return realpathOrNull(getCurrentLink());
+  return startup?.root ?? REPO_ROOT;
+}
+
+/** Published release trees are immutable (#685), so their stamp cannot change and need not be walked. */
+function isPublishedRelease(root) {
+  const releases = realpathOrNull(join(getDataRoot(), 'releases'));
+  return releases !== null && root.startsWith(`${releases}${sep}`);
 }
 
 // #581 (human ruling 2026-12-02, Orca session b1bc857e: restart on its own, not only report STALE): a daemon whose code on
@@ -59,6 +95,11 @@ const sameStamp = (a, b) => a != null && b != null && a.mtime_ms === b.mtime_ms 
  * Returns { restart, reason, seen } -- `seen` is the {stamp, at} to carry into the next call.
  */
 export function codeRestartDecision({ startup, current, seen = null, now, schemaVersion, latestMigration, enabled = true, settleMs = CODE_SETTLE_MS }) {
+  // #686: `current` moved to another tree. The switch was one rename of a complete tree, so there is nothing to settle.
+  if (enabled && startup?.root != null && current?.root != null && startup.root !== current.root) {
+    if (latestMigration != null && schemaVersion != null && latestMigration > schemaVersion) return { restart: false, reason: 'migration-pending', seen: null };
+    return { restart: true, reason: 'code-root-changed', seen: null };
+  }
   if (!enabled || startup == null || current == null || sameStamp(startup, current)) return { restart: false, reason: null, seen: null };
   const next = seen != null && sameStamp(seen.stamp, current) ? seen : { stamp: current, at: now };
   if (now - next.at < settleMs) return { restart: false, reason: 'settling', seen: next };
@@ -68,13 +109,18 @@ export function codeRestartDecision({ startup, current, seen = null, now, schema
 
 /** The production wiring of codeRestartDecision for main.mjs's heartbeat. */
 export function checkCodeStaleness(db, startupStamp, seen, now = Date.now()) {
+  const root = liveCodeRoot(startupStamp);
+  if (root === null) return { restart: false, reason: 'current-unresolvable', seen };
+  const sameRoot = root === startupStamp?.root;
+  const current = !sameRoot ? { root } : isPublishedRelease(root) ? startupStamp : daemonCodeStamp(root);
   return codeRestartDecision({
     startup: startupStamp,
-    current: daemonCodeStamp(),
+    current,
     seen,
     now,
     schemaVersion: Number(getSchemaVersion(db) ?? 0),
-    latestMigration: latestMigrationVersion(),
+    // The migrations the code it would restart onto needs, not the ones this process shipped with.
+    latestMigration: latestMigrationVersion(join(root, 'scripts', 'migrations')),
     enabled: loadConfig().daemon?.self_restart_on_code_change !== false
   });
 }
@@ -106,7 +152,7 @@ export function writeDaemonStartupState(db, startupVersion, pid = process.pid) {
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, set_at = excluded.set_at`
   ).run(String(pid), now);
   // #581: record the code stamp too, so status can name a process running pre-fix code.
-  const stamp = daemonCodeStamp();
+  const stamp = startupCodeStamp();
   db.prepare(
     `INSERT INTO config_kv (key, value, set_at)
      VALUES ('daemon_startup_code_stamp', ?, ?)

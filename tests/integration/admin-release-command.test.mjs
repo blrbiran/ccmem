@@ -54,8 +54,22 @@ function sourceTree() {
   writeFileSync(path.join(root, 'package-lock.json'), '{}\n');
   writeFileSync(path.join(root, 'package.json'), '{"name":"ccmem"}\n');
   writeFileSync(path.join(root, 'config.default.json'), '{}\n');
+  for (const agent of ['omp', 'pi']) {
+    mkdirSync(path.join(root, 'integrations', agent), { recursive: true });
+    writeFileSync(path.join(root, 'integrations', agent, 'ccmem-extension.ts'), `// ${agent}\n`);
+  }
   return root;
 }
+
+// #686: the OMP and Pi loaders import integrations/ through <dataRoot>/current, so a tree without it cannot be built.
+// mutation: drop 'integrations' from SOURCE_DIRS / the required files -> the build succeeds, red
+test('build refuses a source without integrations/ before publication', async () => {
+  freshRoot('no-integrations');
+  const source = sourceTree();
+  rmSync(path.join(source, 'integrations', 'pi'), { recursive: true });
+  await assert.rejects(cmdAdminReleaseBuild({ repoRoot: source, now: 1_800_000_009_000, label: 'noint' }), /release-incomplete:integrations\/pi\/ccmem-extension\.ts/);
+  assert.deepEqual(await cmdAdminReleaseList(), []);
+});
 
 test('release build snapshots the runnable tree with a build-info and a manifest', async () => {
   const source = sourceTree();
@@ -336,7 +350,9 @@ test('a complete v1 snapshot in an owned non-writable-to-others legacy root rema
   const dir = path.join(root, FIXED_ID);
   fs.cpSync(sourceTree(), dir, { recursive: true });
   const names = ['.claude-plugin/plugin.json', 'bin/ccmem', 'commands/save.md', 'config.default.json', 'hooks/hooks.json',
-    'package-lock.json', 'package.json', 'scripts/cli.mjs', 'scripts/daemon/main.mjs', 'scripts/hook.mjs'];
+    'package-lock.json', 'package.json', 'scripts/cli.mjs', 'scripts/daemon/main.mjs', 'scripts/hook.mjs',
+    // #686: a snapshot the OMP/Pi loaders can use through current must carry integrations/.
+    'integrations/omp/ccmem-extension.ts', 'integrations/pi/ccmem-extension.ts'];
   const files = Object.fromEntries(names.map(name => {
     const file = path.join(dir, name);
     chmodSync(file, name === 'bin/ccmem' ? 0o755 : 0o644);

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import os, { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -172,11 +172,28 @@ test('uninstall after the human edited the loader saves the edit, then restores'
   assert.equal(readFileSync(dirs.target, 'utf8'), FOREIGN);
 });
 
-test('install refuses when the recorded install differs from what would be written now', () => {
+// #686: a new code route (e.g. <dataRoot>/current) is applied in place while ccmem still owns the loader bytes; the
+// original backup stays the one uninstall restores. mutation: drop the in-place branch -> the second install throws, red
+test('install rewrites its own loader in place for a new code route and keeps the original backup', () => {
+  const dirs = freshDirs();
+  writeForeign(dirs);
+  const first = install(dirs);
+  const moved = install(dirs, { repoRoot: '/opt/data/current' });
+  assert.equal(moved.changed, true);
+  assert.equal(moved.backup, first.backup);
+  assert.equal(readFileSync(dirs.target, 'utf8'), ompLoaderSource({ repoRoot: '/opt/data/current', execPath: EXEC }));
+  assert.equal(JSON.parse(readFileSync(manifestFile(dirs), 'utf8')).content, readFileSync(dirs.target, 'utf8'));
+  assert.equal(install(dirs, { repoRoot: '/opt/data/current' }).changed, false);
+  uninstall(dirs);
+  assert.equal(readFileSync(dirs.target, 'utf8'), FOREIGN);
+});
+
+test('install refuses when the loader was edited since the recorded install', () => {
   const dirs = freshDirs();
   install(dirs);
+  writeFileSync(dirs.target, `${LOADER}// hand edit\n`);
   assert.throws(() => install(dirs, { repoRoot: '/opt/moved/ccmem' }), /ccmem uninstall omp/);
-  assert.equal(readFileSync(dirs.target, 'utf8'), LOADER);
+  assert.equal(readFileSync(dirs.target, 'utf8'), `${LOADER}// hand edit\n`);
 });
 
 test('install refuses a ccmem loader it has no record of', () => {
@@ -245,7 +262,7 @@ test('ccmem install omp writes into PI_CODING_AGENT_DIR when CCMEM_OMP_AGENT_DIR
   const installed = run('install', 'omp');
   assert.equal(installed.status, 0, installed.stderr);
   assert.ok(installed.stdout.includes(`OMP agent directory ${dirs.agentDir} `), installed.stdout);
-  assert.equal(readFileSync(dirs.target, 'utf8'), ompLoaderSource({ repoRoot: ROOT, execPath: NODE }));
+  assert.equal(readFileSync(dirs.target, 'utf8'), ompLoaderSource({ repoRoot: path.join(dirs.dataRoot, 'current'), execPath: NODE }));
   assert.deepEqual(readdirSync(home), [], 'nothing may be written under HOME');
 
   const removed = run('uninstall', 'omp');
@@ -262,7 +279,10 @@ test('ccmem install omp prints the target and diff; uninstall undoes it', () => 
   assert.equal(installed.status, 0, installed.stderr);
   assert.match(installed.stdout, new RegExp(`added the ccmem extension at ${dirs.target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
   assert.match(installed.stdout, /^\+ export default createCcmemExtension/m);
-  assert.equal(readFileSync(dirs.target, 'utf8'), ompLoaderSource({ repoRoot: ROOT, execPath: NODE }));
+  // #686: the loader names <dataRoot>/current, created on first install as a link to this checkout (dev mode).
+  // mutation: pass REPO_ROOT instead of installRoot() in cli.mjs -> the bytes name the checkout, red
+  assert.equal(readFileSync(dirs.target, 'utf8'), ompLoaderSource({ repoRoot: path.join(dirs.dataRoot, 'current'), execPath: NODE }));
+  assert.equal(realpathSync(path.join(dirs.dataRoot, 'current')), realpathSync(ROOT));
 
   const again = run('install', 'omp');
   assert.equal(again.status, 0, again.stderr);

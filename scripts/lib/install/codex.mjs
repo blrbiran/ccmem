@@ -285,6 +285,12 @@ export function installCodex({ codexHome, dataRoot, repoRoot, execPath, writeFil
     if (isDeepStrictEqual(manifest.entries, entries) && entries.every((entry) => hasGroup(before, entry))) {
       return { changed: false, diff: '', backup: null, hookKeys: hookKeys(target, before, entries) };
     }
+    // #686: ccmem's recorded groups are all still there, only their commands changed (a new code route such as
+    // <dataRoot>/current): replace each group where it stands, keeping the original backup for uninstall.
+    if (Array.isArray(manifest.entries) && manifest.entries.length === entries.length &&
+        manifest.entries.every((entry, i) => entry?.event === entries[i].event && hasGroup(before, entry))) {
+      return rewriteInPlace({ codexHome, dataRoot, target, before, manifest, entries, writeFile });
+    }
 
     throw new Error(
       `a ccmem install recorded in ${manifestPath(dataRoot, 'codex')} does not match what would be written now ` +
@@ -337,6 +343,24 @@ export function installCodex({ codexHome, dataRoot, repoRoot, execPath, writeFil
   // that were added, not a reformatting; the original bytes are in `backup`.
   const diff = lineDiff(beforeText === null ? '' : serialize(before), afterText);
   return { changed: true, diff, backup, hookKeys: hookKeys(target, after, entries) };
+}
+
+function rewriteInPlace({ dataRoot, target, before, manifest, entries, writeFile }) {
+  const after = structuredClone(before);
+  manifest.entries.forEach((entry, i) => {
+    const groups = after.hooks[entry.event];
+    groups[groups.findIndex((candidate) => isDeepStrictEqual(candidate, entry.group))] = entries[i].group;
+  });
+  const afterText = serialize(after);
+  // The manifest first, as in a fresh install: uninstall then still recognises whichever bytes are on disk.
+  writeManifest(dataRoot, 'codex', { ...manifest, entries, installedAt: Date.now() });
+  try {
+    writeFile(target, afterText);
+  } catch (error) {
+    writeManifest(dataRoot, 'codex', manifest);
+    throw new Error(`writing ${target} failed (${error.message}); the previous ccmem hooks are unchanged`);
+  }
+  return { changed: true, diff: lineDiff(serialize(before), afterText), backup: manifest.backup ?? null, hookKeys: hookKeys(target, after, entries) };
 }
 
 export function uninstallCodex({ codexHome, dataRoot }) {

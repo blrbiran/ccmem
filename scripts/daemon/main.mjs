@@ -11,7 +11,7 @@ import {
   checkCodeStaleness,
   checkPendingRestart,
   checkSchemaStaleness,
-  daemonCodeStamp,
+  startupCodeStamp,
   getStartupSchemaVersion,
   scheduleGracefulRestart,
   writeDaemonStartupState
@@ -143,7 +143,7 @@ const startedAt = Date.now();
 const startupVersion = getStartupSchemaVersion(db);
 writeDaemonStartupState(db, startupVersion, process.pid);
 // #581: the code this process loaded, compared on every heartbeat (checkCodeStaleness).
-const startupCodeStamp = daemonCodeStamp();
+const startupCode = startupCodeStamp();
 let codeSeen = null;
 await warmSemanticProvider(db);
 if (loadConfig().hook_service?.enabled === true) {
@@ -167,10 +167,10 @@ timer = setInterval(() => {
   if (!stale.stale) {
     // #581: no schema change, but the code on disk may have moved on; restart onto it once settled and migration-free.
     try {
-      const code = checkCodeStaleness(db, startupCodeStamp, codeSeen);
+      const code = checkCodeStaleness(db, startupCode, codeSeen);
       codeSeen = code.seen;
       if (code.restart) {
-        scheduleGracefulRestart(db, { startup_version: startupVersion, current_version: startupVersion, reason: 'code-changed' }, {
+        scheduleGracefulRestart(db, { startup_version: startupVersion, current_version: startupVersion, reason: code.reason }, {
           pid: process.pid,
           uptimeSec: Math.max(0, Math.floor((Date.now() - startedAt) / 1000)),
           currentTaskId: currentTask?.id ?? null,

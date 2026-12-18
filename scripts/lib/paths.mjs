@@ -11,13 +11,41 @@ import path from 'node:path';
  * drifted apart, so half the processes ran a different embedding provider
  * against the same database and retrieval degraded to lexical in silence.
  *
- * Moving the default (e.g. to ~/.ccmem) means editing this function only.
+ * #695: every other module that needs the default (the plist planner, the eval
+ * tools' production-store guards) asks defaultDataRoot() here, so moving the
+ * default means editing this file plus a data migration.
  */
+export function defaultDataRoot(home = os.homedir()) {
+  return path.join(home, '.claude', 'ccmem');
+}
+
 export function getDataRoot() {
-  return process.env.CCMEM_DATA_ROOT ?? path.join(os.homedir(), '.claude', 'ccmem');
+  return process.env.CCMEM_DATA_ROOT ?? defaultDataRoot();
 }
 
 /** The config file that belongs to the store at getDataRoot(). */
 export function getConfigPath() {
   return path.join(getDataRoot(), 'config.json');
+}
+
+/**
+ * #686: the stable code route. Every installed surface names a path under this link; `release use` and `rollback`
+ * move only it (spec 2026-12-18-current-link-install-design.md).
+ */
+export function getCurrentLink(dataRoot = getDataRoot()) {
+  return path.join(dataRoot, 'current');
+}
+
+/** The rollback edge: the target `current` had before the last switch. */
+export function getPreviousLink(dataRoot = getDataRoot()) {
+  return path.join(dataRoot, 'previous');
+}
+
+/** Offline evaluation bundles (scripts/analysis/eval-corpus.mjs); CCMEM_EVAL_DIR redirects. */
+export function defaultEvalDir(home = os.homedir()) {
+  return path.join(home, '.claude', 'ccmem-eval');
+}
+
+export function getEvalDir() {
+  return process.env.CCMEM_EVAL_DIR ?? defaultEvalDir();
 }

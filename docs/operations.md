@@ -238,6 +238,25 @@ notice when the log is over 10 MiB; it never rotates automatically.
 
 `ccmem admin daemon status` may show `running=none`. That is normal when the daemon is alive but currently idle.
 
+## Code route and releases
+
+Every install (`ccmem install claude|codex|omp|pi`, `ccmem admin daemon install`) writes paths under one link,
+`<data root>/current`. The first install creates it pointing at the checkout it runs from (dev mode: a `git pull`
+changes the running code, as before). To run a fixed snapshot instead:
+
+```bash
+ccmem admin release build --label <name>     # snapshot into <data root>/releases/<id>
+ccmem admin release use <id> [--restart]     # move current to it; previous keeps the old target
+ccmem admin release rollback [--restart]     # swap current and previous (a second rollback returns)
+ccmem admin release status [--json]          # current/previous, how each install routes, what the daemon loaded
+```
+
+A switch renames one link; no install file changes. New hook and CLI processes use the new tree at once; long-running
+agent sessions keep their loaded extension until they restart. Without `--restart` the daemon notices the switch and
+restarts onto it by itself; with it, the command reloads the job and waits until the daemon reports the new tree. A
+release that needs a migration the store has not had refuses `--restart`: switch, run `ccmem admin migrate`, and the
+daemon follows. A release older than the store's schema is refused.
+
 ## Database upgrades
 
 On a fresh install, ccmem initializes its empty database. After updating an

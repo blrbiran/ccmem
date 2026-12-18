@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { cmdAdminTasksPrune, TASKS_PRUNE_USAGE } from './lib/admin/tasks-prune.mjs';
 import { cmdAdminAlias } from './lib/admin/alias.mjs';
@@ -7,8 +8,9 @@ import { cmdAdminDiagnose, cmdDiagnoseCost, cmdDiagnoseFeedback } from './lib/ad
 import { cmdAdminLlm, formatLlmStatus } from './lib/admin/llm.mjs';
 import { cmdRecallReport, formatRecallReport, RECALL_REPORT_USAGE } from './lib/admin/recall-report.mjs';
 import { cmdDbStats, DB_STATS_USAGE, formatDbStats } from './lib/admin/db-stats.mjs';
-import { cmdAdminReleaseBuild, cmdAdminReleaseList, cmdAdminReleaseShow, cmdAdminReleaseUse, cmdAdminReleaseRollback, cmdAdminStoreBackup, isCanonicalReleaseId, RELEASE_USAGE } from './lib/admin/release.mjs';
-import { cmdAdminReleaseInspect, formatReleaseInspect, RELEASE_INSPECT_USAGE } from './lib/admin/release-inspect.mjs';
+import { cmdAdminReleaseBuild, cmdAdminReleaseList, cmdAdminReleaseShow, cmdAdminReleaseStatus, cmdAdminReleaseUse, cmdAdminReleaseRollback, cmdAdminStoreBackup, formatReleaseStatus, RELEASE_USAGE } from './lib/admin/release.mjs';
+import { ensureCurrentLink } from './lib/install/current.mjs';
+import { installClaude } from './lib/install/surfaces.mjs';
 import { cmdRetrievalCheck } from './lib/admin/retrieval-check.mjs';
 import { applyLegacySchemaRepair, parseRepairLegacySchemaArgs, previewLegacySchemaRepair } from './lib/admin/repair-legacy-schema.mjs';
 import { candidateLine, lexicalLine, shadowOrLine } from './lib/admin/retrievalReadouts.mjs';
@@ -30,14 +32,14 @@ import { cmdRevert } from './lib/cmd/revert.mjs';
 import { cmdSave } from './lib/cmd/save.mjs';
 import { cmdShow } from './lib/cmd/show.mjs';
 import { cmdStats } from './lib/cmd/stats.mjs';
-import { getCodexHome, installCodex, REPO_ROOT, uninstallCodex } from './lib/install/codex.mjs';
+import { getCodexHome, installCodex, uninstallCodex } from './lib/install/codex.mjs';
 import { getOmpAgentDir, installOmp, uninstallOmp } from './lib/install/omp.mjs';
 import { getPiAgentDir, installPi, uninstallPi } from './lib/install/pi.mjs';
 import { sharedLoaderConflict, sharedLoaderMessage } from './lib/install/shared-dir.mjs';
 import { resolveHookNodePath } from './lib/install/node-path.mjs';
 import { ConfigError, loadConfig } from './lib/config.mjs';
 import { parseMemoryId } from './lib/memory-id.mjs';
-import { getDataRoot } from './lib/paths.mjs';
+import { getCurrentLink, getDataRoot } from './lib/paths.mjs';
 import { resolveProjectKey } from './lib/project-key.mjs';
 
 let db = null;
@@ -130,8 +132,10 @@ function printHelp() {
     '  stats [--json|--buckets]\n' +
     '  promote <id> [--global]\n' +
     '  resurrect [--quarantined|--alerts|--revalidation|--contradictions|--promote-candidates] [--all]\n' +
+    '  install claude [--bin-link <path>]  link the Claude plugin and the ccmem CLI to <data root>/current\n' +
     '  install <codex|omp|pi>  add the ccmem hooks (codex) or extension (omp, pi) to the agent (backs up, shows the diff)\n' +
     '  uninstall <codex|omp|pi> remove exactly what install added\n' +
+    '  (every install routes through <data root>/current; `admin release use|rollback` switch only that link)\n' +
     '\nSomething not working? Run `ccmem admin diagnose` first: it checks the database, the daemon, the agent installs and hook coverage.\n'
   );
 }
@@ -420,8 +424,8 @@ if (verb === 'admin' && args[0] === 'daemon' && DAEMON_VERBS.includes(args[1]) &
 }
 
 // #644 S11-2: admin release <build|list|show|use|rollback> and admin store backup. An unknown subverb is an input error,
-// not a crash. #686 adds read-only `inspect`.
-const RELEASE_VERBS = ['build', 'list', 'show', 'use', 'rollback', 'inspect'];
+// not a crash. #686: read-only `status` (routes of every installed surface).
+const RELEASE_VERBS = ['build', 'list', 'show', 'use', 'rollback', 'status'];
 if (verb === 'admin' && args[0] === 'release' && (args[1] == null || args[1] === '--help' || args[1] === '-h')) {
   process.stdout.write(`usage: ${RELEASE_USAGE}\n`);
   process.exit(0);
@@ -430,7 +434,7 @@ if (verb === 'admin' && args[0] === 'release' && !RELEASE_VERBS.includes(args[1]
   process.stderr.write(`ccmem: unknown admin release verb: ${args[1]}\nusage: ${RELEASE_USAGE}\n`);
   process.exit(64);
 }
-if (verb === 'admin' && args[0] === 'release' && (args[1] === 'show' || args[1] === 'use' || args[1] === 'inspect') && args[2] == null) {
+if (verb === 'admin' && args[0] === 'release' && (args[1] === 'show' || args[1] === 'use') && args[2] == null) {
   process.stderr.write(`ccmem: admin release ${args[1]} needs an id\nusage: ${RELEASE_USAGE}\n`);
   process.exit(64);
 }
@@ -514,9 +518,9 @@ if (args.includes('--help') || args.includes('-h')) {
 }
 
 // Agents the install/uninstall verbs know; each has its own installer module.
-const INSTALL_TARGETS = ['codex', 'omp', 'pi'];
+const INSTALL_TARGETS = ['claude', 'codex', 'omp', 'pi'];
 
-if ((verb === 'install' || verb === 'uninstall') && !INSTALL_TARGETS.includes(args[0])) {
+if ((verb === 'install' || verb === 'uninstall') && (!INSTALL_TARGETS.includes(args[0]) || (verb === 'uninstall' && args[0] === 'claude'))) {
   printHelp();
   process.exit(64);
 }
@@ -871,11 +875,34 @@ process.stdout.on('error', (error) => {
   throw error;
 });
 
+// #686: installs name <dataRoot>/current, never this checkout's path, so a release switch never rewrites them.
+function installRoot() {
+  const ensured = ensureCurrentLink();
+  process.stdout.write(`ccmem: code route ${ensured.link} -> ${ensured.target}${ensured.created ? ' (created)' : ''}\n`);
+  return ensured.link;
+}
+
 try {
-  if (verb === 'install' && args[0] === 'codex') {
+  if (verb === 'install' && args[0] === 'claude') {
+    const extra = args.slice(1).filter((arg, i, all) => !(arg === '--bin-link' || all[i - 1] === '--bin-link'));
+    const binLink = getOptionValue('--bin-link');
+    if (extra.length || (args.includes('--bin-link') && !binLink)) {
+      process.stderr.write('usage: ccmem install claude [--bin-link <path>]\n');
+      process.exit(64);
+    }
+    try {
+      const result = installClaude(binLink ? { binLink: path.resolve(binLink) } : {});
+      process.stdout.write(`ccmem: code route ${result.current.link} -> ${result.current.target}${result.current.created ? ' (created)' : ''}\n`);
+      for (const link of result.links) process.stdout.write(`ccmem: ${link.name} ${link.path} -> ${link.target}${link.changed ? '' : ' (unchanged)'}\n`);
+      process.stdout.write('Claude Code picks the plugin up in new sessions.\n');
+    } catch (error) {
+      process.stderr.write(`ccmem: ${error.message}\n`);
+      process.exitCode = 1;
+    }
+  } else if (verb === 'install' && args[0] === 'codex') {
     let result;
     try {
-      result = installCodex({ codexHome: getCodexHome(), dataRoot: getDataRoot(), repoRoot: REPO_ROOT, execPath: installNodePath() });
+      result = installCodex({ codexHome: getCodexHome(), dataRoot: getDataRoot(), repoRoot: installRoot(), execPath: installNodePath() });
     } catch (error) {
       process.stderr.write(`ccmem: ${error.message}\n`);
       process.exitCode = 1;
@@ -930,7 +957,7 @@ try {
     try {
       const conflict = sharedLoaderConflict('omp', agentDir, getDataRoot());
       if (conflict) throw new Error(sharedLoaderMessage(agentDir, conflict));
-      result = installOmp({ agentDir, dataRoot: getDataRoot(), repoRoot: REPO_ROOT, execPath: installNodePath() });
+      result = installOmp({ agentDir, dataRoot: getDataRoot(), repoRoot: installRoot(), execPath: installNodePath() });
     } catch (error) {
       process.stderr.write(`ccmem: ${error.message}\n`);
       process.exitCode = 1;
@@ -975,7 +1002,7 @@ try {
     try {
       const conflict = sharedLoaderConflict('pi', agentDir, getDataRoot());
       if (conflict) throw new Error(sharedLoaderMessage(agentDir, conflict));
-      result = installPi({ agentDir, dataRoot: getDataRoot(), repoRoot: REPO_ROOT, execPath: installNodePath() });
+      result = installPi({ agentDir, dataRoot: getDataRoot(), repoRoot: installRoot(), execPath: installNodePath() });
     } catch (error) {
       process.stderr.write(`ccmem: ${error.message}\n`);
       process.exitCode = 1;
@@ -1697,42 +1724,18 @@ try {
       }
       if (result.mismatched !== undefined && result.mismatched.length !== 0) process.exitCode = 1;
     }
-  } else if (verb === 'admin' && args[0] === 'release' && args[1] === 'inspect') {
-    // #686: one positional id and an optional --json; no third positional, no other flag. Read-only: no DB, no launchctl.
-    const rest = args.slice(2);
-    const id = rest.find((arg) => !arg.startsWith('--'));
-    const allowed = rest.length >= 1 && rest.length <= 2 && rest.filter((arg) => arg !== '--json').length === 1 &&
-      id === rest[0] && isCanonicalReleaseId(id);
-    if (!allowed) {
-      process.stderr.write(`ccmem: admin release inspect takes <id> [--json]\nusage: ${RELEASE_INSPECT_USAGE}\n`);
-      process.exit(64);
-    }
-    let report;
-    try {
-      report = await cmdAdminReleaseInspect(id);
-    } catch (error) {
-      // A release root the store does not own (or a lookup error) is a top-level inspection refusal: a fixed code f
-      // the operator, never a filesystem message or path.
-      process.stderr.write(`ccmem: ${error.code === 'release-inspect-refused' ? 'release-inspect-refused' : error.message}\n`);
-      process.exit(1);
-    }
-    process.stdout.write(args.includes('--json') ? `${JSON.stringify(report, null, 2)}\n` : formatReleaseInspect(report));
-    if (report.candidate.integrity !== 'verified') process.exitCode = 1;
+  } else if (verb === 'admin' && args[0] === 'release' && args[1] === 'status') {
+    const report = await cmdAdminReleaseStatus();
+    process.stdout.write(args.includes('--json') ? `${JSON.stringify(report, null, 2)}\n` : formatReleaseStatus(report));
   } else if (verb === 'admin' && args[0] === 'release' && (args[1] === 'use' || args[1] === 'rollback')) {
     const restart = args.includes('--restart');
-    if (args[1] === 'use') {
-      const result = await cmdAdminReleaseUse(args[2], { restart });
-      if (result.alreadySelected) {
-        process.stdout.write(`ccmem: release ${result.id} already selected on disk; rollback unchanged${result.restarted ? '; reload requested' : ''}; running state unknown\n`);
-      } else {
-        process.stdout.write(`ccmem: release ${result.id} in use (plugin -> ${result.plugin}, bin -> ${result.bin}, plist ${result.plist}${result.restarted ? ', restarted' : ''})\n`);
-      }
-      if (!result.restarted) process.stdout.write(`ccmem: reload the daemon with: launchctl bootout gui/$(id -u) ${result.plist} && launchctl bootstrap gui/$(id -u) ${result.plist}\n`);
-    } else {
-      const result = await cmdAdminReleaseRollback({ restart });
-      process.stdout.write(`ccmem: previous deployment restored (plugin -> ${result.restored.plugin ?? 'absent'}, bin -> ${result.restored.bin ?? 'absent'}${result.restarted ? ', restarted' : ''})\n`);
-      if (!result.restarted) process.stdout.write(`ccmem: reload the daemon with: launchctl bootout gui/$(id -u) ${result.restored.plist} && launchctl bootstrap gui/$(id -u) ${result.restored.plist}\n`);
-    }
+    const result = args[1] === 'use' ? await cmdAdminReleaseUse(args[2], { restart }) : await cmdAdminReleaseRollback({ restart });
+    if (result.alreadySelected) process.stdout.write(`ccmem: release ${result.id} is already current; rollback edge unchanged\n`);
+    else if (args[1] === 'use') process.stdout.write(`ccmem: ${result.current} -> release ${result.id} (rollback returns to ${result.previous})\n`);
+    else process.stdout.write(`ccmem: ${getCurrentLink()} -> ${result.restored} (rollback again returns to ${result.previous})\n`);
+    if (result.migrationPending) process.stdout.write(`ccmem: this code needs ${result.migrationPending} migration(s): run \`ccmem admin migrate\`; the daemon moves over by itself after it\n`);
+    else if (result.restarted) process.stdout.write(`ccmem: daemon pid ${result.pid} loaded it\n`);
+    else process.stdout.write('ccmem: new hook and CLI processes use it now; the daemon restarts onto it by itself (or pass --restart to wait for it)\n');
   } else if (verb === 'admin' && args[0] === 'store' && args[1] === 'backup') {
     const result = await cmdAdminStoreBackup(getDb(), { dbPath: getDbPath() });
     process.stdout.write(`ccmem: store backup ${result.path} (${result.bytes} bytes)\n`);
@@ -2408,17 +2411,10 @@ try {
   // #525: an unexpected error printed a bare Node stack trace. Say what failed and where to look; the stack only on
   // request (CCMEM_DEBUG=1).
   const message = error?.message ?? String(error);
-  const releaseMutation = verb === 'admin' && args[0] === 'release' && ['use', 'rollback'].includes(args[1]);
-  if (releaseMutation && message === 'release-selection-pending') {
-    process.stderr.write(`ccmem: ${message}: ensure no release operation is active; preserve release-state.json.next, the selection receipt and backups for reconciliation in the same data root.\n`);
-  } else if (releaseMutation && message === 'release-selection-pending-unreadable') {
-    process.stderr.write(`ccmem: ${message}: check access to the selected data root; preserve any release-state.json.next, selection receipt and backups.\n`);
-  } else {
-    process.stderr.write(`ccmem: ${message}\n`);
-    // A config error names the file and the fault, and diagnose reads the same config, so it would only repeat it.
-    if (!(error instanceof ConfigError)) {
-      process.stderr.write('ccmem: run `ccmem admin diagnose` to check the database, the daemon and the installs (CCMEM_DEBUG=1 shows the stack)\n');
-    }
+  process.stderr.write(`ccmem: ${message}\n`);
+  // A config error names the file and the fault, and diagnose reads the same config, so it would only repeat it.
+  if (!(error instanceof ConfigError)) {
+    process.stderr.write('ccmem: run `ccmem admin diagnose` to check the database, the daemon and the installs (CCMEM_DEBUG=1 shows the stack)\n');
   }
   if (process.env.CCMEM_DEBUG === '1' && error?.stack) process.stderr.write(`${error.stack}\n`);
   process.exitCode = 1;

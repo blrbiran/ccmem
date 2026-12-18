@@ -12,7 +12,9 @@ import { EXTRACTION_SKIP_PREFIX, LEGACY_EXTRACTION_SKIP_SUFFIX } from '../task-r
 import { QUEUE_OVERDUE_MS } from './cron.mjs';
 import { lastWakeAt } from '../../daemon/wake.mjs';
 import { DB_BUSY_TIMEOUT_MS, getDataRoot, latestMigrationVersion } from '../db.mjs';
-import { daemonCodeStamp } from '../../daemon/self-restart.mjs';
+import { daemonCodeStamp, liveCodeRoot } from '../../daemon/self-restart.mjs';
+import { defaultDataRoot, getCurrentLink } from '../paths.mjs';
+import { ensureCurrentLink } from '../install/current.mjs';
 import {
   ALL_CLASSIFIED_KEYS,
   classifyKey,
@@ -26,6 +28,18 @@ import {
 } from './plist-drift.mjs';
 
 const DAEMON_MAIN = fileURLToPath(new URL('../../daemon/main.mjs', import.meta.url));
+
+// #686: the daemon entry every launcher names. Through `<dataRoot>/current` once an install created it, so a release
+// switch never rewrites the plist; this module's own (real) path only before that.
+function daemonMain() {
+  const link = getCurrentLink();
+  try {
+    if (lstatSync(link).isSymbolicLink()) return path.join(link, 'scripts', 'daemon', 'main.mjs');
+  } catch {
+    // absent: not installed through current yet
+  }
+  return DAEMON_MAIN;
+}
 // launchd 对 KeepAlive job 的默认节流是 10s；把一个每 30s 就崩一次、每次都往
 // daemon.err.log 追加一段 MODULE_NOT_FOUND 的进程改成每分钟一次，是这一侧
 // 唯一不需要代码判断的减速手段。crash-guard 在 daemon 进程里另有硬上限。
@@ -301,7 +315,7 @@ function resolveInstallNodePath(baseEnv = process.env, cfg = loadConfig()) {
 export { resolveInstallNodePath };
 
 function buildLaunchdProgramArguments(nodePath) {
-  return [nodePath, ...DAEMON_LAUNCH_FLAGS, DAEMON_MAIN];
+  return [nodePath, ...DAEMON_LAUNCH_FLAGS, daemonMain()];
 }
 
 function renderProgramArguments(args) {
@@ -367,7 +381,7 @@ function renderFallbackWrapper(nodePath, outPath, errPath) {
   return `#!/bin/sh
 # ccmem daemon wrapper (container fallback) — auto-generated, do not edit
 while true; do
-  "${nodePath}" --no-warnings --experimental-sqlite "${DAEMON_MAIN}" >> "${outPath}" 2>> "${errPath}"
+  "${nodePath}" --no-warnings --experimental-sqlite "${daemonMain()}" >> "${outPath}" 2>> "${errPath}"
   sleep 10
 done
 `;
@@ -397,7 +411,7 @@ function shouldUseContainerFallback(reason) {
 }
 
 function spawnDetachedDaemon(nodePath = process.execPath) {
-  const child = spawn(nodePath, ['--no-warnings', '--experimental-sqlite', DAEMON_MAIN], {
+  const child = spawn(nodePath, ['--no-warnings', '--experimental-sqlite', daemonMain()], {
     detached: true,
     stdio: 'ignore',
     env: buildSpawnDaemonEnv()
@@ -812,7 +826,7 @@ function planInstalledPlist(text) {
 
   const oldEnv = parsed.env;
   const accountHome = os.userInfo().homedir;
-  const dataRoot = oldEnv.CCMEM_DATA_ROOT ?? path.join(accountHome, '.claude', 'ccmem');
+  const dataRoot = oldEnv.CCMEM_DATA_ROOT ?? defaultDataRoot(accountHome);
   const configPath = oldEnv.CCMEM_CONFIG_PATH ? path.resolve('/', oldEnv.CCMEM_CONFIG_PATH) : null;
   const defaultPath = path.resolve('/', dataRoot, 'config.json');
   let cfg = DEFAULT_CONFIG;
@@ -939,7 +953,7 @@ export function findMissingProgramFiles(programArgs) {
 function programMissingReason(missing) {
   const currentRepo = path.dirname(path.dirname(DAEMON_MAIN));
   const names = missing.map((candidate) => `\`${candidate}\``).join(', ');
-  return `ProgramArguments names ${names}, which ${missing.length === 1 ? 'does not' : 'do not'} exist; if the installed nvm node was removed or the ccmem repository moved, run \`ccmem admin daemon install\` from the current checkout (${currentRepo})`;
+  return `ProgramArguments names ${names}, which ${missing.length === 1 ? 'does not' : 'do not'} exist; if the installed nvm node was removed, the ccmem repository moved or ${getCurrentLink()} is dangling, run \`ccmem admin daemon install\` from the current checkout (${currentRepo})`;
 }
 
 function installedProgramArguments() {
@@ -1011,9 +1025,11 @@ function loadRunningTask(db) {
  * Pure so the unit test feeds it stamps without a database.
  */
 export function describeCodeFreshness({ recorded, current, startupSchema, latestMigration }) {
-  const codeStale = recorded == null || current == null || recorded.mtime_ms !== current.mtime_ms || recorded.size !== current.size
+  // #686: a daemon started through <dataRoot>/current is stale once current names another tree.
+  const rootChanged = recorded?.root != null && current?.root != null && recorded.root !== current.root;
+  const codeStale = recorded == null || current == null || rootChanged || recorded.mtime_ms !== current.mtime_ms || recorded.size !== current.size
     || (recorded.files ?? null) !== (current.files ?? null);
-  const codeReason = recorded == null ? 'unknown-startup-stamp' : (codeStale ? 'code-changed' : null);
+  const codeReason = recorded == null ? 'unknown-startup-stamp' : current == null ? 'current-unresolvable' : rootChanged ? 'code-root-changed' : (codeStale ? 'code-changed' : null);
 
   // If we cannot read the running schema we must NOT guess stale: an operator would then be
   // sent to a migration that may not be needed. The daemon writes this key on every startup,
@@ -1044,9 +1060,10 @@ function loadDaemonStatus(db, lock = readDaemonLock(db)) {
   } catch {
     recordedStamp = null;
   }
+  const liveRoot = liveCodeRoot(recordedStamp);
   const freshness = describeCodeFreshness({
     recorded: recordedStamp,
-    current: daemonCodeStamp(),
+    current: liveRoot === null ? null : daemonCodeStamp(liveRoot),
     startupSchema: Number.isFinite(startupSchemaVersion) ? startupSchemaVersion : null,
     latestMigration: latestMigrationVersion()
   });
@@ -1202,6 +1219,12 @@ async function installDaemon(db) {
     return { status: 'install_failed', plist_path: plistPath, reason: `cannot replace daemon plist (${error.code}); expected a readable regular plist file` };
   }
   const baseline = original?.target;
+  // #686: the plist names <dataRoot>/current, which must exist before the plan renders it.
+  try {
+    ensureCurrentLink();
+  } catch (error) {
+    return { status: 'install_failed', plist_path: plistPath, reason: error.message };
+  }
   const plan = planPlist();
   const { daemonEnv, cfg, warnings, path_dropped } = plan;
   const claudeCommand = daemonEnv.CCMEM_CLAUDE_P_COMMAND;
@@ -1486,7 +1509,7 @@ function installedPlistContext() {
   const programArgs = parseProgramArguments(parts.programArgs);
   if (!parsed.ok) return { programArgs, refusal: 'cannot read the installed daemon plist environment; run `ccmem admin daemon install` to replace it' };
   const env = parsed.env;
-  const served = path.resolve('/', env.CCMEM_DATA_ROOT ?? path.join(env.HOME ?? os.userInfo().homedir, '.claude', 'ccmem'));
+  const served = path.resolve('/', env.CCMEM_DATA_ROOT ?? defaultDataRoot(env.HOME ?? os.userInfo().homedir));
   const here = path.resolve(getDataRoot());
   const canonical = (root) => existsSync(root) ? realpathSync(root) : root;
   try {

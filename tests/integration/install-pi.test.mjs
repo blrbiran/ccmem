@@ -106,7 +106,7 @@ test('ccmem install pi prints the directory and the diff; uninstall undoes it', 
   assert.equal(installed.status, 0, installed.stderr);
   assert.ok(installed.stdout.includes(`pi agent directory ${dirs.agentDir} `), installed.stdout);
   assert.match(installed.stdout, /^\+ export default createCcmemPiExtension/m);
-  assert.equal(readFileSync(dirs.target, 'utf8'), piLoaderSource({ repoRoot: ROOT, execPath: NODE }));
+  assert.equal(readFileSync(dirs.target, 'utf8'), piLoaderSource({ repoRoot: path.join(dirs.dataRoot, 'current'), execPath: NODE }));
   assert.match(run('install', 'pi').stdout, /already installed; nothing changed/);
   const removed = run('uninstall', 'pi');
   assert.equal(removed.status, 0, removed.stderr);

@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadConfig } from './config.mjs';
 import { getDataRoot } from './paths.mjs';
 
@@ -90,20 +90,49 @@ function pruneMigrationBackups(dbPath = getDbPath(), maxKeep = Number(loadConfig
   }
 
   const backups = listMigrationBackups(dbPath);
+  removeOrphanBackupSidecars(dbPath);
   if (backups.length <= maxKeep) return;
   let kept = 0;
   for (const backup of backups) {
     if (!validMigrationBackup(backup.path)) continue;
     if (kept < maxKeep) kept += 1;
-    else rmSync(backup.path, { force: true });
+    else removeBackupWithSidecars(backup.path);
   }
+}
+
+const BACKUP_SIDECAR_SUFFIXES = ['-wal', '-shm', '-journal'];
+
+// #662: a backup's -wal/-shm/-journal belong to it; rotating the main file alone strands them.
+function removeBackupWithSidecars(backupPath) {
+  rmSync(backupPath, { force: true });
+  for (const suffix of BACKUP_SIDECAR_SUFFIXES) rmSync(`${backupPath}${suffix}`, { force: true });
+}
+
+// Sidecars of a rotated numeric backup whose main file is already gone. Hand-named backups are never matched.
+function removeOrphanBackupSidecars(dbPath) {
+  const dir = path.dirname(dbPath);
+  const base = path.basename(dbPath);
+  if (!existsSync(dir)) return;
+  const names = new Set(readdirSync(dir));
+  for (const file of names) {
+    const suffix = BACKUP_SIDECAR_SUFFIXES.find((s) => file.endsWith(s));
+    if (!suffix) continue;
+    const main = file.slice(0, -suffix.length);
+    if (isMigrationBackupName(main, base) && !names.has(main)) rmSync(path.join(dir, file), { force: true });
+  }
+}
+
+// immutable=1: verifying a backup must not create -wal/-shm beside it. A plain read-only open of a
+// WAL-header file (e.g. a hand `cp` of global.db) creates both and cannot remove them on close (#662).
+function openBackupForVerification(filePath) {
+  return new DatabaseSync(`${pathToFileURL(path.resolve(filePath)).href}?mode=ro&immutable=1`);
 }
 
 function validMigrationBackup(filePath) {
   let db;
   try {
     if (!lstatSync(filePath).isFile()) return false;
-    db = new DatabaseSync(filePath, { readOnly: true });
+    db = openBackupForVerification(filePath);
     return db.prepare('PRAGMA integrity_check').get().integrity_check === 'ok';
   } catch {
     return false;

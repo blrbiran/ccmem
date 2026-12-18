@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, linkSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -135,4 +135,31 @@ test('corrupt newest names do not keep older valid backups from rotating', () =>
   pruneMigrationBackups(dbPath, 5);
   assert.deepEqual(listMigrationBackups(dbPath).filter((backup) => backup.ts < 100).map((backup) => backup.ts), [7, 6, 5, 4, 3]);
   assert.equal(listMigrationBackups(dbPath).filter((backup) => backup.ts >= 100).length, 16);
+}));
+
+function walHeaderBackup(file) {
+  const db = new DatabaseSync(file);
+  db.exec('PRAGMA journal_mode=WAL; CREATE TABLE sample(value INTEGER); INSERT INTO sample VALUES (1);');
+  db.close();
+}
+
+// #662: a hand `cp` of a WAL-mode global.db keeps the WAL header; a plain read-only open creates -wal/-shm and leaves them.
+test('verifying rotation candidates leaves no -wal/-shm beside a WAL-header backup', () => withRoot((root, dbPath) => {
+  for (let i = 1; i <= 3; i += 1) walHeaderBackup(path.join(root, `global.db.bak.${i}`));
+  pruneMigrationBackups(dbPath, 2);
+  assert.deepEqual(readdirSync(root).sort(), ['global.db.bak.2', 'global.db.bak.3']);
+}));
+
+test('rotation deletes a backup together with its -wal/-shm/-journal and sweeps orphaned numeric sidecars only', () => withRoot((root, dbPath) => {
+  for (let i = 1; i <= 2; i += 1) {
+    const backup = new DatabaseSync(path.join(root, `global.db.bak.${i}`));
+    backup.exec('CREATE TABLE sample(value INTEGER)');
+    backup.close();
+  }
+  for (const suffix of ['-wal', '-shm', '-journal']) writeFileSync(path.join(root, `global.db.bak.1${suffix}`), '');
+  writeFileSync(path.join(root, 'global.db.bak.9-shm'), '');
+  writeFileSync(path.join(root, 'global.db.bak-manual-before-x-wal'), 'hand');
+  writeFileSync(path.join(root, 'global.db.bak-manual-before-x'), 'hand');
+  pruneMigrationBackups(dbPath, 1);
+  assert.deepEqual(readdirSync(root).sort(), ['global.db.bak-manual-before-x', 'global.db.bak-manual-before-x-wal', 'global.db.bak.2']);
 }));

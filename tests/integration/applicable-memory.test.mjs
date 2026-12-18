@@ -92,6 +92,9 @@ test('replacement shares a plain task decision with offline replay but excludes 
   replacementConfig(f);
   const cases = [
     {id:'plain',prompt:'Amber semaphore read order',required:['rule']},
+    // 2026-12-18 eval (hook-20261218, 60 cases): every multi-line prompt (15) returned nothing, because only a single
+    // prose line was a cue. Mutation: back to `proseLines === 1` -> this case is empty, red.
+    {id:'multiline',prompt:'We hit this again after the merge.\nAmber semaphore read order',required:['rule']},
     {id:'quoted',prompt:'"Inspect amber semaphore"',empty:true},
     {id:'continue',prompt:'继续',priorPrompt:'Inspect amber semaphore',empty:true}
   ];
@@ -102,7 +105,7 @@ test('replacement shares a plain task decision with offline replay but excludes 
     assert.equal(runTurn(f,item.prompt).file.includes(memo),!item.empty,item.id);
   }
   const result = json(f.run(cli,['eval','replay','--bundle',bundle,'--json']));
-  assert.deepEqual(result.cases.map(item=>item.returned),[['rule'],[],[]]);
+  assert.deepEqual(result.cases.map(item=>item.returned),[['rule'],['rule'],[],[]]);
 });
 
 test('a saturated replacement drops the preceding dynamic selection and names unavailable', t => {

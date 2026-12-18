@@ -40,7 +40,6 @@ function taskClauses(text, forRun, replacement) {
   // Cheap reject before UTF-8 measurement of a potentially huge TUI paste.
   if (text.length > TASK_QUERY_MAX_BYTES || Buffer.byteLength(text) > TASK_QUERY_MAX_BYTES) return null;
   const actions = new Set();
-  let proseLines = 0;
   let fence = '';
   let first = '';
   let last = '';
@@ -69,11 +68,12 @@ function taskClauses(text, forRun, replacement) {
     } else {
       if (!first) first = line;
       last = line;
-      proseLines++;
     }
   }
-  const fallback = forRun && first ? [[...new Set([first, last])].join('\n')]
-    : replacement && proseLines === 1 ? [first] : [];
+  // Without an explicit action, the cue is the first and last prose line -- where a request is usually stated -- for an
+  // Orca run and for interactive replacement alike. Replacement used to accept a single prose line only, so every
+  // multi-line prompt selected nothing (2026-12-18 eval: 15 of 15 multi-line hook cases empty).
+  const fallback = (forRun || replacement) && first ? [[...new Set([first, last])].join('\n')] : [];
   const cues = actions.size ? [...actions] : fallback;
   return cues.map(cue => ({
     identifiers: [...new Set((cue.match(codeCue) ?? []).filter(id => id.length <= 80))].slice(0, 4),

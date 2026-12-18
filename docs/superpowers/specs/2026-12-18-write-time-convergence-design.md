@@ -255,3 +255,12 @@ given that day in the coordinating session. The text above is unchanged.
   audit is **not** deleted (§7's deletion waits on this ruling as well as on §6), and shadow records, for every item it
   does not restate, the best same-scope neighbour's cosine and Jaccard (and whether that neighbour was shown) so the
   histogram can be drawn from `converge_shadow` audits.
+
+## Correction 2026-12-19 — §8's tail window no longer holds (transcript cursor, #743)
+
+Written 2026-12-19 by the agent implementing `docs/superpowers/specs/2026-12-18-transcript-cursor-design.md` (rev5), on branch `work/2026-12-19-transcript-cursor`. §8's premise "The 4,000-character tail window (#694 input layer, #704) stays" is false from the cursor's deploy on:
+
+- `summarize_pending` now extracts each byte range of a transcript once, from a per-session cursor (`session_context.observed_byte`), in chunks of up to `summarize.transcript_excerpt_max` = 16,000 conversation characters (user prompts and agent prose only, #746). Consecutive Stops no longer re-extract an overlapping tail, so the same-session restatement §1 measured (55–70 % of near-duplicate neighbours) loses its main source; convergence keeps its role for cross-session restatements and for a replayed chunk (the cursor is at-least-once).
+- Convergence chronology (§3, C6): a `replace` whose target this session's earlier chunk inserted (shown in the `session` lane) is compared by processing time; every other target keeps content time — now the chunk's last entry timestamp rather than the Stop time.
+- The S1 shadow observation week restarts on the cursor's deploy date; S1 data from before it is labelled tail-window input (cursor spec §5).
+- Q4's host-instruction strip (`stripHostInstructions`) is replaced by the cursor spec's single conversation boundary (`conversationText`, #746): `api-request-blob` entries and every closed `<system-reminder>` block are not conversation, which covers the instruction files and all other hook context.

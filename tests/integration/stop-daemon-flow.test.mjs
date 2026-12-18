@@ -20,7 +20,7 @@ const wakePath = path.join(process.env.CCMEM_DATA_ROOT, 'daemon.wake');
 const { touchWakeFile } = await import('../../scripts/daemon/wake.mjs');
 const { dispatchTask } = await import('../../scripts/daemon/dispatch.mjs');
 const { acquireDaemonLock, isDaemonAlive } = await import('../../scripts/daemon/lock.mjs');
-const { mainLoop } = await import('../../scripts/daemon/loop.mjs');
+const { mainLoop, runTask } = await import('../../scripts/daemon/loop.mjs');
 const { handleStop } = await import('../../scripts/handlers/stop.mjs');
 const { openDb } = await import('../../scripts/lib/db.mjs');
 
@@ -1032,6 +1032,13 @@ function summarizeRowsFor(db, sessionId) {
   ).all(sessionId);
 }
 
+// Runs this session's queued row itself: a whole loop tick could pick a cron task the clock made due first.
+async function runQueuedRow(db, sessionId) {
+  const row = summarizeRowsFor(db, sessionId).find((candidate) => candidate.status === 'queued');
+  assert.ok(row, `no queued summarize row for ${sessionId}`);
+  await runTask(db, db.prepare('SELECT * FROM tasks WHERE id = ?').get(row.id), dispatchTask);
+}
+
 async function waitForStatus(db, sessionId, status) {
   const started = Date.now();
   while (!summarizeRowsFor(db, sessionId).some((row) => row.status === status)) {
@@ -1084,7 +1091,7 @@ test('a Stop during a bridge run queues the next row; both runs apply and nothin
 
     writeFileSync(script, recordingSuccessScript(record, 'Follow-up answers are kept separate in reviews'));
     setBridgeCommand(script);
-    await runUntilFirstTask(db);
+    await runQueuedRow(db, sessionId);
   } finally {
     clearClaudeBridgeEnv();
   }
@@ -1125,11 +1132,10 @@ test('a rate-limited run after a Stop is retried on the session\'s one row; a la
   const queued = summarizeRowsFor(db, sessionId).filter((row) => row.status === 'queued');
   assert.deepEqual(queued.map((row) => [row.id, row.scheduled_for]), [[retry.id, retry.scheduled_for]]);
 
-  db.prepare('UPDATE tasks SET scheduled_for = ? WHERE id = ?').run(Date.now() - 1, retry.id);
   writeFileSync(script, recordingSuccessScript(record, 'Bridge retried preference'));
   setBridgeCommand(script);
   try {
-    await runUntilFirstTask(db);
+    await runQueuedRow(db, sessionId);
   } finally {
     clearClaudeBridgeEnv();
   }

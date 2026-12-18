@@ -15,6 +15,10 @@ const hook = fileURLToPath(new URL('../../scripts/hook.mjs', import.meta.url));
 const ranked = ['export','--json','--current-for-run','--query-stdin'];
 const current = 'RIVER_WRITE_364 requires the current bounded writer';
 const head = 'HAZEL_ROUTE_408 uses the existing lookup';
+// Exact evidence whose indexed word text ("amber", "semaphore") is not a token: its bound exceeds its evidence, so
+// with `saturated` below the selector must verify every such row before it can rank them.
+const decoy = `${current} amberx semaphorex`;
+const saturated = 'Investigate RIVER_WRITE_364 amber semaphore';
 
 function isolated(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'applicable-memory-'));
@@ -106,14 +110,14 @@ test('a saturated replacement drops the preceding dynamic selection and names un
   f.seed(current);
   f.db.close();
   replacementConfig(f);
-  assert.ok(runTurn(f,'Investigate RIVER_WRITE_364').file.includes(current));
+  assert.ok(runTurn(f,saturated).file.includes(current));
   const writer = new DatabaseSync(f.path);
   writer.exec('BEGIN');
   const add = writer.prepare("INSERT INTO memories(scope,type,content,source,created_at,updated_at,last_touched_at) VALUES ('global','rule',?,'user_explicit',1,1,1)");
-  for (let i=0;i<257;i++) add.run(`${current} unrelated fixture ${i}`);
+  for (let i=0;i<257;i++) add.run(`${decoy} ${i}`);
   writer.exec('COMMIT');
   writer.close();
-  const answer = runTurn(f,'Investigate RIVER_WRITE_364');
+  const answer = runTurn(f,saturated);
   assert.ok(!answer.file.includes(current));
   assert.match(answer.reply.stderr,/replacement recall unavailable/);
 });
@@ -306,9 +310,9 @@ test('all four shared prompt-hook inputs acquire one exact cue without dropping 
 
 test('a saturated FTS query refuses to report a truncated decision', t => {
   const f=isolated(t);
-  for(let i=0;i<257;i++) f.seed(`${current} ${i}`);
+  for(let i=0;i<257;i++) f.seed(`${decoy} ${i}`);
   f.db.close();
-  const busy=f.run(cli,ranked,'Investigate RIVER_WRITE_364');
+  const busy=f.run(cli,ranked,saturated);
   assert.equal(busy.status,1);
   assert.equal(busy.stdout,'');
   assert.match(busy.stderr,/ccmem-task-memory-unavailable/);
@@ -340,7 +344,7 @@ test('ordinary evidence is a fallback only after a qualified exact miss', t => {
 
 test('an undecidable exact tier does not silently fall through to an ordinary candidate', t => {
   const f = isolated(t);
-  for (let i = 0; i < 257; i += 1) f.seed(`${current} ${i}`);
+  for (let i = 0; i < 257; i += 1) f.seed(`${decoy} ${i}`);
   f.seed('Amber semaphore inspection uses a separate procedure');
   f.db.close();
   const reply = f.run(cli, ranked, 'RIVER_WRITE_364 amber semaphore');
@@ -395,16 +399,42 @@ test('ranked recall admits distinct complete short Han words with and without a 
   }
 });
 
-test('short word recall refuses a large physical store rather than ranking its first rows', t => {
+test('short word recall ranks the whole visible store rather than its first rows', t => {
   const f = isolated(t);
-  f.seed('部署 回滚 前检查上一个制品');
   f.db.exec('BEGIN');
   for (let i = 0; i < 4096; i += 1) f.seed(`Foreign row ${i}`, {scope: 'project', key: 'foreign'});
+  for (let i = 0; i < 300; i += 1) f.seed(`部署 记录 ${i}`);
   f.db.exec('COMMIT');
+  const wanted = f.seed('部署 回滚 前检查上一个制品');
   f.db.close();
-  const result = f.run(cli, ranked, '部署 回滚');
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /ccmem-task-memory-unavailable/);
+  assert.deepEqual(json(f.run(cli, ranked, '部署 回滚')).memories.map(row => row.id), [wanted]);
+});
+
+// #696/#700: on the owner's ~23,000-row store both candidates returned "unavailable" for almost every prompt, because a
+// 256-hit union cap and a 4,096-row store cap were calibrated on small fixtures. This store has the same shape: common
+// words hit thousands of rows, two-character Han terms need the substring scan, and the best rows come last.
+test('a realistic 20,000-row store still decides task recall in both consumers', t => {
+  const f = isolated(t);
+  f.db.exec('BEGIN');
+  for (let i = 0; i < 9000; i += 1) f.seed(`Deployment pipeline note ${i} 部署 记录`);
+  for (let i = 0; i < 8000; i += 1) f.seed(`Deployment pipeline history ${i}`, {scope: 'project', key: 'foreign'});
+  for (let i = 0; i < 3000; i += 1) f.seed(`River gauge reading ${i} RIVER_WRITE_364X`, {scope: 'project', key: 'demo'});
+  const exact = [];
+  for (let i = 0; i < 8; i += 1) exact.push(f.seed(`${current} step ${i}`, {scope: 'project', key: 'demo'}));
+  f.db.exec('COMMIT');
+  const rollback = f.seed('Deployment pipeline rollback requires the previous artifact 部署 回滚');
+  const pick = (text, options) => selectTaskRecall(f.db, text, 'demo', {asOf: 20, ...options})?.map(row => row.id) ?? null;
+  assert.ok(f.db.prepare('SELECT count(*) n FROM memories').get().n >= 20000);
+  // Ordinary evidence: the strongest row is the newest; the rest of the budget is the strongest older rows.
+  const ordinary = pick('Inspect deployment pipeline rollback 部署 回滚', {forRun: true});
+  assert.equal(ordinary?.[0], rollback);
+  assert.equal(ordinary.length, 6);
+  // Two-character Han terms alone: only the row holding both terms has evidence.
+  assert.deepEqual(pick('部署 回滚', {replacement: true, limit: 6}), [rollback]);
+  // Exact evidence beside 3,000 rows that share the identifier's indexed text but not its boundary.
+  assert.deepEqual(pick('Investigate RIVER_WRITE_364', {forRun: true}), exact.slice(0, 6));
+  f.db.close();
+  assert.deepEqual(json(f.run(cli, ranked, '部署 回滚')).memories.map(row => row.id), [rollback]);
 });
 
 test('a same-named plain table does not qualify the short-word lane', t => {
@@ -461,8 +491,8 @@ test('applicable replay distinguishes a qualified empty result from saturation',
   f.db.close();
   const bundle = join(f.cwd, 'refusal.json');
   const base = {version:'ccmem-lexical-fixture-v1', policy:'applicable-v1', asOf:20,
-    memories:Array.from({length:257}, (_, i) => ({id:`row-${i}`, content:`${current} ${i}`}))};
-  const query = {id:'query', projectKey:'project', prompt:'Investigate RIVER_WRITE_364'};
+    memories:Array.from({length:257}, (_, i) => ({id:`row-${i}`, content:`${decoy} ${i}`}))};
+  const query = {id:'query', projectKey:'project', prompt:saturated};
   for (const [label, status] of [['unavailable', 0], ['empty', 1]]) {
     writeFileSync(bundle, JSON.stringify({...base, cases:[{...query, [label]:true}]}), {mode:0o600});
     const result = f.run(cli, ['eval', 'replay', '--bundle', bundle, '--json']);
@@ -621,7 +651,7 @@ test('real applicable replay records compound hits, protected excerpts, and a re
 test('a saturated independent clause is not silently dropped after a proved exact hit', t => {
   const f = isolated(t);
   f.seed(current);
-  for (let i = 0; i < 257; i++) f.seed(`Amber semaphore ${i}`);
+  for (let i = 0; i < 257; i++) f.seed(`Amberx semaphorex ${i}`); // indexed text, never the tokens
   f.db.close();
   const reply = f.run(cli, ranked, 'Investigate RIVER_WRITE_364\nInspect amber semaphore');
   assert.equal(reply.status, 1, reply.stdout);
@@ -651,7 +681,7 @@ test('the selector owns a single read snapshot while another connection commits 
   // Both candidate statements really run in SQLite. Only the moment of the writer's commit is controlled here.
   const reader = { exec: sql => f.db.exec(sql), prepare(sql) {
     const statement = f.db.prepare(sql);
-    if (!sql.includes('FROM main.memories_fts WHERE memories_fts MATCH ? LIMIT ?')) return statement;
+    if (!sql.includes('JOIN main.memories_fts f ON f.memories_fts MATCH term.value')) return statement;
     return {all(...params) {
       if (++searches === 2) writer.prepare("UPDATE memories SET status='superseded' WHERE id=?").run(ordinary);
       return statement.all(...params);
@@ -664,14 +694,14 @@ test('the selector owns a single read snapshot while another connection commits 
   assert.deepEqual(pick(f.db), [exact]);
 });
 
-test('multiple short-Han clauses share one physical fallback probe', t => {
+test('multiple short-Han clauses share one substring scan of the visible store', t => {
   const f = isolated(t);
   t.after(() => f.db.close());
   const release = f.seed('部署 回滚 前检查上一个制品');
   const cache = f.seed('缓存 清理 前检查服务落盘');
   let probes = 0;
   const reader = { exec: sql => f.db.exec(sql), prepare(sql) {
-    if (sql === 'SELECT id FROM main.memories LIMIT ?') probes++;
+    if (sql.includes('instr(m.content, ?)')) probes++;
     return f.db.prepare(sql);
   }};
   const rows = selectTaskRecall(reader, '排查 部署 回滚\n检查 缓存 清理', 'synthetic', {forRun:true,asOf:20});

@@ -381,13 +381,22 @@ function renderRow(row, score = null) {
   };
 }
 
-/** Bounded task candidates, with hard eligibility and evidence before the result cap. */
+/**
+ * Bounded task candidates, with hard eligibility and evidence before the result cap.
+ *
+ * Each clause's ranking (evidence desc, id asc over every visible row) is proved, never guessed from a prefix. The
+ * index gives every row an upper bound on its evidence: a token or identifier can only be present where its text is,
+ * so trigram hits (terms of three or more characters) and one shared substring scan of the visible rows (two-character
+ * Han terms, which trigram cannot index) bound it from above. Rows are verified in bound order and the clause is
+ * decided as soon as no unverified row can still enter its top `limit`. The work bound is the number of rows verified,
+ * not the size of the store (#696/#700: a 4,096-row store cap and a 256-hit union cap returned "unavailable" for
+ * almost every prompt on a 20,000-row store). A clause that cannot be proved within `maxVerified` rows is unavailable.
+ */
 export function selectApplicableMemories(db, {
   projectKey, clauses, forRun, asOf = Date.now(), limit = forRun ? 6 : 1, excludeIds
 }) {
   if (!clauses.length || limit === 0) return [];
-  const maxCandidates = 256;
-  const maxStoreRows = 4096;
+  const maxVerified = 256;
   // The CASE order bounds JSON parsing; do not rely on SQL AND to short-circuit.
   const runTags = `AND CASE
     WHEN m.tags IS NULL THEN 1
@@ -401,63 +410,105 @@ export function selectApplicableMemories(db, {
   db.exec('SAVEPOINT ccmem_applicable_read');
   try {
     if (!hasMaintainedTrigramFts(db)) return null;
-    const indexed = db.prepare('SELECT rowid AS id FROM main.memories_fts WHERE memories_fts MATCH ? LIMIT ?');
+    // The index must be readable even when no clause queries it (two-character Han terms only).
+    db.prepare('SELECT rowid FROM main.memories_fts WHERE memories_fts MATCH ? LIMIT 1').get('"ccmem_index_probe"');
+    const indexed = db.prepare(`SELECT term.key AS term, f.rowid AS id FROM json_each(?) term
+      JOIN main.memories_fts f ON f.memories_fts MATCH term.value`);
     const eligibleIds = db.prepare(`SELECT m.id FROM main.memories m
       WHERE m.id IN (SELECT value FROM json_each(?))
         AND ${currentVisibleMemoryWhere('m')}
         AND octet_length(m.content) <= 8192
-        ${forRun ? runTags : ''}
-      LIMIT ?`);
+        ${forRun ? runTags : ''}`);
     const bodies = db.prepare(`SELECT id,content FROM main.memories
       WHERE id IN (SELECT value FROM json_each(?))`);
-    const asIds = rows => JSON.stringify(rows.map(row => row.id));
-    const qualify = pool => {
-      if (!pool.length) return [];
-      const eligible = eligibleIds.all(asIds(pool), projectKey, asOf, asOf, maxCandidates + 1);
-      return eligible.length > maxCandidates ? null : (eligible.length ? bodies.all(asIds(eligible)) : []);
+    const shortTerms = [...new Set(clauses.flatMap(({words}) => words.filter(isShortHan)))];
+    let shortHits;
+    // One substring scan of the visible rows serves every clause's two-character Han terms.
+    const shortScan = () => {
+      if (shortHits) return shortHits;
+      const rows = db.prepare(`SELECT m.id,m.content FROM main.memories m
+        WHERE ${currentVisibleMemoryWhere('m')}
+          AND (${shortTerms.map(() => 'instr(m.content, ?) > 0').join(' OR ')})`).all(projectKey, asOf, asOf, ...shortTerms);
+      return (shortHits = rows.map(({id, content}) => ({id, terms: new Set(shortTerms.filter(term => content.includes(term)))})));
     };
-    let complete;
-    const completePool = () => {
-      if (complete !== undefined) return complete;
-      // Probe IDs only. A prefix of a large store cannot prove absence or rank.
-      const rows = db.prepare('SELECT id FROM main.memories LIMIT ?').all(maxStoreRows + 1);
-      return (complete = rows.length > maxStoreRows ? null : qualify(rows));
+    // Rows that contain the text of each term: identifier hits from the index, word hits from the index (three or
+    // more characters) and the shared scan (two-character Han). Containing the text bounds the evidence from above.
+    const hitsOf = (identifiers, words) => {
+      const phrases = [...identifiers, ...words.filter(word => !isShortHan(word))];
+      const identifierHits = new Map();
+      const wordHits = new Map();
+      const add = (map, id, n) => map.set(id, (map.get(id) ?? 0) + n);
+      if (phrases.length) {
+        for (const {term, id} of indexed.all(JSON.stringify(phrases.map(term => `"${term.replaceAll('"', '')}"`)))) {
+          add(term < identifiers.length ? identifierHits : wordHits, id, 1);
+        }
+      }
+      const short = words.filter(isShortHan);
+      if (short.length) {
+        for (const {id, terms} of shortScan()) {
+          const n = short.filter(term => terms.has(term)).length;
+          if (n) add(wordHits, id, n);
+        }
+      }
+      return {identifierHits, wordHits};
     };
-    const shortlist = terms => {
-      const match = terms.map(term => `"${term.replaceAll('"', '')}"`).join(' OR ');
-      const rows = indexed.all(match, maxCandidates + 1);
-      return rows.length > maxCandidates ? completePool() : qualify(rows);
-    };
-    const rank = (rows, words, boundaries) => rows?.map(({id, content}) => {
+    const eligible = ids => (ids.length ? eligibleIds.all(JSON.stringify(ids), projectKey, asOf, asOf).map(row => row.id) : []);
+    const evidenceOf = (content, words, boundaries) => {
       const exact = boundaries?.filter(regex => regex.test(content)).length ?? 0;
       const tokens = words.length ? new Set(applicableTokens(content)) : null;
       const lexical = tokens ? words.filter(term => tokens.has(term)).length : 0;
-      return {id, evidence: boundaries ? (exact ? exact * 16 + lexical : 0) : (lexical >= 2 ? lexical : 0)};
-    }).filter(item => item.evidence > 0)
-      .sort((a, b) => b.evidence - a.evidence || a.id - b.id)
-      .map(item => item.id) ?? null;
-    // Determine exact-tier coverage before excluding already delivered rows;
-    // a covered clause must not reopen weaker evidence to fill its slot.
-    const take = ids => (excludeIds?.size ? ids.filter(id => !excludeIds.has(id)) : ids).slice(0, limit);
+      return boundaries ? (exact ? exact * 16 + lexical : 0) : (lexical >= 2 ? lexical : 0);
+    };
+    // Rows with evidence, best first; `covered` also counts excluded rows, so a clause whose exact tier is
+    // already delivered does not reopen weaker evidence to fill its slot. null: not provable within maxVerified.
+    const decide = (bound, words, boundaries) => {
+      const order = [...bound.keys()].sort((a, b) => bound.get(b) - bound.get(a) || a - b);
+      const kept = [];
+      let covered = false;
+      let content;
+      for (let i = 0; i < order.length; i++) {
+        const id = order[i];
+        const kth = kept.length >= limit ? kept[limit - 1] : null;
+        if (kth && (bound.get(id) < kth.evidence || (bound.get(id) === kth.evidence && id > kth.id))) break;
+        if (i >= maxVerified) return null;
+        if (i % 64 === 0) content = new Map(bodies.all(JSON.stringify(order.slice(i, i + 64))).map(row => [row.id, row.content]));
+        const evidence = evidenceOf(content.get(id), words, boundaries);
+        if (!evidence) continue;
+        covered = true;
+        if (excludeIds?.has(id)) continue;
+        let at = kept.length;
+        while (at > 0 && (kept[at - 1].evidence < evidence || (kept[at - 1].evidence === evidence && kept[at - 1].id > id))) at--;
+        kept.splice(at, 0, {id, evidence});
+      }
+      return {covered, ids: kept.slice(0, limit).map(item => item.id)};
+    };
 
     const lanes = [];
     for (const {identifiers, words} of clauses) {
       const exactTerms = identifiers.map(id => id.toLowerCase());
       if (exactTerms.length) {
         const boundaries = exactTerms.map(id => new RegExp(`(?:^|[^A-Z0-9_])${id}(?![A-Z0-9_])`, 'i'));
-        const exact = rank(shortlist(exactTerms), words, boundaries);
+        const {identifierHits, wordHits} = hitsOf(exactTerms, words);
+        // The index holds an identifier's text, not its boundary (`AB_C` inside `AB_CD`). The boundary is one regex
+        // per row, so it is counted exactly before verification rather than spending the verification budget.
+        const bound = new Map();
+        const ids = eligible([...identifierHits.keys()]);
+        for (let i = 0; i < ids.length; i += 512) {
+          for (const {id, content} of bodies.all(JSON.stringify(ids.slice(i, i + 512)))) {
+            const exact = boundaries.filter(regex => regex.test(content)).length;
+            if (exact) bound.set(id, exact * 16 + (wordHits.get(id) ?? 0));
+          }
+        }
+        const exact = decide(bound, words, boundaries);
         if (exact === null) return null;
-        if (exact.length) { lanes.push(take(exact)); continue; }
+        if (exact.covered) { lanes.push(exact.ids); continue; }
       }
       if (words.length < 2) continue; // One term cannot meet the ordinary evidence gate.
-      const longWords = words.filter(word => !isShortHan(word));
-      const needsCompleteStore = words.length - longWords.length >= 2;
-      // Trigram cannot enumerate two-character evidence. Even then a same-shaped
-      // but unreadable persistent index is not qualified.
-      if (needsCompleteStore) indexed.get('"ccmem_index_probe"', 1);
-      const lexical = rank(needsCompleteStore ? completePool() : shortlist(longWords), words);
+      const {wordHits} = hitsOf([], words);
+      const bound = new Map(eligible([...wordHits].filter(([, n]) => n >= 2).map(([id]) => id)).map(id => [id, wordHits.get(id)]));
+      const lexical = decide(bound, words);
       if (lexical === null) return null;
-      lanes.push(take(lexical));
+      lanes.push(lexical.ids);
     }
 
     // The result cap is applied only after every independent clause is decided.

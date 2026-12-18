@@ -752,7 +752,7 @@ test('repaired_copies_accept_future_writes_and_preserve_empty_sequences', async 
   db.prepare(`INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at)
     VALUES (?, 'synthetic/project', 0, 3, 0, 2, ?)`).run(sessionId, now);
   const transcript = path.join(f.dir, `${sessionId}.jsonl`);
-  writeFileSync(transcript, `${JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: 'Keep verification runs unfiltered. '.repeat(10) }] } })}\n${JSON.stringify({ type: 'assistant', message: { content: 'acknowledged' } })}\n`, { mode: 0o600, flag: 'wx' });
+  writeFileSync(transcript, `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Keep verification runs unfiltered. '.repeat(10) }] } })}\n${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'acknowledged' } })}\n`, { mode: 0o600, flag: 'wx' });
   const judgment = JSON.stringify({ synthesized: [{ content: 'A synthetic rule for the repair acceptance test', type: 'rule', scope: 'project', tags: [], learned: 'x' }], used_memory_ids: [memId] });
   const task = JSON.stringify({ session_id: sessionId, transcript_path: transcript, last_message_seq: 2, snapshot_observed_at: now, origin_agent: 'codex', llm_output: judgment });
   db.prepare("INSERT INTO tasks (id, type, payload, scheduled_for, enqueued_at, status) VALUES (100, 'summarize_pending', ?, 1, 1, 'running')").run(task);

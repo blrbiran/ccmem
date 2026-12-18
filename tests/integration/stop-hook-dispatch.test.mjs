@@ -10,7 +10,7 @@ const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url)).replace(/\/$/
 const dataRoot = mkdtempSync(path.join(tmpdir(), 'ccmem-stop-hook-'));
 const transcript = path.join(dataRoot, 'session.jsonl');
 const wakePath = path.join(dataRoot, 'daemon.wake');
-writeFileSync(transcript, '{"type":"user","message":{"content":[{"type":"text","text":"hello"}]}}\n');
+writeFileSync(transcript, '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}\n');
 
 const env = {
   ...process.env,
@@ -270,7 +270,7 @@ test('hook.mjs stop marks self-corrected feedback as unhelpful', async () => {
   const transcriptL2 = path.join(dataRoot, 'session-l2.jsonl');
   writeFileSync(
     transcriptL2,
-    '{"type":"assistant","message":{"content":[{"type":"text","text":"Actually, I was wrong."}]}}\n'
+    '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Actually, I was wrong."}]}}\n'
   );
   const memoryId = await seedStopMemoryFeedback({
     sessionId,
@@ -305,7 +305,7 @@ test('hook.mjs stop marks referenced memory as helpful implicit and wakes daemon
   const transcriptL25 = path.join(dataRoot, 'session-l25.jsonl');
   writeFileSync(
     transcriptL25,
-    '{"type":"assistant","message":{"content":[{"type":"text","text":"As a reminder, API routes live under /app/api for this repo."}]}}\n'
+    '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"As a reminder, API routes live under /app/api for this repo."}]}}\n'
   );
   const memoryId = await seedStopMemoryFeedback({
     sessionId,
@@ -425,7 +425,7 @@ test('hook.mjs stop enqueues a fresh summarize_pending task after transcript seq
   const first = runStopHook({ sessionId });
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"hello"}]}}\n{"type":"assistant","message":{"content":[{"type":"text","text":"world"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}\n{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"world"}]}}\n'
   );
   const second = runStopHook({ sessionId });
 
@@ -446,7 +446,7 @@ test('hook.mjs stop enqueues a fresh summarize_pending task after transcript seq
     assert.equal(tasks[1].last_message_seq, 2);
   } finally {
     db.close();
-    writeFileSync(transcript, '{"type":"user","message":{"content":[{"type":"text","text":"hello"}]}}\n');
+    writeFileSync(transcript, '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}\n');
   }
 });
 
@@ -471,7 +471,7 @@ test('hook.mjs stop enqueues a fresh summarize_pending task after transcript seq
 
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"hello"}]}}\n{"type":"assistant","message":{"content":[{"type":"text","text":"world"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}\n{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"world"}]}}\n'
   );
   const second = runStopHook({ sessionId });
 
@@ -493,7 +493,7 @@ test('hook.mjs stop enqueues a fresh summarize_pending task after transcript seq
     assert.equal(tasks[1].last_message_seq, 2);
   } finally {
     verifyDb.close();
-    writeFileSync(transcript, '{"type":"user","message":{"content":[{"type":"text","text":"hello"}]}}\n');
+    writeFileSync(transcript, '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}\n');
   }
 });
 

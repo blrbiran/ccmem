@@ -186,7 +186,7 @@ test('parseArgs and detectAgent', () => {
   assert.equal(parseArgs(['--out', 'r.md', 't.jsonl'], ['claude']).options.approved, false);
   assert.equal(parseArgs(['--out', '--i-approve-paid-calls', 't.jsonl'], ['claude']).error, '--out needs a value');
   const claude = path.join(work, 'claude.jsonl');
-  writeFileSync(claude, '{"type":"user","message":{"content":"hi"}}\n');
+  writeFileSync(claude, '{"type":"user","message":{"role":"user","content":"hi"}}\n');
   assert.equal(detectAgent(CODEX_TRANSCRIPT), 'codex');
   assert.equal(detectAgent(OMP_TRANSCRIPT), 'omp');
   assert.equal(detectAgent(claude), 'claude-code');

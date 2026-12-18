@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { extractEntryText } from '../../scripts/lib/transcript.mjs';
+import { conversationText } from '../../scripts/lib/transcripts/conversation.mjs';
 
 const MARKERS = [
   '=== ccmem: stable context ===',
@@ -73,6 +74,8 @@ for (const { name, entry } of ENTRIES) {
         + 'explicit ccmem-marker strip rule to transcript-cleaner.mjs.'
       );
     }
+    // #746: summarize reads entries through conversationText, the one extraction boundary; none of these is conversation.
+    assert.equal(conversationText(entry, 'claude-code'), null);
   });
 }
 
@@ -82,4 +85,5 @@ test('extraction still works for genuine assistant text', () => {
     message: { role: 'assistant', content: [{ type: 'text', text: 'real reply' }] }
   };
   assert.equal(extractEntryText(entry), 'real reply');
+  assert.deepEqual(conversationText(entry, 'claude-code'), { role: 'assistant', text: 'real reply' });
 });

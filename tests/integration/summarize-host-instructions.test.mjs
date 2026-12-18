@@ -66,6 +66,7 @@ const blob = {
 const legacy = {
   type: 'user',
   message: {
+    role: 'user',
     content: '<system-reminder>\nAs you answer the user\'s questions, you can use the following context:\n# claudeMd\n' +
       `Codebase and user instructions are shown below.\n\n${GLOBAL_RULE}\n</system-reminder>\n${USER_TEXT}`
   }
@@ -92,18 +93,22 @@ async function promptFor(entries, agent = 'claude-code') {
   return JSON.parse(readFileSync(RECORD, 'utf8')).stdin;
 }
 
-const assistant = { type: 'assistant', message: { content: [{ type: 'text', text: ASSISTANT_TEXT }] } };
+const assistant = { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: ASSISTANT_TEXT }] } };
+const prompt0 = { type: 'user', message: { role: 'user', content: USER_TEXT } };
 
-test('Q4: injected CLAUDE.md, AGENTS.md and auto-memory never reach the extraction prompt; the conversation does', async () => {
-  const prompt = await promptFor([blob, assistant]);
-  // mutation: skip the strip in the excerpt -> the three instruction texts are in the prompt
+const occurrences = (haystack, needle) => haystack.split(needle).length - 1;
+
+test('Q4/#746: the request blob (instruction files, auto-memory, hook context) never reaches the prompt; the conversation does, once', async () => {
+  // Claude Code writes the user's prompt as its own user entry; the blob carries a copy of it next to the host context.
+  const prompt = await promptFor([blob, prompt0, assistant]);
+  // mutation: let api-request-blob through conversationText -> the instruction texts and the hook context are in the prompt
   for (const leak of [GLOBAL_RULE, PROJECT_RULE, MEMORY_LINE, 'Codebase and user instructions', 'Auto-memory is shown below']) {
     assert.equal(prompt.includes(leak), false, `leaked: ${leak}`);
   }
-  assert.ok(prompt.includes(USER_TEXT));
+  // #746 (rev4 R4.1, owner ruling 2026-12-19): hook context is not conversation -- the earlier rule kept it.
+  assert.equal(prompt.includes(HOOK_CONTEXT), false);
+  assert.equal(occurrences(prompt, USER_TEXT), 1, 'the blob copy of the prompt is not counted');
   assert.ok(prompt.includes(ASSISTANT_TEXT));
-  // Only instruction-file reminders are host instructions; any other reminder is left as it was.
-  assert.ok(prompt.includes(HOOK_CONTEXT));
 });
 
 test('Q4: the earlier claudeMd reminder in a user entry is dropped too, and the user text after it is kept', async () => {
@@ -116,7 +121,7 @@ test('Q4: the earlier claudeMd reminder in a user entry is dropped too, and the 
 
 test('Q4: a user who writes about CLAUDE.md in their own words is still extracted from', async () => {
   const own = 'Codebase and user instructions are shown below is the header Claude Code uses; keep CLAUDE.md short.';
-  const prompt = await promptFor([{ type: 'user', message: { content: own } }, assistant]);
+  const prompt = await promptFor([{ type: 'user', message: { role: 'user', content: own } }, assistant]);
   // Only a reminder block is host context; the same words outside one are the user talking.
   assert.ok(prompt.includes(own));
 });

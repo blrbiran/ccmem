@@ -39,8 +39,8 @@ function seedTask(db, { sessionId, synthesized, refinerOutputs }) {
   const transcriptPath = path.join(dataRoot, `${sessionId}.jsonl`);
   writeFileSync(
     transcriptPath,
-    `${JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: SENTENCE.repeat(10) }] } })}\n` +
-      `${JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'acknowledged' }] } })}\n`
+    `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: SENTENCE.repeat(10) }] } })}\n` +
+      `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'acknowledged' }] } })}\n`
   );
   db.prepare(
     `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at)

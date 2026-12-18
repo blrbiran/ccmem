@@ -66,7 +66,7 @@ test('a summarized memory carries the session and transcript of the run (#446)',
   const transcriptPath = path.join(probe, 'session.jsonl');
   const { writeFileSync } = await import('node:fs');
   // Long enough to clear summarize.min_transcript_after_clean (200 chars) and the 2-message minimum.
-  const line = (who, text) => JSON.stringify({ type: who, message: { content: [{ type: 'text', text }] } });
+  const line = (who, text) => JSON.stringify({ type: who, message: { role: who, content: [{ type: 'text', text }] } });
   writeFileSync(transcriptPath, [
     line('user', `remember the deploy order: ${'blue then green. '.repeat(12)}`),
     line('assistant', `deploy order noted: ${'blue then green. '.repeat(12)}`),

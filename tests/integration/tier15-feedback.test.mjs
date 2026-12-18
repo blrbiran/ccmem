@@ -177,7 +177,7 @@ test('assistant self-correction records unhelpful and leaves the injected memori
   const before = memoryRows(db, ids);
 
   inferFromTranscript(db, 's-self-570', null, 'claude-code', [
-    { type: 'assistant', message: { content: 'Actually, on second thought the other file is right.' } }
+    { type: 'assistant', message: { role: 'assistant', content: 'Actually, on second thought the other file is right.' } }
   ]);
 
   assert.deepEqual(feedbackRow(db, fb), { outcome: 'unhelpful', evidence: 'assistant_self_correction' });
@@ -197,7 +197,7 @@ test('a verbatim reference records helpful_implicit and leaves the memory untouc
   const before = memoryRows(db, ids);
 
   inferL25FromTranscript(db, 's-ref-570', null, 'claude-code', [
-    { type: 'assistant', message: { content: `As noted: ${content}.` } }
+    { type: 'assistant', message: { role: 'assistant', content: `As noted: ${content}.` } }
   ]);
 
   assert.deepEqual(feedbackRow(db, fb), { outcome: 'helpful_implicit', evidence: 'assistant_reference' });

@@ -117,8 +117,8 @@ function session(sessionId) {
   const transcriptPath = path.join(dataRoot, `${sessionId}.jsonl`);
   writeFileSync(
     transcriptPath,
-    `${JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: USER_TEXT }] } })}\n` +
-      `${JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: ASSISTANT_TEXT }] } })}\n`
+    `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: USER_TEXT }] } })}\n` +
+      `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: ASSISTANT_TEXT }] } })}\n`
   );
   db.prepare(
     `INSERT OR REPLACE INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at)

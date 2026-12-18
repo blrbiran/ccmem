@@ -1,3 +1,5 @@
+import { startsWithCcmemMarker, stripClosedBlocks } from './conversation.mjs';
+
 // Codex CLI rollout JSONL (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl).
 // Each line is { timestamp, type, payload }. Only `response_item` lines carry
 // the conversation; everything else (session_meta, turn_context, event_msg,
@@ -12,13 +14,8 @@ const INJECTED_USER_PREFIXES = [
   '# AGENTS.md instructions'
 ];
 
-// ccmem's own injected text. Re-reading it would let the summarizer re-learn
-// its own output (the recall loop, see tests/unit/v013-recall-loop.test.mjs).
-export const CCMEM_MARKERS = [
-  '## ccmem context',
-  '=== ccmem: ',
-  '<!-- ccmem: no relevant memories -->'
-];
+// ccmem's own injected text (the recall loop) is recognised by the shared rule in conversation.mjs: only text that
+// STARTS with a marker is ccmem's; a user who quotes ccmem output mid-prompt keeps the prompt (spec R5.4).
 
 const TOOL_CALL_TYPES = new Set(['function_call', 'custom_tool_call']);
 
@@ -35,7 +32,7 @@ function messageText(content) {
 function isInjectedUserText(text) {
   const head = text.trimStart();
   return INJECTED_USER_PREFIXES.some((prefix) => head.startsWith(prefix))
-    || CCMEM_MARKERS.some((marker) => text.includes(marker));
+    || startsWithCcmemMarker(stripClosedBlocks(text));
 }
 
 // One rollout line -> one entry, or null when it carries no conversation.

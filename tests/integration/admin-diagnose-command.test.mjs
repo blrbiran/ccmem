@@ -1166,8 +1166,8 @@ test('summarize-pending accepts 500-char outputs under v0.11 parsing rules', asy
   try {
     writeFileSync(
       transcriptPath,
-      `{"type":"user","message":{"content":[{"type":"text","text":${JSON.stringify('durable convention '.repeat(20))}}]}}\n` +
-      `{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n`
+      `{"type":"user","message":{"role":"user","content":[{"type":"text","text":${JSON.stringify('durable convention '.repeat(20))}}]}}\n` +
+      `{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n`
     );
     db.prepare(
       `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at)
@@ -1229,8 +1229,8 @@ test('summarize-pending writes summary_meta into memories', async () => {
   const transcriptPath = path.join(dataRoot, 'summarize-summary-meta.jsonl');
   writeFileSync(
     transcriptPath,
-    `{"type":"user","message":{"content":[{"type":"text","text":"investigated auth retry timeout and bounded it"}]}}\n` +
-    `{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n`
+    `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"investigated auth retry timeout and bounded it"}]}}\n` +
+    `{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n`
   );
   db.prepare(
     `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at)

@@ -34,8 +34,8 @@ const SECRET = 'marker-496 the content must never reach the audit row';
 function seedTask(db, sessionId, synthesized) {
   const transcriptPath = path.join(dataRoot, `${sessionId}.jsonl`);
   writeFileSync(transcriptPath,
-    `${JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: 'Keep verification runs unfiltered. '.repeat(10) }] } })}\n` +
-    `${JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'acknowledged' }] } })}\n`);
+    `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Keep verification runs unfiltered. '.repeat(10) }] } })}\n` +
+    `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'acknowledged' }] } })}\n`);
   db.prepare(`INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at)
               VALUES (?, 'demo/repo', 0, 3, 0, 2, ?)`).run(sessionId, Date.now());
   db.prepare(`INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status) VALUES ('summarize_pending', ?, ?, ?, 'queued')`).run(

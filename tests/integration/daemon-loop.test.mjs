@@ -552,8 +552,8 @@ test('dispatchTask can use configured claude bridge command', async () => {
 
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge', 'demo/repo', 1, 3, 0, 2, now);
@@ -618,8 +618,8 @@ test('dispatchTask supersedes a stale summarize_pending bridge result when a new
 
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-stale', 'demo/repo', 1, 3, 0, 2, now);
@@ -742,8 +742,8 @@ test('dispatchTask re-applies the same summarize_pending seq after a prior bridg
 
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-completed-retry', 'demo/repo', 1, 3, 0, 2, now);
@@ -822,8 +822,8 @@ test('dispatchTask registers generated child session ids in blacklist for summar
 
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-child-blacklist', 'demo/repo', 1, 3, 0, 2, now);
@@ -881,8 +881,8 @@ test('dispatchTask marks task failed when configured claude bridge exits non-zer
   writeFileSync(script, "process.stderr.write('task bridge failed');process.exit(9);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-fail', 'demo/repo', 1, 3, 0, 2, now);
@@ -929,8 +929,8 @@ test('dispatchTask re-applies the same summarize_pending seq after a prior bridg
   writeFileSync(failScript, "process.stderr.write('task bridge failed');process.exit(9);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-fail-retry', 'demo/repo', 1, 3, 0, 2, now);
@@ -1006,8 +1006,8 @@ test('dispatchTask schedules retry when configured claude bridge is rate limited
   writeFileSync(script, "process.stderr.write('429 rate limit; retry-after: 1234ms');process.exit(29);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-rate', 'demo/repo', 1, 3, 0, 2, now);
@@ -1061,8 +1061,8 @@ test('dispatchTask applies summarize_pending after a rate-limit-scheduled retry 
   writeFileSync(script, "process.stderr.write('429 rate limit; retry-after: 1234ms');process.exit(29);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-rate-retry', 'demo/repo', 1, 3, 0, 2, now);
@@ -1152,8 +1152,8 @@ test('dispatchTask supersedes a stale summarize_pending retry when a newer seq a
   writeFileSync(script, "process.stderr.write('429 rate limit; retry-after: 1234ms');process.exit(29);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-stale-retry', 'demo/repo', 1, 3, 0, 2, now);
@@ -1187,9 +1187,9 @@ test('dispatchTask supersedes a stale summarize_pending retry when a newer seq a
 
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n' +
-      '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n' +
+      '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"and this follow-up too"}]}}\n'
   );
 
   const newer = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
@@ -1284,8 +1284,8 @@ test('dispatchTask defaults rate-limit retry delay to 60 seconds when retry-afte
   writeFileSync(script, "process.stderr.write('429 rate limit');process.exit(29);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-rate-default', 'demo/repo', 1, 3, 0, 2, now);
@@ -1339,8 +1339,8 @@ test('dispatchTask applies summarize_pending after a default-rate-limit retry la
   writeFileSync(script, "process.stderr.write('429 rate limit');process.exit(29);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-rate-default-retry', 'demo/repo', 1, 3, 0, 2, now);
@@ -1430,8 +1430,8 @@ test('dispatchTask supersedes a stale default-rate-limit summarize_pending retry
   writeFileSync(script, "process.stderr.write('429 rate limit');process.exit(29);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-rate-default-stale-retry', 'demo/repo', 1, 3, 0, 2, now);
@@ -1465,9 +1465,9 @@ test('dispatchTask supersedes a stale default-rate-limit summarize_pending retry
 
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n' +
-      '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n' +
+      '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"and this follow-up too"}]}}\n'
   );
 
   const newer = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
@@ -1564,8 +1564,8 @@ test('dispatchTask defaults too-many-requests retry delay to 60 seconds', async 
   writeFileSync(script, "process.stderr.write('too many requests');process.exit(29);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-too-many-requests-default', 'demo/repo', 1, 3, 0, 2, now);
@@ -1619,8 +1619,8 @@ test('dispatchTask applies summarize_pending after a too-many-requests retry lat
   writeFileSync(script, "process.stderr.write('too many requests');process.exit(29);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-too-many-requests-retry', 'demo/repo', 1, 3, 0, 2, now);
@@ -1710,8 +1710,8 @@ test('dispatchTask supersedes a stale too-many-requests summarize_pending retry 
   writeFileSync(script, "process.stderr.write('too many requests');process.exit(29);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-too-many-requests-stale-retry', 'demo/repo', 1, 3, 0, 2, now);
@@ -1745,9 +1745,9 @@ test('dispatchTask supersedes a stale too-many-requests summarize_pending retry 
 
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n' +
-      '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n' +
+      '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"and this follow-up too"}]}}\n'
   );
 
   const newer = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
@@ -1844,8 +1844,8 @@ test('dispatchTask converts second-based retry-after into milliseconds', async (
   writeFileSync(script, "process.stderr.write('429 rate limit; retry-after: 2s');process.exit(29);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-rate-seconds', 'demo/repo', 1, 3, 0, 2, now);
@@ -1899,8 +1899,8 @@ test('dispatchTask applies summarize_pending after a second-based retry-after re
   writeFileSync(script, "process.stderr.write('429 rate limit; retry-after: 2s');process.exit(29);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-rate-seconds-retry', 'demo/repo', 1, 3, 0, 2, now);
@@ -1990,8 +1990,8 @@ test('dispatchTask supersedes a stale second-based summarize_pending retry when 
   writeFileSync(script, "process.stderr.write('429 rate limit; retry-after: 2s');process.exit(29);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-rate-seconds-stale-retry', 'demo/repo', 1, 3, 0, 2, now);
@@ -2025,9 +2025,9 @@ test('dispatchTask supersedes a stale second-based summarize_pending retry when 
 
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n' +
-      '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n' +
+      '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"and this follow-up too"}]}}\n'
   );
 
   const newer = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
@@ -2124,8 +2124,8 @@ test('dispatchTask converts minute-based retry-after into milliseconds', async (
   writeFileSync(script, "process.stderr.write('429 rate limit; retry-after: 2m');process.exit(29);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-rate-minutes', 'demo/repo', 1, 3, 0, 2, now);
@@ -2179,8 +2179,8 @@ test('dispatchTask applies summarize_pending after a minute-based retry-after re
   writeFileSync(script, "process.stderr.write('429 rate limit; retry-after: 2m');process.exit(29);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-rate-minutes-retry', 'demo/repo', 1, 3, 0, 2, now);
@@ -2270,8 +2270,8 @@ test('dispatchTask supersedes a stale minute-based summarize_pending retry when 
   writeFileSync(script, "process.stderr.write('429 rate limit; retry-after: 2m');process.exit(29);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-rate-minutes-stale-retry', 'demo/repo', 1, 3, 0, 2, now);
@@ -2305,9 +2305,9 @@ test('dispatchTask supersedes a stale minute-based summarize_pending retry when 
 
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n' +
-      '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n' +
+      '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"and this follow-up too"}]}}\n'
   );
 
   const newer = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
@@ -2404,8 +2404,8 @@ test('dispatchTask marks task failed when configured claude bridge times out', a
   writeFileSync(script, "process.stdin.resume();setTimeout(() => {}, 1000);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-timeout', 'demo/repo', 1, 3, 0, 2, now);
@@ -2462,8 +2462,8 @@ test('dispatchTask applies summarize_pending after a timeout-scheduled retry lat
   writeFileSync(script, "process.stdin.resume();setTimeout(() => {}, 1000);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-timeout-retry', 'demo/repo', 1, 3, 0, 2, now);
@@ -2556,8 +2556,8 @@ test('dispatchTask supersedes a stale timeout-scheduled summarize_pending retry 
   writeFileSync(script, "process.stdin.resume();setTimeout(() => {}, 1000);");
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-bridge-timeout-stale-retry', 'demo/repo', 1, 3, 0, 2, now);
@@ -2594,9 +2594,9 @@ test('dispatchTask supersedes a stale timeout-scheduled summarize_pending retry 
 
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n' +
-      '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n' +
+      '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"and this follow-up too"}]}}\n'
   );
 
   const newer = insertQueuedTask(db, 'summarize_pending', JSON.stringify({
@@ -2691,8 +2691,8 @@ test('dispatchTask routes summarize_pending and keeps superseded status', async 
 
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember my preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"I will remember that."}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember my preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"I will remember that."}]}}\n'
   );
 
   insertSessionContext(db, 's1', 'demo/repo', 1, 3, 0, 3, now);
@@ -2744,7 +2744,7 @@ test('dispatchTask skips summarize_pending when transcript excerpt is empty', as
 
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"image","source":"ignored"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"image","source":"ignored"}]}}\n'
   );
 
   insertSessionContext(db, 's-empty', 'demo/repo', 0, 3, 0, 1, now);
@@ -2799,7 +2799,7 @@ test('dispatchTask skips summarize_pending when session is too short', async () 
 
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}\n'
   );
 
   insertSessionContext(db, 's-short', 'demo/repo', 0, 1, 0, 1, now);
@@ -2891,7 +2891,7 @@ test('dispatchTask settles an incomplete-snapshot summarize_pending as skipped (
   const transcript = path.join(process.env.CCMEM_DATA_ROOT, 'incomplete-snapshot.jsonl');
   writeFileSync(
     transcript,
-    `${JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: 'remember my preference' }] } })}\n`
+    `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'remember my preference' }] } })}\n`
   );
   insertSessionContext(db, 's-incomplete', 'demo/repo', 0, 3, 0, 1, now);
   insertQueuedTask(db, 'summarize_pending', JSON.stringify({
@@ -2933,7 +2933,7 @@ test('dispatchTask settles an excerpt the cleaner leaves too short as skipped, n
   const transcript = path.join(process.env.CCMEM_DATA_ROOT, 'empty-after-clean.jsonl');
   writeFileSync(
     transcript,
-    `${JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: 'a short note' }] } })}\n`
+    `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'a short note' }] } })}\n`
   );
   insertSessionContext(db, 's-clean', 'demo/repo', 0, 3, 0, 1, now);
   insertQueuedTask(db, 'summarize_pending', JSON.stringify({ session_id: 's-clean', transcript_path: transcript, last_message_seq: 1 }), now - 1000, now - 1000);
@@ -2985,8 +2985,8 @@ test('dispatchTask keeps a zero-item model output as a benign success (#496)', a
   const transcript = path.join(process.env.CCMEM_DATA_ROOT, 'no-new-content.jsonl');
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember my preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember my preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
   insertSessionContext(db, 's-no-new', 'demo/repo', 1, 3, 0, 2, now);
   insertQueuedTask(db, 'summarize_pending', JSON.stringify({
@@ -4839,8 +4839,8 @@ test('dispatchTask applies parsed llm output into memories', async () => {
 
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember this preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember this preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
 
   insertSessionContext(db, 's-apply', 'demo/repo', 1, 3, 0, 2, now);

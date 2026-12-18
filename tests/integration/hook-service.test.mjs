@@ -153,7 +153,7 @@ test('the service answers every hook exactly as the inline hook does, and the cl
     assert.equal(servedContext, inlineContext, `${mode} context file`);
     // The handler's own stderr reaches the person's terminal, not the daemon's log (review finding 7).
     assert.equal(served.stderr, inline.stderr, `${mode} stderr`);
-    appendFileSync(transcript, `${JSON.stringify({ type: 'user', message: { content: extra.prompt ?? mode } })}\n`);
+    appendFileSync(transcript, `${JSON.stringify({ type: 'user', message: { role: 'user', content: extra.prompt ?? mode } })}\n`);
   }
 
   assert.deepEqual(rowsOf(serviceRoot), rowsOf(inlineRoot), 'the same rows, in the same order');

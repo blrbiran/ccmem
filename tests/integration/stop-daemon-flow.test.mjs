@@ -125,8 +125,8 @@ function buildBridgeScriptFailure(stderrText, exitCode) {
 function writeTranscript(filePath, userText, assistantText) {
   writeFileSync(
     filePath,
-    `{"type":"user","message":{"content":[{"type":"text","text":${JSON.stringify(userText)}}]}}\n` +
-      `{"type":"assistant","message":{"content":[{"type":"text","text":${JSON.stringify(assistantText)}}]}}\n`
+    `{"type":"user","message":{"role":"user","content":[{"type":"text","text":${JSON.stringify(userText)}}]}}\n` +
+      `{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":${JSON.stringify(assistantText)}}]}}\n`
   );
 }
 
@@ -909,10 +909,10 @@ test('stop hook wake summarizes from the transcript tail so long sessions still 
   writeFileSync(
     transcript,
     Array.from({ length: 20 }, (_, index) =>
-      `{"type":"user","message":{"content":[{"type":"text","text":"filler-${index}-${filler}"}]}}\n`
+      `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"filler-${index}-${filler}"}]}}\n`
     ).join('') +
-      '{"type":"user","message":{"content":[{"type":"text","text":"remember my preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+      '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember my preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
   await handleStop(db, {
     session_id: 's-flow-bridge-tail',
@@ -950,8 +950,8 @@ test('stop hook wake handles string user transcript content', async () => {
   writeFileSync(script, buildBridgeScriptSuccess('Bridge remembered string transcript'));
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":"remember my preference via string payload"}}\n'
-      + '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":"remember my preference via string payload"}}\n'
+      + '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
   );
   await handleStop(db, {
     session_id: 's-flow-bridge-string-user',
@@ -1218,9 +1218,9 @@ test('stop hook wake supersedes a stale bridge result when a newer stop seq arri
 
   writeFileSync(
     transcript,
-    '{"type":"user","message":{"content":[{"type":"text","text":"remember my preference"}]}}\n' +
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n' +
-      '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
+    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember my preference"}]}}\n' +
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n' +
+      '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"and this follow-up too"}]}}\n'
   );
   await handleStop(db, {
     session_id: 's-flow-bridge-stale',
@@ -1548,9 +1548,9 @@ test('stop hook wake supersedes a stale timeout-scheduled retry when a newer sto
 
     writeFileSync(
       transcript,
-      '{"type":"user","message":{"content":[{"type":"text","text":"remember my preference"}]}}\n' +
-        '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n' +
-        '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
+      '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember my preference"}]}}\n' +
+        '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n' +
+        '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"and this follow-up too"}]}}\n'
     );
     await handleStop(db, {
       session_id: 's-flow-bridge-timeout-stale-retry',
@@ -1795,9 +1795,9 @@ test('stop hook wake supersedes a stale queued retry when a newer stop seq arriv
 
     writeFileSync(
       transcript,
-      '{"type":"user","message":{"content":[{"type":"text","text":"remember my preference"}]}}\n' +
-        '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n' +
-        '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
+      '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember my preference"}]}}\n' +
+        '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n' +
+        '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"and this follow-up too"}]}}\n'
     );
     await handleStop(db, {
       session_id: 's-flow-bridge-stale-retry',
@@ -2039,9 +2039,9 @@ test('stop hook wake supersedes a stale default-rate-limit retry when a newer st
 
     writeFileSync(
       transcript,
-      '{"type":"user","message":{"content":[{"type":"text","text":"remember my preference"}]}}\n' +
-        '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n' +
-        '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
+      '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember my preference"}]}}\n' +
+        '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n' +
+        '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"and this follow-up too"}]}}\n'
     );
     await handleStop(db, {
       session_id: 's-flow-bridge-rate-limit-default-stale-retry',
@@ -2283,9 +2283,9 @@ test('stop hook wake supersedes a stale second-based retry when a newer stop seq
 
     writeFileSync(
       transcript,
-      '{"type":"user","message":{"content":[{"type":"text","text":"remember my preference"}]}}\n' +
-        '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n' +
-        '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
+      '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember my preference"}]}}\n' +
+        '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n' +
+        '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"and this follow-up too"}]}}\n'
     );
     await handleStop(db, {
       session_id: 's-flow-bridge-rate-limit-seconds-stale-retry',
@@ -2527,9 +2527,9 @@ test('stop hook wake supersedes a stale minute-based retry when a newer stop seq
 
     writeFileSync(
       transcript,
-      '{"type":"user","message":{"content":[{"type":"text","text":"remember my preference"}]}}\n' +
-        '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n' +
-        '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
+      '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember my preference"}]}}\n' +
+        '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n' +
+        '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"and this follow-up too"}]}}\n'
     );
     await handleStop(db, {
       session_id: 's-flow-bridge-rate-limit-minutes-stale-retry',
@@ -2771,9 +2771,9 @@ test('stop hook wake supersedes a stale too-many-requests retry when a newer sto
 
     writeFileSync(
       transcript,
-      '{"type":"user","message":{"content":[{"type":"text","text":"remember my preference"}]}}\n' +
-        '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n' +
-        '{"type":"user","message":{"content":[{"type":"text","text":"and this follow-up too"}]}}\n'
+      '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"remember my preference"}]}}\n' +
+        '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n' +
+        '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"and this follow-up too"}]}}\n'
     );
     await handleStop(db, {
       session_id: 's-flow-bridge-too-many-requests-stale-retry',

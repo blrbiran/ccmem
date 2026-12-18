@@ -118,7 +118,7 @@ test('instruction is identical across calls within one session for every agent',
 
 test('stop with --agent omp enqueues agent omp', () => {
   const transcript = path.join(dataRoot, 'omp-session.jsonl');
-  writeFileSync(transcript, '{"type":"user","message":{"content":[{"type":"text","text":"hello"}]}}\n');
+  writeFileSync(transcript, '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}\n');
   withDb((db) => db.exec('DELETE FROM tasks'));
   const result = runHook(['stop', '--agent', 'omp'], { session_id: 'omp-stop-1', transcript_path: transcript, cwd: newCwd() });
   assert.equal(result.status, 0, result.stderr);
@@ -133,7 +133,7 @@ test('stop with --agent omp enqueues agent omp', () => {
 
 test('stop without --agent records claude-code', () => {
   const transcript = path.join(dataRoot, 'cc-session.jsonl');
-  writeFileSync(transcript, '{"type":"user","message":{"content":[{"type":"text","text":"hello"}]}}\n');
+  writeFileSync(transcript, '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}\n');
   withDb((db) => db.exec('DELETE FROM tasks'));
   const result = runHook(['stop'], { session_id: 'cc-stop-1', transcript_path: transcript, cwd: newCwd() });
   assert.equal(result.status, 0, result.stderr);

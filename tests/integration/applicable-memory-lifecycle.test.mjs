@@ -23,7 +23,7 @@ test('production summarization misses an explicit middle rule beyond the tail wi
   writeFileSync(join(root,'config.json'),JSON.stringify({embedding:{enabled:false},summarize:{min_transcript_after_clean:1}}),{mode:0o600});
   const transcript=join(root,'session.jsonl');
   const entries=['A synthetic session starts.',oldRule,'Ordinary progress without a durable observation. '.repeat(160),'Final synthetic acknowledgment.'];
-  writeFileSync(transcript,entries.map((text,i)=>JSON.stringify({type:i===3?'assistant':'user',message:{content:[{type:'text',text}]}})).join('\n')+'\n',{mode:0o600});
+  writeFileSync(transcript,entries.map((text,i)=>JSON.stringify({type:i===3?'assistant':'user',message:{role:i===3?'assistant':'user',content:[{type:'text',text}]}})).join('\n')+'\n',{mode:0o600});
   const db=new DatabaseSync(':memory:'); t.after(()=>db.close()); ensureSchema(db);
   db.prepare('INSERT INTO session_context(session_id,project_key,tool_calls,message_count,duration_ms,last_seq,updated_at) VALUES (?,?,0,4,0,4,1)').run('synthetic-middle',scope);
   const payload=JSON.stringify({session_id:'synthetic-middle',transcript_path:transcript,last_message_seq:4,llm_output:'{"synthesized":[]}'});

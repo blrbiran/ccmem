@@ -16,9 +16,9 @@ const { openDb } = await import('../../scripts/lib/db.mjs');
 const { handleStop } = await import('../../scripts/handlers/stop.mjs');
 
 const entries = [
-  { type: 'user', message: { content: [{ type: 'text', text: 'hello' }] } },
-  { type: 'assistant', message: { content: [{ type: 'text', text: 'first answer' }] } },
-  { type: 'assistant', message: { content: [{ type: 'text', text: 'second answer' }] } }
+  { type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'hello' }] } },
+  { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'first answer' }] } },
+  { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'second answer' }] } }
 ];
 
 test('the Stop hook reads the transcript once and passes the entries on', async (t) => {

@@ -111,7 +111,7 @@ test('partial schema-14 database is repaired to schema 15', () => {
 test('stop hook writes session_context, summarize task, and wake file', async () => {
   process.env.CCMEM_DATA_ROOT = createDataRoot('ccmem-v2-stop-');
   const transcript = path.join(process.env.CCMEM_DATA_ROOT, 'session.jsonl');
-  writeFileSync(transcript, '{"type":"user","message":{"content":[{"type":"text","text":"hello"}]}}\n');
+  writeFileSync(transcript, '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}\n');
   const db = openDb();
   await handleStop(db, { session_id: 's1', transcript_path: transcript, cwd: process.cwd() });
   const task = db.prepare("SELECT type FROM tasks WHERE type='summarize_pending'").get();

@@ -1,4 +1,4 @@
-import { CCMEM_MARKERS } from './codex.mjs';
+import { startsWithCcmemMarker, stripClosedBlocks } from './conversation.mjs';
 
 // oh-my-pi session JSONL (~/.omp/agent/sessions/<cwd>/<ts>_<uuid>.jsonl).
 // A `title` slot and the `session` header come first; every later line is an
@@ -52,7 +52,7 @@ export function normalizeOmpEntry(entry) {
     return null;
   }
   const text = messageText(content);
-  if (role === 'user' && CCMEM_MARKERS.some((marker) => text.includes(marker))) {
+  if (role === 'user' && startsWithCcmemMarker(stripClosedBlocks(text))) {
     return null;
   }
   return { type: role, message: { content: text } };

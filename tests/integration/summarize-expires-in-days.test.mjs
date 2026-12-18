@@ -28,8 +28,8 @@ const DAY = 86400000;
 async function extract(sessionId, items) {
   const transcriptPath = path.join(dataRoot, `${sessionId}.jsonl`);
   writeFileSync(transcriptPath,
-    `${JSON.stringify({ type: 'user', message: { content: 'The freeze lasts until the release ships next week; hold every merge until then.' } })}\n` +
-    `${JSON.stringify({ type: 'assistant', message: { content: 'Understood: no merges during the release freeze, which ends next week.' } })}\n`);
+    `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'The freeze lasts until the release ships next week; hold every merge until then.' } })}\n` +
+    `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'Understood: no merges during the release freeze, which ends next week.' } })}\n`);
   db.prepare(
     `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at)
      VALUES (?, 'demo/repo', 0, 3, 0, 2, ?)`

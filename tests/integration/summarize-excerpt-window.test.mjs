@@ -31,8 +31,8 @@ function seedSession(db, { sessionId, transcriptPath, joinedChars }) {
   const filler = LONG_LINE.repeat(Math.ceil(joinedChars / LONG_LINE.length));
   writeFileSync(
     transcriptPath,
-    `${JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: filler }] } })}\n` +
-      `${JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'acknowledged' }] } })}\n`
+    `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: filler }] } })}\n` +
+      `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'acknowledged' }] } })}\n`
   );
   db.prepare(
     `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at)
@@ -170,7 +170,7 @@ test('the excerpt width follows config, so a rollback needs no code change', asy
 });
 
 function transcriptLine(type, text) {
-  return `${JSON.stringify({ type, message: { content: [{ type: 'text', text }] } })}\n`;
+  return `${JSON.stringify({ type, message: { role: type, content: [{ type: 'text', text }] } })}\n`;
 }
 
 function withLlmOutput(db, task, synthesized) {

@@ -283,7 +283,7 @@ test('pi: follows the active branch, drops the system message, the custom entry 
 
 test('omp and pi: a ccmem custom_message is never read back as conversation (#579)', async () => {
   // The injected text carries no CCMEM_MARKERS string, so only its entry type can keep it out.
-  const { CCMEM_MARKERS } = await import('../../scripts/lib/transcripts/codex.mjs');
+  const { CCMEM_MARKERS } = await import('../../scripts/lib/transcripts/conversation.mjs');
   const injected = 'INJECTED-OMP: remembered fact about JSON configs';
   assert.equal(CCMEM_MARKERS.some((marker) => injected.includes(marker)), false);
   const pi = readFileSync(PI_FIXTURE, 'utf8');

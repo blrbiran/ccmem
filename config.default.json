@@ -101,6 +101,10 @@
   "summarize": {
     "transcript_excerpt_max": 16000,
     "min_transcript_after_clean": 200,
+    "stop_sweep": {
+      "quiet_ms": 3600000,
+      "lookback_ms": 259200000
+    },
     "transcript_cleaner": {
       "enabled": true,
       "extra_rules": []
@@ -325,6 +329,7 @@
         "summarize_skipped_empty_after_clean",
         "summarize_pending_bad_payload",
         "summarize_pending_deferred",
+        "summarize_stop_swept",
         "cross_project_skipped",
         "retention_error",
         "converge_shadow"

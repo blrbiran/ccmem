@@ -946,6 +946,7 @@ test('extraction health reads only the newest tasks and names the window when no
     // than being loosened.
     // Ruling (human, 2026-12-01 session 94b2f66d: necessary criteria may be rewritten): the #496 follow-up adds the
     // newest extracted memory's time; this fixture holds none, so it is null, asserted rather than dropped.
+    // Transcript cursor Rev6 adds the lost-Stop sweep count; this fixture swept nothing, so it is 0.
     assert.deepEqual(describeExtractionHealth(db, now, 2), {
       last_success_at: null,
       newest_memory_at: null,
@@ -953,6 +954,7 @@ test('extraction health reads only the newest tasks and names the window when no
       timeouts_24h: 0,
       skipped_24h: 0,
       bad_payload_24h: 0,
+      stop_swept_24h: 0,
       last_error: 'exit 1',
       scanned_rows: 2
     });

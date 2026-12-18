@@ -43,7 +43,11 @@ function parseLines(lines, transcriptPath, agent) {
   return parsed;
 }
 
-export function parseTranscriptWindow(transcriptPath, agent = 'claude-code', maxBytes = 2 * 1024 * 1024, io = fs) {
+// Stop's tail window (#395, cursor I7): the most of a transcript's end any hook-side read takes.
+export const TAIL_WINDOW_BYTES = 2 * 1024 * 1024;
+const TAIL_STEP_BYTES = 64 * 1024;
+
+export function parseTranscriptWindow(transcriptPath, agent = 'claude-code', maxBytes = TAIL_WINDOW_BYTES, io = fs) {
   if (!transcriptPath) {
     return { entries: [], startByte: 0, endByte: 0, completeLinesOnly: false, complete: false, completeEnd: null, size: 0 };
   }
@@ -59,7 +63,7 @@ export function parseTranscriptWindow(transcriptPath, agent = 'claude-code', max
   try {
     const snapshotSize = io.fstatSync(fd).size;
     const requestedLimit = Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 0;
-    const limit = Math.min(2 * 1024 * 1024, requestedLimit);
+    const limit = Math.min(TAIL_WINDOW_BYTES, requestedLimit);
     const rawStart = Math.max(0, snapshotSize - limit);
     const buffer = Buffer.alloc(Math.min(limit, snapshotSize));
     const bytesRead = buffer.length ? io.readSync(fd, buffer, 0, buffer.length, rawStart) : 0;
@@ -93,6 +97,33 @@ export function parseTranscriptWindow(transcriptPath, agent = 'claude-code', max
       completeEnd,
       size: snapshotSize
     };
+  } finally {
+    io.closeSync(fd);
+  }
+}
+
+/**
+ * Transcript cursor Rev6: the end of the last complete line within the first `size` bytes -- the `completeEnd` Stop's
+ * window would report for a file of that size -- found by reading backwards from `size` in `stepBytes` steps, never
+ * further back than Stop's window (`maxBytes`). Nothing is parsed. Null when that span holds no newline, or when the
+ * file shrank below `size` meanwhile (a short read): the target rule then leaves the target where it is.
+ */
+export function lastCompleteLineEnd(transcriptPath, size, { io = fs, maxBytes = TAIL_WINDOW_BYTES, stepBytes = TAIL_STEP_BYTES } = {}) {
+  const floor = Math.max(0, size - maxBytes);
+  if (!(size > floor)) return null;
+  const fd = io.openSync(transcriptPath, 'r');
+  try {
+    const buffer = Buffer.alloc(Math.min(stepBytes, size - floor));
+    let end = size;
+    while (end > floor) {
+      const start = Math.max(floor, end - buffer.length);
+      const bytesRead = io.readSync(fd, buffer, 0, end - start, start);
+      if (bytesRead < end - start) return null;
+      const at = buffer.subarray(0, bytesRead).lastIndexOf(0x0a);
+      if (at >= 0) return start + at + 1;
+      end = start;
+    }
+    return null;
   } finally {
     io.closeSync(fd);
   }

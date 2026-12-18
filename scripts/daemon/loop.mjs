@@ -8,7 +8,7 @@ import {
 } from '../lib/task-runs.mjs';
 import { idleSleep, wakeRecently } from './wake.mjs';
 import { EXHAUSTED_RETRY_MARK, UNAVAILABLE_RETRY_MARK } from './backend-state.mjs';
-import { ensureSummarizeQueued } from './tasks/summarize-queue.mjs';
+import { ensureSummarizeQueued, sweepLostStops } from './tasks/summarize-queue.mjs';
 
 const ERROR_EXCERPT_MAX = 200;
 const RETRY_DELAY_BASE_MS = 60_000;
@@ -183,9 +183,29 @@ export function _resetProbeSchedule(startMs = Date.now()) {
   warnedBadProbeInterval = false;
 }
 
+// Transcript cursor Rev6: how often the tick looks for a lost last Stop. Seeded at 0 so the first tick after a start
+// sweeps (the quiet window, not this interval, is what keeps a live session out).
+const STOP_SWEEP_INTERVAL_MS = 5 * 60_000;
+let lastStopSweepAtMs = 0;
+
+/** Test seam: forget when the last lost-Stop sweep ran. */
+export function _resetStopSweepSchedule(atMs = 0) {
+  lastStopSweepAtMs = atMs;
+}
+
 export function scheduleCronTasks(db, now = new Date()) {
   const nowMs = now.getTime();
   const cfg = loadConfig();
+
+  // Where Stop writes nothing (modes off and shadow) the sweep, which stands in for a lost Stop, writes nothing either.
+  if (nowMs - lastStopSweepAtMs >= STOP_SWEEP_INTERVAL_MS && !['off', 'shadow'].includes(getMode(db))) {
+    lastStopSweepAtMs = nowMs;
+    sweepLostStops(db, {
+      now: nowMs,
+      quietMs: cfg.summarize?.stop_sweep?.quiet_ms,
+      lookbackMs: cfg.summarize?.stop_sweep?.lookback_ms
+    });
+  }
   const dailyCfg = parseDailyAt(cfg.cron?.daily_at);
   const weeklyCfg = parseWeeklyAt(cfg.cron?.weekly_at);
   const auditCfg = cfg.security?.audit ?? {};

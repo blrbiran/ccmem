@@ -145,6 +145,12 @@ export const DEFAULT_CONFIG = {
     // measured turns whole; the value can be lowered without a migration.
     transcript_excerpt_max: 16000,
     min_transcript_after_clean: 200,
+    // Transcript cursor Rev6: the daemon queues the tail a lost last Stop left, once a session has had no hook and an
+    // unwritten transcript for quiet_ms, looking back over sessions active within lookback_ms.
+    stop_sweep: {
+      quiet_ms: 3600000,
+      lookback_ms: 259200000
+    },
     transcript_cleaner: {
       enabled: true,
       extra_rules: []
@@ -388,6 +394,7 @@ export const DEFAULT_CONFIG = {
         'summarize_skipped_empty_after_clean',
         'summarize_pending_bad_payload',
         'summarize_pending_deferred',
+        'summarize_stop_swept',
         'cross_project_skipped',
         'retention_error',
         'converge_shadow'

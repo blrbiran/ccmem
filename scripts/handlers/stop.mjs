@@ -5,7 +5,7 @@ import { getMode } from '../lib/mode.mjs';
 import { attributionOf } from '../lib/agents.mjs';
 import { resolveProjectKey } from '../lib/project-key.mjs';
 import { computeSessionStatsOf, parseTranscriptWindow } from '../lib/transcript.mjs';
-import { ensureSummarizeQueued } from '../daemon/tasks/summarize-queue.mjs';
+import { NEXT_TARGET_BYTE_SQL, queueIfBehindTarget } from '../daemon/tasks/summarize-queue.mjs';
 
 const SHADOW_NOTICE = 'ccmem: mode=shadow (read-only diagnostic — no writes, no inject)\n';
 
@@ -34,9 +34,8 @@ export async function handleStop(db, hookData, deps = {}) {
   const completeEnd = Number.isSafeInteger(transcriptWindow.completeEnd) ? transcriptWindow.completeEnd : null;
   const size = Number.isSafeInteger(transcriptWindow.size) ? transcriptWindow.size : null;
 
-  // The cursor columns (observed_*) belong to the summarize task; Stop moves only the target (R4.6/R5.5):
-  // a file now shorter than the target was rewritten, so the target follows it down (the task's reset signal);
-  // otherwise the target only grows; a window with no complete line leaves it as it was.
+  // The cursor columns (observed_*) belong to the summarize task; Stop moves only the target, by the one rule it shares
+  // with the daemon's lost-Stop sweep (R5.5/R6.1).
   db.prepare(
     `INSERT INTO session_context (
       session_id,
@@ -61,11 +60,7 @@ export async function handleStop(db, hookData, deps = {}) {
       agent = excluded.agent,
       transcript_path = excluded.transcript_path,
       transcript_agent = excluded.transcript_agent,
-      target_byte = CASE
-        WHEN :complete_end IS NULL THEN session_context.target_byte
-        WHEN :size IS NOT NULL AND :size < session_context.target_byte THEN :complete_end
-        ELSE max(coalesce(session_context.target_byte, 0), :complete_end)
-      END`
+      target_byte = ${NEXT_TARGET_BYTE_SQL}`
   ).run({
     sid: hookData.session_id,
     project: resolveProjectKey(hookData.cwd),
@@ -80,13 +75,9 @@ export async function handleStop(db, hookData, deps = {}) {
   });
 
   // Tester #496: a Stop carrying no transcript_path cannot ever produce an extraction; the hook is the earliest place
-  // that knows, so it queues nothing. Otherwise there is work exactly when the cursor is not at the target (behind it,
-  // a legacy cursor still to seed, or past a target that followed a rewritten file down -- the task's reset).
+  // that knows, so it queues nothing. Otherwise the session is queued when its cursor is not at the target (R6.1).
   if (typeof hookData.transcript_path === 'string' && hookData.transcript_path !== '') {
-    const cursor = db.prepare('SELECT target_byte, observed_byte FROM session_context WHERE session_id = ?').get(hookData.session_id);
-    if (cursor.target_byte !== null && (cursor.observed_byte === null || cursor.observed_byte !== cursor.target_byte)) {
-      ensureSummarizeQueued(db, hookData.session_id);
-    }
+    queueIfBehindTarget(db, hookData.session_id);
   }
 
   inferFromTranscript(db, hookData.session_id, hookData.transcript_path, agent, entries);

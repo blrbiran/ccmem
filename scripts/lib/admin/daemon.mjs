@@ -1794,6 +1794,11 @@ export function describeExtractionHealth(db, now = Date.now(), scanRows = EXTRAC
     `SELECT COUNT(*) AS n FROM audit_log
      WHERE action = 'summarize_pending_bad_payload' AND ts >= ?`
   ).get(since);
+  // Transcript cursor Rev6: sessions whose lost last Stop the daemon's sweep stood in for.
+  const stopSwept24h = db.prepare(
+    `SELECT COUNT(*) AS n FROM audit_log
+     WHERE action = 'summarize_stop_swept' AND ts >= ?`
+  ).get(since);
   // Tester #496 follow-up: the incident was months with no new memory while every count above was green. The newest
   // memory the daemon extracted (source auto_inferred; consolidations are not extraction) is reported on its own.
   const newest = db.prepare(`SELECT MAX(created_at) AS at FROM memories WHERE source = 'auto_inferred'`).get();
@@ -1804,6 +1809,7 @@ export function describeExtractionHealth(db, now = Date.now(), scanRows = EXTRAC
     timeouts_24h: countExtractionTimeouts(since, now),
     skipped_24h: Number(skipped24h?.n ?? 0),
     bad_payload_24h: Number(badPayload24h?.n ?? 0),
+    stop_swept_24h: Number(stopSwept24h?.n ?? 0),
     last_error: lastFailed ? String(lastFailed.error_excerpt ?? '').replace(/\s+/g, ' ').trim().slice(0, 120) : null,
     scanned_rows: floor > 0 ? scanRows : null
   };

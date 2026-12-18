@@ -64,15 +64,25 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-18（Orca 会话 `c371d66d`）—— current 单链安装、周审计限界、写入收敛 spec、默认召回评测
+### 1.最新 2026-12-18 晚（Orca 会话 `c371d66d` 第二批）—— 写入收敛 S1 shadow 上线、召回大库饱和修复、#701 双开关、Q4 指令文件不再抽取
+
+- **人裁（2026-12-18）**：收敛 spec §10 Q1、Q2 接受；Q3（0.85 档存量付费计划）本轮不授权；Q4 本轮单独小改；Q5 等 shadow 的近邻余弦直方图再定，**周审计不删**。裁定已作为具名 Correction 追加在 spec 末尾。主仓 `.git/hooks/post-checkout`（Qoder）已改名为 `post-checkout.qoder-backup.20261218`，改回原名即可恢复。
+- **已快进本地 main**（主题行）：`fix(retrieval): prove task recall on a large store instead of refusing it (#696 #700)`、`feat(injection): switch stable and retrieved inlining independently (#701)`、`feat(converge): write-time convergence slice S1, shadow mode (#698)`（另有 review 修复 `fix(converge): address the S1 review — cover, fail-open, injected lane (#698)` 与 `fix(converge): a restated expiring target must outlive the time-bound item (#698)`）、`fix(summarize): stop re-extracting Claude Code's injected instruction files (#698 Q4)`、`fix(summarize): keep the model's expires_in_days for extracted time-bound memories (#568)`（以前被 `normalizeSynthesizedArray` 丢掉，所有限时记忆一律按 30 天默认 TTL）。
+- **S1 shadow 已在线**：默认 `converge.mode: 'shadow'`，`off` 等于收敛前的行为，但 Q4 的指令文件剥离在所有模式下都生效。只有经过校验的 `same_as` 会抑制插入，抑制时改写 `memory_restated` 审计。校验包括：目标在 shown set 中、相似度不低于下限、目标的作用域和生命周期覆盖新条目、事务内摘要复核；注入通道只按 dedup 级判定。每个条目都写一条 `converge_shadow` 审计，其中带最近邻的 cosine/Jaccard，供 Q5 的直方图使用。`replaces` 只记录不执行。独立代码复审有 1 个阻断、2 个应修，均已修复。合入后 daemon 按 #581 自重启，`admin daemon status` 不再显示 STALE。尚未用真实模型量过抽取条目数是否下降，要看 `converge_shadow` 审计。
+- **召回饱和根因**：`selectApplicableMemories` 对「单个子句命中超过 256 行」或「含两个以上双字汉词」直接放弃，退回全库读，而全库读又拒绝超过 4,096 行的库。现改为按证据上界排序逐行证明、提前截止，在真实快照上 p50 约 16 ms。重跑（付费 1.170200 USD，工具报数）结论是两候选仍劣于默认：hook 增益 −1.74（CI95 [−2.36, −1.12]），orca-run 增益 −1.21（CI95 [−1.81, −0.57]），**默认都不切**。#700 的下一步是 replacement 对多行 prompt 返回空，不是继续加样本。bundle 里的旧结果已备份为 `*.pre-saturation-20261218`。
+- **#701**：新增 `injection.inline_stable` / `inline_retrieved` 两个开关，默认 null，此时跟随旧的 `inline_bounded`，字节不变。
+- **门**：S1 分支 rebase 到 `bac397c` 后全套 1,923/1,923（`.git/worktrees/converge-s1-20261218/life-full.log`）；饱和分支 1,903/1,903（`.git/worktrees/recall-saturation-20261218/proof/full22.log`）。两个 worktree 都保留，因为证据日志在里面。
+- **未做**：S2–S5（replace 写、backstop/triage、存量计划、删除周审计）；Claude Code 的 `api-request-blob` 还会把工具结果和 hook 上下文抄进 4,000 字的抽取摘录，应另开一条 issue（#694/#704 输入层）；真机 current-link 迁移仍需人执行（Orca handoff §八 第 000 条）。
+
+### 1.上一轮 2026-12-18（Orca 会话 `c371d66d` 第一批）—— current 单链安装、周审计限界、写入收敛 spec、默认召回评测
 
 - **已快进本地 main**（主题行）：`docs(agents): make AGENTS.md the single English rule source (#708)`（`CLAUDE.md` 现为一行 `@AGENTS.md`，Rule 13 外部写入表在英文 `AGENTS.md`）；`fix(db): rotate migration backups with their sidecars and verify them immutably (#662)`；`fix(hooks): stop grading the previous turn from the next prompt's wording (#705)`；`fix(daemon): bound the contradiction audit to recent memories' nearest neighbours (#698)`（最近 7 天 × 3 近邻、周预算 700→100，O(N²)→O(recent×N)；`stats` 告警行改为 "a record, not a to-do"）；`fix(daemon): treat a backend exiting 126/127 as unavailable …`；`docs(spec): design write-time memory convergence (#698)`；`fix(retrieval): read head and tail of a long prompt …(#699)`（无评测证据）；`feat(eval): default-vs-candidate private corpus …(#696, #697)`；`feat(release): route every install through <dataRoot>/current (#686 #695)`。
 - **门**：current-link 分支 rebase 到最终 main 后 Node 22 全套 1,899/1,899（`.git/worktrees/current-link-20261218/proof/full22-rebased.log`），即本仓最终 main 的整套；13 个具名变异在 rebase 前基点见红。small 批 1,964/1,964；eval 批 1,980/1,980。
 - **#686/#695**：所有安装面只写 `<dataRoot>/current/...`，`release use/rollback` = `current`/`previous` 两链原子 rename（+`--restart` 校验 daemon 实际加载 root），v1 逐面改写与 `.next` 删去约 1,700 行；数据根**不搬**（`~/.ccmem` 与 `$HOME` 下 `<cwd>/.ccmem` 撞名），默认路径收敛到 `scripts/lib/paths.mjs`。**本机仍是旧直连 checkout 安装**——真机迁移命令见 Orca handoff §八 第 000 条，需人执行。
 - **#696/#700 评测**（付费 2.515945 USD，工具报数，176 次调用）：私有 bundle `~/.claude/ccmem-eval/{hook,orca-run}-20261218`。两候选（hook replacement、Orca ranked）在真实库上 100% 返回 0 行（大库饱和 `unavailable`），按事先判据**两默认都不切**；下一步先修饱和再用同 bundle 重跑。Orca 默认每任务约 8 行无关（精度 0.16）。
-- **写入收敛 spec** `docs/superpowers/specs/2026-12-18-write-time-convergence-design.md`（独立复审 14 条已处置）：实测 30 天 +209 条／天、抽取 1,710 USD、审计 519 USD，约 34% 新行并非新主张；待人裁 Q1–Q5 后才实现 shadow。
+- **写入收敛 spec** `docs/superpowers/specs/2026-12-18-write-time-convergence-design.md`（独立复审 14 条已处置）：实测 30 天 +209 条／天、抽取 1,710 USD、审计 519 USD，约 34% 新行并非新主张；Q1–Q5 已于同日晚裁定，S1 shadow 已上线（见 §1.最新）。
 - **summarize 超时诊断**：凌晨 02–10 点 21 次 120 s 超时为外部 CLI/API 延迟（同窗成功调用 p50 50–100 s），非输入过大；10 点 claude CLI 重装后恢复。daemon 已按 #581 规则自重启加载新代码（`admin daemon status` 无 STALE）。
-- 主仓 `.git/hooks/post-checkout`（Qoder）仍在，`post-commit` 不在；`config.json` 有明文 OpenAI key（未外泄）。
+- `config.json` 有明文 OpenAI key（未外泄，建议轮换）。Qoder 钩子已于同日晚移除（见 §1.最新）。
 
 ### 1.上一轮 2026-12-17（Orca 会话 `2ccd35ef`）—— #686：保留中断首次选择的证据
 
@@ -574,7 +584,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-18，会话 `ac5a8726`：Orca 的额度读侧不改 `work.memory`、冻结包或精确 S14／默认 unary。#686 独立 worktree `.worktrees/686-managed-recovery-spec-20261218` 留有 `2026-12-18-managed-disk-recovery` 评审更正、计划和 SQLite 请求／收据 oracle；预登记私有作用域的候选，不是实际 CLI、三路恢复、运行态加载或旧写者排他。旧 `.next` 保全、同 ID 重试保回退边仍见 §1.最新；原 v1 半提交反例不失效，#694 B 不开，#656 保同步，#635/#661/#693 等受影响库脱敏 verdict。未动真实库、服务、安装或 provider/cache；进度见本仓 §1 和 Orca §3.最新。
+- 2026-12-18 晚，Orca 会话 `c371d66d`：Orca 这轮不改 ccmem 接口（`export` 字段、`work.memory`、correction 写回都不变）。Orca 侧的改动（#657 归档复用 evidence 制品、#668 Overview、#670 孤儿回收、#709 会话预算 70%）见 Orca handoff §3.最新；ccmem 侧见本仓 §1.最新。真机 current-link 迁移等待人执行，见 Orca §八 第 000 条。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

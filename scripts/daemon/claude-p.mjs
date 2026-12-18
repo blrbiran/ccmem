@@ -329,6 +329,10 @@ function runClaudeP(prompt, opts, queuedAt) {
         // Revision 1 item 5: the probe of a down backend failing is the backend's fault, not the task's -- it waits and
         // runs on the fallback next instead of spending one of its attempts.
         if (probe) error.backendUnavailable = { backend: backend.id, probe: true };
+        // Exit 126/127 is "cannot execute" / "not found": the backend is not runnable, as with a failed spawn. Observed
+        // 2026-12-18 while the claude CLI updated itself ("claude native binary not installed", exit 126): the task
+        // waits for the install to finish instead of spending one of its attempts.
+        else if (code === 126 || code === 127) error.backendUnavailable = { backend: backend.id };
       }
       if (retryAfter != null) {
         error.retryAfter = retryAfter;

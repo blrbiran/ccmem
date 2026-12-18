@@ -100,6 +100,11 @@ if (mode === 'hang') {
   setTimeout(() => {}, 60_000);
   return;
 }
+if (mode === 'uninstalled') {
+  // What the claude npm wrapper prints while a self-update has not yet placed its native binary.
+  process.stderr.write('Error: claude native binary not installed.');
+  process.exit(126);
+}
 process.stdout.write('claude answer');
 `);
 
@@ -568,6 +573,27 @@ test('a backend that cannot be spawned never uses up a task: queued past three a
       const minutes = delays.map((ms) => Math.round(ms / 60_000));
       // mutation: drop the 1 h cap -> 128, 256 at the end, red
       assert.deepEqual(minutes, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+    });
+  } finally {
+    clearFailureStreaks();
+  }
+});
+
+test('a backend that exits 126 (cannot execute, e.g. mid self-update) waits like a failed spawn instead of using up the task', async () => {
+  reset({ claude: 'uninstalled' });
+  clearFailureStreaks();
+  writeConfig({ failover_on_unhealthy: false });
+  try {
+    await withDbAsync(async (db) => {
+      // Past RETRY_ATTEMPTS_MAX: an ordinary failure here is final.
+      const task = enqueue(db);
+      db.prepare('UPDATE tasks SET attempts = 5 WHERE id = ?').run(task.id);
+      await runTask(db, { ...task, attempts: 5 }, dispatchLlm);
+      const [next] = queuedTasks(db);
+      // mutation: drop the exit 126/127 classification in claude-p.mjs -> the task fails for good, no queued row, red
+      assert.ok(next, 'the task stays queued');
+      assert.match(next.error_excerpt, /native binary not installed/);
+      assert.equal(next.attempts, 5, 'no attempt spent');
     });
   } finally {
     clearFailureStreaks();

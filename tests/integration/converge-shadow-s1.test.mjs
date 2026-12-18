@@ -1,0 +1,331 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+// Write-time convergence, slice S1 (spec 2026-12-18-write-time-convergence-design.md §3.1, §3.4, §9 S1; plan
+// 2026-12-18-converge-s1-shadow.md). The store only grows because a restatement of a memory the session already wrote
+// is either inserted again (paraphrase below the 0.85 dedup bar) or dropped blind. S1 shows the model the session's own
+// rows, asks for `same_as` / `replaces` per item, writes one `converge_shadow` audit per item, and turns a validated
+// `same_as` into a keyed `memory_restated` audit instead of a new row. Everything else is written as today, and
+// `converge.mode = "off"` is exactly today. These tests drive the real summarize task against a fake `claude` (records
+// the prompt and schema, may run one SQL statement against the store mid-call) and a fake ollama (fixed vectors), so the
+// cosine band the spec is about — 0.75..0.85, where dedup does not drop and paraphrase lives — can be built on purpose.
+const dataRoot = mkdtempSync(path.join(tmpdir(), 'ccmem-converge-s1-'));
+process.env.CCMEM_TEST_MODE = '1';
+process.env.CCMEM_DATA_ROOT = dataRoot;
+delete process.env.CCMEM_CONFIG_PATH;
+test.after(() => rmSync(dataRoot, { recursive: true, force: true }));
+
+// --- fake ollama: a fixed vector per known text; anything else (the dimension probe) gets a neutral one.
+const T_TEXT = 'Keep every verification log as a file and read it whole before reporting.';
+const R_TEXT = 'Verification output goes to disk, then gets read completely prior to any claim.';
+const N_TEXT = 'The staging host is named kestrel and lives behind the VPN.';
+const F_TEXT = 'Database migrations are rehearsed on a scratch copy before production.';
+const U_TEXT = 'Always run pnpm, never npm, in the web workspace.';
+const VECTORS = new Map([
+  [T_TEXT, [1, 0, 0, 0]],
+  [R_TEXT, [0.8, 0.6, 0, 0]], // cosine 0.80 to T: under dedup's 0.85, over the 0.75 op floor
+  [N_TEXT, [0, 0, 1, 0]],
+  [F_TEXT, [0, 0, 1, 0]],
+  [U_TEXT, [0, 0, 0, 1]]
+]);
+const vectorOf = (text) => VECTORS.get(text) ?? [0.5, 0.5, 0.5, 0.5];
+const ollama = createServer((req, res) => {
+  let body = '';
+  req.on('data', (chunk) => { body += chunk; });
+  req.on('end', () => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url === '/api/tags') {
+      res.end(JSON.stringify({ models: [{ name: 'fake:latest' }] }));
+      return;
+    }
+    const input = JSON.parse(body || '{}').input;
+    res.end(JSON.stringify({ embeddings: (Array.isArray(input) ? input : [input]).map(vectorOf) }));
+  });
+});
+await new Promise((resolve) => ollama.listen(0, '127.0.0.1', resolve));
+test.after(() => ollama.close());
+const OLLAMA_URL = `http://127.0.0.1:${ollama.address().port}`;
+
+function writeConfig(converge) {
+  writeFileSync(path.join(dataRoot, 'config.json'), JSON.stringify({
+    embedding: { enabled: true, provider: 'ollama', ollama_base_url: OLLAMA_URL, ollama_model: 'fake', ollama_dim: 4 },
+    summarize: { min_transcript_after_clean: 1, quality_gate: { enabled: false }, content_refiner: { enabled: false } },
+    llm: { backend: 'claude', backend_order: ['claude'], failover_on_unhealthy: false, commands: { codex: '/usr/bin/false', omp: '/usr/bin/false' } },
+    ...(converge ? { converge } : {})
+  }));
+}
+writeConfig(null);
+
+// --- fake claude: records stdin + schema, optionally runs CCMEM_FAKE_SQL on the store (a concurrent CLI write), answers.
+const FAKE = path.join(dataRoot, 'fake-claude.cjs');
+const RECORD = path.join(dataRoot, 'fake-record.json');
+writeFileSync(FAKE, `
+const fs = require('node:fs');
+const stdin = fs.readFileSync(0, 'utf8');
+const args = process.argv.slice(2);
+const i = args.indexOf('--json-schema');
+fs.writeFileSync(process.env.CCMEM_FAKE_RECORD, JSON.stringify({ stdin, schema: i === -1 ? null : JSON.parse(args[i + 1]) }));
+if (process.env.CCMEM_FAKE_SQL) {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(process.env.CCMEM_FAKE_DB);
+  db.exec('PRAGMA busy_timeout = 5000');
+  db.exec(process.env.CCMEM_FAKE_SQL);
+  db.close();
+}
+process.stdout.write(process.env.CCMEM_FAKE_OUTPUT);
+`);
+process.env.CCMEM_CLAUDE_P_COMMAND = process.execPath;
+process.env.CCMEM_CLAUDE_P_ARGS_JSON = JSON.stringify([FAKE]);
+process.env.CCMEM_FAKE_RECORD = RECORD;
+
+const { openDb, getDbPath } = await import('../../scripts/lib/db.mjs');
+const { vecToBlob } = await import('../../scripts/lib/embedding/cosine.mjs');
+const { runSummarizePending, buildSummarizePrompt, SUMMARIZE_PENDING_JSON_SCHEMA } = await import('../../scripts/daemon/tasks/summarize-pending.mjs');
+const db = openDb();
+test.after(() => db.close());
+process.env.CCMEM_FAKE_DB = getDbPath();
+
+const USER_TEXT = 'Please make the release script verify the tag before it publishes anything to the registry.';
+const ASSISTANT_TEXT = 'Done. The release script now checks the tag first and refuses to publish when it is missing.';
+const EXCERPT = `user: ${USER_TEXT}\nassistant: ${ASSISTANT_TEXT}`;
+const SIG = 'ollama:fake:4';
+
+// Each test's session has its own project, so one test's rows are never another test's dedup neighbours.
+function mem(content, { sessionId = null, projectKey = `p-${sessionId}`, type = 'rule', pinned = 0, source = 'auto_inferred', tags = '[]', createdAt = Date.now() - 60000 } = {}) {
+  return Number(db.prepare(
+    `INSERT INTO memories (scope, project_key, type, content, source, trust_score, status, decay_status, pinned,
+       last_touched_at, created_at, updated_at, tags, session_id, embedding, embedding_sig)
+     VALUES ('project', ?, ?, ?, ?, 0.5, 'active', 'active', ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(projectKey, type, content, source, pinned, createdAt, createdAt, createdAt, tags, sessionId,
+    vecToBlob(new Float32Array(vectorOf(content))), SIG).lastInsertRowid);
+}
+
+function session(sessionId) {
+  const transcriptPath = path.join(dataRoot, `${sessionId}.jsonl`);
+  writeFileSync(
+    transcriptPath,
+    `${JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: USER_TEXT }] } })}\n` +
+      `${JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: ASSISTANT_TEXT }] } })}\n`
+  );
+  db.prepare(
+    `INSERT OR REPLACE INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at)
+     VALUES (?, ?, 0, 3, 0, 2, ?)`
+  ).run(sessionId, `p-${sessionId}`, Date.now());
+}
+
+const item = (content, extra = {}) => ({ content, type: 'rule', scope: 'project', tags: [], learned: 'x', ...extra });
+
+let seq = 0;
+async function extract(sessionId, { items, snapshotAt = Date.now(), sql = null, taskId = null }) {
+  seq += 1;
+  rmSync(RECORD, { force: true });
+  process.env.CCMEM_FAKE_OUTPUT = JSON.stringify({ type: 'result', structured_output: { synthesized: items } });
+  if (sql) process.env.CCMEM_FAKE_SQL = sql; else delete process.env.CCMEM_FAKE_SQL;
+  const id = taskId ?? Number(db.prepare(
+    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status) VALUES ('summarize_pending', ?, ?, ?, 'running')`
+  ).run(JSON.stringify({
+    session_id: sessionId, transcript_path: path.join(dataRoot, `${sessionId}.jsonl`), last_message_seq: 2,
+    seq_nonce: seq, snapshot_observed_at: snapshotAt, agent: 'claude-code', origin_agent: 'claude-code'
+  }), Date.now(), Date.now()).lastInsertRowid);
+  await runSummarizePending(db, db.prepare('SELECT * FROM tasks WHERE id = ?').get(id));
+  db.prepare("UPDATE tasks SET status = 'success' WHERE id = ?").run(id);
+  delete process.env.CCMEM_FAKE_SQL;
+  return { id, seen: JSON.parse(readFileSync(RECORD, 'utf8')) };
+}
+
+const audits = (action, taskId) => db.prepare(
+  `SELECT id, affected_ids, details FROM audit_log WHERE action = ? AND json_extract(details, '$.task_id') = ? ORDER BY id`
+).all(action, taskId).map((row) => ({ ...row, details: JSON.parse(row.details) }));
+const sessionRows = (sessionId) => db.prepare('SELECT id, content FROM memories WHERE session_id = ? ORDER BY id').all(sessionId);
+const applied = (taskId) => audits('summarize_pending_applied', taskId)[0].details;
+
+test('S1 shadow: a restated session-own memory is shown in full, comes back same_as, and is not inserted again', async () => {
+  writeConfig(null); // the default mode is shadow
+  session('s-same');
+  const target = mem(T_TEXT, { sessionId: 's-same' });
+  const { id, seen } = await extract('s-same', { items: [item(R_TEXT, { same_as: target })] });
+
+  // The session lane is in the prompt, full text, and the schema carries the op fields.
+  assert.match(seen.stdin, new RegExp(`^m${target}: ${T_TEXT.replace(/[.]/g, '\\.')}$`, 'm'));
+  assert.match(seen.stdin, /same_as/);
+  assert.deepEqual(seen.schema.properties.synthesized.items.properties.same_as, { type: 'integer' });
+  assert.deepEqual(seen.schema.properties.synthesized.items.properties.kind, { enum: ['refine', 'contradict'] });
+
+  // mutation: omit the session lane from the shown set -> the same_as is not_shown and R_TEXT is inserted
+  assert.deepEqual(sessionRows('s-same').map((r) => r.id), [target], 'no row inserted for the restatement');
+  const shadow = audits('converge_shadow', id);
+  assert.equal(shadow.length, 1);
+  assert.equal(shadow[0].details.op, 'same');
+  assert.equal(shadow[0].details.target_id, target);
+  assert.equal(shadow[0].details.outcome, 'restated');
+  assert.equal(shadow[0].affected_ids, null, 'a shadow audit names no memory (it must not block trust repair)');
+  assert.ok(Math.abs(shadow[0].details.target_cosine - 0.8) < 1e-6);
+
+  const restated = db.prepare(
+    "SELECT affected_ids, details FROM audit_log WHERE action = 'memory_restated' AND json_extract(details, '$.task_id') = ?"
+  ).all(id);
+  assert.equal(restated.length, 1);
+  assert.equal(restated[0].affected_ids, JSON.stringify([target]));
+  const details = JSON.parse(restated[0].details);
+  // C1: the full item text and its provenance survive (today's duplicate skip keeps an 80-char excerpt)
+  assert.equal(details.content, R_TEXT);
+  assert.equal(details.session_id, 's-same');
+  assert.equal(details.transcript_path, path.join(dataRoot, 's-same.jsonl'));
+  assert.equal(typeof details.snapshot_observed_at, 'number');
+  assert.equal(applied(id).inserted_count, 0);
+  assert.equal(applied(id).restated_count, 1);
+  // Shadow touches no memory row for a restatement (no updated_at write): writes stay today's.
+  const t = db.prepare('SELECT updated_at, status FROM memories WHERE id = ?').get(target);
+  assert.equal(t.status, 'active');
+});
+
+test('S1 off: the same fixture is exactly today — today\'s prompt and schema, the paraphrase is inserted, no converge audit', async () => {
+  writeConfig({ mode: 'off' });
+  session('s-off');
+  const target = mem(T_TEXT, { sessionId: 's-off' });
+  const { id, seen } = await extract('s-off', { items: [item(R_TEXT, { same_as: target })] });
+  // mutation: ignore the mode (always shadow) -> the prompt carries the session list and the row is not inserted
+  assert.equal(seen.stdin, buildSummarizePrompt(EXCERPT));
+  assert.deepEqual(seen.schema, SUMMARIZE_PENDING_JSON_SCHEMA);
+  assert.equal(sessionRows('s-off').length, 2, 'today inserts the 0.80 paraphrase');
+  assert.equal(audits('converge_shadow', id).length, 0);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM audit_log WHERE action = 'memory_restated' AND json_extract(details, '$.task_id') = ?").get(id).n, 0);
+  assert.equal(Object.hasOwn(applied(id), 'restated_count'), false, 'the applied audit keeps today\'s fields in off');
+  writeConfig(null);
+});
+
+test('S1 shadow with nothing shown is today\'s call byte for byte', async () => {
+  session('s-empty');
+  const { seen } = await extract('s-empty', { items: [] });
+  // mutation: always emit the converge section -> red
+  assert.equal(seen.stdin, buildSummarizePrompt(EXCERPT));
+  assert.deepEqual(seen.schema, SUMMARIZE_PENDING_JSON_SCHEMA);
+});
+
+test('S1 validation: a same_as outside the shown set, on a dissimilar target, or on a target changed mid-call takes today\'s path', async () => {
+  session('s-val');
+  const foreign = mem(T_TEXT, { sessionId: 's-elsewhere', projectKey: 'p-s-val' });
+  const shownFar = mem(F_TEXT, { sessionId: 's-val' });
+  const shownNear = mem(T_TEXT, { sessionId: 's-val' });
+
+  // not shown: another session's row (mutation: accept any existing id -> restated, no insert)
+  let run = await extract('s-val', { items: [item(R_TEXT, { same_as: foreign })] });
+  let [shadow] = audits('converge_shadow', run.id);
+  assert.equal(shadow.details.reason, 'not_shown');
+  assert.equal(shadow.details.outcome, 'inserted');
+
+  // dissimilar: shown, but cosine 0 and no trigram overlap to speak of (mutation: drop C4a -> restated, no insert)
+  const before = sessionRows('s-val').length;
+  run = await extract('s-val', { items: [item(U_TEXT, { same_as: shownFar })] });
+  [shadow] = audits('converge_shadow', run.id);
+  assert.equal(shadow.details.reason, 'dissimilar_target');
+  assert.equal(shadow.details.outcome, 'inserted');
+  assert.equal(sessionRows('s-val').length, before + 1);
+
+  // changed: a concurrent write edits the target while the model runs (mutation: drop the digest compare -> restated)
+  run = await extract('s-val', {
+    items: [item(R_TEXT, { same_as: shownNear })],
+    sql: `UPDATE memories SET content = content || ' (edited)' WHERE id = ${shownNear}`
+  });
+  [shadow] = audits('converge_shadow', run.id);
+  assert.equal(shadow.details.reason, 'target_changed');
+  assert.notEqual(shadow.details.outcome, 'restated');
+});
+
+test('S1 replaces is recorded with its would-be gate, never written', async () => {
+  session('s-rep');
+  const pinned = mem(T_TEXT, { sessionId: 's-rep', pinned: 1 });
+  const { id } = await extract('s-rep', { items: [item(R_TEXT, { replaces: pinned, kind: 'refine' })] });
+  const [shadow] = audits('converge_shadow', id);
+  assert.equal(shadow.details.op, 'replace');
+  assert.equal(shadow.details.kind, 'refine');
+  // mutation: drop the pinned check in the would-be gate -> gate 'pass'
+  assert.equal(shadow.details.gate, 'pinned');
+  assert.equal(shadow.details.outcome, 'inserted');
+  assert.equal(db.prepare('SELECT status, superseded_by FROM memories WHERE id = ?').get(pinned).status, 'active');
+
+  session('s-rep2');
+  const fact = mem(T_TEXT, { sessionId: 's-rep2', type: 'fact', createdAt: Date.now() - 60000 });
+  const late = await extract('s-rep2', { items: [item(R_TEXT, { replaces: fact, kind: 'contradict' })], snapshotAt: Date.now() });
+  const [ok] = audits('converge_shadow', late.id);
+  assert.equal(ok.details.gate, 'pass');
+  assert.equal(ok.details.cross_type, true, 'rule replacing a fact is recorded as cross-type (Q2)');
+  assert.equal(db.prepare('SELECT status FROM memories WHERE id = ?').get(fact).status, 'active', 'shadow never supersedes');
+
+  session('s-rep3');
+  const fresh = mem(T_TEXT, { sessionId: 's-rep3', createdAt: Date.now() });
+  const stale = await extract('s-rep3', { items: [item(R_TEXT, { replaces: fresh })], snapshotAt: Date.now() - 3600000 });
+  // C6: a snapshot older than the target can never retire it (mutation: drop the chronology check -> 'pass')
+  assert.equal(audits('converge_shadow', stale.id)[0].details.gate, 'chronology');
+});
+
+test('S1 every item has exactly one outcome and one shadow audit; shadow inserts no more than off; neighbours are recorded', async () => {
+  const fixture = async (sessionId) => {
+    session(sessionId);
+    const target = mem(T_TEXT, { sessionId });
+    mem(U_TEXT, { projectKey: `p-${sessionId}` }); // an older row of the scope that item 3 duplicates exactly
+    return extract(sessionId, { items: [item(R_TEXT, { same_as: target }), item(N_TEXT), item(U_TEXT)] });
+  };
+  writeConfig({ mode: 'off' });
+  const off = await fixture('s-mix-off');
+  writeConfig(null);
+  const shadowRun = await fixture('s-mix-shadow');
+
+  assert.ok(applied(shadowRun.id).inserted_count <= applied(off.id).inserted_count);
+  const shadow = audits('converge_shadow', shadowRun.id);
+  assert.equal(shadow.length, 3);
+  assert.deepEqual(shadow.map((a) => a.details.outcome), ['restated', 'inserted', 'skipped_duplicate']);
+  const a = applied(shadowRun.id);
+  assert.equal(a.inserted_count + a.skipped_count + a.restated_count, 3);
+  // Q5's histogram: every item not restated carries its best same-scope neighbour (from dedup's own scan)
+  for (const audit of shadow.slice(1)) {
+    assert.ok(audit.details.nearest && typeof audit.details.nearest.cosine === 'number', JSON.stringify(audit.details));
+    assert.equal(typeof audit.details.nearest.shown, 'boolean');
+  }
+  assert.equal(shadow[2].details.nearest.jaccard, 1);
+});
+
+test('S1 replay restates again without a second memory_restated audit and without inserting', async () => {
+  session('s-replay');
+  const target = mem(T_TEXT, { sessionId: 's-replay' });
+  const first = await extract('s-replay', { items: [item(R_TEXT, { same_as: target })] });
+  db.prepare("UPDATE tasks SET status = 'running' WHERE id = ?").run(first.id);
+  await extract('s-replay', { items: [item(R_TEXT, { same_as: target })], taskId: first.id });
+  // mutation: drop the (target, session, digest) key check -> two memory_restated audits
+  const restated = db.prepare(
+    "SELECT count(*) AS n FROM audit_log WHERE action = 'memory_restated' AND json_extract(details, '$.session_id') = 's-replay'"
+  ).get().n;
+  assert.equal(restated, 1);
+  assert.equal(sessionRows('s-replay').length, 1);
+  assert.deepEqual(audits('converge_shadow', first.id).map((s) => s.details.outcome), ['restated', 'restated']);
+});
+
+test('S1 a failing shadow audit write fails neither the task nor its items (C7)', async () => {
+  session('s-fail');
+  mem(T_TEXT, { sessionId: 's-fail' });
+  db.exec(`CREATE TEMP TRIGGER converge_shadow_fails BEFORE INSERT ON audit_log
+           WHEN NEW.action = 'converge_shadow' BEGIN SELECT RAISE(ABORT, 'shadow audit refused'); END`);
+  try {
+    const { id } = await extract('s-fail', { items: [item(N_TEXT)] });
+    // mutation: let the shadow audit error escape -> the task throws, nothing applied
+    assert.equal(applied(id).inserted_count, 1);
+  } finally {
+    db.exec('DROP TRIGGER converge_shadow_fails');
+  }
+});
+
+test('S1 a mode this slice does not implement runs shadow and says so', async () => {
+  writeConfig({ mode: 'apply' });
+  session('s-apply');
+  const target = mem(T_TEXT, { sessionId: 's-apply' });
+  const { id } = await extract('s-apply', { items: [item(N_TEXT)] });
+  const [shadow] = audits('converge_shadow', id);
+  assert.equal(shadow.details.mode, 'shadow');
+  assert.equal(shadow.details.requested_mode, 'apply');
+  assert.equal(db.prepare('SELECT status FROM memories WHERE id = ?').get(target).status, 'active');
+  writeConfig(null);
+});

@@ -238,3 +238,20 @@ Independent review, 2026-12-18, one fresh reviewer given only this spec's path (
 12. MINOR, triage timing vs `supersedeIfNewerTaskExists`, delay wording, cap storage → accepted: re-check after triage, cap counted from audit rows, C7 now says ≤ 60 s added to the task, never to a hook.
 13. MINOR, measurement definitions (injectable predicate, 93% vs 87%, extrapolated USD) → accepted: predicate caveat in §1.4, §1.3/§5 numbers split and population named, all USD figures labelled as extrapolations, triage cost range given.
 14. MINOR, §7 incomplete → accepted: `resurrect --contradictions` and the `contradictions_pending` stats line added.
+
+## Correction 2026-12-18 — owner rulings on §10
+
+Recorded 2026-12-18 by the S1 implementation session (Orca issue batch, base `396f644`), relaying the owner's rulings
+given that day in the coordinating session. The text above is unchanged.
+
+- Q1 (owner, 2026-12-18): ACCEPTED — the five substitutions of §4 and the new automatic supersession writer, for
+  auto-inferred → auto-inferred rows only.
+- Q2 (owner, 2026-12-18): ACCEPTED — `rule` ↔ `fact` replacement allowed; `episode`/`consolidated` excluded; shadow
+  records cross-type ops separately.
+- Q3 (owner, 2026-12-18): NOT authorised this round — no paid backlog plan; S4 is not implemented now.
+- Q4 (owner, 2026-12-18): do it now, as a separate small change (the Claude Code extraction path stops re-extracting
+  the host's injected instruction files, matching the Codex parser's handling of injected `AGENTS.md`).
+- Q5 (owner, 2026-12-18): decide later from shadow's neighbour-cosine histogram. Until then the weekly contradiction
+  audit is **not** deleted (§7's deletion waits on this ruling as well as on §6), and shadow records, for every item it
+  does not restate, the best same-scope neighbour's cosine and Jaccard (and whether that neighbour was shown) so the
+  histogram can be drawn from `converge_shadow` audits.

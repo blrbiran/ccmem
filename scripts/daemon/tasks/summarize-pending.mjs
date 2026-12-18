@@ -11,6 +11,8 @@ import { insertMemory } from '../../lib/cmd/save.mjs';
 import { extractEntryText, parseTranscript, parseTranscriptByteRange } from '../../lib/transcript.mjs';
 import { loadConfig } from '../../lib/config.mjs';
 import { refineContentToLimit } from '../../lib/content-refiner.mjs';
+import { classifyOp, convergeMode, readShownSet, restateInShadow, writeShadowAudit } from '../../lib/converge.mjs';
+import { currentEmbeddingSig } from '../../lib/embedding/signature.mjs';
 
 const TRANSCRIPT_EXCERPT_MAX_FALLBACK = 4000;
 export const SUMMARIZE_PENDING_JSON_SCHEMA = {
@@ -57,6 +59,32 @@ export const SUMMARIZE_PENDING_JUDGED_JSON_SCHEMA = {
     used_memory_ids: { type: 'array', items: { type: 'integer' } }
   }
 };
+// Write-time convergence (spec 2026-12-18-write-time-convergence-design.md §3.1): with a non-empty shown set (shadow
+// mode only) each item may name a shown memory it restates or replaces. Without one the schema stays today's, byte for
+// byte, as R1.2 does for the judgment field.
+function withConvergeFields(schema) {
+  const items = schema.properties.synthesized.items;
+  return {
+    ...schema,
+    properties: {
+      ...schema.properties,
+      synthesized: {
+        ...schema.properties.synthesized,
+        items: {
+          ...items,
+          properties: {
+            ...items.properties,
+            same_as: { type: 'integer' },
+            replaces: { type: 'integer' },
+            kind: { enum: ['refine', 'contradict'] }
+          }
+        }
+      }
+    }
+  };
+}
+export const SUMMARIZE_PENDING_CONVERGE_JSON_SCHEMA = withConvergeFields(SUMMARIZE_PENDING_JSON_SCHEMA);
+export const SUMMARIZE_PENDING_JUDGED_CONVERGE_JSON_SCHEMA = withConvergeFields(SUMMARIZE_PENDING_JUDGED_JSON_SCHEMA);
 export const SUMMARIZE_USED_CANDIDATES_MAX = 50;
 const USED_CANDIDATE_TEXT_MAX = 200;
 const JUDGED = 'judged_by_extraction';
@@ -108,7 +136,9 @@ function readUsedCandidates(db, sessionId, snapshotAt) {
       seen.add(id);
       const memory = exists.get(id);
       if (memory) {
-        candidates.push({ id, content: String(memory.content ?? '').slice(0, USED_CANDIDATE_TEXT_MAX) });
+        const fullContent = String(memory.content ?? '');
+        // fullContent is never put in the prompt; convergence digests it (C4) and knows the shown text was cut.
+        candidates.push({ id, content: fullContent.slice(0, USED_CANDIDATE_TEXT_MAX), fullContent });
       }
     }
   }
@@ -186,7 +216,31 @@ function readTranscriptExcerpt(transcriptPath, lastMessageSeq, maxChars, agent, 
   };
 }
 
-export function buildSummarizePrompt(transcript, usedCandidates = []) {
+// `converge` (shadow mode, non-empty shown set only): { sessionEntries } -- this session's own rows, listed in full.
+function convergeSection(converge) {
+  if (!converge) {
+    return [];
+  }
+  const entries = converge.sessionEntries ?? [];
+  return [
+    ...(entries.length
+      ? ['', 'Memories this session already saved (id: text):', ...entries.map((entry) => `m${entry.id}: ${entry.text.replace(/\s+/g, ' ')}`)]
+      : []),
+    '',
+    'Every m<id> listed above is a memory that is already stored. For each memory you extract:',
+    '  - if it says what a listed memory already says, still return it, with "same_as" set to that id;',
+    ...(entries.length
+      ? [
+          '  - if it is a newer, more complete or corrected version of a memory this session already saved, set "replaces"',
+          '    to that id and "kind" to "refine" (adds or narrows detail) or "contradict" (changes the claim), and write',
+          '    "content" as the complete updated memory, keeping every still-true detail of the old one;'
+        ]
+      : []),
+    '  - otherwise leave these fields out. Never use an id that is not listed above.'
+  ];
+}
+
+export function buildSummarizePrompt(transcript, usedCandidates = [], converge = null) {
   const judging = usedCandidates.length > 0;
   return [
     'You are a memory extraction assistant.',
@@ -223,6 +277,7 @@ export function buildSummarizePrompt(transcript, usedCandidates = []) {
           ...usedCandidates.map((candidate) => `m${candidate.id}: ${candidate.content.replace(/\s+/g, ' ')}`)
         ]
       : []),
+    ...convergeSection(converge),
     '',
     transcript
   ].join('\n');
@@ -452,13 +507,24 @@ export async function runSummarizePending(db, task, { insert = insertMemory } = 
   const observedAt = Number(payload.snapshot_observed_at);
   const snapshotAt = Number.isFinite(observedAt) ? observedAt : now;
   const usedCandidates = readUsedCandidates(db, sessionId, snapshotAt);
+  // Write-time convergence (§3.1/§3.4). `off` leaves this task exactly as it was; so does shadow with nothing shown.
+  const converge = convergeMode(cfg);
+  const shownSet = converge.mode === 'shadow'
+    ? readShownSet(db, { sessionId, usedCandidates, cfg })
+    : { shown: new Map(), sessionEntries: [] };
+  const converging = shownSet.shown.size > 0;
   let llmOutput = null;
   if (shouldUseClaudeBridge(payload)) {
-    llmOutput = await callClaudeP(buildSummarizePrompt(cleanedResult.cleaned, usedCandidates), {
-      taskType: 'summarize_pending',
-      jsonSchema: usedCandidates.length ? SUMMARIZE_PENDING_JUDGED_JSON_SCHEMA : SUMMARIZE_PENDING_JSON_SCHEMA,
-      mockOutput: payload.llm_output
-    });
+    const judgedSchema = usedCandidates.length ? SUMMARIZE_PENDING_JUDGED_JSON_SCHEMA : SUMMARIZE_PENDING_JSON_SCHEMA;
+    const convergeSchema = usedCandidates.length ? SUMMARIZE_PENDING_JUDGED_CONVERGE_JSON_SCHEMA : SUMMARIZE_PENDING_CONVERGE_JSON_SCHEMA;
+    llmOutput = await callClaudeP(
+      buildSummarizePrompt(cleanedResult.cleaned, usedCandidates, converging ? { sessionEntries: shownSet.sessionEntries } : null),
+      {
+        taskType: 'summarize_pending',
+        jsonSchema: converging ? convergeSchema : judgedSchema,
+        mockOutput: payload.llm_output
+      }
+    );
   }
 
   if (supersedeIfNewerTaskExists(db, task.id, payload)) {
@@ -529,6 +595,32 @@ export async function runSummarizePending(db, task, { insert = insertMemory } = 
 
   const insertedIds = [];
   let skippedCount = 0;
+  let restatedCount = 0;
+  const shadow = converge.mode === 'shadow';
+  const sig = shadow && provider?.isLoaded() ? currentEmbeddingSig(provider, cfg) : null;
+  const snapshotObservedAt = Number(payload.snapshot_observed_at);
+  // §3.4: one converge_shadow audit per item that reaches this loop, naming its op, the checks and its one outcome.
+  // `nearest` is the best same-scope neighbour from dedup's own scan (Q5's histogram); null when there was none.
+  const recordShadow = (item, decision, outcome, { nearest = null, insertedId = null } = {}) => {
+    if (!shadow) {
+      return;
+    }
+    const { digest: _digest, ...op } = decision;
+    writeShadowAudit(db, {
+      task_id: task.id,
+      session_id: sessionId,
+      mode: converge.mode,
+      ...(converge.requested !== converge.mode ? { requested_mode: converge.requested } : {}),
+      shown_count: shownSet.shown.size,
+      item_type: item.type,
+      ...op,
+      outcome,
+      ...(insertedId !== null ? { inserted_id: insertedId } : {}),
+      nearest: nearest
+        ? { id: nearest.id, cosine: nearest.cosine, jaccard: nearest.jaccard, shown: shownSet.shown.has(nearest.id) }
+        : null
+    });
+  };
 
   for (const item of items) {
     let contentVec = null;
@@ -543,6 +635,31 @@ export async function runSummarizePending(db, task, { insert = insertMemory } = 
 
     const scope = item.scope === 'global' ? 'global' : 'project';
     const projectKey = scope === 'global' ? null : (ctx?.project_key ?? null);
+    let decision = { op: 'add', valid: true };
+    if (shadow) {
+      decision = classifyOp(db, item, { shown: shownSet.shown, contentVec, sig, cfg, scope, projectKey, snapshotObservedAt });
+      if (decision.op === 'same' && decision.valid) {
+        // §3.4: a validated restatement is audit-only in shadow -- the new prompt asks the model to return restatements
+        // it may have omitted before, so inserting them would make shadow write more rows than off.
+        const refused = restateInShadow(db, {
+          targetId: decision.target_id,
+          digest: decision.digest,
+          item: { ...item, scope },
+          provenance: {
+            task_id: task.id,
+            session_id: sessionId,
+            transcript_path: transcriptPath,
+            snapshot_observed_at: snapshotAt
+          }
+        });
+        if (refused === null) {
+          restatedCount += 1;
+          recordShadow(item, decision, 'restated');
+          continue;
+        }
+        decision = { ...decision, valid: false, reason: refused };
+      }
+    }
     const duplicate = dedupCheck(db, {
       content: item.content,
       scope,
@@ -551,6 +668,7 @@ export async function runSummarizePending(db, task, { insert = insertMemory } = 
     }, cfg);
     if (duplicate.duplicate) {
       skippedCount += 1;
+      recordShadow(item, decision, 'skipped_duplicate', { nearest: duplicate.nearest });
       continue;
     }
 
@@ -575,9 +693,11 @@ export async function runSummarizePending(db, task, { insert = insertMemory } = 
         provenance: { sessionId, transcriptPath }
       });
       insertedIds.push(inserted.id);
+      recordShadow(item, decision, 'inserted', { nearest: duplicate.nearest, insertedId: inserted.id });
     } catch (error) {
       if (error?.code === 'CCMEM_NO_INSERT') {
         skippedCount += 1;
+        recordShadow(item, decision, 'insert_refused', { nearest: duplicate.nearest });
         continue;
       }
       if (error?.ccmemInsertFailure === true && Number.isInteger(error.errcode) && error.errcode > 0) {
@@ -614,6 +734,7 @@ export async function runSummarizePending(db, task, { insert = insertMemory } = 
         // The skip is still counted below; an audit write that fails must not fail the task's other items.
       }
       skippedCount += 1;
+      recordShadow(item, decision, error?.exitCode === 64 ? 'insert_refused' : 'insert_error', { nearest: duplicate.nearest });
     }
   }
 
@@ -651,6 +772,8 @@ export async function runSummarizePending(db, task, { insert = insertMemory } = 
     last_message_seq: lastMessageSeq,
     inserted_count: insertedIds.length,
     skipped_count: skippedCount,
+    // Only when convergence ran: an `off` task writes today's fields exactly.
+    ...(shadow ? { restated_count: restatedCount } : {}),
     transcript_entry_count: transcript.entryCount,
     transcript_excerpt: cleanedResult.cleaned
   });

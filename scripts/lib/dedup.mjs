@@ -91,11 +91,17 @@ function candidateRows(db, { scope, projectKey, ftsQuery, contentVec, sig, limit
   return [...byId.values()];
 }
 
+/** Trigram Jaccard of two texts, as the dedup lanes compute it. */
+export function trigramJaccard(a, b, size = 3) {
+  return jaccard(trigramSet(a, size), trigramSet(b, size));
+}
+
 /**
- * The closest live memory of the scope by trigram Jaccard or cosine, when either clears its threshold; null otherwise.
- * Pure: it writes nothing (the daemon's dedupCheck and `ccmem save` decide what a match means).
+ * The closest live memory of the scope by max(trigram Jaccard, cosine), whatever its score; null when there is no
+ * candidate. Write-time convergence (spec 2026-12-18 §3.4, Q5) records it for every item, so it comes from the one scan
+ * dedup already runs. Pure: it writes nothing.
  */
-export function findNearDuplicate(db, { content, scope, projectKey, contentVec = null, excludeIds = [] }, config) {
+export function nearestNeighbour(db, { content, scope, projectKey, contentVec = null, excludeIds = [] }, config) {
   const ftsQuery = ftsTokens(String(content ?? '')).map((token) => `"${token}"`).join(' OR ');
   if (!ftsQuery) {
     return null;
@@ -123,8 +129,6 @@ export function findNearDuplicate(db, { content, scope, projectKey, contentVec =
     return null;
   }
 
-  const jaccardThreshold = Number(config?.dedup?.jaccard_threshold ?? 0.3);
-  const cosineThreshold = Number(config?.dedup?.cosine_threshold ?? 0.85);
   const trigrams = trigramSet(content, Number(config?.dedup?.trigram_size ?? 3));
   let bestCandidate = null;
   let bestJaccard = 0;
@@ -149,15 +153,27 @@ export function findNearDuplicate(db, { content, scope, projectKey, contentVec =
     }
   }
 
-  if (!bestCandidate || !(bestJaccard >= jaccardThreshold || bestCosine >= cosineThreshold)) {
+  if (!bestCandidate) {
     return null;
   }
-  return {
-    id: Number(bestCandidate.id),
-    jaccard: bestJaccard,
-    cosine: bestCosine,
-    lane: bestCosine >= cosineThreshold ? 'cosine' : 'trigram'
-  };
+  return { id: Number(bestCandidate.id), jaccard: bestJaccard, cosine: bestCosine };
+}
+
+/**
+ * The closest live memory of the scope by trigram Jaccard or cosine, when either clears its threshold; null otherwise.
+ * Pure: it writes nothing (the daemon's dedupCheck and `ccmem save` decide what a match means).
+ */
+export function findNearDuplicate(db, args, config) {
+  return duplicateOf(nearestNeighbour(db, args, config), config);
+}
+
+function duplicateOf(nearest, config) {
+  const jaccardThreshold = Number(config?.dedup?.jaccard_threshold ?? 0.3);
+  const cosineThreshold = Number(config?.dedup?.cosine_threshold ?? 0.85);
+  if (!nearest || !(nearest.jaccard >= jaccardThreshold || nearest.cosine >= cosineThreshold)) {
+    return null;
+  }
+  return { ...nearest, lane: nearest.cosine >= cosineThreshold ? 'cosine' : 'trigram' };
 }
 
 export function dedupCheck(db, { content, scope, projectKey, contentVec = null }, cfgOverride = null) {
@@ -166,9 +182,11 @@ export function dedupCheck(db, { content, scope, projectKey, contentVec = null }
     return { skipped: true, reason: 'disabled' };
   }
 
-  const match = findNearDuplicate(db, { content, scope, projectKey, contentVec }, config);
+  const nearest = nearestNeighbour(db, { content, scope, projectKey, contentVec }, config);
+  const match = duplicateOf(nearest, config);
   if (!match) {
-    return { skipped: false, duplicate: false };
+    // `nearest` (best candidate below the thresholds, or null) is what convergence's shadow audit records.
+    return { skipped: false, duplicate: false, nearest };
   }
 
   db.prepare(
@@ -187,6 +205,7 @@ export function dedupCheck(db, { content, scope, projectKey, contentVec = null }
     skipped: false,
     duplicate: true,
     existingId: match.id,
-    lane: match.lane
+    lane: match.lane,
+    nearest
   };
 }

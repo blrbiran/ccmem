@@ -14,6 +14,8 @@ export const REPAIR_MARKER = 'repair.trust_expiry_v1';
 const HARMLESS_AUDIT_ACTIONS = [
   'summarize_pending_applied',
   'summarize_skip_duplicate',
+  // Write-time convergence: a restatement is evidence for the row, not a decision about it (spec 2026-12-18 §3.4).
+  'memory_restated',
   'synthesis_dedup_merged',
   'contradiction_detected',
   'cross_project_detected',

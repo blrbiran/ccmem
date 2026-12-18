@@ -52,6 +52,12 @@
     "trigram_size": 3,
     "cosine_threshold": 0.85
   },
+  "converge": {
+    "_comment": "Write-time convergence (spec 2026-12-18-write-time-convergence-design.md). mode: off = the pre-convergence extraction exactly; shadow = show the model this session's own memories, record one converge_shadow audit per extracted item, and record a validated restatement (same_as) as a memory_restated audit instead of a new row; all other writes unchanged. No apply mode yet: any other value runs shadow. session_candidates_max: this session's memories shown, newest first. op_floor: minimum cosine (or trigram Jaccard 0.3) between an item and the memory the model names.",
+    "mode": "shadow",
+    "session_candidates_max": 30,
+    "op_floor": 0.75
+  },
   "retrieval": {
     "intent": { "enabled": false },
     "applicable": { "enabled": false },
@@ -321,7 +327,8 @@
         "summarize_skipped_empty_after_clean",
         "summarize_pending_bad_payload",
         "cross_project_skipped",
-        "retention_error"
+        "retention_error",
+        "converge_shadow"
       ]
     }
   }

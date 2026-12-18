@@ -51,6 +51,16 @@ function unwrapJsonStringContent(value) {
   return text;
 }
 
+// A memory id as a model writes it: 123 or "m123"/"123". Anything else is no id.
+function memoryIdOf(value) {
+  if (Number.isSafeInteger(value) && value > 0) {
+    return value;
+  }
+  const match = typeof value === 'string' ? /^\s*m?(\d+)\s*$/i.exec(value) : null;
+  const id = match ? Number(match[1]) : NaN;
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
 function normalizeSynthesizedArray(parsed, { skipTruncate = false, maxContentChars = 500 } = {}) {
   const normalized = Array.isArray(parsed)
     ? parsed
@@ -68,6 +78,11 @@ function normalizeSynthesizedArray(parsed, { skipTruncate = false, maxContentCha
       const completed = item?.completed == null ? null : String(item.completed).trim();
       const nextSteps = item?.next_steps == null ? null : String(item.next_steps).trim();
       const content = unwrapJsonStringContent(item?.content);
+      // Write-time convergence (spec 2026-12-18 §3.1): the model may name a shown memory this item restates or replaces.
+      // Only well-formed ids are kept; whether the id was shown is the caller's check.
+      const sameAs = memoryIdOf(item?.same_as);
+      const replaces = memoryIdOf(item?.replaces);
+      const kind = ['refine', 'contradict'].includes(item?.kind) ? item.kind : null;
 
       return {
         content: skipTruncate ? content : content.slice(0, maxContentChars),
@@ -80,7 +95,10 @@ function normalizeSynthesizedArray(parsed, { skipTruncate = false, maxContentCha
         ...(learned ? { learned } : {}),
         ...(completed ? { completed } : {}),
         ...(nextSteps ? { next_steps: nextSteps } : {}),
-        ...(temporalType ? { temporal_type: temporalType } : {})
+        ...(temporalType ? { temporal_type: temporalType } : {}),
+        ...(sameAs !== null ? { same_as: sameAs } : {}),
+        ...(replaces !== null ? { replaces } : {}),
+        ...(kind ? { kind } : {})
       };
     })
     .map((item) => ({ ...item, content: item.content.trim() }))

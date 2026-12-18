@@ -1,13 +1,7 @@
 import { parseTranscript, extractAssistantText } from './transcript.mjs';
-import { loadConfig } from './config.mjs';
-import { blobToVec, cosineSimilarity } from './embedding/cosine.mjs';
-import { applyOutcomeToSubset } from './trust.mjs';
 import { recordDecisionMetric } from './metrics.mjs';
 
-const NEGATIVE_FEEDBACK = /不对|重做|错了|wrong|redo|undo|revert/i;
 const SELF_CORRECT = /(actually|on second thought|i was wrong|更准确地说|我之前.*错了)/i;
-const AFFIRMATIVE = /^(对|好|嗯|是的|没错|正确|对的|好的|就这样|可以|行|ok|yes|yeah|right|correct|exactly|perfect|great|good|that's right|that works)/i;
-const AFFIRMATIVE_NEGATED = /^(对|好|嗯|是的|ok|yes|yeah).{0,5}(但是|不过|可是|然而|but|however|though|except)/i;
 
 function getLastAssistantText(transcriptPath, agent = 'claude-code', entries = undefined) {
   const source = entries ?? parseTranscript(transcriptPath, agent);
@@ -82,10 +76,6 @@ function isSelfCorrection(text) {
   return SELF_CORRECT.test(text);
 }
 
-function isNegativeFeedback(text) {
-  return NEGATIVE_FEEDBACK.test(text);
-}
-
 function hasUnknownFeedback(feedback) {
   return Boolean(feedback?.id);
 }
@@ -156,24 +146,6 @@ function updateSelfCorrection(db, sessionId) {
   updateUnknownFeedback(db, feedback, 'unhelpful', 'assistant_self_correction');
 }
 
-function updateNegativePrompt(db, sessionId) {
-  const feedback = db.prepare(
-    `SELECT id, injected_ids
-     FROM memory_feedback
-     WHERE session_id = ?
-       AND outcome = 'unknown'
-       AND injection_source = 'user_prompt_submit'
-     ORDER BY recorded_at DESC
-     LIMIT 1`
-  ).get(sessionId);
-
-  if (!feedback) {
-    return;
-  }
-
-  updateUnknownFeedback(db, feedback, 'unhelpful', 'neg_keyword');
-}
-
 function currentAssistantText(transcriptPath, agent, entries = undefined) {
   return getLastAssistantText(transcriptPath, agent, entries);
 }
@@ -200,99 +172,12 @@ function inferAssistantSelfCorrection(db, sessionId, transcriptPath, agent, entr
   updateSelfCorrection(db, sessionId);
 }
 
-function inferNegativeCurrentPrompt(db, sessionId, currentPrompt) {
-  if (!isNegativeFeedback(currentPrompt)) {
-    return;
-  }
-
-  updateNegativePrompt(db, sessionId);
-}
-
-export function inferPrevTurnOutcome(db, sessionId, currentPrompt) {
-  inferNegativeCurrentPrompt(db, sessionId, currentPrompt);
-}
-
 export function inferFromTranscript(db, sessionId, transcriptPath, agent = 'claude-code', entries = undefined) {
   inferAssistantSelfCorrection(db, sessionId, transcriptPath, agent, entries);
 }
 
 export function inferL25FromTranscript(db, sessionId, transcriptPath, agent = 'claude-code', entries = undefined) {
   inferImplicitReference(db, sessionId, transcriptPath, agent, entries);
-}
-
-/**
- * `embeddingSig` is the signature the caller's queryVec was produced under, and
- * it is REQUIRED whenever queryVec is: this cosine consumer records an outcome
- * against a memory (applyOutcomeToSubset below; #570: the feedback row only),
- * so a vector from an incomparable embedding space must not be allowed to win. retrieveMemories() returns the
- * two together for exactly this reason — deriving the signature here instead
- * would mean a second getProvider() on the hook path, each one reopening the
- * database to read config_kv.
- */
-export function inferPositiveFeedback(db, sessionId, prompt, queryVec, embeddingSig) {
-  if (!queryVec || !embeddingSig) {
-    return;
-  }
-
-  const cfg = loadConfig().feedback?.l1_positive ?? {};
-  const text = String(prompt ?? '').trim();
-  if (!AFFIRMATIVE.test(text) || AFFIRMATIVE_NEGATED.test(text)) {
-    return;
-  }
-
-  const row = db.prepare(
-    `SELECT id, injected_ids
-     FROM memory_feedback
-     WHERE session_id = ?
-       AND outcome = 'unknown'
-       AND outcome_locked = 0
-       AND injection_source = 'user_prompt_submit'
-     ORDER BY recorded_at DESC
-     LIMIT 1`
-  ).get(sessionId);
-  if (!row) {
-    return;
-  }
-
-  const injectedIds = parseJsonArray(row.injected_ids)
-    .map((id) => Number(id))
-    .filter(Number.isFinite);
-  if (!injectedIds.length) {
-    return;
-  }
-
-  // Same predicate as retrieval.mjs's cosine lane: a vector stored under a
-  // different provider/model/dim is not comparable to this queryVec, and
-  // comparing it anyway yields silent garbage — here, a garbage recorded outcome.
-  const memories = db.prepare(
-    `SELECT id, embedding
-     FROM memories
-     WHERE id IN (${injectedIds.map(() => '?').join(',')})
-       AND embedding IS NOT NULL
-       AND embedding_sig = ?
-       AND status = 'active'
-       AND decay_status IN ('active', 'probation')`
-  ).all(...injectedIds, embeddingSig);
-  if (!memories.length) {
-    return;
-  }
-
-  let bestId = null;
-  let bestCosine = -1;
-  for (const memory of memories) {
-    const score = cosineSimilarity(queryVec, blobToVec(memory.embedding));
-    if (score > bestCosine) {
-      bestCosine = score;
-      bestId = memory.id;
-    }
-  }
-
-  const threshold = Number(cfg.cosine_threshold ?? 0.65);
-  if (bestId == null || bestCosine < threshold || isAlreadyBoostedInSession(db, sessionId, bestId)) {
-    return;
-  }
-
-  applyOutcomeToSubset(db, row.id, [bestId], 'helpful_implicit', `l1_positive_cosine:${bestCosine.toFixed(3)}`);
 }
 
 const CJK_OR_WORD = /[\p{L}\p{N}]+/gu;

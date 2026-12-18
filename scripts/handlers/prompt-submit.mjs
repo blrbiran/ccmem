@@ -1,6 +1,5 @@
 import { proposalNotice } from '../daemon/backend-state.mjs';
 import { openDb, runInTransaction } from '../lib/db.mjs';
-import { inferPositiveFeedback, inferPrevTurnOutcome } from '../lib/feedback.mjs';
 import { loadConfig, replacementRecallEnabled } from '../lib/config.mjs';
 import { boundedInlineContext, buildStableSection, clearContextFile, contextFileName, selectStableRows, writeContextFile } from '../lib/context-file.mjs';
 import { frozenError, frozenMetricFields } from '../lib/hook-safety.mjs';
@@ -99,13 +98,6 @@ export async function handlePromptSubmit(hookData, deps = {}) {
     let replacementFailure;
     let retrieval;
     let stableAhead = null;
-    const observeTurn = () => {
-      if (!hookData.session_id || frozen) return;
-      inferPrevTurnOutcome(db, hookData.session_id, hookData.prompt ?? '');
-      if (!replace && config.feedback?.l1_positive?.enabled !== false) {
-        inferPositiveFeedback(db, hookData.session_id, hookData.prompt ?? '', retrieval.queryVec, retrieval.embeddingSig ?? null);
-      }
-    };
 
     if (replace) {
       try {
@@ -126,7 +118,6 @@ export async function handlePromptSubmit(hookData, deps = {}) {
         ...(deps.vectorIndex ? { vectorIndex: deps.vectorIndex } : {}),
         ...(useFileBased ? { whileEmbedding: () => { stableAhead = computeAhead(() => selectStableRows(db, projectKey, { disableScopeIsolation })); } } : {})
       });
-      observeTurn();
     }
 
     const augmented = replace ? retrieval.rows : augmentApplicableRecall(db,prompt,projectKey,config,retrieval);
@@ -189,7 +180,6 @@ export async function handlePromptSubmit(hookData, deps = {}) {
       // A stale/busy auxiliary write must not precede clearing the prior turn's file.
       try {
         upsertSessionContext(db,hookData.session_id,projectKey,attribution);
-        observeTurn();
       } catch {
         process.stderr.write('ccmem: replacement recall bookkeeping unavailable\n');
       }

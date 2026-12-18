@@ -719,53 +719,6 @@ function computeEmbeddingWeightSuggestion(db, cfg, startMs) {
   );
 }
 
-function computeL1PositiveThresholdSuggestion(db, cfg, startMs) {
-  const current = Number(cfg.feedback?.l1_positive?.cosine_threshold ?? 0.65);
-  const rows = db.prepare(
-    `SELECT json_extract(details, '$.user_action') AS user_action
-     FROM audit_log
-     WHERE action = 'revalidation_resurrect' AND ts >= ?`
-  ).all(startMs);
-  const keep = rows.filter((row) => row.user_action === 'keep').length;
-  const forget = rows.filter((row) => row.user_action === 'forget' || row.user_action === 'quarantine').length;
-  const total = keep + forget;
-
-  if (total < 5) {
-    return buildKeepSuggestion(
-      'feedback.l1_positive.cosine_threshold',
-      current,
-      formatKeepRationale('l1_positive revalidation decisions', total, 5)
-    );
-  }
-
-  const ratio = forget / total;
-  if (ratio > 0.6) {
-    return buildSuggestion(
-      'feedback.l1_positive.cosine_threshold',
-      current,
-      Math.min(0.9, round(current + 0.05, 2)),
-      `${forget}/${total} recent resurrect decisions ended in forget/quarantine`,
-      'make positive implicit boosts stricter'
-    );
-  }
-
-  if (ratio < 0.2) {
-    return buildSuggestion(
-      'feedback.l1_positive.cosine_threshold',
-      current,
-      Math.max(0.5, round(current - 0.05, 2)),
-      `${forget}/${total} recent resurrect decisions ended in forget/quarantine`,
-      'allow more positive implicit boosts'
-    );
-  }
-
-  return buildKeepSuggestion(
-    'feedback.l1_positive.cosine_threshold',
-    current,
-    `forget/quarantine ratio ${round(ratio, 2)} stayed balanced`
-  );
-}
-
 export function computeTuningSuggestions(db, cfg = loadConfig()) {
   const startMs = windowStartMs(TUNING_WINDOW_DAYS);
 
@@ -775,7 +728,6 @@ export function computeTuningSuggestions(db, cfg = loadConfig()) {
     computeSunsetSuggestion(db, cfg, startMs),
     computeRevalidationThresholdSuggestion(db, cfg, startMs),
     computeEmbeddingWeightSuggestion(db, cfg, startMs),
-    computeL1PositiveThresholdSuggestion(db, cfg, startMs),
     // #568: `time-bound` with no date is a label nothing consumes; name the count so the field stops silently misleading.
     computeInertTimeBoundSuggestion(db, cfg),
     // #570: trust is derived; a live row that differs from deriveTrust means a new writer appeared.

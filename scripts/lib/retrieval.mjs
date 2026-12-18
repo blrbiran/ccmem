@@ -971,10 +971,6 @@ export async function retrieveMemories(db, prompt, projectKey, config, options =
     // readout can name the true denominator instead of deriving it from matched + gated.
     candidates: scored.length,
     queryVec,
-    // The signature queryVec was produced under. Returned alongside it because
-    // any consumer that cosines this vector against stored ones must filter by
-    // it (see inferPositiveFeedback) — the two are only meaningful as a pair.
-    embeddingSig: sig,
     cosineContribution,
     ...(shadowOr ? { shadowOr } : {}),
     retrievalPath: 'A',

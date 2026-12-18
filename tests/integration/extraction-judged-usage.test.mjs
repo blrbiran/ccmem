@@ -38,7 +38,7 @@ process.env.CCMEM_FAKE_RECORD = RECORD;
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { runSummarizePending, buildSummarizePrompt, SUMMARIZE_PENDING_JSON_SCHEMA } = await import('../../scripts/daemon/tasks/summarize-pending.mjs');
 const { cmdRecallReport, formatRecallReport } = await import('../../scripts/lib/admin/recall-report.mjs');
-const { inferFromTranscript, inferPrevTurnOutcome } = await import('../../scripts/lib/feedback.mjs');
+const { inferFromTranscript } = await import('../../scripts/lib/feedback.mjs');
 
 const db = openDb();
 test.after(() => db.close());
@@ -274,7 +274,6 @@ test('#570 the readers that look for outcome = unknown never pick an extraction 
 
   writeFileSync(transcriptPath, `${JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Actually, I was wrong about that.' }] } })}\n`);
   inferFromTranscript(db, 's-readers', transcriptPath);
-  inferPrevTurnOutcome(db, 's-readers', 'that is wrong, redo it');
   // mutation: record the extraction rows with outcome 'unknown' -> the self-correction lands on them
   assert.deepEqual(row('s-readers', 'used_by_extraction'), before);
   assert.equal(row('s-readers', 'judged_by_extraction').length, 1);

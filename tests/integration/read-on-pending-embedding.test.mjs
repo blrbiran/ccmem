@@ -27,7 +27,6 @@ const { getProvider, getProviderWithCircuit, _resetProviderCache } = await load(
 const { transformersLocal } = await load('lib/embedding/transformers-local.mjs');
 const { currentEmbeddingSig } = await load('lib/embedding/signature.mjs');
 const { vecToBlob } = await load('lib/embedding/cosine.mjs');
-const { handlePromptSubmit } = await load('handlers/prompt-submit.mjs');
 
 const CONFIG = { embedding: { enabled: true, provider: 'transformers-local' } };
 const SESSION = '0b6e8f2c-3d4a-4e5f-8a9b-1c2d3e4f5a6b';
@@ -67,17 +66,6 @@ async function cacheQueryVector(db, prompt) {
 
 function setKv(db, key, value) {
   db.prepare(`INSERT INTO config_kv (key, value, set_at) VALUES (?, ?, ?)`).run(key, String(value), Date.now());
-}
-
-async function quietly(fn) {
-  const written = [];
-  const original = process.stderr.write;
-  process.stderr.write = (chunk, ...rest) => { written.push(String(chunk)); return true; };
-  try {
-    return { result: await fn(), stderr: written.join('') };
-  } finally {
-    process.stderr.write = original;
-  }
 }
 
 test('embedding switched off in config_kv stays off while frozen: no embed call (spec §6 T5)', async (t) => {
@@ -129,28 +117,4 @@ test('an open circuit past its probe interval is not probed while frozen (spec �
   } finally {
     db.close();
   }
-});
-
-test('an affirmative prompt with a query vector records no positive feedback while frozen (spec §6 T5, R-S5)', async (t) => {
-  const prompt = 'yes exactly';
-  const { root, project } = setup(t);
-  const writer = new DatabaseSync(path.join(root, 'global.db'));
-  const { sig, vec } = await cacheQueryVector(writer, prompt);
-  // The one shape in which inferPositiveFeedback writes: an unknown feedback row whose injected memory has a vector under
-  // the same signature within the cosine threshold (here: the same vector).
-  const now = Date.now();
-  const id = Number(writer.prepare(
-    `INSERT INTO memories (scope, project_key, type, content, pinned, source, trust_score, decay_status, helpful_count,
-       unhelpful_count, last_touched_at, created_at, updated_at, embedding, embedding_sig)
-     VALUES ('global', NULL, 'fact', 'yes exactly is how we confirm', 0, 'user_explicit', 0.9, 'active', 0, 0, ?, ?, ?, ?, ?) RETURNING id`
-  ).get(now, now, now, vecToBlob(vec), sig).id);
-  writer.prepare(`INSERT INTO memory_feedback (session_id, injection_source, injected_ids, outcome, recorded_at) VALUES (?, 'user_prompt_submit', ?, 'unknown', ?)`)
-    .run(SESSION, JSON.stringify([id]), now - 1000);
-  writer.close();
-  _resetProviderCache();
-  const before = dbBytes(root);
-  // mutation: un-skip inferPositiveFeedback -> its write throws, the hook turns memory off (MigrationRequiredError), red
-  const { stderr } = await quietly(() => handlePromptSubmit({ session_id: SESSION, cwd: project, prompt, ccmem_agent: 'claude-code' }));
-  assert.doesNotMatch(stderr, /readonly|read-only view failed/);
-  assertDbUnchanged(before, dbBytes(root));
 });

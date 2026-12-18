@@ -103,10 +103,6 @@ export const DEFAULT_CONFIG = {
     }
   },
   feedback: {
-    l1_positive: {
-      enabled: true,
-      cosine_threshold: 0.65
-    },
     // `enabled` here gates EXISTENCE (false = no probe rows are produced at
     // all). Do not confuse it with metrics.decision_data.enabled, which gates
     // only DURABILITY — rows are still produced, they just fall back to the

@@ -39,7 +39,7 @@ function seedPromptHistory(db, { now }) {
   ).get(`${RETRIEVABLE} builds run on the green runner only`, now, now, now).id);
   db.prepare(`INSERT INTO recent_injections (session_id, prompt_idx, inject_source, mem_ids, created_at) VALUES (?, 1, 'user_prompt_submit', ?, ?)`)
     .run(SESSION, JSON.stringify([id]), now - 1000);
-  // inferPrevTurnOutcome writes only when the current prompt is negative AND an unknown feedback row exists (review R-S5).
+  // An earlier prompt's unscored feedback row: a frozen hook must not write a new one (review R-S5).
   db.prepare(`INSERT INTO memory_feedback (session_id, injection_source, injected_ids, outcome, recorded_at) VALUES (?, 'user_prompt_submit', ?, 'unknown', ?)`)
     .run(SESSION, JSON.stringify([id]), now - 1000);
 }
@@ -70,10 +70,9 @@ for (const journal of ['delete', 'wal-frames']) {
     const copy = scriptsCopy(t);
     const { root, project } = frozenStore(t, { journal, seed: seedPromptHistory });
     const before = dbBytes(root);
-    // A negative prompt: on a migrated store this would mark the previous turn's feedback row unhelpful (a write).
     const out = runHook(copy, root, 'prompt-submit', { session_id: SESSION, cwd: project, prompt: `wrong, how do ${RETRIEVABLE} builds run` });
     assert.equal(out.status, 0, out.stderr);
-    // mutations: un-skip the memory_feedback insert / inferPrevTurnOutcome -> read-only error, memory off, red
+    // mutation: un-skip the memory_feedback insert -> read-only error, memory off, red
     assert.match(readContext(project), new RegExp(RETRIEVABLE), 'the retrieved memory reaches the context file');
     assert.doesNotMatch(out.stderr, /readonly|read-only view failed/);
     assertDbUnchanged(before, dbBytes(root), `(${journal})`);

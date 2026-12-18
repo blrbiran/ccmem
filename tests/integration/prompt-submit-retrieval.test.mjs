@@ -445,7 +445,9 @@ test('prompt-submit keeps session-scoped context files isolated across sessions'
   assert.equal(getContextFilePath(process.cwd(), 'aaaa1111-session') === getContextFilePath(process.cwd(), 'bbbb2222-session'), false);
 });
 
-test('prompt-submit infers previous negative feedback from a correction prompt', async () => {
+// #705 F1: the next prompt's wording ("错了", "wrong", "redo", "yes exactly") no longer grades the previous turn. Nothing
+// decides on those rows since #570, so the per-turn regex only wrote false signal.
+test('a correction prompt leaves the previous turn\'s feedback row unknown (#705)', async () => {
   const saved = await saveRetrievedFact('API routes live under /app/api');
 
   await runPromptSubmit({
@@ -473,9 +475,9 @@ test('prompt-submit infers previous negative feedback from a correction prompt',
   );
 
   assert.equal(result.additionalContext, '');
-  assert.equal(feedback.outcome, 'unhelpful');
-  assert.equal(feedback.evidence, 'neg_keyword');
-  // #570: a regex on the next prompt records the outcome only; it never lowers trust.
+  // mutation: call inferPrevTurnOutcome(db, session, prompt) in handlePromptSubmit again -> 'unhelpful'/'neg_keyword', red
+  assert.equal(feedback.outcome, 'unknown');
+  assert.equal(feedback.evidence, null);
   assert.equal(after.trust_score, before.trust_score);
   assert.equal(injections.n, 1);
 });

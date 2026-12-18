@@ -11,8 +11,7 @@ process.env.CCMEM_DATA_ROOT = dataRoot;
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { maybeRunTier15, runSessionStartMiniPrelude } = await import('../../scripts/lib/tier15.mjs');
 const { runDailyMaintenance } = await import('../../scripts/daemon/tasks/daily-maintenance.mjs');
-const { inferFromTranscript, inferL25FromTranscript, inferPositiveFeedback, inferPrevTurnOutcome } = await import('../../scripts/lib/feedback.mjs');
-const { vecToBlob } = await import('../../scripts/lib/embedding/cosine.mjs');
+const { inferFromTranscript, inferL25FromTranscript } = await import('../../scripts/lib/feedback.mjs');
 
 // #570: the trust floor (archive below 0.1) and the tier-1.5 low-trust cluster quarantine are gone. With a config that
 // makes auto rows derive to 0.05, five same-day auto rows at 0.05 -- the exact shape both rules used to remove -- must
@@ -171,19 +170,6 @@ function seedUnknownFeedback(db, sessionId, ids) {
 const memoryRows = (db, ids) => ids.map((id) => ({ ...db.prepare('SELECT * FROM memories WHERE id = ?').get(id) }));
 const feedbackRow = (db, id) => ({ ...db.prepare('SELECT outcome, evidence FROM memory_feedback WHERE id = ?').get(id) });
 
-test('neg keyword records unhelpful and leaves the injected memories untouched (#570)', () => {
-  const db = openDb();
-  const ids = [seedFeedbackMemory(db, 'neg path a'), seedFeedbackMemory(db, 'neg path b')];
-  const fb = seedUnknownFeedback(db, 's-neg-570', ids);
-  const before = memoryRows(db, ids);
-
-  inferPrevTurnOutcome(db, 's-neg-570', '这不对，重做');
-
-  assert.deepEqual(feedbackRow(db, fb), { outcome: 'unhelpful', evidence: 'neg_keyword' });
-  assert.deepEqual(memoryRows(db, ids), before, 'a regex on the next prompt must not move trust or counters');
-  db.close();
-});
-
 test('assistant self-correction records unhelpful and leaves the injected memories untouched (#570)', () => {
   const db = openDb();
   const ids = [seedFeedbackMemory(db, 'self-correction path')];
@@ -216,20 +202,6 @@ test('a verbatim reference records helpful_implicit and leaves the memory untouc
 
   assert.deepEqual(feedbackRow(db, fb), { outcome: 'helpful_implicit', evidence: 'assistant_reference' });
   assert.deepEqual(memoryRows(db, ids), before, 'a verbatim match must not move trust, counters or last_touched_at');
-  db.close();
-});
-
-test('the L1 cosine path records helpful_implicit_partial and leaves the memory untouched (#570)', () => {
-  const db = openDb();
-  const sig = 'transformers-local:Xenova/all-MiniLM-L6-v2:4';
-  const ids = [seedFeedbackMemory(db, 'l1 cosine path', { embedding: vecToBlob(new Float32Array([1, 0, 0, 0])), embeddingSig: sig })];
-  const fb = seedUnknownFeedback(db, 's-l1-570', ids);
-  const before = memoryRows(db, ids);
-
-  inferPositiveFeedback(db, 's-l1-570', 'yes exactly', new Float32Array([1, 0, 0, 0]), sig);
-
-  assert.equal(feedbackRow(db, fb).outcome, 'helpful_implicit_partial');
-  assert.deepEqual(memoryRows(db, ids), before, 'applyOutcomeToSubset records the outcome only');
   db.close();
 });
 

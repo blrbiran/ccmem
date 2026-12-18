@@ -91,17 +91,3 @@ export function rederiveTrust(db) {
 
   return { changed: changed.length, projectKeys, global };
 }
-
-/** #570: records the outcome against the feedback row only; memories rows are not touched. */
-export function applyOutcomeToSubset(db, feedbackId, memIds, outcome, evidence = null) {
-  const normalized = [...new Set((memIds ?? []).map((id) => Number(id)).filter(Number.isFinite))];
-  if (!normalized.length) {
-    return;
-  }
-
-  db.prepare(
-    `UPDATE memory_feedback
-     SET outcome = ?, evidence = ?, outcome_locked = 1
-     WHERE id = ?`
-  ).run(`${outcome}_partial`, evidence, feedbackId);
-}

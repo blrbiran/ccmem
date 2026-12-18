@@ -79,10 +79,6 @@
     }
   },
   "feedback": {
-    "l1_positive": {
-      "enabled": true,
-      "cosine_threshold": 0.65
-    },
     "l25_probe": {
       "_comment": "enabled gates EXISTENCE of L2.5 probe rows (false = none are produced). Not to be confused with metrics.decision_data.enabled, which gates only DURABILITY. control_sample_size is how many random never-injected-this-session memories are scored against the same reply per turn-aligned turn (the noise floor); 0 disables the cohort without disabling the probe.",
       "enabled": true,

@@ -37,7 +37,9 @@ const DELETED = [
   'security.tier1_5_security',
   'security.audit.pool_a',
   'security.audit.pool_c',
-  'security.quarantine.resurrect_trust'
+  'security.quarantine.resurrect_trust',
+  // #705 F1: its only reader, the prompt-submit regex/cosine positive-feedback write, was removed.
+  'feedback.l1_positive'
 ];
 
 function get(obj, keyPath) {
@@ -65,7 +67,8 @@ test('a user config still holding the deleted keys loads, and diagnose lists exa
         pool_c: { unhelpfulMin: 3, windowDays: 7, maxRows: 50 }
       }
     },
-    consolidation: { minBatchSize: 5 }
+    consolidation: { minBatchSize: 5 },
+    feedback: { l1_positive: { enabled: true, cosine_threshold: 0.65 } }
   }));
 
   const cfg = loadConfig();
@@ -77,6 +80,7 @@ test('a user config still holding the deleted keys loads, and diagnose lists exa
   assert.equal(cfg.security.cross_scope.dedup_window_days, DEFAULT_CONFIG.security.cross_scope.dedup_window_days);
   assert.equal(cfg.cron.daily_at, DEFAULT_CONFIG.cron.daily_at);
   assert.equal(cfg.consolidation.maxClusterSize, DEFAULT_CONFIG.consolidation.maxClusterSize);
+  assert.equal(cfg.feedback.l25_probe.enabled, DEFAULT_CONFIG.feedback.l25_probe.enabled);
   assert.equal(
     cfg.llm.claude_p_timeout_per_task.summarize_pending,
     DEFAULT_CONFIG.llm.claude_p_timeout_per_task.summarize_pending

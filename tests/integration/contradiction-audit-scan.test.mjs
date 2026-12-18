@@ -18,7 +18,7 @@ const configPath = path.join(dataRoot, 'config.json');
 test.after(() => rmSync(dataRoot, { recursive: true, force: true }));
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
-const { runContradictionAudit, candidatePairs } = await import('../../scripts/daemon/tasks/contradiction-audit.mjs');
+const { runContradictionAudit, neighbourPairs } = await import('../../scripts/daemon/tasks/contradiction-audit.mjs');
 const { acknowledgePair, isPairSettledByPerson, personSettledPairs } = await import('../../scripts/lib/contradiction-resolve.mjs');
 const { writeAuditMany } = await import('../../scripts/lib/audit.mjs');
 const { blobToVec, cosineSimilarity, vecToBlob } = await import('../../scripts/lib/embedding/cosine.mjs');
@@ -54,7 +54,7 @@ function randomVec(next, dims) {
 }
 
 function insertMemory(db, vec, i) {
-  const at = Date.now() - 10 * 86400000 + i;
+  const at = Date.now() - 86400000 + i;
   return Number(db.prepare(
     `INSERT INTO memories (scope, project_key, type, content, source, trust_score, status, decay_status, pinned,
        last_touched_at, created_at, updated_at, tags, embedding)
@@ -62,17 +62,23 @@ function insertMemory(db, vec, i) {
   ).run(`statement ${i}`, at, at, at, vecToBlob(vec)).lastInsertRowid);
 }
 
-/** The pre-fix scan, verbatim in behaviour: the reference the new one must reproduce pair for pair. */
-function referencePairs(memories, threshold) {
-  const pairs = [];
-  for (let i = 0; i < memories.length; i += 1) {
-    const leftVec = blobToVec(memories[i].embedding);
-    for (let j = i + 1; j < memories.length; j += 1) {
-      const sim = cosineSimilarity(leftVec, blobToVec(memories[j].embedding));
-      if (sim >= threshold) pairs.push({ a: memories[i].id, b: memories[j].id, cosine: sim });
+/** Brute force: every owner's k nearest at or above the threshold, as unordered pairs, closest first. */
+function referencePairs(memories, owners, threshold, k) {
+  const byKey = new Map();
+  for (const left of memories) {
+    if (!owners.has(left.id)) continue;
+    const leftVec = blobToVec(left.embedding);
+    const near = memories.filter((right) => right.id !== left.id)
+      .map((right) => ({ right, sim: cosineSimilarity(leftVec, blobToVec(right.embedding)) }))
+      .filter(({ sim }) => sim >= threshold)
+      .sort((x, y) => y.sim - x.sim)
+      .slice(0, k);
+    for (const { right, sim } of near) {
+      const [a, b] = left.id < right.id ? [left.id, right.id] : [right.id, left.id];
+      if (!byKey.has(`${a}:${b}`)) byKey.set(`${a}:${b}`, { a, b, cosine: sim });
     }
   }
-  return pairs;
+  return [...byKey.values()].sort((x, y) => y.cosine - x.cosine || x.a - y.a || x.b - y.b);
 }
 
 test('a long candidate scan lets a timer that was due before it fire while it runs', async () => {
@@ -92,12 +98,12 @@ test('a long candidate scan lets a timer that was due before it fire while it ru
   finished = true;
   await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(totals.llm_calls, 0, 'precondition: the scan, not an LLM await, is the only thing that could yield');
-  // mutation: drop the periodic `await setImmediate` in candidatePairs -> the run finishes before the timer fires
+  // mutation: drop the periodic `await setImmediate` in neighbourPairs -> the run finishes before the timer fires
   assert.equal(timerFiredDuringScan, true);
   db.close();
 });
 
-test('the one-conversion scan returns exactly the pairs and cosines the per-pair-copy scan did', async () => {
+test('the neighbour scan returns exactly each owner\'s k nearest pairs and cosines a brute-force scan does', async () => {
   const db = openDb();
   reset(db);
   const next = rng(42);
@@ -109,12 +115,15 @@ test('the one-conversion scan returns exactly the pairs and cosines the per-pair
   insertMemory(db, dup, 61);
   insertMemory(db, new Float32Array(4), 62);
   const memories = db.prepare('SELECT id, embedding FROM memories ORDER BY id').all();
+  // Every third memory is an owner (written recently); the rest are only partners.
+  const owners = new Set(memories.filter((_, i) => i % 3 === 0).map((memory) => memory.id));
+  owners.add(memories[61].id);
 
-  const expected = referencePairs(memories, 0.5);
-  const actual = (await candidatePairs(memories, 0.5)).map((pair) => ({ a: pair.a.id, b: pair.b.id, cosine: pair.cosine }));
-  assert.ok(expected.length > 100 && expected.length < 1500, `precondition: a mixed fixture (${expected.length} pairs)`);
-  // Bit-for-bit, order included: the cursor is a position in this order and the alerts store the cosine.
-  // mutation: compute the norms in float32 (Math.fround) -> cosines differ in the last bits and this fails
+  const expected = referencePairs(memories, owners, 0.5, 3);
+  const actual = (await neighbourPairs(memories, owners, 0.5, 3)).map((pair) => ({ a: pair.a.id, b: pair.b.id, cosine: pair.cosine }));
+  assert.ok(expected.length > 30 && expected.length < 3 * owners.size, `precondition: a mixed fixture (${expected.length} pairs)`);
+  // mutation: keep every neighbour above the threshold (drop the k cut) -> far more pairs, red
+  // mutation: compute the norms in float32 (Math.fround) -> cosines differ in the last bits, red
   assert.deepEqual(actual, expected);
   db.close();
 });

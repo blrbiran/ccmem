@@ -52,33 +52,45 @@ function loadScopeMemories(db, scope) {
 const YIELD_EVERY_COMPARISONS = 20000;
 
 /**
- * Pairs at or above the threshold, ordered by (a.id, b.id) as `memories` is ordered by id. Each embedding is converted
- * and its norm computed once (2026-11-29 prod: copying both 4 KB blobs per pair over ~12.1M global pairs took 48-61
- * min), and the loop yields to the event loop every YIELD_EVERY_COMPARISONS. Cosines equal cosineSimilarity's.
+ * #698: the audit is a bounded backstop, not an all-pairs pass. Each owner (a memory written in the last `recent_days`)
+ * is compared with every other memory of its scope and keeps its `k` nearest at or above the threshold, so the scan is
+ * O(owners x N) and the candidate set O(owners x k). (The all-pairs pass it replaces found ~790k pairs over 20k
+ * memories in prod, paid 700 calls (~4 h) a week and would have needed ~36 weeks to finish once.) Each embedding is
+ * converted and its norm computed once; the loop yields every YIELD_EVERY_COMPARISONS. Pairs are unordered and unique,
+ * oriented (smaller id, larger id), and returned by cosine descending, then (a, b) ascending.
  */
-export async function candidatePairs(memories, threshold) {
+export async function neighbourPairs(memories, owners, threshold, k) {
   const vecs = memories.map((memory) => blobToVec(memory.embedding));
   const norms = vecs.map(squaredNorm);
-  const pairs = [];
+  const byKey = new Map();
   let sinceYield = 0;
 
   for (let i = 0; i < memories.length; i += 1) {
-    const leftVec = vecs[i];
-    const leftNorm = norms[i];
-    for (let j = i + 1; j < memories.length; j += 1) {
-      const sim = cosineWithNorms(leftVec, leftNorm, vecs[j], norms[j]);
-      if (sim >= threshold) {
-        pairs.push({ a: memories[i], b: memories[j], cosine: sim });
-      }
+    if (!owners.has(memories[i].id)) continue;
+    // The k best so far, cosine descending; k is small, so an insertion into a short array beats a heap.
+    const best = [];
+    for (let j = 0; j < memories.length; j += 1) {
+      if (j === i) continue;
+      const sim = cosineWithNorms(vecs[i], norms[i], vecs[j], norms[j]);
+      if (sim < threshold || (best.length === k && sim <= best[k - 1].sim)) continue;
+      let at = best.length;
+      while (at > 0 && best[at - 1].sim < sim) at -= 1;
+      best.splice(at, 0, { j, sim });
+      if (best.length > k) best.pop();
     }
-    sinceYield += memories.length - i - 1;
+    for (const { j, sim } of best) {
+      const [a, b] = memories[i].id < memories[j].id ? [memories[i], memories[j]] : [memories[j], memories[i]];
+      const key = pairKey(a.id, b.id);
+      if (!byKey.has(key)) byKey.set(key, { a, b, cosine: sim });
+    }
+    sinceYield += memories.length - 1;
     if (sinceYield >= YIELD_EVERY_COMPARISONS) {
       sinceYield = 0;
       await new Promise(setImmediate);
     }
   }
 
-  return pairs;
+  return [...byKey.values()].sort((x, y) => y.cosine - x.cosine || x.a.id - y.a.id || x.b.id - y.b.id);
 }
 
 const pairKey = (a, b) => (a < b ? `${a}:${b}` : `${b}:${a}`);
@@ -153,15 +165,12 @@ function applyVerdict(db, scope, batch, verdict, totals, dedupWindowMs) {
   }
 }
 
-// W48 (2026-11-29/30, ~209k candidate pairs): one batch timed out after 953 good ones and the whole task failed, so the
-// resolver below never ran and each retry re-paid every batch from the start. A batch that fails is now skipped and
-// counted; the pass stops early only when going on would be wasted or wrong (see stopsPass, MAX_CONSECUTIVE_FAILURES).
+// W48 (2026-11-29/30): one batch timed out and the whole task failed, so the resolver below never ran. A batch that
+// fails is skipped and counted; the pass stops early only when going on would be wasted or wrong (see stopsPass,
+// MAX_CONSECUTIVE_FAILURES).
 const MAX_CONSECUTIVE_FAILURES = 3;
+// {lease_key, calls}: the call budget is per lease (one week), shared by a retry, a re-claim or a manual run.
 const PROGRESS_KEY = 'contradiction_audit_progress';
-// Pairs of failed batches kept for one more try (20 batches of 30); the rest are dropped and counted.
-const MAX_RETRY_PAIRS = 600;
-// Same window as recent_injections' retention (config recent_injections.retention_days, 14).
-const HOT_WINDOW_MS = 14 * 86400000;
 
 /** Not the batch's fault and not worth the next batch: the loop retries these itself (failover, quota, retry-after). */
 function stopsPass(error) {
@@ -195,75 +204,6 @@ function writeProgress(db, value) {
   ).run(PROGRESS_KEY, JSON.stringify(value), Date.now());
 }
 
-/** Memories shown to an agent in the last 14 days: their pairs are audited first. */
-function recentlyInjectedIds(db, now) {
-  const ids = new Set();
-  const rows = db.prepare('SELECT mem_ids FROM recent_injections WHERE created_at > ?').all(now - HOT_WINDOW_MS);
-  for (const row of rows) {
-    try {
-      const list = JSON.parse(row.mem_ids);
-      for (const id of Array.isArray(list) ? list : []) ids.add(Number(id));
-    } catch {
-      // a malformed row names no memory
-    }
-  }
-  return ids;
-}
-
-/**
- * Per-memory high-water marks (spec 2026-12-02 contradiction-audit-order, Revision 1): sent[scope][id] = hwm means
- * every candidate pair (id, x) of that scope with x <= hwm was sent. A memory created later has a larger id than any
- * mark written before it existed, so its pairs are pending exactly once; a memory moved to another scope has no marks
- * there.
- */
-function isMarkedSent(marks, entered, a, b) {
-  return ((marks[a] ?? -1) >= b && !entered.has(b)) || ((marks[b] ?? -1) >= a && !entered.has(a));
-}
-
-/**
- * Revision 1, R1.6: a mark covers the partners that were in the scope when it was written. A memory that joins the scope
- * with an id below the last run's max (promote, alias, resurrect, repair) was never compared with them, so it is
- * "entered": other members' marks do not vouch for its pairs, it owns all of them, and it leaves `entered` once it has
- * finished as an owner. Updates `members`, `marks` and `entered` for this scope; returns the entered set.
- */
-function trackMembers(progressState, scope, ids) {
-  const marks = (progressState.sent[scope] ??= {});
-  const previous = progressState.members[scope];
-  const entered = new Set((progressState.entered[scope] ?? []).map(Number));
-  const current = new Set(ids);
-  if (Array.isArray(previous) && previous.length) {
-    const before = new Set(previous.map(Number));
-    const previousMax = Math.max(...before);
-    for (const id of ids) {
-      if (!before.has(id) && id <= previousMax) {
-        entered.add(id);
-        delete marks[id];
-      }
-    }
-  }
-  for (const id of [...entered]) {
-    if (!current.has(id)) entered.delete(id);
-  }
-  // A mark of a memory that left the scope can only be wrong if it comes back, and then it is entered: pruned.
-  for (const id of Object.keys(marks)) {
-    if (!current.has(Number(id))) delete marks[id];
-  }
-  progressState.members[scope] = ids;
-  return entered;
-}
-
-/** After a batch was sent: an owner whose last pending pair was in it is finished (mark = the scope's max id loaded
- * this run, i.e. every partner that existed); otherwise its mark is the last partner sent. */
-function markBatch(sent, enteredOf, batch, lastIndexOf, maxIdOf) {
-  const marks = (sent[batch.scope] ??= {});
-  for (const entry of batch.entries) {
-    const finished = lastIndexOf.get(`${entry.scope}|${entry.owner}`) === entry.index;
-    const mark = finished ? maxIdOf.get(entry.scope) : entry.partner;
-    marks[entry.owner] = Math.max(marks[entry.owner] ?? -1, mark);
-    if (finished) enteredOf.get(entry.scope)?.delete(entry.owner);
-  }
-}
-
 export async function runContradictionAudit(db, task, deps = {}) {
   const callLlm = deps.callLlm ?? callClaudeP;
   const startedAt = Date.now();
@@ -273,124 +213,68 @@ export async function runContradictionAudit(db, task, deps = {}) {
   const threshold = Number(cfg.cosine_threshold ?? 0.7);
   const maxPairsPerBatch = Number(cfg.max_pairs_per_batch ?? 30);
   const dedupWindowMs = Number(cfg.dedup_window_days ?? 30) * 86400000;
-  const maxCallsPerWeek = Math.max(0, Math.trunc(Number(cfg.max_llm_calls_per_week ?? 700)));
+  const recentSince = startedAt - Number(cfg.recent_days ?? 7) * 86400000;
+  const neighbours = Math.max(1, Math.trunc(Number(cfg.neighbours_per_memory ?? 3)));
+  const maxCallsPerWeek = Math.max(0, Math.trunc(Number(cfg.max_llm_calls_per_week ?? 100)));
   const leaseKey = typeof payload.lease_key === 'string' && payload.lease_key
     ? payload.lease_key
     : contradictionAuditLeaseKey(new Date(Number.isFinite(scheduledFor) ? scheduledFor : startedAt));
   const totals = {
+    owners: 0,
     pairs_scanned: 0,
     contradictions_found: 0,
     llm_calls: 0,
     failed_batches: 0,
     stopped: null,
-    cycle_complete: false,
-    hot_ids: 0,
-    hot_calls: 0,
-    retry_dropped: 0,
     pairs_pending: 0
   };
 
-  // The budget is per lease (one week): a retry, a lease re-claim or a manual run in the same week shares it. The
-  // marks outlive the week, so the next run continues instead of re-paying the pairs already sent (spec 2026-12-02
-  // contradiction-audit-order, Revision 1). Marks built with another threshold cover the wrong candidate set: dropped.
   const progress = readProgress(db);
   let callsThisLease = progress.lease_key === leaseKey ? Number(progress.calls ?? 0) : 0;
-  const marksValid = progress.sent && typeof progress.sent === 'object' && Number(progress.threshold) === threshold;
-  const state = {
-    sent: marksValid ? progress.sent : {},
-    members: marksValid && progress.members && typeof progress.members === 'object' ? progress.members : {},
-    entered: marksValid && progress.entered && typeof progress.entered === 'object' ? progress.entered : {}
-  };
-  const { sent } = state;
-  const enteredOf = new Map();
-  let retry = marksValid && Array.isArray(progress.retry) ? progress.retry : [];
-  const save = () => writeProgress(db, {
-    lease_key: leaseKey,
-    calls: callsThisLease,
-    threshold,
-    sent,
-    members: state.members,
-    entered: Object.fromEntries([...enteredOf].map(([scope, ids]) => [scope, [...ids]])),
-    retry
-  });
+  const save = () => writeProgress(db, { lease_key: leaseKey, calls: callsThisLease });
 
   let firstFailure = null;
   let abortError = null;
   let scanError = null;
   try {
     let consecutiveFailures = 0;
-    // Read once per run, not once per candidate pair (~740k in prod).
+    // Read once per run, not once per candidate pair.
     const settled = personSettledPairs(db);
     const alerted = recentlyAlertedPairs(db, dedupWindowMs);
-    const hot = recentlyInjectedIds(db, startedAt);
-    totals.hot_ids = hot.size;
     const scopes = ['global', ...projectScopes(db).sort(compareScopes)];
-    const retryKeys = new Set(retry.map(([scope, a, b]) => `${scope}|${pairKey(Number(a), Number(b))}`));
-    const retryQueue = [];
-    const queue = [];
-    const maxIdOf = new Map();
+    const candidates = [];
 
-    for (const [scopeIndex, scope] of scopes.entries()) {
+    for (const scope of scopes) {
       const memories = loadScopeMemories(db, scope);
-      if (memories.length < 2) {
+      const owners = new Set(memories.filter((memory) => Number(memory.created_at) >= recentSince).map((memory) => memory.id));
+      if (memories.length < 2 || owners.size === 0) {
         continue;
       }
-      maxIdOf.set(scope, memories[memories.length - 1].id);
-      const entered = trackMembers(state, scope, memories.map((memory) => memory.id));
-      enteredOf.set(scope, entered);
-      const marks = sent[scope];
-      const pairs = await candidatePairs(memories, threshold);
+      totals.owners += owners.size;
+      const pairs = await neighbourPairs(memories, owners, threshold, neighbours);
       totals.pairs_scanned += pairs.length;
       for (const pair of pairs) {
         // Fact supersession R1.3: a pair a person has settled is never sent to the model again.
         if (alerted.has(pairKey(pair.a.id, pair.b.id)) || settled.has(pair.a.id, pair.b.id)) {
           continue;
         }
-        if (retryKeys.has(`${scope}|${pairKey(pair.a.id, pair.b.id)}`)) {
-          retryQueue.push({ scope, pair, retry: true });
-          continue;
-        }
-        if (isMarkedSent(marks, entered, pair.a.id, pair.b.id)) {
-          continue;
-        }
-        // The owner is the member whose turn sends the pair: an entered member (R1.6) if any; else the smaller hot id if
-        // either is hot; else the smaller id.
-        const owner = entered.has(pair.a.id) ? pair.a.id
-          : entered.has(pair.b.id) ? pair.b.id
-            : hot.has(pair.a.id) ? pair.a.id
-              : hot.has(pair.b.id) ? pair.b.id
-                : pair.a.id;
-        const partner = owner === pair.a.id ? pair.b.id : pair.a.id;
-        queue.push({ phase: hot.has(owner) ? 0 : 1, scopeIndex, scope, owner, partner, pair });
+        candidates.push({ scope, pair });
       }
     }
-    // Hot owners first (all scopes), then the rest; within each: scope order, owner id, partner id.
-    queue.sort((x, y) => x.phase - y.phase || x.scopeIndex - y.scopeIndex || x.owner - y.owner || x.partner - y.partner);
-    const lastIndexOf = new Map();
-    queue.forEach((entry, index) => {
-      entry.index = index;
-      lastIndexOf.set(`${entry.scope}|${entry.owner}`, index);
-    });
-    // An entered memory with nothing left to send is as good as finished.
-    for (const [scope, entered] of enteredOf) {
-      for (const id of [...entered]) {
-        if (!lastIndexOf.has(`${scope}|${id}`)) entered.delete(id);
-      }
-    }
-    // Retry entries still to process stay in `retry`; ones no longer pending (archived, alerted, settled) fall out.
-    retry = retryQueue.map(({ scope, pair }) => [scope, pair.a.id, pair.b.id]);
 
-    // Batches never mix scopes (an alert row has one scope) and are otherwise filled across owners.
+    // The closest pairs across all scopes first, cut to what the remaining budget can send; then batches, which never
+    // mix scopes (an alert row has one scope). A Map keeps the scopes in first-seen order and each scope's pairs in
+    // cosine order.
+    candidates.sort((x, y) => y.pair.cosine - x.pair.cosine || x.pair.a.id - y.pair.a.id || x.pair.b.id - y.pair.b.id);
+    const selected = candidates.slice(0, Math.max(0, maxCallsPerWeek - callsThisLease) * maxPairsPerBatch);
+    const byScope = new Map();
+    for (const { scope, pair } of selected) {
+      if (!byScope.has(scope)) byScope.set(scope, []);
+      byScope.get(scope).push(pair);
+    }
     const batches = [];
-    for (const list of [retryQueue, queue]) {
-      let current = null;
-      for (const entry of list) {
-        if (!current || current.entries.length >= maxPairsPerBatch || current.scope !== entry.scope) {
-          current = { scope: entry.scope, entries: [], retry: list === retryQueue };
-          batches.push(current);
-        }
-        current.entries.push(entry);
-      }
+    for (const [scope, pairs] of byScope) {
+      for (let i = 0; i < pairs.length; i += maxPairsPerBatch) batches.push({ scope, pairs: pairs.slice(i, i + maxPairsPerBatch) });
     }
 
     let processed = 0;
@@ -400,8 +284,7 @@ export async function runContradictionAudit(db, task, deps = {}) {
         break;
       }
       callsThisLease += 1;
-      const pairs = batch.entries.map((entry) => entry.pair);
-      let failed = false;
+      const { pairs } = batch;
       try {
         const raw = await callLlm(buildContradictionPrompt(pairs), {
           taskType: 'contradiction_audit',
@@ -414,13 +297,12 @@ export async function runContradictionAudit(db, task, deps = {}) {
         consecutiveFailures = 0;
       } catch (error) {
         if (stopsPass(error)) {
-          // Not sent: nothing is marked, so the retry starts with this batch.
+          // Not sent: the budget is refunded, and the retry recomputes the same candidates.
           callsThisLease -= 1;
           abortError = error;
           totals.stopped = 'backend';
           break;
         }
-        failed = true;
         totals.failed_batches += 1;
         firstFailure ??= error;
         consecutiveFailures += 1;
@@ -429,39 +311,15 @@ export async function runContradictionAudit(db, task, deps = {}) {
           totals.stopped = 'consecutive_failures';
         }
       }
-      if (batch.entries[0]?.phase === 0) {
-        totals.hot_calls += 1;
-      }
-      processed += batch.entries.length;
-
-      if (batch.retry) {
-        const done = new Set(pairs.map((pair) => `${batch.scope}|${pairKey(pair.a.id, pair.b.id)}`));
-        retry = retry.filter(([scope, a, b]) => !done.has(`${scope}|${pairKey(Number(a), Number(b))}`));
-        if (failed) {
-          // Failed twice: dropped (and counted), so one poison pair cannot be re-sent forever.
-          totals.retry_dropped += pairs.length;
-        }
-      } else {
-        markBatch(sent, enteredOf, batch, lastIndexOf, maxIdOf);
-        if (failed) {
-          // A sent batch is marked, so it would never come back on its own: it is retried once, next run (R1.b).
-          for (const pair of pairs) {
-            if (retry.length < MAX_RETRY_PAIRS) {
-              retry.push([batch.scope, pair.a.id, pair.b.id]);
-            } else {
-              totals.retry_dropped += 1;
-            }
-          }
-        }
-      }
+      processed += pairs.length;
       save();
       if (abortError) {
         break;
       }
     }
-    totals.pairs_pending = retryQueue.length + queue.length - processed;
-    if (!totals.stopped) {
-      totals.cycle_complete = true;
+    totals.pairs_pending = candidates.length - processed;
+    if (!totals.stopped && totals.pairs_pending > 0) {
+      totals.stopped = 'budget';
     }
     save();
   } catch (error) {
@@ -486,6 +344,7 @@ export async function runContradictionAudit(db, task, deps = {}) {
       ? new Error(`contradiction audit: ${totals.failed_batches} of ${attempted} batches failed, alerts from the rest kept; first: ${String(firstFailure?.message ?? firstFailure)}`)
       : null);
   writeAudit(db, 'contradiction_audit_run', null, {
+    owners: totals.owners,
     pairs_scanned: totals.pairs_scanned,
     contradictions_found: totals.contradictions_found,
     llm_calls: totals.llm_calls,
@@ -493,10 +352,6 @@ export async function runContradictionAudit(db, task, deps = {}) {
     calls_this_week: callsThisLease,
     max_llm_calls_per_week: maxCallsPerWeek,
     stopped: totals.stopped,
-    cycle_complete: totals.cycle_complete,
-    hot_ids: totals.hot_ids,
-    hot_calls: totals.hot_calls,
-    retry_dropped: totals.retry_dropped,
     pairs_pending: totals.pairs_pending,
     duration_ms: Date.now() - startedAt,
     auto_resolve: totals.auto_resolve,

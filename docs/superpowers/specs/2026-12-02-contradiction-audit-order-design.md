@@ -274,3 +274,12 @@ This also closes R1.2's resurrect/repair gap. **Remaining gap (reversible decisi
 existing row changes its candidate pairs without changing its id or scope; it is re-compared only if someone deletes
 the `contradiction_audit_progress` row. Rows in a scope with fewer than two embedded memories are not tracked (no pairs).
 The JSON row now holds up to ~17.5k member ids plus ~17.5k marks (a few hundred KB), written once per batch.
+
+## Correction (2026-12-18, #698)
+
+Superseded in production by the bounded audit. Prod 2026-12-13 showed the all-pairs candidate set (~790k pairs over ~20k
+memories) could not be finished at 700 calls a week (~750k still pending after a full week, ~3.6 h of daemon time per
+run) while the 2,735 alerts it produced were never acknowledged. The per-memory marks, the hot-first order and the
+next-run retry of failed batches described above were removed. The audit now checks only memories written in the last
+`contradiction.audit.recent_days`, each against its `neighbours_per_memory` nearest memories, closest pairs first, within
+`max_llm_calls_per_week` (default 100). The text above is kept as the record of the earlier design.

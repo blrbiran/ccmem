@@ -8,8 +8,8 @@ import path from 'node:path';
 // task failed -- so the fact-supersession resolver that runs after the LLM pass never ran (0 shadow decisions), and each
 // of four retries started from zero, paying for the same batches again. At ~209k candidate pairs a full pass is ~7,000
 // calls, more than a week's run can or should spend. So: a failed batch is skipped and counted, the resolver runs over
-// whatever alerts exist, the failure is visible, a run spends at most a per-week call budget, and the next run (retry or
-// next week) continues where the last stopped instead of re-paying finished batches.
+// whatever alerts exist, the failure is visible, and a week spends at most its call budget (#698 bounds the candidate
+// set itself; see contradiction-audit-bounded.test.mjs).
 const dataRoot = mkdtempSync(path.join(tmpdir(), 'ccmem-audit-batchfail-'));
 process.env.CCMEM_TEST_MODE = '1';
 process.env.CCMEM_DATA_ROOT = dataRoot;
@@ -38,12 +38,12 @@ function reset(db) {
   db.exec("DELETE FROM config_kv WHERE key LIKE 'contradiction_audit%'");
 }
 
-/** n global rules with one shared embedding: every pair is a candidate, one batch per pair (max_pairs_per_batch 1). */
+/** n recent global rules with one shared embedding: every pair is a candidate, one batch per pair (max_pairs_per_batch 1). */
 function seed(db, n) {
   const ids = [];
-  const base = Date.now() - 50 * DAY;
+  const base = Date.now() - DAY;
   for (let i = 0; i < n; i += 1) {
-    const at = base + i * DAY;
+    const at = base + i * 1000;
     ids.push(Number(db.prepare(
       `INSERT INTO memories (scope, project_key, type, content, source, trust_score, status, decay_status, pinned,
          last_touched_at, created_at, updated_at, tags, embedding)
@@ -145,18 +145,18 @@ test('a backend that cannot run stops the pass with its own error, and the retry
 
   const up = fakeLlm();
   await runContradictionAudit(db, task('W-c'), { callLlm: up.callLlm });
-  // mutation: drop the cursor -> the retry re-pays batch 1
+  // Batch 1's pair was alerted, so the retry does not pay for it again.
+  // mutation: drop the recently-alerted filter -> the retry re-pays batch 1
   assert.deepEqual(up.calls, [`${m1}_${m3}`, `${m2}_${m3}`]);
   db.close();
 });
 
-test('a week spends at most its call budget; the next week continues where it stopped; then only new pairs are sent', async () => {
+test('a week spends at most its call budget, shared by every run under the same lease', async () => {
   writeConfig({ max_llm_calls_per_week: 2 });
   const db = openDb();
   reset(db);
   const [m1, m2, m3] = seed(db, 3);
-  // An alerted pair is skipped for 30 days anyway; answer "compatible" so that only the cursor and the budget decide
-  // what is sent.
+  // Answer "compatible" so that only the budget decides what is sent (an alerted pair is skipped for 30 days anyway).
   const calls = [];
   const callLlm = async (prompt) => {
     calls.push(pairOf(prompt));
@@ -167,24 +167,15 @@ test('a week spends at most its call budget; the next week continues where it st
   await runContradictionAudit(db, task('W1'), { callLlm });
   assert.deepEqual(calls.splice(0), [`${m1}_${m2}`, `${m1}_${m3}`]);
   assert.equal(lastRunAudit(db).stopped, 'budget');
+  assert.equal(lastRunAudit(db).pairs_pending, 1);
 
   // A second run in the same week (lease re-claim, manual run) has no budget left.
-  // mutation: count the budget per run instead of per week -> 1 more call
+  // mutation: count the budget per run instead of per week -> 2 more calls
   await runContradictionAudit(db, task('W1'), { callLlm });
   assert.deepEqual(calls.splice(0), []);
 
-  // mutation: drop the cursor -> week 2 re-pays batches 1 and 2 instead of reaching batch 3
+  // A new lease has a new budget.
   await runContradictionAudit(db, task('W2'), { callLlm });
-  assert.deepEqual(calls.splice(0), [`${m2}_${m3}`]);
-  assert.equal(lastRunAudit(db).cycle_complete, true);
-
-  // Spec 2026-12-02 contradiction-audit-order R1.1: a full pass is ~24.7k calls (~35 weeks at 700/week); once every pair
-  // was sent, re-paying them gains nothing. Only a memory that did not exist yet brings new pairs.
-  // mutation: ignore the per-memory marks -> week 3 re-sends m1_m2 and m1_m3
-  await runContradictionAudit(db, task('W3'), { callLlm });
-  assert.deepEqual(calls.splice(0), []);
-  const [m4] = seed(db, 1);
-  await runContradictionAudit(db, task('W4'), { callLlm });
-  assert.deepEqual(calls.splice(0), [`${m1}_${m4}`, `${m2}_${m4}`]);
+  assert.equal(calls.splice(0).length, 2);
   db.close();
 });

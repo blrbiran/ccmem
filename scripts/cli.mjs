@@ -2174,7 +2174,7 @@ try {
       }
       if (result.security.contradictions_pending > 0) {
         process.stdout.write(
-          `Contradict: ${result.security.contradictions_pending} contradictions pending — run /ccmem:resurrect --contradictions\n`
+          `Contradict: ${result.security.contradictions_pending} unacknowledged audit alerts (a record, not a to-do)\n`
         );
       }
       if (result.injection.active_count > 0 && (result.injection.never_injected_30d / result.injection.active_count) > result.injection.alert_ratio) {

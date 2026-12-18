@@ -224,9 +224,14 @@ export const DEFAULT_CONFIG = {
       cosine_threshold: 0.7,
       max_pairs_per_batch: 30,
       dedup_window_days: 30,
-      // LLM calls one week's lease may spend (retries and manual runs share it); the next week resumes where it stopped.
-      // 700 is the size of the last runs that finished (W45 707, W46 698 calls, ~$64, ~4 h of a serial daemon).
-      max_llm_calls_per_week: 700
+      // #698: a bounded backstop. Only memories written in the last `recent_days` are checked, each against its
+      // `neighbours_per_memory` nearest (cosine >= threshold) in its scope; the closest pairs go first.
+      recent_days: 7,
+      neighbours_per_memory: 3,
+      // LLM calls one week's lease may spend (retries and manual runs share it). The all-pairs pass this replaced spent
+      // 700 a week (~$64, ~4 h of a serial daemon) and never finished; ~1.2k new memories x 3 neighbours / 30 per batch
+      // is ~120 calls at prod's rate, so a week's closest ~3k pairs fit.
+      max_llm_calls_per_week: 100
     },
     // Fact supersession (spec 2026-12-02, R1.7/R1.8): off | shadow | apply. shadow records what apply would retire and
     // changes nothing; apply is gated on the shadow verdict (scripts/analysis/supersession-verdict.mjs).

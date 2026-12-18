@@ -129,10 +129,12 @@ ccmem admin recall-report
 (`summarize_pending`) reports its last run from the task rows themselves, not from an empty lease table. An unknown
 subcommand is refused with exit 64 and a usage line rather than exiting 0 in silence.
 
-`contradiction_audit` sends candidate pairs to the model in batches and spends at most
-`contradiction.audit.max_llm_calls_per_week` calls (default 700) per week, retries and manual runs included; the next
-run puts recently injected memories first and tracks which pairs it has already sent. A failed batch is retried once
-on a later run and counted if it fails again. The fact-supersession resolver runs over the stored alerts either way.
+`contradiction_audit` is a bounded backstop: it checks only memories written in the last
+`contradiction.audit.recent_days` (default 7), each against its `neighbours_per_memory` (default 3) nearest memories of
+the same scope at or above `cosine_threshold`, sends the closest pairs first in batches, and spends at most
+`contradiction.audit.max_llm_calls_per_week` calls (default 100) per week, retries and manual runs included. A failed
+batch is skipped and counted. The fact-supersession resolver runs over the stored alerts either way. Unacknowledged
+alerts are a record for that resolver, not a to-do list; `stats` reports their count without asking for action.
 The audit row `contradiction_audit_run` records failures and whether the pass stopped.
 
 Prune old task rows with explicit age limits. The command previews by default; `--apply` makes a database backup before deleting eligible rows:

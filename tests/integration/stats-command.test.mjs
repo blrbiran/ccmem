@@ -343,7 +343,10 @@ test('cli stats prints the security line when quarantine or alerts exist', () =>
   });
 
   assert.match(output, /Security : 1 quarantined \(1 pending sunset\) \| 1 cross-scope alerts pending/);
-  assert.match(output, /Contradict: 1 contradictions pending — run \/ccmem:resurrect --contradictions/);
+  // #698: the alert backlog is reported as a record, never as a command to run.
+  // mutation: restore the old 'contradictions pending — run /ccmem:resurrect --contradictions' line -> red
+  assert.match(output, /Contradict: 1 unacknowledged audit alerts \(a record, not a to-do\)/);
+  assert.doesNotMatch(output, /resurrect --contradictions/);
 });
 
 test('cli stats --json returns structured stats', () => {

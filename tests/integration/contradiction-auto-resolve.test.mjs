@@ -13,7 +13,9 @@ process.env.CCMEM_TEST_MODE = '1';
 process.env.CCMEM_DATA_ROOT = dataRoot;
 delete process.env.CCMEM_CONFIG_PATH;
 const configPath = path.join(dataRoot, 'config.json');
-writeFileSync(configPath, JSON.stringify({ embedding: { enabled: false } }));
+// The fixture clock starts 100 days back; #698's audit only checks recently written memories, so widen its window.
+const BASE_CONFIG = { embedding: { enabled: false }, contradiction: { audit: { recent_days: 3650 } } };
+writeFileSync(configPath, JSON.stringify(BASE_CONFIG));
 test.after(() => rmSync(dataRoot, { recursive: true, force: true }));
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
@@ -164,7 +166,7 @@ test('#8 a pair a person reverted is never sent to the model again nor re-supers
   assert.equal(cmdRevert(db, { id: `m${older}` }).status, 'restored');
   db.exec('DELETE FROM contradiction_alerts'); // the 60-day retention removes every alert of the pair
 
-  writeFileSync(configPath, JSON.stringify({ embedding: { enabled: false }, ...APPLY }));
+  writeFileSync(configPath, JSON.stringify({ ...BASE_CONFIG, contradiction: { ...BASE_CONFIG.contradiction, ...APPLY.contradiction } }));
   try {
     const llm = JSON.stringify({ contradictions: [{ id_a: newer, id_b: older, reason: 'again', direction: 'a_replaces_b' }], compatible: [] });
     // mutation: make isPairSettledByPerson return false -> one LLM call, a new alert, and the row superseded again
@@ -175,7 +177,7 @@ test('#8 a pair a person reverted is never sent to the model again nor re-supers
     assert.deepEqual(resolveContradictions(db, APPLY).skipped, { settled_by_person: 1 });
     assert.equal(status(db, older), 'active');
   } finally {
-    writeFileSync(configPath, JSON.stringify({ embedding: { enabled: false } }));
+    writeFileSync(configPath, JSON.stringify(BASE_CONFIG));
     db.close();
   }
 });

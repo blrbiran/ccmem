@@ -83,6 +83,36 @@ test('B differs from A only by the mode, and the same-session row is excluded fr
   assert.deepEqual(row.excluded, [ids.leak], 'the memory saved by the prompt\'s own session is excluded');
 });
 
+// 2026-12-18 default-switch eval (#696/#700): a bundle built for one consumer replays that consumer's shipped default
+// (A) against its opt-in candidate (B), not AND-vs-OR.
+test('the hook pair replays the default read against replacement recall, both without the stable rows', async () => {
+  // The fixture's whole store fits the 4 KiB stable section, so both arms deliver nothing beyond it.
+  const [stable] = await replayBundle({ bundleDir, manifest: { ...manifest(), asOf, arms: 'hook-replacement' }, cases, dataRoot: freshRoot('pair-hook-stable') });
+  assert.deepEqual([stable.A, stable.B, stable.pathB], [[], [], 'applicable-replacement']);
+  // Without a stable section the per-prompt rows show.
+  const noCache = path.join(base, 'bundle-no-cache');
+  mkdirSync(noCache);
+  copyFileSync(built.snapshotPath, path.join(noCache, 'snapshot.db'));
+  copyFileSync(built.configPath, path.join(noCache, 'config.json'));
+  const scratch = new DatabaseSync(path.join(noCache, 'snapshot.db'));
+  scratch.exec('DELETE FROM injection_cache');
+  scratch.close();
+  const files = { 'snapshot.db': sha256File(path.join(noCache, 'snapshot.db')), 'config.json': sha256File(path.join(noCache, 'config.json')) };
+  const [row] = await replayBundle({ bundleDir: noCache, manifest: { ...manifest(), files, asOf, arms: 'hook-replacement' }, cases, dataRoot: freshRoot('pair-hook') });
+  assert.ok(row.A.includes(ids.semantic) && !row.A.includes(ids.lexical), 'A is the default hook read: cosine floor on');
+  assert.ok(row.B.includes(ids.lexical) && !row.B.includes(ids.semantic), 'B matches the words of the one prose line');
+});
+
+test('the orca pair replays every visible row in Orca order against the ranked task export', async () => {
+  const goal = [{ ...cases[0], id: 'g1', sessionId: null }];
+  const [row] = await replayBundle({ bundleDir, manifest: { ...manifest(), asOf, arms: 'orca-ranked' }, cases: goal, dataRoot: freshRoot('pair-orca') });
+  assert.equal(row.pathA, 'orca-run-memory-v1');
+  assert.equal(row.pathB, 'orca-task-memory-v1');
+  assert.equal(row.A.length, 15, 'the default bundle does not depend on the goal: every visible project row fits');
+  assert.ok(row.B.length > 0 && row.B.length <= 6 && row.B.includes(ids.lexical) && !row.B.includes(ids.semantic));
+  await assert.rejects(replayBundle({ bundleDir, manifest: { ...manifest(), arms: 'nope' }, cases: goal, dataRoot: freshRoot('pair-bad') }), /E_EVAL_BUNDLE: unknown arm pair/);
+});
+
 test('a replay on the production root is refused by name', async () => {
   const prod = path.join(process.env.HOME, '.claude', 'ccmem');
   process.env.CCMEM_DATA_ROOT = prod;

@@ -4,6 +4,8 @@
  * design.md; Revision 1 wins where it differs from the body).
  *
  *   build  --name <b> [--n 100] [--seed 20261202]   cases from ~/.claude/projects + read-only snapshot + query vectors
+ *          [--group hook|orca-run [--orca-root ~/.orca]]  default-vs-candidate arms instead of AND-vs-OR; orca-run adds
+ *                                                    every confirmed Orca goal and drops the synthetic negatives
  *   replay --name <b>                                 both arms at k=6 on a fresh copy (no provider, no judge)
  *   replay --name <b> --experiment gap2-segmented-and  stdout-only pair; requires a synthetic CCMEM_EVAL_DIR
  *   judge  --name <b> --max-calls <n> [--max-cost-usd 15] [--model sonnet] [--dry-run]
@@ -19,7 +21,7 @@ import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-import { dedupe, readCandidates, sampleCases, syntheticCases } from './eval-corpus/cases.mjs';
+import { dedupe, readCandidates, readOrcaGoals, sampleCases, syntheticCases } from './eval-corpus/cases.mjs';
 import { buildSnapshot, ensurePrivateDir, resolveCaseProject, sha256File, writePrivate } from './eval-corpus/snapshot.mjs';
 
 import { EvalError, GAP2_EXPERIMENT, GAP2_INPUTS, readGap2File, replayBundle } from './eval-corpus/replay.mjs';
@@ -49,6 +51,10 @@ async function build() {
   const seed = Number(opt('seed', 20261202));
   const projectsDir = opt('projects', path.join(homedir(), '.claude', 'projects'));
   const sourceRoot = opt('source-root', path.join(homedir(), '.claude', 'ccmem'));
+  // --group picks the consumer and its default-vs-candidate arms (replay.mjs ARM_PAIRS); absent = the AND-vs-OR bundle.
+  const group = opt('group');
+  const arms = { hook: 'hook-replacement', 'orca-run': 'orca-ranked' }[group];
+  if (group !== undefined && !arms) throw new Error('usage: --group hook|orca-run');
   ensurePrivateDir(evalDir());
 
   const { candidates, skipped } = readCandidates(projectsDir);
@@ -75,9 +81,20 @@ async function build() {
     dropped.push(...unresolved);
     pool = pool.filter((testCase) => !unresolved.has(testCase.id));
   }
+  // orca-run: every resolvable confirmed Orca goal, then the transcript sample above as goal-shaped proxies.
+  const orcaGoals = [];
+  let orcaUnresolved = 0;
+  if (group === 'orca-run') {
+    for (const testCase of readOrcaGoals(opt('orca-root', path.join(homedir(), '.orca')))) {
+      const project = testCase.cwd ? resolveCaseProject(snapshotDb, testCase) : null;
+      if (project) orcaGoals.push({ ...testCase, ...project });
+      else orcaUnresolved += 1;
+    }
+  }
   snapshotDb.close();
   const realKeys = chosen.map((testCase) => testCase.projectKey);
-  const synthetic = syntheticCases().map((testCase, index) => ({ ...testCase, projectKey: realKeys[index % Math.max(1, realKeys.length)] ?? 'eval:none', projectKeySource: 'real-case-round-robin' }));
+  const synthetic = group === 'orca-run' ? [] : syntheticCases().map((testCase, index) => ({ ...testCase, projectKey: realKeys[index % Math.max(1, realKeys.length)] ?? 'eval:none', projectKeySource: 'real-case-round-robin' }));
+  chosen = [...orcaGoals, ...chosen];
 
   // Query vectors under the frozen config, computed once here; replay never calls a provider.
   const embedRoot = mkdtempSync(path.join(tmpdir(), 'ccmem-eval-embed-'));
@@ -108,14 +125,15 @@ async function build() {
 
   writeJsonl(path.join(bundleDir, 'cases.jsonl'), all);
   const manifest = {
-    version: 2, signature, dimension, schemaVersion: snap.schemaVersion, asOf, seeds: { sample: seed, judge: SEEDS },
+    version: 2, ...(arms ? { group, arms } : {}), signature, dimension, schemaVersion: snap.schemaVersion, asOf, seeds: { sample: seed, judge: SEEDS },
     files: { 'snapshot.db': sha256File(snap.snapshotPath), 'config.json': sha256File(snap.configPath), 'cases.jsonl': sha256File(path.join(bundleDir, 'cases.jsonl')) },
     counts: {
       candidates: candidates.length, skipped, exactDuplicates: exact, nearDuplicates: near, deduped: kept.length,
       droppedNoProject: dropped.length, real: chosen.length, synthetic: synthetic.length,
       realByScript: { cjk: chosen.filter((c) => c.script === 'cjk').length, latin: chosen.filter((c) => c.script === 'latin').length },
       projectKeySource: { 'session-memories': chosen.filter((c) => c.projectKeySource === 'session-memories').length, cwd: chosen.filter((c) => c.projectKeySource === 'cwd').length },
-      expiredDropped: snap.expiredDropped
+      expiredDropped: snap.expiredDropped,
+      ...(group === 'orca-run' ? { orcaGoals: orcaGoals.length, orcaGoalsUnresolved: orcaUnresolved } : {})
     }
   };
   writePrivate(path.join(bundleDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
@@ -151,7 +169,7 @@ function selectExperiment() {
   // Keep opt()/flag() and their legacy behavior. This pass only finds the new
   // selector in flag position: even a flag-shaped token can be a legacy value.
   const valueFlags = new Map([
-    ['build', ['--name', '--n', '--seed', '--projects', '--source-root']],
+    ['build', ['--name', '--n', '--seed', '--projects', '--source-root', '--group', '--orca-root']],
     ['replay', ['--name']],
     ['judge', ['--name', '--max-calls', '--max-cost-usd', '--model']],
     ['report', ['--name']],

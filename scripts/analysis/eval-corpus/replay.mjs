@@ -141,6 +141,84 @@ const armConfig = (config, arm) => ({
 });
 
 /**
+ * Default-switch arm pairs (2026-12-18, #696/#700): A is the shipped default of one consumer, B its opt-in candidate.
+ * The manifest names the pair, so a bundle is replayed under the arms it was built for.
+ *   hook-replacement: A = the default hook read (retrieveMemories, relevance floor, stable rows removed);
+ *                     B = `retrieval.applicable {enabled, mode:"replace"}` (selectTaskRecall replacement, strict stable
+ *                     rows excluded) -- both exactly as prompt-submit.mjs delivers them, file-based injection.
+ *   orca-ranked:      A = Orca's default bundle (orca-run-memory-v1, every visible row, Orca's selectMemoryRows);
+ *                     B = ORCA_CCMEM_TASK_RECALL=1 (orca-task-memory-v1 in ccmem order), same token budget.
+ */
+export const ARM_PAIRS = Object.freeze(['hook-replacement', 'orca-ranked']);
+
+// Mirror of Orca src/memory/bundle.ts (selectMemoryRows + estimateMemoryTokens + MEMORY_DEFAULT_BUDGET_TOKENS); the
+// eval needs Orca's delivered ids, not ccmem's export, and Orca is not a dependency of ccmem.
+const ORCA_BUDGET_TOKENS = 1200;
+const ORCA_HEADER = '## ccmem context\n';
+function orcaTokens(text) {
+  let ascii = 0;
+  let other = 0;
+  for (const char of text) {
+    if ((char.codePointAt(0) ?? 0) < 128) ascii += 1;
+    else other += 1;
+  }
+  return Math.ceil(ascii / 4) + other;
+}
+export function orcaSelect(rows, preserveRank) {
+  const seen = new Set();
+  const tagsOf = (row) => (row.tags ? JSON.parse(row.tags) : []);
+  const ranked = rows
+    .filter((row) => !tagsOf(row).includes('retrieval_only') || tagsOf(row).includes('orca-correction'))
+    .filter((row) => (seen.has(row.id) ? false : (seen.add(row.id), true)));
+  if (!preserveRank) {
+    ranked.sort((a, b) => Number(b.pinned) - Number(a.pinned) || (b.trust_score ?? 0) - (a.trust_score ?? 0)
+      || b.updated_at - a.updated_at || Number(a.id) - Number(b.id));
+  }
+  const lines = [];
+  const selected = [];
+  for (const row of ranked) {
+    const line = `- (${row.type}) ${row.content}`;
+    if (orcaTokens(`${ORCA_HEADER}${[...lines, line].join('\n')}\n`) > ORCA_BUDGET_TOKENS) continue;
+    lines.push(line);
+    selected.push(Number(row.id));
+  }
+  return selected;
+}
+
+async function pairRunners(arms, { db, config, k, manifest }) {
+  if (arms === 'orca-ranked') {
+    const { cmdRunMemoryExport, cmdTaskMemoryExport } = await import('../../lib/cmd/export.mjs');
+    return {
+      A: (testCase) => ({ ids: orcaSelect(cmdRunMemoryExport(db, { projectKey: testCase.projectKey, asOf: manifest.asOf }).memories, false), path: 'orca-run-memory-v1' }),
+      B: (testCase) => {
+        const exported = cmdTaskMemoryExport(db, { projectKey: testCase.projectKey, query: testCase.prompt, asOf: manifest.asOf });
+        return exported ? { ids: orcaSelect(exported.memories, true), path: 'orca-task-memory-v1' } : { ids: [], path: 'unavailable' };
+      }
+    };
+  }
+  const { retrieveMemories } = await import('../../lib/retrieval.mjs');
+  const { selectTaskRecall } = await import('../../lib/recall-intent.mjs');
+  const { buildStableSection, selectStableRows } = await import('../../lib/context-file.mjs');
+  const stableIds = (projectKey, strictScope) => new Set(buildStableSection(projectKey,
+    selectStableRows(db, projectKey, strictScope ? { strictScope, asOf: manifest.asOf } : {}), { quiet: true }).ids);
+  return {
+    A: async (testCase) => {
+      const outcome = await retrieveMemories(db, testCase.prompt, testCase.projectKey, config, {
+        limit: k, relevanceFloor: true, queryVec: new Float32Array(testCase.vector), queryVecSig: manifest.signature
+      });
+      const stable = stableIds(testCase.projectKey, false);
+      return { ids: outcome.rows.map((row) => Number(row.id)).filter((id) => !stable.has(id)).slice(0, k), path: outcome.retrievalPath ?? null };
+    },
+    B: (testCase) => {
+      const rows = selectTaskRecall(db, testCase.prompt, testCase.projectKey, {
+        replacement: true, limit: Math.min(k, 6), excludeIds: stableIds(testCase.projectKey, true), asOf: manifest.asOf
+      });
+      return rows ? { ids: rows.map((row) => Number(row.id)), path: 'applicable-replacement' } : { ids: [], path: 'unavailable' };
+    }
+  };
+}
+
+/**
  * Every case of `cases` replayed under both arms. Returns per case the two top-k id lists, the same-session rows
  * (excluded: extracted from the conversation the prompt came from), and the two one-sided differences without them.
  */
@@ -191,18 +269,28 @@ export async function replayBundle({ bundleDir, manifest, cases, dataRoot, exper
     throw new EvalError('E_EVAL_BUNDLE', 'GAP 2 requires positive integer k and a finite cosine floor for the frozen signature');
   }
   if (gap2) cases = checkGap2Cases(cases, manifest.dimension);
+  if (manifest.arms !== undefined && (gap2 || !ARM_PAIRS.includes(manifest.arms))) {
+    throw new EvalError('E_EVAL_BUNDLE', `unknown arm pair ${JSON.stringify(manifest.arms)}`);
+  }
   const A = armConfig(config, 'A');
   const arms = { A, B: gap2 ? A : armConfig(config, 'B') };
 
   const db = openDb();
   const results = [];
   try {
+    const pair = manifest.arms === undefined ? null : await pairRunners(manifest.arms, { db, config, k, manifest });
     const sessionOf = db.prepare('SELECT session_id FROM memories WHERE id = ?');
     for (const testCase of cases) {
       const out = { id: testCase.id, k };
       const alternate = gap2 ? gap2Query(testCase.prompt, segmenter) : null;
       if (alternate) out.bucket = alternate.bucket;
       for (const arm of ['A', 'B']) {
+        if (pair) {
+          const outcome = await pair[arm](testCase);
+          out[arm] = outcome.ids;
+          out[`path${arm}`] = outcome.path;
+          continue;
+        }
         const outcome = await retrieveMemories(db, testCase.prompt, testCase.projectKey, arms[arm], {
           limit: k, relevanceFloor: true, queryVec: gap2 ? testCase.vector : new Float32Array(testCase.vector), queryVecSig: manifest.signature,
           ...(alternate && arm === 'B' ? { evalAndFtsQuery: alternate.query } : {})

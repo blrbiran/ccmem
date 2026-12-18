@@ -78,7 +78,13 @@ export function readCandidates(projectsDir) {
     if (!statSync(dir).isDirectory()) continue;
     for (const file of readdirSync(dir).filter((name) => name.endsWith('.jsonl')).sort()) {
       let entrypoint;
-      const lines = readFileSync(path.join(dir, file), 'utf8').split('\n');
+      let lines;
+      // A live session may be removed between the listing and the read; it is simply not a candidate.
+      try { lines = readFileSync(path.join(dir, file), 'utf8').split('\n'); } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        bump('vanished');
+        continue;
+      }
       const parsed = [];
       for (const line of lines) {
         if (!line) continue;
@@ -182,6 +188,52 @@ export function sampleCases(candidates, { n, seed, maxProjectShare = 0.25 }) {
     }
   }
   return chosen;
+}
+
+/**
+ * Confirmed Orca task goals (`objective.goal`, what Orca sends ccmem as the task query) with the run's `targetRepo`,
+ * from the JSON records under `<orcaRoot>/control/**`. Read-only; exact duplicates (goal + repo) collapse to one case.
+ */
+export function readOrcaGoals(orcaRoot) {
+  const found = new Map();
+  const visit = (value, file, repos) => {
+    if (Array.isArray(value)) { for (const inner of value) visit(inner, file, repos); return; }
+    if (value === null || typeof value !== 'object') return;
+    if (typeof value.targetRepo === 'string') repos.add(value.targetRepo);
+    const goal = value.objective?.goal;
+    if (typeof goal === 'string' && goal.trim()) {
+      if (!found.has(goal)) found.set(goal, { files: new Set(), repos: new Set() });
+      found.get(goal).files.add(file);
+    }
+    for (const inner of Object.values(value)) visit(inner, file, repos);
+  };
+  const runRepos = new Map();
+  const walk = (dir, run) => {
+    for (const name of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = path.join(dir, name.name);
+      if (name.isDirectory()) {
+        if (name.name === 'repo' || name.name === 'node_modules' || name.name === '.git') continue;
+        walk(full, /^run-[0-9a-f-]+$/.test(name.name) ? full : run);
+      } else if (name.isFile() && name.name.endsWith('.json') && statSync(full).size <= 2_000_000) {
+        let parsed;
+        try { parsed = JSON.parse(readFileSync(full, 'utf8')); } catch { continue; }
+        const repos = runRepos.get(run ?? full) ?? new Set();
+        runRepos.set(run ?? full, repos);
+        visit(parsed, run ?? full, repos);
+      }
+    }
+  };
+  const control = path.join(orcaRoot, 'control');
+  walk(control, null);
+  const out = [];
+  for (const [goal, { files }] of found) {
+    const repos = [...new Set([...files].flatMap((file) => [...(runRepos.get(file) ?? [])]))].sort();
+    for (const cwd of repos.length ? repos : [null]) {
+      out.push({ prompt: goal, cwd, sessionId: null, timestamp: null, project: cwd, script: scriptOf(goal), origin: 'orca-goal',
+        id: `o-${sha(`${cwd}\n${normalized(goal)}`).slice(0, 12)}` });
+    }
+  }
+  return out.sort((a, b) => a.id.localeCompare(b.id));
 }
 
 export function syntheticCases() {

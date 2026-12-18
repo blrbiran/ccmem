@@ -96,13 +96,14 @@ export function decide({ replay, cases, labelRows, seeds, rubricSha256, memories
     excludedRows += row.excluded.length;
     perCase.push({
       id: row.id, origin: testCase.origin, script: testCase.script,
-      onlyA: row.onlyA.length, onlyB: row.onlyB.length, excluded: row.excluded.length,
+      onlyA: row.onlyA.length, onlyB: row.onlyB.length, excluded: row.excluded.length, sizeA: row.A?.length ?? null, sizeB: row.B?.length ?? null,
       gain: count.relB - count.relA, noise: count.irrB - count.irrA, lost: count.relA > 0 ? 1 : 0,
       disagree: count.disagree, uncertain: count.uncertain
     });
   }
 
-  const real = perCase.filter((c) => c.origin === 'transcript');
+  // Real = every case drawn from the owner's own use (transcript prompts, confirmed Orca goals); synthetic = negatives.
+  const real = perCase.filter((c) => c.origin !== 'synthetic');
   const synthetic = perCase.filter((c) => c.origin === 'synthetic');
   const differing = perCase.filter((c) => c.onlyA + c.onlyB > 0);
   const summary = (rows) => ({
@@ -110,9 +111,12 @@ export function decide({ replay, cases, labelRows, seeds, rubricSha256, memories
     differing: rows.filter((c) => c.onlyA + c.onlyB > 0).length,
     meanGain: round(mean(rows.map((c) => c.gain))),
     meanNoise: round(mean(rows.map((c) => c.noise))),
-    lossShare: round(mean(rows.map((c) => c.lost)))
+    lossShare: round(mean(rows.map((c) => c.lost))),
+    meanSizeA: round(mean(rows.map((c) => c.sizeA).filter((v) => v !== null))),
+    meanSizeB: round(mean(rows.map((c) => c.sizeB).filter((v) => v !== null)))
   });
   const ci = bootstrapCi(real.map((c) => c.gain), { resamples: rule.resamples, seed: rule.bootstrapSeed });
+  const noiseCi = bootstrapCi(real.map((c) => c.noise), { resamples: rule.resamples, seed: rule.bootstrapSeed });
   const gain = mean(real.map((c) => c.gain));
   const noise = mean(perCase.map((c) => c.noise));
   const lossShare = mean(real.map((c) => c.lost));
@@ -145,8 +149,15 @@ export function decide({ replay, cases, labelRows, seeds, rubricSha256, memories
     seeds,
     rubricSha256,
     selfAgreement: { ...selfAgreement, rate: round(selfAgreement.rate) },
-    numbers: { meanGainReal: round(gain), gainCi95Real: ci ? ci.map(round) : null, meanNoiseAll: round(noise), lossShareReal: round(lossShare) },
-    byClass: { real: summary(real), synthetic: summary(synthetic), cjk: summary(perCase.filter((c) => c.script === 'cjk')), latin: summary(perCase.filter((c) => c.script === 'latin')) },
+    numbers: {
+      meanGainReal: round(gain), gainCi95Real: ci ? ci.map(round) : null, meanNoiseAll: round(noise), lossShareReal: round(lossShare),
+      meanNoiseReal: round(mean(real.map((c) => c.noise))), noiseCi95Real: noiseCi ? noiseCi.map(round) : null
+    },
+    byClass: {
+      real: summary(real), synthetic: summary(synthetic), cjk: summary(perCase.filter((c) => c.script === 'cjk')), latin: summary(perCase.filter((c) => c.script === 'latin')),
+      ...Object.fromEntries([...new Set(perCase.map((c) => c.origin))].filter((origin) => origin !== 'transcript' && origin !== 'synthetic').sort()
+        .map((origin) => [origin, summary(perCase.filter((c) => c.origin === origin))]))
+    },
     excludedRows,
     unjudged,
     // The asymmetric human step: only a flip asks the owner to read anything, and the tool never changes the default.

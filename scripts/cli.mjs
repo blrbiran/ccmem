@@ -105,6 +105,7 @@ function printHelp() {
     '  export --json [--scope global|project]\n' +
     '  export --json --current-for-run   current project and global memories as of one read\n' +
     '  eval replay --bundle <synthetic-json> --json   isolated, offline lexical replay\n' +
+    '  eval build|replay|judge|report --name <bundle> ...   private corpus (scripts/analysis/eval-corpus.mjs)\n' +
     '  import <file>\n' +
     '  orca-correction <upsert|withdraw>   (JSON on stdin; cwd = the target repository)\n' +
     '  orca-outcome <upsert|list>   (upsert: JSON on stdin, cwd = the target repository; list [--project KEY] [--since DATE] [--json])\n' +
@@ -138,6 +139,16 @@ function printHelp() {
 if (!verb || verb === '--help' || verb === '-h' || verb === 'help') {
   printHelp();
   process.exit(0);
+}
+
+// #697 E1: the private-corpus commands are eval-corpus.mjs itself (one implementation); `replay --bundle` stays the
+// synthetic fixture replay.
+if (verb === 'eval' && (['build', 'judge', 'report'].includes(args[0]) || (args[0] === 'replay' && args.includes('--name')))) {
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const corpus = fileURLToPath(new URL('./analysis/eval-corpus.mjs', import.meta.url));
+  const run = spawnSync(process.execPath, ['--no-warnings', '--experimental-sqlite', corpus, ...args], { stdio: 'inherit' });
+  process.exit(run.status ?? 1);
 }
 
 if (verb === 'eval') {

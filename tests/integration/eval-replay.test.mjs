@@ -81,3 +81,15 @@ test('unsupported keys and conflicting gold fail validation, not retrieval', () 
     assert.equal(result.stdout,'');
   }
 }));
+
+// #697 E1: the private-corpus verbs are forwarded to eval-corpus.mjs (one implementation, one entry point).
+test('ccmem eval report --name runs the corpus tool against CCMEM_EVAL_DIR', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ccmem-eval-wrapper-'));
+  try {
+    const result = spawnSync(process.execPath, ['--no-warnings', cli, 'eval', 'report', '--name', 'absent'], {
+      cwd: dir, env: { ...process.env, CCMEM_DATA_ROOT: dir, CCMEM_EVAL_DIR: dir }, encoding: 'utf8', timeout: 8_000
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /^ccmem eval-corpus: ENOENT.*absent\/manifest\.json/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

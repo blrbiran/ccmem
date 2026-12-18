@@ -308,7 +308,7 @@ test('#635/#661 a pending migration keeps even catalogue-exact tables not_checke
   } finally {
     // Restore a current-version store for the tests that follow, even when an assertion above failed.
     const raw = new DatabaseSync(getDbPath());
-    raw.prepare('UPDATE schema_meta SET version = 24').run();
+    raw.prepare('UPDATE schema_meta SET version = 25').run();
     raw.close();
     setSchema();
   }

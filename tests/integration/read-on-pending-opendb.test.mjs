@@ -70,7 +70,7 @@ test('a pending migration that rewrites data keeps the refusal, and names the fi
   // mutation: skip the additivity check -> a frozen connection is returned, red
   assert.throws(() => frozenDb.openDb({ readStale: true }), (error) => {
     assert.equal(error.constructor.name, 'MigrationRequiredError');
-    assert.match(error.message, /migration 024_pi_agent_attribution\.sql rewrites existing data, so memory stays off until then/);
+    assert.match(error.message, /migration 025_transcript_cursor\.sql rewrites existing data, so memory stays off until then/);
     assert.match(error.message, /admin daemon stop && ccmem admin migrate/);
     return true;
   });

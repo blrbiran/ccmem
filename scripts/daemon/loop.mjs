@@ -8,10 +8,13 @@ import {
 } from '../lib/task-runs.mjs';
 import { idleSleep, wakeRecently } from './wake.mjs';
 import { EXHAUSTED_RETRY_MARK, UNAVAILABLE_RETRY_MARK } from './backend-state.mjs';
+import { ensureSummarizeQueued } from './tasks/summarize-queue.mjs';
 
 const ERROR_EXCERPT_MAX = 200;
 const RETRY_DELAY_BASE_MS = 60_000;
 const RETRY_ATTEMPTS_MAX = 3;
+// The backoff mark a summarize retry carries when the error named none, so a Stop cannot shorten its wait (R3.1).
+const RETRY_MARK = 'retry: ';
 // Pause after a tick lost to another connection's write lock, so codes that
 // return without waiting (BUSY_RECOVERY, BUSY_SNAPSHOT) cannot spin the loop.
 const BUSY_BACKOFF_MS = 1000;
@@ -127,7 +130,7 @@ function timeReached(date, hour, minute) {
  * With the activity gate below, that is ≈44 rows/day (≈16k/year)
  * — derived from a frozen `metrics.jsonl` snapshot taken 2026-08-05, so treat
  * it as a dated measurement of an ongoing process, not a constant — in a
- * table whose only index is uniq_tasks_summarize_session_seq — so mainLoop's
+ * table whose only index is uniq_tasks_summarize_session_queued — so mainLoop's
  * due-query below scans it. Not fixed here on purpose: adding a `tasks` pruner
  * is a repo-wide retention decision, out of scope for this probe.
  *
@@ -336,59 +339,13 @@ function resolveRetryDelayMs(task, error, currentAttempt) {
   return Math.pow(2, currentAttempt - 1) * RETRY_DELAY_BASE_MS;
 }
 
-function summarizeSnapshotIsStale(db, task) {
-  if (task.type !== 'summarize_pending') {
-    return false;
-  }
-
-  const payload = JSON.parse(task.payload ?? '{}');
-  const observedAt = Number(payload.snapshot_observed_at);
-  if (Number.isFinite(observedAt)) {
-    return Boolean(db.prepare(
-      `SELECT id
-       FROM tasks
-       WHERE type = 'summarize_pending'
-         AND status IN ('queued', 'running')
-         AND id <> ?
-         AND json_extract(payload, '$.session_id') = ?
-         AND json_extract(payload, '$.snapshot_observed_at') > ?
-       LIMIT 1`
-    ).get(task.id, payload.session_id, observedAt));
-  }
-
-  const lastMessageSeq = Number(payload.last_message_seq ?? 0);
-  return Boolean(db.prepare(
-    `SELECT id
-     FROM tasks
-     WHERE type = 'summarize_pending'
-       AND status IN ('queued', 'running')
-       AND id <> ?
-       AND json_extract(payload, '$.session_id') = ?
-       AND json_extract(payload, '$.snapshot_observed_at') IS NULL
-       AND json_extract(payload, '$.last_message_seq') > ?
-     LIMIT 1`
-  ).get(task.id, payload.session_id, lastMessageSeq));
-}
-
-function supersedeWinningSummarizeTask(db, taskId, sessionId) {
-  db.prepare(
-    `UPDATE tasks
-     SET status = 'superseded', finished_at = ?
-     WHERE id = ?
-       AND status = 'running'`
-  ).run(Date.now(), taskId);
-  writeAudit(db, 'summarize_pending_superseded', null, {
-    task_id: taskId,
-    session_id: sessionId,
-    reason: 'retry_snapshot_stale'
-  });
-}
-
 function insertRetryTask(db, task, enqueuedAt, delayMs, currentAttempt, mark) {
-  const payload = JSON.parse(task.payload ?? '{}');
-  if (task.type === 'summarize_pending' && summarizeSnapshotIsStale(db, task)) {
-    if (task.status === 'running') {
-      supersedeWinningSummarizeTask(db, task.id, payload.session_id);
+  if (task.type === 'summarize_pending') {
+    // Transcript cursor R3.1: the session's one queued row, merged as a backoff. Only payload.session_id is read; what
+    // to extract lives on session_context, so the retry can never look newer or older than it is.
+    const sessionId = JSON.parse(task.payload ?? '{}').session_id;
+    if (typeof sessionId === 'string' && sessionId !== '') {
+      ensureSummarizeQueued(db, sessionId, { scheduledFor: enqueuedAt + delayMs, attempts: currentAttempt, mark: mark ?? RETRY_MARK, now: enqueuedAt });
     }
     return;
   }
@@ -406,7 +363,11 @@ function scheduleRetry(db, task, error, currentAttempt) {
   const exhausted = error?.exhaustion != null;
   // Nor is a backend that could not be spawned (spec 2026-12-02-unhealthy-backend-failover §2.1).
   const notTheTasksFault = exhausted || error?.backendUnavailable != null;
-  if (!isRetryableTaskError(error) || (currentAttempt > RETRY_ATTEMPTS_MAX && !notTheTasksFault)) {
+  // Transcript cursor R5.2b: summarize_pending owns its retries. A failure that is the chunk's own is counted and
+  // re-queued by the task itself; what reaches here is the backend's state (or a fault outside a chunk), and a session
+  // must never stall on it -- so neither the retryable test nor the attempt budget ends a summarize task.
+  const summarize = task.type === 'summarize_pending';
+  if (!summarize && (!isRetryableTaskError(error) || (currentAttempt > RETRY_ATTEMPTS_MAX && !notTheTasksFault))) {
     return false;
   }
 
@@ -424,10 +385,6 @@ function scheduleRetry(db, task, error, currentAttempt) {
   const mark = backend
     ? `${EXHAUSTED_RETRY_MARK}${backend}: ${errorMessage(error)}`.slice(0, ERROR_EXCERPT_MAX)
     : null;
-  // A summarize retry re-queues the same payload, so it carries the ORIGINAL
-  // snapshot_observed_at and transcript_window. insertRetryTask refuses to
-  // queue it when a newer Stop already supersedes that snapshot, and marks a
-  // running row superseded: the retry must never look newer than it is.
   insertRetryTask(db, task, enqueuedAt, delayMs, currentAttempt, mark);
   return true;
 }

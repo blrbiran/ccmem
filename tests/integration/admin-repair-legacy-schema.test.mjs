@@ -45,7 +45,7 @@ const LEGACY_TASKS = `CREATE TABLE tasks (
   reclaimed_ms INTEGER,
   CHECK (status IN ('queued', 'running', 'success', 'failed', 'superseded'))
 )`;
-const TASK_INDEX = 'uniq_tasks_summarize_session_seq';
+const TASK_INDEX = 'uniq_tasks_summarize_session_queued';
 const ADD_TASK = "INSERT INTO tasks (type, payload, scheduled_for, enqueued_at) VALUES ('test', 'fixture-private-payload', 1, 1)";
 const COUNT_TASKS = 'SELECT count(*) AS n FROM tasks';
 
@@ -274,26 +274,26 @@ test('help_and_usage_are_pure', () => {
 test('refuses ambiguous metadata, unreviewed DDL and unsafe dependencies', async (t) => {
   const legacy = { feedback: 'known_legacy', tasks: 'known_legacy' };
   const cases = [
-    ['pending version', 'pending_migration', 'UPDATE schema_meta SET version = 23'],
-    ['future version', 'newer_store', 'UPDATE schema_meta SET version = 25'],
+    ['pending version', 'pending_migration', 'UPDATE schema_meta SET version = 24'],
+    ['future version', 'newer_store', 'UPDATE schema_meta SET version = 26'],
     ['missing schema_meta', 'metadata_schema_meta', 'DROP TABLE schema_meta'],
-    ['schema_meta replaced by a view', 'metadata_schema_meta', 'DROP TABLE schema_meta; CREATE VIEW schema_meta AS SELECT 24 AS version, 0 AS applied_at'],
-    ['weak schema_meta', 'metadata_schema_meta', 'DROP TABLE schema_meta; CREATE TABLE schema_meta (version INTEGER, applied_at INTEGER NOT NULL); INSERT INTO schema_meta VALUES (24, 0)'],
+    ['schema_meta replaced by a view', 'metadata_schema_meta', 'DROP TABLE schema_meta; CREATE VIEW schema_meta AS SELECT 25 AS version, 0 AS applied_at'],
+    ['weak schema_meta', 'metadata_schema_meta', 'DROP TABLE schema_meta; CREATE TABLE schema_meta (version INTEGER, applied_at INTEGER NOT NULL); INSERT INTO schema_meta VALUES (25, 0)'],
     ['missing daemon_lock', 'metadata_daemon_lock', 'DROP TABLE daemon_lock'],
     ['daemon_lock replaced by a view', 'metadata_daemon_lock', 'DROP TABLE daemon_lock; CREATE VIEW daemon_lock AS SELECT 1 AS id WHERE 0'],
     ['weak daemon_lock', 'metadata_daemon_lock', 'DROP TABLE daemon_lock; CREATE TABLE daemon_lock (id INTEGER PRIMARY KEY, holder_pid INTEGER NOT NULL, hostname TEXT NOT NULL, acquired_at INTEGER NOT NULL, heartbeat_at INTEGER NOT NULL, alive INTEGER NOT NULL DEFAULT 1)'],
     ['missing config_kv', 'metadata_config_kv', 'DROP TABLE config_kv'],
     ['missing schema_migrations', 'metadata_schema_migrations', 'DROP TABLE schema_migrations'],
     ['empty schema_meta', 'invalid_schema_meta', 'DELETE FROM schema_meta'],
-    ['duplicate schema_meta rows', 'invalid_schema_meta', 'INSERT INTO schema_meta VALUES (23, 0)'],
+    ['duplicate schema_meta rows', 'invalid_schema_meta', 'INSERT INTO schema_meta VALUES (24, 0)'],
     ['noninteger schema_meta timestamp', 'invalid_schema_meta', "UPDATE schema_meta SET applied_at = 'bad'"],
-    ['missing v24 entry', 'invalid_migration_ledger', 'DELETE FROM schema_migrations WHERE to_version = 24', legacy],
-    ['duplicate v24 entry', 'invalid_migration_ledger', 'INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) SELECT from_version, to_version, description, applied_at, applied_by FROM schema_migrations WHERE to_version = 24', legacy],
-    ['malformed v24 entry', 'invalid_migration_ledger', "UPDATE schema_migrations SET applied_at = 'bad' WHERE to_version = 24", legacy],
-    ['wrong v24 source', 'invalid_migration_ledger', 'UPDATE schema_migrations SET from_version = 22 WHERE to_version = 24', legacy],
-    ['future ledger destination', 'invalid_migration_ledger', "INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) VALUES (24, 25, 'future', 0, 'manual')", legacy],
-    ['future ledger source with historical destination', 'invalid_migration_ledger', "INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) VALUES (25, 23, 'future source', 0, 'manual')", legacy],
-    ['noninteger ledger source with historical destination', 'invalid_migration_ledger', "INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) VALUES (22.5, 23, 'invalid source', 0, 'manual')", legacy],
+    ['missing v25 entry', 'invalid_migration_ledger', 'DELETE FROM schema_migrations WHERE to_version = 25', legacy],
+    ['duplicate v25 entry', 'invalid_migration_ledger', 'INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) SELECT from_version, to_version, description, applied_at, applied_by FROM schema_migrations WHERE to_version = 25', legacy],
+    ['malformed v25 entry', 'invalid_migration_ledger', "UPDATE schema_migrations SET applied_at = 'bad' WHERE to_version = 25", legacy],
+    ['wrong v25 source', 'invalid_migration_ledger', 'UPDATE schema_migrations SET from_version = 23 WHERE to_version = 25', legacy],
+    ['future ledger destination', 'invalid_migration_ledger', "INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) VALUES (25, 26, 'future', 0, 'manual')", legacy],
+    ['future ledger source with historical destination', 'invalid_migration_ledger', "INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) VALUES (26, 24, 'future source', 0, 'manual')", legacy],
+    ['noninteger ledger source with historical destination', 'invalid_migration_ledger', "INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) VALUES (23.5, 24, 'invalid source', 0, 'manual')", legacy],
     ['missing unselected feedback', 'shape_memory_feedback', 'DROP TABLE memory_feedback', { ...legacy, feedback: 'mismatch' }],
     ['missing tasks', 'shape_tasks', 'DROP TABLE tasks', { ...legacy, tasks: 'mismatch' }],
     ['no-agent feedback', 'shape_memory_feedback', `DROP TABLE memory_feedback; ${LEGACY_FEEDBACK.replace(/  agent .+\n/, '')}`, { ...legacy, feedback: 'mismatch' }],
@@ -303,7 +303,7 @@ test('refuses ambiguous metadata, unreviewed DDL and unsafe dependencies', async
     ['nullable attempts', 'shape_tasks', `DROP TABLE tasks; ${LEGACY_TASKS.replace('attempts INTEGER NOT NULL', 'attempts INTEGER')}`, { ...legacy, tasks: 'mismatch' }],
     ['missing index', 'indexes_tasks', `DROP INDEX ${TASK_INDEX}`, legacy],
     ['extra index', 'indexes_tasks', 'CREATE INDEX tasks_extra ON tasks(status)', legacy],
-    ['changed expression index predicate', 'indexes_tasks', `DROP INDEX ${TASK_INDEX}; CREATE UNIQUE INDEX ${TASK_INDEX} ON tasks(type, json_extract(payload, '$.session_id'), json_extract(payload, '$.last_message_seq')) WHERE type = 'summarize_pending' AND status = 'queued'`, legacy],
+    ['changed expression index predicate', 'indexes_tasks', `DROP INDEX ${TASK_INDEX}; CREATE UNIQUE INDEX ${TASK_INDEX} ON tasks(json_extract(payload, '$.session_id')) WHERE type = 'summarize_pending' AND status IN ('queued', 'running')`, legacy],
     ['same index name on wrong table', 'indexes_tasks', `DROP INDEX ${TASK_INDEX}; CREATE UNIQUE INDEX ${TASK_INDEX} ON memories(id)`, legacy],
     ['target trigger', 'unexpected_trigger', 'CREATE TRIGGER tasks_trigger AFTER UPDATE ON tasks BEGIN SELECT 1; END', legacy],
     ['other-table trigger', 'unexpected_trigger', 'CREATE TRIGGER bridge AFTER UPDATE ON config_kv BEGIN UPDATE tasks SET status = status; END', legacy],
@@ -357,8 +357,8 @@ test('store resolution requires a regular single-link leaf and resolves only the
     symlinkSync(f.dir, alias);
     const report = preview({ dbPath: path.join(alias, 'global.db') }, ['tasks', 'memory_feedback']);
     assert.equal(report.path, f.dbPath);
-    assert.equal(report.version, 24);
-    assert.equal(report.expectedVersion, 24);
+    assert.equal(report.version, 25);
+    assert.equal(report.expectedVersion, 25);
     assert.deepEqual(report.tables.map(({ action, rows, sequence }) => [action, rows, sequence]), [
       ['already_current', '0', null], ['already_current', '0', null]
     ]);
@@ -728,9 +728,11 @@ test('repaired_copies_accept_future_writes_and_preserve_empty_sequences', async 
   const payload = JSON.stringify({ session_id: 'key', last_message_seq: 22 });
   assert.equal(insert.run(payload, 'skipped').lastInsertRowid, 9007199254740999n);
   insert.run(payload, 'queued');
-  assert.throws(() => insert.run(payload, 'running'), (error) => error.errcode === 2067);
+  // Migration 025: one queued row per session; a running row beside it is how a Stop during a run queues the next.
+  assert.throws(() => insert.run(payload, 'queued'), (error) => error.errcode === 2067);
+  insert.run(payload, 'running');
   insert.run(payload, 'success');
-  assert.equal(db.prepare("SELECT count(*) AS n FROM tasks WHERE type = 'summarize_pending'").get().n, 3);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM tasks WHERE type = 'summarize_pending'").get().n, 4);
 
   const config = path.join(f.dir, 'config.json');
   writeFileSync(config, JSON.stringify({

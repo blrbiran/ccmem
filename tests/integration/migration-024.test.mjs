@@ -22,8 +22,8 @@ const { ftsDiagnostics } = await import('../../scripts/lib/db.mjs');
 const COLUMNS = [['memories', 'origin_agent'], ['recent_injections', 'agent'], ['memory_feedback', 'agent']];
 const TRIGGERS = ['memories_ad', 'memories_ai', 'memories_au'];
 
-function documentedRollback() {
-  const header = readFileSync(MIGRATION, 'utf8');
+function documentedRollback(file = MIGRATION) {
+  const header = readFileSync(file, 'utf8');
   const block = header.match(/^-- {3}BEGIN IMMEDIATE;\n[\s\S]*?^-- {3}COMMIT;$/m);
   assert.ok(block, 'the migration header documents a SQL rollback');
   return block[0].split('\n').map((line) => line.replace(/^-- {3}/, '')).join('\n');
@@ -97,8 +97,9 @@ function seedV23(db) {
 test('migration 024 admits pi in the three attribution columns and keeps every row, id, FTS entry and trigger (criterion 15)', (t) => {
   const { root, cli, open, backups } = fixture(t);
 
-  // Fresh store is 24; run the documented rollback to get a real v23 shape.
+  // A fresh store is at the latest version; run the documented rollbacks (025's, then 024's) to get a real v23 shape.
   const db = open();
+  db.exec(documentedRollback(path.join(scripts, 'migrations/025_transcript_cursor.sql')));
   db.exec(documentedRollback());
   assert.equal(db.prepare('SELECT version FROM schema_meta').get().version, 23);
   for (const [table, column] of COLUMNS) {
@@ -124,7 +125,7 @@ test('migration 024 admits pi in the three attribution columns and keeps every r
 
   const after = open();
   try {
-    assert.equal(after.prepare('SELECT version FROM schema_meta').get().version, 24);
+    assert.equal(after.prepare('SELECT version FROM schema_meta').get().version, 25);
     assert.equal(after.prepare('SELECT COUNT(*) AS n FROM schema_migrations WHERE from_version = 23 AND to_version = 24').get().n, 1);
     // mutation: delete one `UPDATE … SET <c>_v24 = <c>` copy -> that table's hash red
     for (const [table, column] of COLUMNS) assert.equal(hashOf(after, table, column), before[table], `${table}.${column} values kept`);

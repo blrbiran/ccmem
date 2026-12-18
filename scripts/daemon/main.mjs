@@ -17,6 +17,7 @@ import {
   writeDaemonStartupState
 } from './self-restart.mjs';
 import { mainLoop, reclaimOrphanedTasks } from './loop.mjs';
+import { sweepSummarizeBacklog } from './tasks/summarize-queue.mjs';
 
 function semanticRuntimeEnabled(db) {
   const cfg = loadConfig();
@@ -139,6 +140,9 @@ const reclaimed = reclaimOrphanedTasks(db);
 if (reclaimed > 0) {
   process.stderr.write(`ccmem: reclaimed ${reclaimed} task(s) left running by a previous daemon\n`);
 }
+// Transcript cursor R2.1: every session whose cursor is behind its target is queued again -- a reclaimed summarize
+// task resumes at its cursor, and nothing depends on a row surviving a restart.
+sweepSummarizeBacklog(db);
 const startedAt = Date.now();
 const startupVersion = getStartupSchemaVersion(db);
 writeDaemonStartupState(db, startupVersion, process.pid);

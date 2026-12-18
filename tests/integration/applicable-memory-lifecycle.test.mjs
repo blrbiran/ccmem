@@ -15,7 +15,9 @@ const oldRule='BIRCH_LEDGER_187: use the blue ledger';
 const newRule='BIRCH_LEDGER_187: use the amber ledger instead';
 const scope='demo/project';
 
-test('production summarization misses an explicit middle rule beyond the tail window', async t=>{
+// Transcript cursor (#743): extraction reads the unread prefix in 16,000-character chunks, not the last 4,000 characters,
+// so the middle rule the tail window used to drop now reaches the model.
+test('summarization keeps an explicit middle rule the old tail window dropped', async t=>{
   const root=mkdtempSync(join(tmpdir(),'memory-middle-'));
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   process.env.CCMEM_DATA_ROOT=root;
@@ -32,7 +34,7 @@ test('production summarization misses an explicit middle rule beyond the tail wi
   const {details}=db.prepare("SELECT details FROM audit_log WHERE action='summarize_pending_applied'").get();
   const {transcript_excerpt:excerpt}=JSON.parse(details);
   assert.ok(excerpt.includes(entries[3]));
-  assert.ok(!excerpt.includes(oldRule));
+  assert.ok(excerpt.includes(oldRule));
 });
 
 test('a fixture-only coverage receipt can commit with a replacement, but legacy revert exposes both values', t=>{

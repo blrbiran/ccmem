@@ -111,7 +111,7 @@ test('admin migrate publishes a pre-upgrade snapshot and is idempotent', (t) => 
   for (const file of existing) copyFileSync(path.join(root, 'global.db'), path.join(root, file));
   const result = cli('admin', 'migrate');
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(version(), 24);
+  assert.equal(version(), 25);
   const names = backups();
   const added = names.filter((name) => !existing.includes(name));
   for (const name of existing) assert.ok(names.includes(name), `keeps ${name}`);
@@ -182,7 +182,7 @@ test('admin migrate completes on a version-18 store that already has a column a 
   db.close();
   const result = cli('admin', 'migrate');
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(version(), 24);
+  assert.equal(version(), 25);
   const after = open();
   try {
     const columns = (table) => after.prepare(`SELECT name FROM pragma_table_info('${table}')`).all().map((row) => row.name);
@@ -212,7 +212,7 @@ test('admin migrate completes on a version-16 store that already holds the table
   db.close();
   const result = cli('admin', 'migrate');
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(version(), 24);
+  assert.equal(version(), 25);
   const after = open();
   try {
     // IF NOT EXISTS leaves an existing table as it is: the rows already there survive the upgrade.
@@ -385,7 +385,7 @@ test('migration 22 adds reversible synthesis lineage without rewriting existing 
     ALTER TABLE memories DROP COLUMN parent_id;
     ALTER TABLE memories DROP COLUMN root_id;
     ALTER TABLE memories DROP COLUMN version;
-    DELETE FROM schema_migrations WHERE to_version IN (22, 23, 24);
+    DELETE FROM schema_migrations WHERE to_version IN (22, 23, 24, 25);
     UPDATE schema_meta SET version = 21;
     COMMIT;`);
   const now = Date.now();
@@ -399,7 +399,7 @@ test('migration 22 adds reversible synthesis lineage without rewriting existing 
   assert.equal(version(), 21);
   const migrated = cli('admin', 'migrate');
   assert.equal(migrated.status, 0, migrated.stderr);
-  assert.equal(version(), 24);
+  assert.equal(version(), 25);
 
   const db = open();
   try {
@@ -435,7 +435,7 @@ test('migration 22 adds reversible synthesis lineage without rewriting existing 
       ALTER TABLE memories DROP COLUMN parent_id;
       ALTER TABLE memories DROP COLUMN root_id;
       ALTER TABLE memories DROP COLUMN version;
-      DELETE FROM schema_migrations WHERE to_version IN (22, 23, 24);
+      DELETE FROM schema_migrations WHERE to_version IN (22, 23, 24, 25);
       UPDATE schema_meta SET version = 21;
       COMMIT;`);
     assert.equal(rollback.prepare('SELECT version FROM schema_meta').get().version, 21);

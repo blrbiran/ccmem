@@ -393,10 +393,23 @@ export async function runSummarizePending(db, task, {
   classifyOp: classify = classifyOp,
   readShownSet: readShown = readShownSet
 } = {}) {
-  const payload = JSON.parse(task.payload ?? '{}');
+  const parsedPayload = JSON.parse(task.payload ?? '{}');
+  // Transcript cursor (migration 025): a queued row carries { session_id } only; the transcript, its parser and the
+  // target live on session_context. Until the cursor task lands, the old excerpt reads the 2 MiB before the target.
+  const cursor = parsedPayload.session_id
+    ? db.prepare('SELECT transcript_path, transcript_agent, target_byte FROM session_context WHERE session_id = ?').get(parsedPayload.session_id)
+    : null;
+  const payload = {
+    ...parsedPayload,
+    transcript_path: parsedPayload.transcript_path ?? cursor?.transcript_path,
+    agent: parsedPayload.agent ?? cursor?.transcript_agent ?? undefined,
+    ...(parsedPayload.transcript_window || !Number.isSafeInteger(cursor?.target_byte) ? {} : {
+      transcript_window: { startByte: Math.max(0, cursor.target_byte - 2 * 1024 * 1024), endByte: cursor.target_byte, completeLinesOnly: true }
+    })
+  };
   const sessionId = payload.session_id;
   const transcriptPath = payload.transcript_path;
-  const lastMessageSeq = Number(payload.last_message_seq ?? 0);
+  const lastMessageSeq = Number(payload.last_message_seq ?? Number.MAX_SAFE_INTEGER);
   const now = Date.now();
   const cfg = loadConfig();
 
@@ -456,7 +469,7 @@ export async function runSummarizePending(db, task, {
   const agent = payload.agent ?? ctx?.agent ?? 'claude-code';
   // #577: the parser is `agent`; the memory's origin is the attribution the hook queued. A task from an older build has
   // no origin_agent key and keeps today's meaning. Either way only a value the origin_agent CHECK admits is written.
-  const originAgent = storableAgent(Object.hasOwn(payload, 'origin_agent') ? payload.origin_agent : agent);
+  const originAgent = storableAgent(Object.hasOwn(payload, 'origin_agent') ? payload.origin_agent : (parsedPayload.transcript_path ? agent : (ctx?.agent ?? agent)));
   const transcript = readTranscriptExcerpt(
     transcriptPath,
     lastMessageSeq,

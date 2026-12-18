@@ -358,8 +358,9 @@ test('an exhausted backend during the refine leaves the task to be retried, not 
         const retries = db.prepare(
           `SELECT payload FROM tasks WHERE type = 'summarize_pending' AND status = 'queued' AND id > ?`
         ).all(task.id);
-        assert.equal(retries.length, 1, 'the loop queues the same task again (spec G5)');
-        assert.equal(retries[0].payload, task.payload);
+        assert.equal(retries.length, 1, 'the loop queues the session again (spec G5)');
+        // Transcript cursor R3.1: the retry is the session's one queued row; what to extract is on session_context.
+        assert.deepEqual(JSON.parse(retries[0].payload), { session_id: 's-exhausted' });
       });
     });
   } finally {

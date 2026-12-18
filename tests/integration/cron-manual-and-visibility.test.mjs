@@ -83,30 +83,28 @@ test('summarize_pending can be run by hand for one session', async () => {
   const result = await cmdAdminCron(db, { verb: 'run', taskType: 'summarize_pending', sessionId });
   assert.equal(result.status, 'queued');
   const row = db.prepare('SELECT payload FROM tasks WHERE id=?').get(result.task_id);
-  const payload = JSON.parse(String(row.payload));
-  assert.equal(payload.session_id, sessionId);
-  assert.equal(payload.transcript_path, '/tmp/does-not-matter.jsonl');
-  assert.equal(payload.last_message_seq, 12);
+  // Transcript cursor R5.8: the row names the session only; the task reads the transcript, its parser, its target and
+  // the origin from session_context when it runs.
+  assert.deepEqual(JSON.parse(String(row.payload)), { session_id: sessionId });
   db.close();
 });
 
-// #577 (review): a session whose agent is NULL (unrecognised --agent, or recorded before agents were) or a value outside
-// the origin_agent CHECK must not be summarized by hand into a memory attributed to claude-code or rejected by the CHECK.
-// 'pi' is in the CHECK since migration 024, so it is carried as itself.
-test('a manual summarize_pending carries origin_agent from the session, NULL when it is not storable', async () => {
+// Transcript cursor R2.1: a manual run goes through the one enqueue helper, so it can never add a second queued row
+// for a session that a Stop already queued (the unique index would refuse it).
+test('a manual summarize_pending reuses the session\'s queued row', async () => {
   const db = openDb();
   try {
-    for (const [sessionId, agent, expected] of [['s-manual-null', null, null], ['s-manual-gemini', 'gemini', null], ['s-manual-pi', 'pi', 'pi'], ['s-manual-codex', 'codex', 'codex']]) {
-      db.prepare(
-        `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at, agent, transcript_path)
-         VALUES (?, 'project', 0, 3, 0, 3, ?, ?, '/tmp/does-not-matter.jsonl')`
-      ).run(sessionId, Date.now(), agent);
-      const result = await cmdAdminCron(db, { verb: 'run', taskType: 'summarize_pending', sessionId });
-      const payload = JSON.parse(String(db.prepare('SELECT payload FROM tasks WHERE id=?').get(result.task_id).payload));
-      // mutation: leave origin_agent out of the manual payload -> the key is missing, red
-      assert.equal(Object.hasOwn(payload, 'origin_agent'), true, sessionId);
-      assert.equal(payload.origin_agent, expected, sessionId);
-    }
+    const sessionId = 's-manual-reuse';
+    db.prepare(
+      `INSERT INTO session_context (session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at, agent, transcript_path)
+       VALUES (?, 'project', 0, 3, 0, 3, ?, 'codex', '/tmp/does-not-matter.jsonl')`
+    ).run(sessionId, Date.now());
+    const first = await cmdAdminCron(db, { verb: 'run', taskType: 'summarize_pending', sessionId });
+    const second = await cmdAdminCron(db, { verb: 'run', taskType: 'summarize_pending', sessionId });
+    assert.equal(second.task_id, first.task_id);
+    assert.equal(db.prepare(
+      "SELECT COUNT(*) AS n FROM tasks WHERE type = 'summarize_pending' AND status = 'queued' AND json_extract(payload, '$.session_id') = ?"
+    ).get(sessionId).n, 1);
   } finally {
     db.close();
   }

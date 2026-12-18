@@ -7,7 +7,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { createMigrationBackup, DB_BUSY_TIMEOUT_MS, fileHash, FTS_TRIGGER_SQL, latestMigrationVersion } from '../db.mjs';
 import { buildMigrationSchemaReference, describeMigrationSchemas, normalizeSchemaSql } from './feedback-schema.mjs';
 
-const REPAIR_VERSION = 24;
+// The shipped schema version this repair understands; migration 025 (transcript cursor) moved it from 24.
+const REPAIR_VERSION = 25;
 const PLAN_REVISION = 'v1';
 const TARGETS = ['memory_feedback', 'tasks'];
 const METADATA = ['schema_meta', 'daemon_lock', 'config_kv', 'schema_migrations'];
@@ -113,12 +114,12 @@ function readVersion(db, reference) {
 
 function hasValidMigrationLedger(db) {
   const entries = db.prepare(`
-    SELECT to_version = 24 AND typeof(to_version) = 'integer'
-      AND from_version = 23 AND typeof(from_version) = 'integer'
+    SELECT to_version = ${REPAIR_VERSION} AND typeof(to_version) = 'integer'
+      AND from_version = ${REPAIR_VERSION - 1} AND typeof(from_version) = 'integer'
       AND typeof(applied_at) = 'integer' AND typeof(description) = 'text'
       AND applied_by IN ('ccmem-cli', 'manual', 'upgrade-script') AS valid
     FROM main.schema_migrations
-    WHERE to_version >= 24 OR from_version > 24
+    WHERE to_version >= ${REPAIR_VERSION} OR from_version > ${REPAIR_VERSION}
       OR typeof(to_version) <> 'integer' OR typeof(from_version) <> 'integer'
     LIMIT 2
   `).all();
@@ -147,7 +148,7 @@ function inspectViewsAndTriggers(db, verdicts) {
     if (object.type === 'view') refusal('unexpected_view', 'A stored view blocks repair.', verdicts);
     if (object.tbl_name !== 'memories' || !Object.hasOwn(FTS_TRIGGER_SQL, object.name) || !object.sql
       || normalizeSchemaSql(object.sql) !== normalizeSchemaSql(FTS_TRIGGER_SQL[object.name])) {
-      refusal('unexpected_trigger', 'A stored trigger differs from the fixed v24 FTS allowlist.', verdicts);
+      refusal('unexpected_trigger', `A stored trigger differs from the fixed v${REPAIR_VERSION} FTS allowlist.`, verdicts);
     }
   }
   return objects.map((object) => ({ ...object, sql: normalizeSchemaSql(object.sql) }));
@@ -192,15 +193,15 @@ function readTableSize(db, name, verdicts) {
 function buildLegacySchemaRepairPlan(db, reference, store, tables) {
   const recorded = readVersion(db, reference);
   const expectedVersion = latestMigrationVersion();
-  if (expectedVersion !== REPAIR_VERSION) refusal('unsupported_repair_version', 'This repair supports shipped version 24 only.');
+  if (expectedVersion !== REPAIR_VERSION) refusal('unsupported_repair_version', `This repair supports shipped version ${REPAIR_VERSION} only.`);
   if (recorded < BigInt(REPAIR_VERSION)) refusal('pending_migration', 'The store has a pending migration.');
   if (recorded > BigInt(REPAIR_VERSION)) refusal('newer_store', 'The store is newer than the supported repair version.');
   const version = Number(recorded);
   const validLedger = hasValidMigrationLedger(db);
-  // With exact metadata tables and version 24, both shape verdicts are usable even in a ledger refusal.
+  // With exact metadata tables and version REPAIR_VERSION, both shape verdicts are usable even in a ledger refusal.
   const verdicts = describeMigrationSchemas(db, reference);
   if (!validLedger) {
-    refusal('invalid_migration_ledger', 'Expected one valid 23→24 migration entry and no later or ambiguous entry.', verdicts);
+    refusal('invalid_migration_ledger', `Expected one valid ${REPAIR_VERSION - 1}→${REPAIR_VERSION} migration entry and no later or ambiguous entry.`, verdicts);
   }
   for (const name of TARGETS) {
     const verdict = verdicts[`${name}_schema`];

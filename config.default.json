@@ -99,7 +99,7 @@
     "max_per_session": 20
   },
   "summarize": {
-    "transcript_excerpt_max": 4000,
+    "transcript_excerpt_max": 16000,
     "min_transcript_after_clean": 200,
     "transcript_cleaner": {
       "enabled": true,
@@ -166,7 +166,7 @@
       "omp": "omp"
     },
     "claude_p_timeout_per_task": {
-      "summarize_pending": 120000,
+      "summarize_pending": 180000,
       "weekly_synthesis": 180000,
       "security_audit": 180000,
       "contradiction_audit": 180000,
@@ -324,6 +324,7 @@
         "summarize_pending_skipped",
         "summarize_skipped_empty_after_clean",
         "summarize_pending_bad_payload",
+        "summarize_pending_deferred",
         "cross_project_skipped",
         "retention_error",
         "converge_shadow"

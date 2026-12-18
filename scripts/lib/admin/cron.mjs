@@ -1,4 +1,4 @@
-import { storableAgent } from '../agents.mjs';
+import { ensureSummarizeQueued } from '../../daemon/tasks/summarize-queue.mjs';
 import { isDaemonAlive } from '../../daemon/lock.mjs';
 import { contradictionAuditLeaseKey, dayKey, weeklyLeaseKey } from '../../daemon/loop.mjs';
 import { loadConfig } from '../config.mjs';
@@ -357,7 +357,7 @@ function runCronTask(db, taskType, sessionId = null) {
       throw new Error('summarize_pending needs --session <id> (ccmem admin cron list shows queued summaries)');
     }
     const context = db.prepare(
-      `SELECT session_id, transcript_path, last_seq, agent
+      `SELECT session_id, transcript_path
        FROM session_context
        WHERE session_id = ?`
     ).get(sessionId);
@@ -367,20 +367,12 @@ function runCronTask(db, taskType, sessionId = null) {
     if (typeof context.transcript_path !== 'string' || context.transcript_path === '') {
       throw new Error(`session ${sessionId} has no transcript recorded (its Stop has not run since the upgrade)`);
     }
-    const payload = {
-      session_id: context.session_id,
-      transcript_path: context.transcript_path,
-      last_message_seq: Number(context.last_seq ?? 0),
-      ...(context.agent ? { agent: context.agent } : {}),
-      // #577: the origin is the session's attribution as stored, never a claude-code guess for a NULL one.
-      origin_agent: storableAgent(context.agent)
-    };
-    const inserted = db.prepare(
-      `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-       VALUES (?, ?, ?, ?, 'queued')`
-    ).run(taskType, JSON.stringify(payload), nowMs, nowMs);
+    // Transcript cursor R5.8: the session's one queued row (created, or the existing one brought forward); the task
+    // reads what to extract from session_context, so a manual run needs nothing else.
+    const { taskId } = ensureSummarizeQueued(db, context.session_id, { now: nowMs });
+    const row = db.prepare('SELECT scheduled_for, enqueued_at FROM tasks WHERE id = ?').get(taskId);
     touchWakeFile({ immediate: true });
-    return { task_id: Number(inserted.lastInsertRowid), type: taskType, scheduled_for: nowMs, enqueued_at: nowMs, status: 'queued' };
+    return { task_id: taskId, type: taskType, scheduled_for: row.scheduled_for, enqueued_at: row.enqueued_at, status: 'queued' };
   }
 
   const leaseKey = manualLeaseKey(taskType, now);

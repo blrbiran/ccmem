@@ -141,7 +141,9 @@ export const DEFAULT_CONFIG = {
   },
   recent_injections: { retention_days: 14, max_per_session: 20 },
   summarize: {
-    transcript_excerpt_max: 4000,
+    // Transcript cursor R4.3: characters of conversation text per extraction call (one chunk). 16,000 holds 97.8 % of
+    // measured turns whole; the value can be lowered without a migration.
+    transcript_excerpt_max: 16000,
     min_transcript_after_clean: 200,
     transcript_cleaner: {
       enabled: true,
@@ -218,7 +220,8 @@ export const DEFAULT_CONFIG = {
       omp: 'omp'
     },
     claude_p_timeout_per_task: {
-      summarize_pending: 120000,
+      // R5.2: inputs grow up to 4x with the 16,000-character chunk.
+      summarize_pending: 180000,
       weekly_synthesis: 180000,
       security_audit: 180000,
       contradiction_audit: 180000,
@@ -384,6 +387,7 @@ export const DEFAULT_CONFIG = {
         'summarize_pending_skipped',
         'summarize_skipped_empty_after_clean',
         'summarize_pending_bad_payload',
+        'summarize_pending_deferred',
         'cross_project_skipped',
         'retention_error',
         'converge_shadow'

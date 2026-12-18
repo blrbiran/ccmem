@@ -72,6 +72,7 @@ async function seed(cwd, word) {
 const plain = (rows) => rows.map((row) => ({ ...row }));
 const rowsFor = (sessionId) => withDb((db) => ({
   context: plain(db.prepare('SELECT agent FROM session_context WHERE session_id = ?').all(sessionId)),
+  cursor: plain(db.prepare('SELECT transcript_agent, last_seq FROM session_context WHERE session_id = ?').all(sessionId)),
   injections: plain(db.prepare('SELECT inject_source, agent FROM recent_injections WHERE session_id = ? ORDER BY id').all(sessionId)),
   feedback: plain(db.prepare('SELECT agent FROM memory_feedback WHERE session_id = ? ORDER BY id').all(sessionId)),
   tasks: db.prepare("SELECT payload FROM tasks WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = ?").all(sessionId)
@@ -100,12 +101,10 @@ test('--agent pi after migration 024: session_context, the three CHECKed columns
   // mutation: leave 'pi' out of STORABLE_AGENTS (phase-1 mapping) -> NULL here, red
   assert.deepEqual(rows.injections, [{ inject_source: 'session_start', agent: 'pi' }, { inject_source: 'user_prompt_submit', agent: 'pi' }]);
   assert.deepEqual(rows.feedback, [{ agent: 'pi' }]);
-  assert.equal(rows.tasks.length, 1);
-  assert.equal(rows.tasks[0].agent, 'pi');
-  // mutation: drop origin_agent from the stop payload -> the key is missing, red
-  assert.equal(Object.hasOwn(rows.tasks[0], 'origin_agent'), true);
-  assert.equal(rows.tasks[0].origin_agent, 'pi');
-  assert.equal(rows.tasks[0].last_message_seq, 5, 'the stop counted the pi transcript through the tree parser');
+  // Transcript cursor: the queued row names the session; the parser is recorded beside the attribution, and the daemon
+  // derives the memory's origin from session_context.agent when it runs.
+  assert.deepEqual(rows.tasks, [{ session_id: sessionId }]);
+  assert.deepEqual(rows.cursor, [{ transcript_agent: 'pi', last_seq: 5 }], 'the stop counted the pi transcript through the tree parser');
 
   const metrics = metricLines().slice(metricsBefore);
   assert.deepEqual(metrics.map((line) => [line.hook, line.agent, line.agent_unrecognised]), [
@@ -154,9 +153,9 @@ test('an unrecognised --agent: Claude Code output byte for byte, a stderr warnin
 
   const stop = runHook(['stop', '--agent', 'bogus'], { session_id: sessionId, cwd, transcript_path: PI_FIXTURE });
   assert.equal(stop.status, 0, stop.stderr);
-  const [payload] = rowsFor(sessionId).tasks;
-  assert.equal(payload.agent, 'claude-code', 'the parser stays Claude Code\'s');
-  assert.equal(payload.origin_agent, null);
+  const after = rowsFor(sessionId);
+  assert.deepEqual(after.cursor.map((row) => row.transcript_agent), ['claude-code'], 'the parser stays Claude Code\'s');
+  assert.deepEqual(after.context, [{ agent: null }], 'the origin the daemon derives is NULL');
 });
 
 async function summarize(sessionId, payload) {

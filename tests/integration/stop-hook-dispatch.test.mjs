@@ -340,243 +340,99 @@ test('hook.mjs stop marks referenced memory as helpful implicit and wakes daemon
   }
 });
 
-test('hook.mjs stop dedupes summarize_pending for the same session and transcript seq', async () => {
-  await resetStopState();
+// Transcript cursor (spec I8/R2.1): a Stop queues at most one row per session -- payload { session_id } -- and only when
+// the session's cursor is not at its target. These replace the (session, last_message_seq) dedupe of the tail window.
+const TWO_LINES = '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}\n{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"world"}]}}\n';
+const ONE_LINE = '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}\n';
 
+async function summarizeRows(sessionId) {
+  const db = await openStopDb();
+  try {
+    return {
+      rows: db.prepare(
+        `SELECT status, payload FROM tasks
+         WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = ? ORDER BY id ASC`
+      ).all(sessionId).map((row) => ({ status: row.status, payload: JSON.parse(row.payload) })),
+      cursor: { ...db.prepare('SELECT target_byte, observed_byte FROM session_context WHERE session_id = ?').get(sessionId) }
+    };
+  } finally {
+    db.close();
+  }
+}
+
+async function setTask(sessionId, sql, ...params) {
+  const db = await openStopDb();
+  try {
+    db.prepare(sql).run(...params, sessionId);
+  } finally {
+    db.close();
+  }
+}
+
+test('hook.mjs stop keeps one queued summarize_pending row per session across repeated Stops', async () => {
+  await resetStopState();
   const sessionId = 's-dedupe';
-  const first = runStopHook({ sessionId });
-  const second = runStopHook({ sessionId });
-
-  assert.equal(first.status, 0);
-  assert.equal(second.status, 0);
-
-  const db = await openStopDb();
-  try {
-    const tasks = db.prepare(
-      `SELECT COUNT(*) AS n
-       FROM tasks
-       WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = ?`
-    ).get(sessionId);
-    const task = db.prepare(
-      `SELECT status, json_extract(payload, '$.last_message_seq') AS last_message_seq
-       FROM tasks
-       WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = ?`
-    ).get(sessionId);
-    const ctx = db.prepare(
-      `SELECT COUNT(*) AS n
-       FROM session_context
-       WHERE session_id = ?`
-    ).get(sessionId);
-
-    assert.equal(tasks.n, 1);
-    assert.equal(task.status, 'queued');
-    assert.equal(task.last_message_seq, 1);
-    assert.equal(ctx.n, 1);
-    assert.equal(existsSync(wakePath), true);
-  } finally {
-    db.close();
-  }
+  assert.equal(runStopHook({ sessionId }).status, 0);
+  assert.equal(runStopHook({ sessionId }).status, 0);
+  const { rows, cursor } = await summarizeRows(sessionId);
+  assert.deepEqual(rows, [{ status: 'queued', payload: { session_id: sessionId } }]);
+  assert.deepEqual(cursor, { target_byte: Buffer.byteLength(ONE_LINE), observed_byte: 0 });
+  assert.equal(existsSync(wakePath), true);
 });
 
-test('hook.mjs stop dedupes summarize_pending for the same session and transcript seq while the prior task is running', async () => {
+test('hook.mjs stop merges a grown transcript into the queued row and moves the target', async () => {
   await resetStopState();
-
-  const sessionId = 's-dedupe-running';
-  const first = runStopHook({ sessionId });
-
-  assert.equal(first.status, 0);
-
-  const db = await openStopDb();
-  try {
-    db.prepare(
-      `UPDATE tasks
-       SET status = 'running', started_at = ?
-       WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = ?`
-    ).run(Date.now(), sessionId);
-  } finally {
-    db.close();
-  }
-
-  const second = runStopHook({ sessionId });
-  assert.equal(second.status, 0);
-
-  const verifyDb = await openStopDb();
-  try {
-    const tasks = verifyDb.prepare(
-      `SELECT status, json_extract(payload, '$.last_message_seq') AS last_message_seq
-       FROM tasks
-       WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = ?
-       ORDER BY id ASC`
-    ).all(sessionId);
-
-    assert.equal(tasks.length, 1);
-    assert.equal(tasks[0].status, 'running');
-    assert.equal(tasks[0].last_message_seq, 1);
-    assert.equal(existsSync(wakePath), true);
-  } finally {
-    verifyDb.close();
-  }
-});
-
-test('hook.mjs stop enqueues a fresh summarize_pending task after transcript seq advances', async () => {
-  await resetStopState();
-
   const sessionId = 's-dedupe-advance';
-  const first = runStopHook({ sessionId });
-  writeFileSync(
-    transcript,
-    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}\n{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"world"}]}}\n'
-  );
-  const second = runStopHook({ sessionId });
-
-  assert.equal(first.status, 0);
-  assert.equal(second.status, 0);
-
-  const db = await openStopDb();
   try {
-    const tasks = db.prepare(
-      `SELECT json_extract(payload, '$.last_message_seq') AS last_message_seq
-       FROM tasks
-       WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = ?
-       ORDER BY id ASC`
-    ).all(sessionId);
-
-    assert.equal(tasks.length, 2);
-    assert.equal(tasks[0].last_message_seq, 1);
-    assert.equal(tasks[1].last_message_seq, 2);
+    assert.equal(runStopHook({ sessionId }).status, 0);
+    writeFileSync(transcript, TWO_LINES);
+    assert.equal(runStopHook({ sessionId }).status, 0);
+    const { rows, cursor } = await summarizeRows(sessionId);
+    assert.deepEqual(rows.map((row) => row.status), ['queued']);
+    assert.equal(cursor.target_byte, Buffer.byteLength(TWO_LINES));
   } finally {
-    db.close();
-    writeFileSync(transcript, '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}\n');
+    writeFileSync(transcript, ONE_LINE);
   }
 });
 
-test('hook.mjs stop enqueues a fresh summarize_pending task after transcript seq advances even if the prior seq is running', async () => {
+test('hook.mjs stop queues the next row while the prior one is running, and never touches the running row', async () => {
   await resetStopState();
-
   const sessionId = 's-dedupe-running-advance';
-  const first = runStopHook({ sessionId });
-
-  assert.equal(first.status, 0);
-
-  const db = await openStopDb();
   try {
-    db.prepare(
-      `UPDATE tasks
-       SET status = 'running', started_at = ?
-       WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = ?`
-    ).run(Date.now(), sessionId);
+    assert.equal(runStopHook({ sessionId }).status, 0);
+    await setTask(sessionId, `UPDATE tasks SET status = 'running', started_at = ?
+      WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = ?`, Date.now());
+    writeFileSync(transcript, TWO_LINES);
+    assert.equal(runStopHook({ sessionId }).status, 0);
+    const { rows, cursor } = await summarizeRows(sessionId);
+    assert.deepEqual(rows.map((row) => row.status), ['running', 'queued']);
+    assert.equal(cursor.target_byte, Buffer.byteLength(TWO_LINES));
   } finally {
-    db.close();
-  }
-
-  writeFileSync(
-    transcript,
-    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}\n{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"world"}]}}\n'
-  );
-  const second = runStopHook({ sessionId });
-
-  assert.equal(second.status, 0);
-
-  const verifyDb = await openStopDb();
-  try {
-    const tasks = verifyDb.prepare(
-      `SELECT status, json_extract(payload, '$.last_message_seq') AS last_message_seq
-       FROM tasks
-       WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = ?
-       ORDER BY id ASC`
-    ).all(sessionId);
-
-    assert.equal(tasks.length, 2);
-    assert.equal(tasks[0].status, 'running');
-    assert.equal(tasks[0].last_message_seq, 1);
-    assert.equal(tasks[1].status, 'queued');
-    assert.equal(tasks[1].last_message_seq, 2);
-  } finally {
-    verifyDb.close();
-    writeFileSync(transcript, '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}\n');
+    writeFileSync(transcript, ONE_LINE);
   }
 });
 
-test('hook.mjs stop re-enqueues the same summarize_pending seq after the prior task completed', async () => {
+test('hook.mjs stop queues nothing once the task has caught the cursor up to the target', async () => {
   await resetStopState();
-
   const sessionId = 's-dedupe-completed';
-  const first = runStopHook({ sessionId });
-
-  assert.equal(first.status, 0);
-
-  const db = await openStopDb();
-  try {
-    db.prepare(
-      `UPDATE tasks
-       SET status = 'completed', finished_at = ?
-       WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = ?`
-    ).run(Date.now(), sessionId);
-  } finally {
-    db.close();
-  }
-
-  const second = runStopHook({ sessionId });
-  assert.equal(second.status, 0);
-
-  const verifyDb = await openStopDb();
-  try {
-    const tasks = verifyDb.prepare(
-      `SELECT status, json_extract(payload, '$.last_message_seq') AS last_message_seq
-       FROM tasks
-       WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = ?
-       ORDER BY id ASC`
-    ).all(sessionId);
-
-    assert.equal(tasks.length, 2);
-    assert.equal(tasks[0].status, 'completed');
-    assert.equal(tasks[0].last_message_seq, 1);
-    assert.equal(tasks[1].status, 'queued');
-    assert.equal(tasks[1].last_message_seq, 1);
-  } finally {
-    verifyDb.close();
-  }
+  assert.equal(runStopHook({ sessionId }).status, 0);
+  await setTask(sessionId, `UPDATE tasks SET status = 'success', finished_at = ?
+    WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = ?`, Date.now());
+  await setTask(sessionId, 'UPDATE session_context SET observed_byte = target_byte WHERE session_id = ?');
+  assert.equal(runStopHook({ sessionId }).status, 0);
+  const { rows } = await summarizeRows(sessionId);
+  assert.deepEqual(rows.map((row) => row.status), ['success']);
 });
 
-test('hook.mjs stop re-enqueues the same summarize_pending seq after the prior task failed', async () => {
+test('hook.mjs stop re-queues a session whose last task failed before reaching the target', async () => {
   await resetStopState();
-
   const sessionId = 's-dedupe-failed';
-  const first = runStopHook({ sessionId });
-
-  assert.equal(first.status, 0);
-
-  const db = await openStopDb();
-  try {
-    db.prepare(
-      `UPDATE tasks
-       SET status = 'failed', finished_at = ?, error_excerpt = 'boom'
-       WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = ?`
-    ).run(Date.now(), sessionId);
-  } finally {
-    db.close();
-  }
-
-  const second = runStopHook({ sessionId });
-  assert.equal(second.status, 0);
-
-  const verifyDb = await openStopDb();
-  try {
-    const tasks = verifyDb.prepare(
-      `SELECT status, json_extract(payload, '$.last_message_seq') AS last_message_seq
-       FROM tasks
-       WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = ?
-       ORDER BY id ASC`
-    ).all(sessionId);
-
-    assert.equal(tasks.length, 2);
-    assert.equal(tasks[0].status, 'failed');
-    assert.equal(tasks[0].last_message_seq, 1);
-    assert.equal(tasks[1].status, 'queued');
-    assert.equal(tasks[1].last_message_seq, 1);
-  } finally {
-    verifyDb.close();
-  }
+  assert.equal(runStopHook({ sessionId }).status, 0);
+  await setTask(sessionId, `UPDATE tasks SET status = 'failed', finished_at = ?, error_excerpt = 'boom'
+    WHERE type = 'summarize_pending' AND json_extract(payload, '$.session_id') = ?`, Date.now());
+  assert.equal(runStopHook({ sessionId }).status, 0);
+  const { rows } = await summarizeRows(sessionId);
+  assert.deepEqual(rows.map((row) => row.status), ['failed', 'queued']);
 });
 
 test.after(() => rmSync(dataRoot, { recursive: true, force: true }));

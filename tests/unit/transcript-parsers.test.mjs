@@ -17,7 +17,7 @@ process.env.CCMEM_TEST_MODE = '1';
 process.env.CCMEM_DATA_ROOT = dataRoot;
 test.after(() => rmSync(dataRoot, { recursive: true, force: true }));
 
-const { parseTranscript, parseTranscriptWindow, parseTranscriptByteRange, countTranscriptLines, computeSessionStats, scanTranscript } = await import('../../scripts/lib/transcript.mjs');
+const { parseTranscript, parseTranscriptWindow, parseTranscriptByteRange, countTranscriptLines, computeSessionStats } = await import('../../scripts/lib/transcript.mjs');
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { handleStop } = await import('../../scripts/handlers/stop.mjs');
 const { runSummarizePending } = await import('../../scripts/daemon/tasks/summarize-pending.mjs');
@@ -170,7 +170,7 @@ test('transcript window treats an open-time ENOENT as an empty snapshot', () => 
     openSync() { opened = true; const error = new Error('gone'); error.code = 'ENOENT'; throw error; }
   });
   assert.deepEqual(parseTranscriptWindow('/disappeared.jsonl', 'claude-code', undefined, fileSystem), {
-    entries: [], startByte: 0, endByte: 0, completeLinesOnly: false, complete: false
+    entries: [], startByte: 0, endByte: 0, completeLinesOnly: false, complete: false, completeEnd: null, size: 0
   });
   assert.equal(opened, true);
 });
@@ -278,7 +278,6 @@ test('pi: follows the active branch, drops the system message, the custom entry 
   // mutation: leave pi out of isTreeSession -> the raw lines come back, red
   assert.deepEqual(parseTranscript(PI_FIXTURE, 'pi'), PI_EXPECTED);
   assert.deepEqual(parseTranscriptWindow(PI_FIXTURE, 'pi').entries, PI_EXPECTED);
-  assert.deepEqual(scanTranscript(PI_FIXTURE, 'pi'), { entryCount: PI_EXPECTED.length, toolCalls: 1, messageCount: PI_EXPECTED.length });
 });
 
 test('omp and pi: a ccmem custom_message is never read back as conversation (#579)', async () => {
@@ -344,34 +343,6 @@ test('codex: a zstd-compressed rollout yields no entries and says so on stderr',
   assert.equal(writes.some((line) => line.includes('.zst')), true, `no stderr notice: ${JSON.stringify(writes)}`);
 });
 
-test('scanTranscript counts the whole file exactly as a full parse does', () => {
-  // The Stop hook reads only a 2 MiB tail, but last_message_seq and
-  // session_context must keep meaning "the whole transcript": a daemon that
-  // predates the window parses the full file and slices it with that number.
-  for (const [agent, fixture] of [['codex', CODEX_FIXTURE], ['omp', OMP_FIXTURE], ['claude-code', null]]) {
-    const file = fixture ?? writeTemp('scan-claude.jsonl', [
-      JSON.stringify({ type: 'user', message: { content: 'one' } }),
-      JSON.stringify({ type: 'tool', message: { content: '' } }),
-      JSON.stringify({ type: 'assistant', message: { content: 'two' } }),
-      'not json at all',
-      ''
-    ].join('\n'));
-    const entries = parseTranscript(file, agent);
-    assert.deepEqual(
-      scanTranscript(file, agent),
-      { entryCount: entries.length, toolCalls: computeSessionStats(file, agent).toolCalls, messageCount: entries.length },
-      `scanTranscript disagreed with parseTranscript for ${agent}`
-    );
-  }
-});
-
-test('scanTranscript skips an unterminated final record and a missing file', () => {
-  const complete = `${JSON.stringify({ type: 'user', message: { content: 'kept' } })}\n`;
-  const file = writeTemp('scan-unterminated.jsonl', `${complete}{"type":"assistant","message":{"cont`);
-  assert.deepEqual(scanTranscript(file, 'claude-code'), { entryCount: 1, toolCalls: 0, messageCount: 1 });
-  assert.deepEqual(scanTranscript('/no/such/transcript.jsonl', 'claude-code'), { entryCount: 0, toolCalls: 0, messageCount: 0 });
-});
-
 test('count and stats are taken from the agent\'s normalized entries', () => {
   // last_message_seq slices this same parser output, so it must count
   // normalized entries, not raw lines (the codex fixture has 19 raw lines).
@@ -410,21 +381,17 @@ test('stop: a codex session is counted and learned from through the codex parser
   }));
 
   withDb((db) => {
-    const ctx = db.prepare('SELECT message_count, tool_calls, last_seq, agent FROM session_context WHERE session_id = ?').get(sessionId);
-    assert.deepEqual({ ...ctx }, { message_count: 6, tool_calls: 2, last_seq: 6, agent: 'codex' });
+    const ctx = db.prepare('SELECT message_count, tool_calls, last_seq, agent, transcript_agent, target_byte FROM session_context WHERE session_id = ?').get(sessionId);
+    // Transcript cursor: the target is the newest complete-line end, and the parser is recorded beside it.
+    assert.deepEqual({ ...ctx }, {
+      message_count: 6, tool_calls: 2, last_seq: 6, agent: 'codex', transcript_agent: 'codex',
+      target_byte: Buffer.byteLength(readFileSync(CODEX_FIXTURE))
+    });
     const task = db.prepare(
       `SELECT payload FROM tasks WHERE type = 'summarize_pending'
        AND json_extract(payload, '$.session_id') = ?`
     ).get(sessionId);
-    const payload = JSON.parse(task.payload);
-    assert.equal(payload.last_message_seq, 6);
-    assert.equal(Number.isFinite(payload.snapshot_observed_at), true);
-    assert.deepEqual(payload.transcript_window, {
-      startByte: 0,
-      endByte: Buffer.byteLength(readFileSync(CODEX_FIXTURE)),
-      completeLinesOnly: false,
-      complete: true
-    });
+    assert.deepEqual(JSON.parse(task.payload), { session_id: sessionId });
     // The last codex assistant reply quotes the injected memory, so implicit
     // feedback must see it. Read as a Claude transcript it has no assistant
     // entry at all, and this row would stay 'unknown'.

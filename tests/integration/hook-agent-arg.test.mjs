@@ -124,10 +124,11 @@ test('stop with --agent omp enqueues agent omp', () => {
   assert.equal(result.status, 0, result.stderr);
   withDb((db) => {
     const task = db.prepare("SELECT payload FROM tasks WHERE type = 'summarize_pending'").get();
-    const payload = JSON.parse(task.payload);
-    assert.equal(payload.agent, 'omp');
-    assert.equal(payload.session_id, 'omp-stop-1');
-    assert.equal(db.prepare('SELECT agent FROM session_context WHERE session_id = ?').get('omp-stop-1').agent, 'omp');
+    // Transcript cursor: the parser is recorded on session_context (transcript_agent); the row names the session.
+    assert.deepEqual(JSON.parse(task.payload), { session_id: 'omp-stop-1' });
+    const ctx = db.prepare('SELECT agent, transcript_agent FROM session_context WHERE session_id = ?').get('omp-stop-1');
+    assert.equal(ctx.agent, 'omp');
+    assert.equal(ctx.transcript_agent, 'omp');
   });
 });
 
@@ -138,9 +139,10 @@ test('stop without --agent records claude-code', () => {
   const result = runHook(['stop'], { session_id: 'cc-stop-1', transcript_path: transcript, cwd: newCwd() });
   assert.equal(result.status, 0, result.stderr);
   withDb((db) => {
-    const payload = JSON.parse(db.prepare("SELECT payload FROM tasks WHERE type = 'summarize_pending'").get().payload);
-    assert.equal(payload.agent, 'claude-code');
-    assert.equal(db.prepare('SELECT agent FROM session_context WHERE session_id = ?').get('cc-stop-1').agent, 'claude-code');
+    assert.deepEqual(JSON.parse(db.prepare("SELECT payload FROM tasks WHERE type = 'summarize_pending'").get().payload), { session_id: 'cc-stop-1' });
+    const ctx = db.prepare('SELECT agent, transcript_agent FROM session_context WHERE session_id = ?').get('cc-stop-1');
+    assert.equal(ctx.agent, 'claude-code');
+    assert.equal(ctx.transcript_agent, 'claude-code');
   });
 });
 

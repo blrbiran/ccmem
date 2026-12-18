@@ -64,7 +64,17 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-17（Orca 会话 `2ccd35ef`）—— #686：保留中断首次选择的证据
+### 1.最新 2026-12-18（Orca 会话 `c371d66d`）—— current 单链安装、周审计限界、写入收敛 spec、默认召回评测
+
+- **已快进本地 main**（主题行）：`docs(agents): make AGENTS.md the single English rule source (#708)`（`CLAUDE.md` 现为一行 `@AGENTS.md`，Rule 13 外部写入表在英文 `AGENTS.md`）；`fix(db): rotate migration backups with their sidecars and verify them immutably (#662)`；`fix(hooks): stop grading the previous turn from the next prompt's wording (#705)`；`fix(daemon): bound the contradiction audit to recent memories' nearest neighbours (#698)`（最近 7 天 × 3 近邻、周预算 700→100，O(N²)→O(recent×N)；`stats` 告警行改为 "a record, not a to-do"）；`fix(daemon): treat a backend exiting 126/127 as unavailable …`；`docs(spec): design write-time memory convergence (#698)`；`fix(retrieval): read head and tail of a long prompt …(#699)`（无评测证据）；`feat(eval): default-vs-candidate private corpus …(#696, #697)`；`feat(release): route every install through <dataRoot>/current (#686 #695)`。
+- **门**：current-link 分支 rebase 到最终 main 后 Node 22 全套 1,899/1,899（`.git/worktrees/current-link-20261218/proof/full22-rebased.log`），即本仓最终 main 的整套；13 个具名变异在 rebase 前基点见红。small 批 1,964/1,964；eval 批 1,980/1,980。
+- **#686/#695**：所有安装面只写 `<dataRoot>/current/...`，`release use/rollback` = `current`/`previous` 两链原子 rename（+`--restart` 校验 daemon 实际加载 root），v1 逐面改写与 `.next` 删去约 1,700 行；数据根**不搬**（`~/.ccmem` 与 `$HOME` 下 `<cwd>/.ccmem` 撞名），默认路径收敛到 `scripts/lib/paths.mjs`。**本机仍是旧直连 checkout 安装**——真机迁移命令见 Orca handoff §八 第 000 条，需人执行。
+- **#696/#700 评测**（付费 2.515945 USD，工具报数，176 次调用）：私有 bundle `~/.claude/ccmem-eval/{hook,orca-run}-20261218`。两候选（hook replacement、Orca ranked）在真实库上 100% 返回 0 行（大库饱和 `unavailable`），按事先判据**两默认都不切**；下一步先修饱和再用同 bundle 重跑。Orca 默认每任务约 8 行无关（精度 0.16）。
+- **写入收敛 spec** `docs/superpowers/specs/2026-12-18-write-time-convergence-design.md`（独立复审 14 条已处置）：实测 30 天 +209 条／天、抽取 1,710 USD、审计 519 USD，约 34% 新行并非新主张；待人裁 Q1–Q5 后才实现 shadow。
+- **summarize 超时诊断**：凌晨 02–10 点 21 次 120 s 超时为外部 CLI/API 延迟（同窗成功调用 p50 50–100 s），非输入过大；10 点 claude CLI 重装后恢复。daemon 已按 #581 规则自重启加载新代码（`admin daemon status` 无 STALE）。
+- 主仓 `.git/hooks/post-checkout`（Qoder）仍在，`post-commit` 不在；`config.json` 有明文 OpenAI key（未外泄）。
+
+### 1.上一轮 2026-12-17（Orca 会话 `2ccd35ef`）—— #686：保留中断首次选择的证据
 
 - `fix(release): preserve interrupted first selection evidence (#686)` 已快进本地 main。`release use` 与 `rollback` 在改路由、收据或 supervisor 前拒绝仍存在的 `.next`；不能查证不存在也拒绝。旧 v1 残留没有可验证的前后像和制品归属，**不自动删除或恢复**；已提交选择的重试仍保留回退边。设计 `docs/superpowers/specs/2026-12-17-interrupted-selection-preservation-design.md`，计划 `docs/superpowers/plans/2026-12-17-interrupted-selection-preservation.md`。
 - 独立复审无阻断，候选 Node 22.23.4／24.22.3 发布三文件各 134/134；Node 24.22.3 全套 1,970/1,970、零跳。四条独立变异见红，双 diff 0 B（`.worktrees/686-first-selection-20261217/.git/686-proof/`）。实际合后独立 clone、Node 24.22.3 `sh scripts/run-tests.sh --test-concurrency=2 --test-reporter=dot tests/integration/admin-release-command.test.mjs tests/integration/admin-release-inspect.test.mjs tests/integration/admin-release-use.test.mjs` 134/134、exit 0（`.worktrees/686-selection-postmerge.lkZcUh/affected.log`），不是合后全套。未部署，尚无受管 intent 统一恢复、真实 loaded route/ready、迟到 supervisor 或旧写者排他证明。#694 B 仍不开，#656 保同步。

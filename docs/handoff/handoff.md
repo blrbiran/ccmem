@@ -64,7 +64,18 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-18 深夜（Orca 会话 `952abb46`）—— 后台 `claude -p` 隔离、replacement 多行修复、transcript cursor spec
+### 1.最新 2026-12-19 凌晨（Orca 会话 `d82914f6`）—— transcript cursor 上线（#742/#743/#746）、#744 整条预算、迁移 025
+
+- **人裁（本会话）**：抽取输入只收**用户 prompt＋agent 正文**（工具调用／结果、thinking、hook 上下文、除排队 prompt 外的 attachment 一律不收）；游标不按字节设上限、不丢内容；块 16,000 字符；spec → 独立复审 → plan → 实现；S1 周从部署日重起。
+- **spec** `docs/superpowers/specs/2026-12-18-transcript-cursor-design.md` 新增 Rev4（测量：对话只占 transcript 字节 0.18%，每回合对话 p50 2.6K／p99 27K／最大 35K 字符，16K 一块装下 97.8% 回合）、Rev5（复审 2 阻断 6 应修：排队 prompt 只存在 `attachment.queued_command`、连续失败的块会卡死会话、origin 白名单、标记只看开头、单一 reset 规则、行上限 4 MiB、applied 审计不再存正文、删 `chunks_per_task`/`short_session`/`scanTranscript`）及复审尾注（失败由任务自身计数并重排，第 3 次写 `observation_gap{chunk_failed}` 前进）。plan `docs/superpowers/plans/2026-12-19-transcript-cursor.md`。
+- **已快进 main**（主题行按序）：`fix(context): write each retrieved memory whole or not at all, under one file budget (#744)`；`fix(summarize): one conversation boundary per host -- prompts and agent prose only (#746)`（`scripts/lib/transcripts/conversation.mjs` 的 `conversationText` 是唯一入口，`claude-code.mjs` 删除）；`feat(transcript): stream a byte range as complete lines with their end offsets (#743)`；`feat(summarize): a per-session target and one enqueue helper; migration 025 (#743)`（`ensureSummarizeQueued` 是 queued 行唯一写者；`session_context` 新列 `target_byte/observed_byte/observed_fp/observed_tail/observed_failures/transcript_agent`；payload 只剩 `{session_id}`）；`feat(summarize): extract each part of a session once from a transcript cursor (#743)`；`docs(spec): correct convergence §8 …`；`fix(summarize): cursor review follow-ups (#743)`（独立代码复审 4 条应修：短块后接长回合被误延后、迁移漏 `running` 旧行、acceptance 脚本旧 payload、重试无上限→上限 1 h 且非后端错误计入游标失败）。配置：`transcript_excerpt_max` 16000、`claude_p_timeout_per_task.summarize_pending` 180000。
+- **门**：Node 22 全套 1968/1968（`/tmp/ccmem-rv-full-node22.log`，临时）。迁移 025 在两份真实库副本上实跑（7 s／1.4 s，2,533 会话标 legacy 待种子）；假模型模拟：一个 13.4 MB 会话从 0 排空 2 次调用 80 ms（过滤后对话 29,554 字符）。
+- **已上线**：`admin daemon stop` → 快进 main → `admin migrate`（备份 `global.db.bak.1797619054416`）→ `admin daemon start`，`startup_schema=25`。**真机读回**：手动触发本会话 Stop（0.10 s）后，种子 `summarize_pending_seeded {0→905886}`，第一块 905,886→6,829,008 字节、对话 14,991 字符＋上下文 1,000，入库 5／跳过 3；该次调用 30 s、0.196 USD（工具报数；旧尾窗每次约 0.015–0.074 USD，但每回合可能多次）。
+- **S1 观察周从 2026-12-19 重起**（标签：此前数据为尾窗输入）。要盯：`daemon-cost.jsonl` 每天调用数与费用（旧约 113 次／天）、超时（部署前 24 h 有 19 次 120 s 超时，现 180 s）、每块条目数与 `converge_shadow` 重复率、`observation_gap`／`transcript_reset` 计数。回滚：停 daemon，恢复上述备份，`git` 回到合入前（迁移头注释写明优先用备份恢复）。
+- **worktree** 已清：`ccmem-wt/{transcript-cursor-impl-20261219,claude-p-isolation,replacement-multiline,transcript-cursor}-20261218` 已删，对应分支已删。
+- **claude-mem 对照结论**（源码 `sourceget find claude-mem`）：其指纹防改写与 I6 相同；值得借的只有自产内容标记剥离（已含在 #746）；密钥脱敏可后做；MCP 渐进披露、`.zst` 解码、观察类型现在不值得。
+
+### 1.上一轮 2026-12-18 深夜（Orca 会话 `952abb46`）—— 后台 `claude -p` 隔离、replacement 多行修复、transcript cursor spec
 
 - **人裁（本会话）**：后台调用隔离立即上线，**模型不钉死、跟随当前 provider**（人时而用 Claude 订阅、时而用 magpie 等 provider，都靠 `~/.claude/settings.json` 的 `env`）；删 4.6 GB 后台会话文件（只删 ccmem 的、进废纸篓）；#743 先 spec→独立复审→plan→实现，S1 周从部署日重起。
 - **`fix(llm): run every claude -p call isolated from the interactive setup`**：根因是每次后台调用都继承交互环境（CLAUDE.md、技能、插件、hook、MCP），每次约 361K token 缓存创建；30 天 summarize 约 1,793 USD、矛盾审计 519 USD、周综合 70 USD。`scripts/daemon/backends/claude.mjs` 导出 `ISOLATION_ARGS`：`--safe-mode --strict-mcp-config --no-session-persistence --tools "" --system-prompt <短提示>`；评测 judge 共用。`--safe-mode` 实测仍保留认证、模型选择和 settings `env`（provider 切换照常）；`--bare` 需 API key，OAuth 下不能用。门：全套 1,927/1,927，去掉 `--safe-mode` 的变异 6 红。**真机读回**：daemon 重启后 4 次 summarize 每次 0.015–0.074 USD（工具报数），且 `~/.claude/projects/-/` 不再新增会话文件；旧的 7,611 个后台会话（4.6 GB）已按首条提示识别后移入废纸篓，留下 23 个非 ccmem 项。
@@ -472,7 +483,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-18 晚，Orca 会话 `c371d66d`：Orca 这轮不改 ccmem 接口（`export` 字段、`work.memory`、correction 写回都不变）。Orca 侧的改动（#657 归档复用 evidence 制品、#668 Overview、#670 孤儿回收、#709 会话预算 70%）见 Orca handoff §3.最新；ccmem 侧见本仓 §1.最新。真机 current-link 迁移等待人执行，见 Orca §八 第 000 条。
+- 2026-12-19 凌晨，Orca 会话 `d82914f6`：Orca 这轮不改 ccmem 接口（`export` 字段、`work.memory`、correction 写回都不变）。Orca 侧改动（#723/#717/#730/#741、CLI 文本）见 Orca handoff §3.最新；ccmem 侧（transcript cursor、迁移 025）见本仓 §1.最新。待人项见 Orca §八 第 0000／000 条（current-link 真机迁移、S1 周约 12-26 复看）。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

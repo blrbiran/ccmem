@@ -9,6 +9,7 @@ import { checkQuality } from '../../lib/quality-gate.mjs';
 import { parseLlmJson, parseRawLlmOutput } from '../../lib/llm-parse.mjs';
 import { insertMemory } from '../../lib/cmd/save.mjs';
 import { extractEntryText, parseTranscript, parseTranscriptByteRange } from '../../lib/transcript.mjs';
+import { stripHostInstructions } from '../../lib/transcripts/claude-code.mjs';
 import { loadConfig } from '../../lib/config.mjs';
 import { refineContentToLimit } from '../../lib/content-refiner.mjs';
 import { classifyOp, convergeMode, readShownSet, restateInShadow, writeShadowAudit } from '../../lib/converge.mjs';
@@ -201,7 +202,9 @@ function readTranscriptExcerpt(transcriptPath, lastMessageSeq, maxChars, agent, 
   ).slice(0, lastMessageSeq);
   const lines = entries
     .map((entry) => {
-      const text = extractEntryText(entry).trim();
+      // Q4 (spec 2026-12-18 §8): Claude Code's injected instruction files are not conversation. The markers are Claude
+      // Code's own, so the other agents' already-normalized text passes through unchanged.
+      const text = stripHostInstructions(extractEntryText(entry)).trim();
       if (!text) {
         return null;
       }

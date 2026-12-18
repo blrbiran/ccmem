@@ -173,9 +173,7 @@
       "monthly_meta_synthesis": 180000,
       "contradiction_merge": 60000
     },
-    "claude_p_extra_args_per_task": {
-      "summarize_pending": ["--tools", ""]
-    }
+    "claude_p_extra_args_per_task": {}
   },
   "hook_budget_ms": {
     "session_start": {

@@ -225,9 +225,8 @@ export const DEFAULT_CONFIG = {
       monthly_meta_synthesis: 180000,
       contradiction_merge: 60000
     },
-    claude_p_extra_args_per_task: {
-      summarize_pending: ['--tools', '']
-    }
+    // Appended to the built-in, already isolated argv (backends/claude.mjs ISOLATION_ARGS) per task type.
+    claude_p_extra_args_per_task: {}
   },
   hook_budget_ms: {
     session_start: { p50: 50, p95: 300 },

@@ -117,6 +117,20 @@ function resolveExtraArgs(llm, taskType) {
   return Array.isArray(extra) ? extra.map((arg) => String(arg)) : [];
 }
 
+// Every built-in `claude -p` call is a fixed-shape text task: no tools, no MCP servers, no skills, plugins, hooks or
+// CLAUDE.md, no session file, and ccmem's own one-line system prompt instead of Claude Code's. Without this a
+// background call inherited the human's whole interactive setup: measured 2026-12-18, 361,219 cache-creation tokens
+// for a one-line prompt against 600 isolated (tests/unit/claude-p-isolation.test.mjs). `--safe-mode` keeps auth, the
+// settings `env` block (provider routing) and the default model, so the model is never pinned here.
+const SYSTEM_PROMPT = 'You are a background worker for ccmem, a memory store for coding agents. Do exactly what the user message asks and answer only in the format it requests.';
+export const ISOLATION_ARGS = Object.freeze([
+  '--safe-mode',
+  '--strict-mcp-config',
+  '--no-session-persistence',
+  '--tools', '',
+  '--system-prompt', SYSTEM_PROMPT
+]);
+
 export function resolveCommand(opts) {
   const llm = loadConfig().llm;
   const envArgs = parseArgsEnv(process.env.CCMEM_CLAUDE_P_ARGS_JSON);
@@ -131,7 +145,7 @@ export function resolveCommand(opts) {
   // substitutes a fake binary through CCMEM_CLAUDE_P_ARGS_JSON -- owns it
   // completely and gets nothing added.
   const baseArgs = suppliedArgs
-    ?? ['-p', ...(model ? ['--model', model] : []), ...resolveExtraArgs(llm, opts.taskType), '--output-format', 'text'];
+    ?? ['-p', ...ISOLATION_ARGS, ...(model ? ['--model', model] : []), ...resolveExtraArgs(llm, opts.taskType), '--output-format', 'text'];
 
   return {
     command: opts.command ?? process.env.CCMEM_CLAUDE_P_COMMAND ?? configuredCommand ?? 'claude',
@@ -142,9 +156,9 @@ export function resolveCommand(opts) {
 export const claudeBackend = {
   id: 'claude',
   label: 'claude -p',
-  // Keeps the daemon's cwd: claude -p stores each session under a directory
-  // named after its cwd, so a per-call dir would create one per call in the
-  // human's ~/.claude/projects.
+  // Keeps the daemon's cwd. ISOLATION_ARGS already turns off CLAUDE.md discovery
+  // and the session file (calls before 2026-12-18 left one per call under
+  // ~/.claude/projects/<cwd>), so a per-call dir would buy nothing.
   isolatedCwd: false,
 
   buildInvocation(prompt, { jsonSchema, taskType, model, command, args }) {

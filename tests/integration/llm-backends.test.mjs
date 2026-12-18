@@ -39,6 +39,7 @@ process.env.CCMEM_FAKE_RECORD = RECORD;
 
 const { callClaudeP } = await import('../../scripts/daemon/claude-p.mjs');
 const { daemonCostFile } = await import('../../scripts/lib/metrics.mjs');
+const { ISOLATION_ARGS } = await import('../../scripts/daemon/backends/claude.mjs');
 const { codexBackend } = await import('../../scripts/daemon/backends/codex.mjs');
 const { ompBackend } = await import('../../scripts/daemon/backends/omp.mjs');
 const { buildSummarizePrompt, SUMMARIZE_PENDING_JSON_SCHEMA } = await import('../../scripts/daemon/tasks/summarize-pending.mjs');
@@ -410,7 +411,7 @@ test('llm.commands.claude is used when no env override is set', async () => {
   chmodSync(fakeClaude, 0o700);
   writeConfig({ commands: { claude: fakeClaude } });
   const argv = JSON.parse(await callClaudeP('p', { taskType: 'weekly_synthesis' }));
-  assert.deepEqual(argv, ['-p', '--output-format', 'text'], 'the built-in claude argv is unchanged');
+  assert.deepEqual(argv, ['-p', ...ISOLATION_ARGS, '--output-format', 'text'], 'the built-in claude argv: isolated, model inherited, text output');
 });
 
 test('an unknown llm.backend fails loudly instead of silently running claude', async () => {

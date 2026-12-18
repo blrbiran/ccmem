@@ -3,7 +3,7 @@
  * design.md §4 and Revision 1: R1.1, MUST 2, 8, 11; SUGGEST 13).
  *
  * The judge is `claude -p`, built by the daemon's own claude backend (argv, structured output, usage, exhaustion), run
- * with hooks/plugins/CLAUDE.md off (--safe-mode), no session file, no tools, CCMEM_INTERNAL=1 and an empty temp
+ * isolated like every daemon call (backends/claude.mjs ISOLATION_ARGS: --safe-mode, no MCP, no session file, no tools), CCMEM_INTERNAL=1 and an empty temp
  * CCMEM_DATA_ROOT that must still be empty afterwards. It sees the prompt and the memories in a shuffled order under
  * neutral refs -- never which arm returned a row. Every row is judged under two seeds; labels are a cache keyed by
  * (case, memory, rubric, seed), so a rerun or a later arm judges only what is new.
@@ -14,7 +14,7 @@ import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmS
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { claudeBackend } from '../../daemon/backends/claude.mjs';
+import { claudeBackend, ISOLATION_ARGS } from '../../daemon/backends/claude.mjs';
 import { shuffled } from './cases.mjs';
 import { writePrivate } from './snapshot.mjs';
 
@@ -53,7 +53,9 @@ const LABEL_SCHEMA = {
 };
 
 export const RUBRIC_SHA256 = createHash('sha256').update(`${RUBRIC}\n${JSON.stringify(LABEL_SCHEMA)}`).digest('hex');
-const JUDGE_ARGS = ['-p', '--safe-mode', '--no-session-persistence', '--tools', '', '--model'];
+// The daemon's own isolated argv (one list, backends/claude.mjs), spelled out so neither CCMEM_CLAUDE_P_ARGS_JSON nor
+// configured per-task extra args can change what the judge runs; the model is the judge's own, never inherited.
+const JUDGE_ARGS = ['-p', ...ISOLATION_ARGS, '--model'];
 const BATCH_MAX = 20;
 
 export const cacheKey = (row) => `${row.caseId}|${row.memoryId}|${row.rubricSha256}|${row.seed}`;

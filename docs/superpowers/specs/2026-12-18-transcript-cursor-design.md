@@ -266,3 +266,54 @@ The SQLite behaviour was checked on Node 22.13.1, 22.23.4 and 24.22.3. Where thi
 - **Accepted.** A chatty session can occupy the serial daemon for up to `chunks_per_task` (4) calls per turn.
 
 **Status.** Spec reviewed twice: rev1 had blocking findings; rev2 and rev3 have none. The plan and implementation are the next session's first ccmem task.
+
+## Rev4 — sizes in conversation characters, no loss path, one conversation boundary (#746); 2026-12-19, Orca session `d82914f6`. Rules over rev1–rev3 where they differ.
+
+Human ruling (2026-12-19, same session): extraction input is the user's prompts plus the agent's prose, nothing else; adopt the rev4 proposals below; spec → independent review → plan → implement.
+
+**Measurement behind this revision** (read-only script over the 300 most recent `~/.claude/projects/**/*.jsonl`, 1,204 turns, turn = from one real user prompt to the next, conversation text filtered by R4.1):
+- conversation text is **0.18 %** of transcript bytes; the rest is tool calls, tool results, hook context, `api-request-blob` copies and attachments;
+- conversation characters per turn: p50 2,630 · p90 8,490 · p95 11,159 · p99 27,486 · max 34,709;
+- transcript bytes per turn: p50 690 KB · p90 6.5 MB · p99 12.1 MB · max 23 MB;
+- share of turns over 4,000 / 8,000 / 16,000 conversation characters: 35.1 % / 11.1 % / 2.2 %;
+- user prompts are 34 % of the conversation characters, agent prose 66 %.
+
+**R4.1 One conversation boundary per host: `conversationText(entry) → string | null` (#746).**
+- It is the only function that turns a transcript entry into extraction text. The chunk render, the minimum check, the context tail (R4.4) and the legacy seed walk all call it; nothing else reads `message.content` for extraction.
+- Claude Code rule, in order:
+  1. only `type ∈ {user, assistant}` with `message.role === type`; `api-request-blob`, `attachment`, `system`, `summary` and every other type are not conversation (the blob carries hook context that is *not* wrapped in `<system-reminder>`, measured: 268 of 299 system-role blob items in one session are `PostToolUse … hook additional context`);
+  2. drop entries with `isSidechain`, `isMeta`, `isCompactSummary`, `toolUseResult`, `origin.kind === 'task-notification'`, or any `tool_result` content part;
+  3. user text = string content or `text` parts; assistant text = `text` parts only (no `tool_use`, no `thinking`);
+  4. remove every *closed* `<system-reminder>…</system-reminder>` and `<private>…</private>` block (an unclosed opener is kept verbatim, so a user who writes the words is not cut);
+  5. a user entry that contains a ccmem marker (`CCMEM_MARKERS`, now exported once from a shared module and used by the Codex parser too) is ccmem's own injected text and is dropped, closing the recall loop for older Claude Code versions that put hook context at the head of a user entry.
+- `stripHostInstructions` and `HOST_INSTRUCTION_OPENINGS` are deleted: rule 1 and rule 4 cover the instruction-file reminders (#698 Q4) together with every other reminder.
+- Codex and omp/pi keep their normalizers, which already emit only user/assistant prose, and pass through the same rule 4/5 strip. Tool calls stay out for every host.
+- Rationale for excluding tool calls and results (owner-confirmed): durable knowledge — decisions, preferences, facts, conclusions — is stated by the user or in the agent's prose; tool output is one-off evidence and the main source of noise and secret leakage.
+
+**R4.2 Every size decision is in rendered conversation characters; byte offsets are positions only.** Replaces I4, R2.7 and verification criterion 5.
+- There is no backlog cap and no `observation_gap` for backlog. A task processes at most `chunks_per_task` chunks, then re-enqueues through `ensureSummarizeQueued` and yields; the next task continues at the cursor. Nothing is dropped. The daemon's queue order interleaves other sessions between those tasks.
+- Why the byte cap is wrong: at 0.18 % density, 2 MiB of transcript holds about 3.7 K conversation characters; a quarter of turns exceed 2.7 MB, so the cap would fire routinely and its tail-ward jump discards exactly the turn's opening prompt.
+- `observation_gap` remains only for R3.3's unreadable cases (missing file, truncation below target, `.zst`).
+
+**R4.3 Chunk size: `summarize.transcript_excerpt_max` default 4,000 → 16,000.**
+- 16,000 characters holds 97.8 % of turns in one chunk; 4,000 splits 35 % of turns. After the isolation fix a call costs about its input, so fewer, whole-turn calls cost no more and give the model the turn's full context.
+- Not yet measured: extraction quality at 16 K. The value stays a config key; the S1 week reports items per chunk and `converge_shadow` duplicates by chunk size, and the value can be lowered without a migration.
+- `chunks_per_task` stays 4 (≤ 64 K characters per task).
+
+**R4.4 The context prefix is stored, not re-read: `session_context.observed_tail TEXT`.**
+- After each chunk, the same transaction that advances `observed_byte`/`observed_fp` writes the last ≤ 1,000 characters of that chunk's rendered new text.
+- The next chunk's `CONTEXT (already processed; do not extract from it)` block is this column. No backward file read (which at 0.18 % density could need megabytes).
+- A reset (I6/R3.3) clears it. Migration 025 adds the column (NULL).
+
+**R4.5 Bounded, streamed reads.**
+- The range reader streams `[observed_byte, target_byte)` with a fixed read buffer and yields complete lines with their `endByte`; it never allocates the whole range (local transcripts reach 45 MB). A single long line is accumulated (Claude Code lines up to ~26 MB exist).
+- The legacy seed walk (R2.3) reads forward once over `[max(0, target_byte − 8 MiB), target_byte)`, renders with R4.1, and seeds at the start of the trailing span whose text reaches `transcript_excerpt_max`; if the window holds less, it seeds at the window start. It also fills `observed_tail` from the text just before the seed. One-time per legacy session, I/O bounded by 8 MiB.
+
+**R4.6 `target_byte` only moves forward.** Stop writes `max(existing, completeEnd)`; a tail window with no complete line (one line longer than the window) leaves it unchanged.
+
+**R4.7 Verification changes.**
+- Criterion 5 becomes: with `chunks_per_task = 1`, a 40,000-character backlog drains in three tasks; the applied audits tile the byte range with no gap; no `observation_gap` is written.
+- New #746 criteria, using fixtures copied from real shapes (`api-request-blob` system/user/assistant items, `attachment` hook context, `type:user` with `tool_result` parts and `toolUseResult`, `isMeta`, `isCompactSummary`, `isSidechain`, task-notification, assistant `tool_use`/`thinking`): none of their text reaches the prompt; real user and assistant prose does, exactly once (the blob's duplicate prompt is not counted); an unclosed `<system-reminder` written by a user is kept; a closed reminder inside user text is removed. Mutation: let `api-request-blob` through → red.
+- New: `observed_tail` is the context of the next chunk and is cleared by a reset; mutation: read the prefix from the file → the I/O-seam byte count exceeds the chunk's range → red.
+- New: `target_byte` never decreases (a Stop whose window has no complete line).
+- The `summarize-host-instructions` integration test's assertion that hook context reaches the prompt is rewritten: hook context is not conversation.

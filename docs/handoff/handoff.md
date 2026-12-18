@@ -64,7 +64,15 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-19 凌晨（Orca 会话 `d82914f6`）—— transcript cursor 上线（#742/#743/#746）、#744 整条预算、迁移 025
+### 1.最新 2026-12-19 上午（Orca 会话 `ad13735d`）—— daemon 扫尾：会话最后一次 Stop 写丢时补排它的尾巴（#656 #743）
+
+- **为什么够**：游标上线后 Stop 只把 `target_byte` 往大推（取 max），中间某次 Stop 因锁超时丢写，下一次 Stop 会覆盖它，**内容不丢**；唯一缺口是会话最后一次 Stop 丢了。所以 #656（单写者）优先级下调，先补这个洞。
+- **已快进 main**：`docs(spec): Rev6 -- a daemon sweep queues the tail a lost last Stop left (#656 #743)`、`fix(summarize): the daemon queues the tail a lost last Stop left (#656 #743)`。`scripts/daemon/tasks/summarize-queue.mjs` 的 `NEXT_TARGET_BYTE_SQL` 是 target 推进的唯一规则（Stop 与扫尾共用），`queueIfBehindTarget` 是「落后才排」的唯一判断；`sweepLostStops` 每 5 分钟最多一次：`updated_at` 在 72 h 内且静默 ≥60 min、transcript 静默 ≥60 min 且长于 target 的会话，只回读尾部找最后完整行（≤2 MiB，64 KiB 一步），`UPDATE … WHERE updated_at=<读到的值>`（期间有 hook 就让位）、写审计 `summarize_stop_swept`、排队。旧 legacy 行（target 与 observed 都空）不碰。配置 `summarize.stop_sweep.{quiet_ms,lookback_ms}`。`admin daemon status --json` 的 `extraction.stop_swept_24h`。无迁移。
+- **门**：Node 22 全套 1974/1974（+6）；11 个变异全红。
+- **已上线**：`admin daemon restart`（pid 19215，`code_stale=false`，`stop_swept_24h` 字段在）。部署前 24 h 的 15 次 `claude -p` 120 s 超时全在 12-18 03:28–09:40（游标上线前），上线后无。
+- **未覆盖**：唯一一次 Stop 就失败的会话没有 `transcript_path`（只有 Stop 记它），扫不到；静默超过 60 min 的长回合会被提前扫一次（多一次抽取调用，不丢不重）；宿主在最后 Stop 后追加非对话行时，每个结束的会话会被扫一次但任务以 `empty_range` 结束、不调模型（S1 周可看频率）。
+
+### 1.上一轮 2026-12-19 凌晨（Orca 会话 `d82914f6`）—— transcript cursor 上线（#742/#743/#746）、#744 整条预算、迁移 025
 
 - **人裁（本会话）**：抽取输入只收**用户 prompt＋agent 正文**（工具调用／结果、thinking、hook 上下文、除排队 prompt 外的 attachment 一律不收）；游标不按字节设上限、不丢内容；块 16,000 字符；spec → 独立复审 → plan → 实现；S1 周从部署日重起。
 - **spec** `docs/superpowers/specs/2026-12-18-transcript-cursor-design.md` 新增 Rev4（测量：对话只占 transcript 字节 0.18%，每回合对话 p50 2.6K／p99 27K／最大 35K 字符，16K 一块装下 97.8% 回合）、Rev5（复审 2 阻断 6 应修：排队 prompt 只存在 `attachment.queued_command`、连续失败的块会卡死会话、origin 白名单、标记只看开头、单一 reset 规则、行上限 4 MiB、applied 审计不再存正文、删 `chunks_per_task`/`short_session`/`scanTranscript`）及复审尾注（失败由任务自身计数并重排，第 3 次写 `observation_gap{chunk_failed}` 前进）。plan `docs/superpowers/plans/2026-12-19-transcript-cursor.md`。

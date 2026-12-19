@@ -376,3 +376,34 @@ The reviewer measured structure only (no prompt contents) over the 40 newest >20
 **R6.5 Not covered.** A session whose *only* Stop failed has no `transcript_path` (only Stop records it), so the sweep cannot find its file. A turn quiet longer than `quiet_ms` (an agent waiting on a long subagent) can be swept mid-turn; the cursor extracts that part now and the rest after the next Stop — one extra call, no loss or duplicate.
 
 **Criteria.** (1) A quiet session whose file grew past its target: one sweep raises the target to the last complete-line end, queues one row, writes one audit; a second sweep does nothing. (2) A file still being written (`mtime` fresh), a hook newer than `quiet_ms`, a legacy row without target, and a missing file: untouched. (3) A hook between the candidate read and the update: the update is a no-op (mutation: drop the `updated_at` guard → red). (4) The sweep reads at most the bytes after the last newline plus one step, never the file (I/O-seam count). (5) Stop's existing target tests stay green on the shared rule. (6) `stop_swept_24h` counts the audit.
+
+## Rev7 — every hook registers the session's transcript; Stop becomes a hint (2026-12-20, Orca session `c7baf892`; #656). Adds to rev1–rev6; replaces R6.5's first sentence.
+
+**Gap (R6.5, measured).** Only Stop writes `session_context.transcript_path`, and the sweep (R6.2) only looks at rows that have one. A session none of whose Stops landed is therefore never extracted. Measured read-only on the dev store 2026-12-20: of 10 Codex sessions in 48 h, 5 had no `transcript_path`; 2 of those have a rollout file on disk (≈78 KB each) and were never queued. (The Claude Code rows without a path in the same window have no transcript file at all — ephemeral `claude -p` runs — and the pi/omp rows are automated runs with no session file; neither loses anything.)
+
+**Design principle.** The transcript is an append-only log and the daemon is its only reader by cursor. A hook's job is to say once where the log is; Stop is only a "look now" hint. Then no hook write carries anything that exists nowhere else, and a hook write that is dropped (lock held past `busy_timeout`, hook budget exceeded) delays extraction instead of losing it. This is why the single-writer queue that #656 proposed is not built.
+
+**R7.1 One registration, three callers.** `registerSession(db, { sessionId, projectKey, attribution, transcriptPath, parser })` in `scripts/lib/session-context.mjs` is the only upsert of a session's identity columns from SessionStart and UserPromptSubmit; the two copies of `upsertSessionContext` in `session-start.mjs` and `prompt-submit.mjs` are deleted.
+- Insert: as today (counts 0, `updated_at`, `agent` = attribution) plus `transcript_path` and `transcript_agent` (the parser) when the hook carried a non-empty path.
+- Conflict: `project_key`, `updated_at`, `agent` as today; `transcript_path`/`transcript_agent` are replaced only by a non-empty path (`CASE WHEN excluded.transcript_path IS NULL THEN … ELSE excluded… END`), never cleared.
+- It never touches `target_byte` or any `observed_*` column. Stop keeps its own upsert (it also moves the target, R6.1) and its path write is unchanged.
+- Hook inputs: Claude Code and Codex pass `transcript_path` on every hook event; the pi/omp extensions already send `sessionInput(ctx)` (with `transcript_path`) on every event. A host that sends none registers nothing new (today's behaviour).
+
+**R7.2 What follows, with no other change.** A row created after migration 025 has `observed_byte = 0` (column default) and `target_byte = NULL`. Registered, it is a sweep candidate (R6.2 excludes only `observed_byte IS NULL AND target_byte IS NULL`). After `quiet_ms` the sweep moves the target from NULL by R6.1 (`max(coalesce(target, 0), completeEnd)`), queues the session, and the task extracts from byte 0 — exactly what the first successful Stop would have done. A legacy row (`observed_byte IS NULL`) stays excluded even when registered: it is still seeded by its first Stop (R3.2).
+
+**R7.3 Cost.** One more column pair in an upsert the hooks already run (no extra statement, no read). The sweep's candidate set grows by the sessions that had no Stop; each costs one `stat` per sweep inside the 72 h lookback (a missing file is skipped, R6.2).
+
+**R7.4 #656 consequence: the hook write inventory.** What hooks write, and what a dropped write costs:
+- `session_context` identity and path (R7.1): idempotent, rewritten by every later hook; a dropped one delays nothing once any later hook lands.
+- `session_context.target_byte` and the queued `tasks` row (Stop, R6.1): recovered by the sweep (R6.2/R7.2).
+- `recent_injections`, `context_snapshots`, `context_write_log`, `memory_feedback` (injection receipts and the Stop L2 inference), `config_kv` (L2.5 probe), `audit_log`: diagnostics and usage signals; a dropped write is one missing receipt or inference.
+- Memories themselves are written only by daemon tasks and by CLI verbs a person runs (which fail loudly).
+So "a hook write dropped under a held lock loses memory input" no longer has an instance. #656's queue, idempotency keys, `queue_depth` metrics and old-writer exclusion are not needed for that guarantee; its criteria are rewritten to this inventory plus the end-to-end criterion C3 below.
+
+**Criteria (each red on the base first).**
+- C1 A new session whose only hooks were SessionStart and UserPromptSubmit (no Stop), transcript quiet for `quiet_ms`: one sweep queues it and the task's `summarize_pending_applied` audit starts at `from_byte` 0. Mutation: drop the path from `registerSession` → no queue → red.
+- C2 A later hook without a path keeps the stored path and parser. Mutation: write `excluded.transcript_path` unconditionally → red.
+- C3 End to end: a Stop that fails (the database write throws busy) after a registered prompt; after `quiet_ms` the sweep queues the session and the turn is extracted.
+- C4 A legacy row (`observed_byte` NULL, `target_byte` NULL) registered by a prompt is not a sweep candidate.
+- C5 `registerSession` never changes `target_byte` or `observed_*` (a row with a cursor keeps it byte for byte).
+- Existing Stop, sweep, prompt-submit and session-start suites stay green.

@@ -1473,7 +1473,9 @@ export async function cmdAdminDiagnose(
     extraction_timeouts_24h: schemaDiagnostics?.tasks_schema.status === 'mismatch'
       ? null
       : countExtractionTimeoutTasks(db, Date.now()),
-    summarize_insert_errors_24h: summarizeInsertErrors24h(db, Date.now()),
+    // #635: every daemon step that catches its own error records an audit row named `*_error` or `*_failed`; one rule
+    // counts them all, so a new failure kind is visible without a counter of its own.
+    failures_24h: auditFailures24h(db, Date.now()),
     daemon: {
       alive: daemonAlive,
       pid: lock?.holder_pid ?? null,
@@ -1529,17 +1531,23 @@ export async function cmdAdminDiagnose(
  * Bounded to the newest 200k task rows like describeExtractionHealth: `tasks` has no index serving this.
  */
 /**
- * #496 residual: memories summarize_pending dropped on an unexpected insert error in the last 24 h, by error class
- * (audit action summarize_pending_insert_error). Each one is a memory lost to a bug, not a duplicate.
+ * #496 residual + #635: audit rows whose action ends in `_error` or `_failed` in the last 24 h, by action, kind and
+ * error class. `kind` is 'refused' for a save-gate refusal (summarize_pending_insert_error, exit code 64), otherwise
+ * 'error'; the class is the details' error_class, else its sqlite_code. audit_log has no index on ts: a scan, run only
+ * when a person asks for diagnose.
  */
-function summarizeInsertErrors24h(db, now) {
+function auditFailures24h(db, now) {
   try {
     return db.prepare(
-      `SELECT COALESCE(json_extract(details, '$.kind'), 'error') AS kind,
-              COALESCE(json_extract(details, '$.error_class'), 'unknown') AS error_class, count(*) AS n
-       FROM audit_log WHERE action = 'summarize_pending_insert_error' AND ts >= ?
-       GROUP BY 1, 2 ORDER BY n DESC, 1, 2`
-    ).all(now - 24 * 60 * 60 * 1000).map((row) => ({ kind: String(row.kind), error_class: String(row.error_class), count: Number(row.n) }));
+      `SELECT action, COALESCE(json_extract(details, '$.kind'), 'error') AS kind,
+              COALESCE(json_extract(details, '$.error_class'), json_extract(details, '$.sqlite_code'), 'unknown') AS error_class,
+              count(*) AS n
+       FROM audit_log
+       WHERE ts >= ? AND (action LIKE '%\\_error' ESCAPE '\\' OR action LIKE '%\\_failed' ESCAPE '\\')
+       GROUP BY 1, 2, 3 ORDER BY n DESC, 1, 2, 3`
+    ).all(now - 24 * 60 * 60 * 1000).map((row) => ({
+      action: String(row.action), kind: String(row.kind), error_class: String(row.error_class), count: Number(row.n)
+    }));
   } catch {
     return [];
   }

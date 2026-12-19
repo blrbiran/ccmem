@@ -87,7 +87,8 @@ test('an unexpected insert error is audited by class, kept apart from skips, and
   const result = spawnSync(process.execPath, ['--no-warnings', '--experimental-sqlite', CLI, 'admin', '--', 'diagnose'],
     { cwd: dataRoot, env: { ...process.env }, encoding: 'utf8' });
   // mutation: drop the diagnose line (or count kind 'refused' as errors) -> no / wrong line, red
-  assert.match(result.stdout, /^ccmem: 1 summarize_pending memories were dropped by unexpected insert errors in the last 24 h \(TypeError 1\); audit action summarize_pending_insert_error has the task and session$/m);
+  // Ruling 2026-12-20 (human authorised rewriting criteria; #635): one line format for every audited failure.
+  assert.match(result.stdout, /^ccmem: 1 summarize_pending_insert_error in the last 24 h \(TypeError 1\); audit_log has the details$/m);
   // The refusal from the first test is reported apart from faults.
-  assert.match(result.stdout, /^ccmem: 1 summarize_pending memories were refused by the save gates in the last 24 h \(Error 1\);/m);
+  assert.match(result.stdout, /^ccmem: 1 summarize_pending_insert_error \(refused\) in the last 24 h \(Error 1\);/m);
 });

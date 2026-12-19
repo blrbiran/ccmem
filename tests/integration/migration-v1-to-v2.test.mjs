@@ -4,6 +4,8 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { latestMigrationVersion as latestShippedMigration } from '../../scripts/lib/db.mjs';
+const LATEST_SCHEMA = latestShippedMigration();
 
 process.env.CCMEM_TEST_MODE = '1';
 const roots = [];
@@ -30,7 +32,7 @@ test.afterEach(() => {
 
 test('migration upgrades schema to latest version', () => {
   const db = openDb();
-  assert.equal(getSchemaVersion(db), 25);
+  assert.equal(getSchemaVersion(db), LATEST_SCHEMA);
   assert.ok(columns(db, 'memories').includes('temporal_type'));
   assert.ok(columns(db, 'memories').includes('summary_meta'));
   assert.ok(columns(db, 'metrics_daily_rollup').includes('embed_error_rate'));
@@ -97,14 +99,14 @@ test('partial schema-14 database is repaired to schema 15', () => {
   seed.close();
 
   let db = openDb({ migrate: true });
-  assert.equal(getSchemaVersion(db), 25);
+  assert.equal(getSchemaVersion(db), LATEST_SCHEMA);
   assert.ok(columns(db, 'memories').includes('summary_meta'));
   assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='query_embedding_cache'").get());
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM memories WHERE temporal_type = 'temporary'").get().n, 0);
   db.close();
 
   db = openDb();
-  assert.equal(getSchemaVersion(db), 25);
+  assert.equal(getSchemaVersion(db), LATEST_SCHEMA);
   assert.ok(columns(db, 'metrics_daily_rollup').includes('path_b_circuit_count'));
   db.close();
 });

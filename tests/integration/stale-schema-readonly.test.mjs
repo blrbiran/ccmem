@@ -16,6 +16,8 @@ import { fileURLToPath } from 'node:url';
  * Read-only verbs now open the older store as it is and print a banner naming both versions. Write paths keep the gate.
  */
 const scripts = fileURLToPath(new URL('../../scripts/', import.meta.url));
+const { newestRewritingVersion } = await import('../helpers/frozen-store.mjs');
+const NEWEST_REWRITING = await newestRewritingVersion();
 
 /** A store one migration behind the code, in DELETE journal mode so a silent journal-mode write is visible. */
 function staleStore(t) {
@@ -31,7 +33,8 @@ function staleStore(t) {
   const current = db.prepare('SELECT version FROM schema_meta').get().version;
   // Make the store look one migration behind without undoing a migration (the columns may already exist): the pending
   // plan is what the gate reads, and it only needs a version lower than the latest migration file.
-  db.prepare('UPDATE schema_meta SET version = ?').run(current - 1);
+  // Below the newest migration that rewrites data, so memory is off (not read-only) while it is pending.
+  db.prepare('UPDATE schema_meta SET version = ?').run(Math.min(current, NEWEST_REWRITING) - 1);
   db.exec('PRAGMA journal_mode = DELETE');
   db.close();
   const journalMode = () => {
@@ -58,7 +61,7 @@ test('a write verb keeps the gate, and names the two-step way forward (#593)', (
   assert.equal(out.status, 1);
   assert.match(out.stderr, /schema migration required/);
   // Criterion 2: both steps in order, not just the one that then refuses for a second reason.
-  assert.match(out.stderr, /admin daemon stop && ccmem admin migrate/);
+  assert.match(out.stderr, /the ccmem daemon applies it when it moves onto the new code \(`ccmem admin daemon restart` does it now/);
   assert.match(out.stderr, /read-only/);
 });
 
@@ -83,7 +86,7 @@ test('a SessionStart hook on a store one migration behind tells the person, and 
   assert.equal(out.status, 0, out.stderr);
   const payload = JSON.parse(out.stdout);
   // mutation: drop the systemMessage -> red
-  assert.match(payload.systemMessage ?? '', /ccmem: memory is off for this session.*schema migration required.*admin daemon stop && ccmem admin migrate/);
+  assert.match(payload.systemMessage ?? '', /ccmem: memory is off for this session.*schema migration required.*the ccmem daemon applies it when it moves onto the new code \(`ccmem admin daemon restart` does it now/);
   assert.equal(payload.hookSpecificOutput?.additionalContext ?? '', '');
 });
 
@@ -111,5 +114,5 @@ test('daemon status on a store one migration behind says the daemon refuses to s
   const out = cli('admin', 'daemon', 'status');
   assert.equal(out.status, 0, out.stderr);
   // mutation: drop pending_migration from the status result -> red
-  assert.match(out.stdout, /daemon not running -- it refuses to start until the schema is migrated \(\d+ → \d+\); run `ccmem admin daemon stop && ccmem admin migrate`/);
+  assert.match(out.stdout, /daemon not running; the schema is behind the code \(\d+ → \d+\): the ccmem daemon applies it when it moves onto the new code/);
 });

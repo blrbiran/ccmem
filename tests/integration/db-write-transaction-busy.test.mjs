@@ -4,6 +4,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { latestMigrationVersion as latestShippedMigration } from '../../scripts/lib/db.mjs';
+const LATEST_SCHEMA = latestShippedMigration();
 
 process.env.CCMEM_TEST_MODE = '1';
 process.env.CCMEM_DATA_ROOT = mkdtempSync(path.join(tmpdir(), 'ccmem-write-tx-busy-'));
@@ -170,7 +172,7 @@ test('FTS repair rechecks the daemon lock inside its own transaction after a sch
 
     assert.throws(() => ensureSchema(seam, { migrate: true }), /stop the running daemon/);
     assert.equal(transactions, 2);
-    assert.equal(db.prepare('SELECT version FROM schema_meta').get().version, 25);
+    assert.equal(db.prepare('SELECT version FROM schema_meta').get().version, LATEST_SCHEMA);
     assert.equal(triggerExists(db, 'memories_ai'), true, 'an active daemon prevents the FTS repair');
   } finally {
     db.exec('DELETE FROM daemon_lock');

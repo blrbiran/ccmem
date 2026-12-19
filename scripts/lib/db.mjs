@@ -768,6 +768,15 @@ function runSpecialMigration(db, toVersion) {
   return false;
 }
 
+/**
+ * Spec 2026-12-20-daemon-applies-migrations §3.7 (I6): what a person does about a pending migration, said once. The
+ * daemon applies it when it moves onto the new code (it restarts itself on a code change); a daemon restart does it now.
+ */
+export const MIGRATION_REMEDY = 'the ccmem daemon applies it when it moves onto the new code (`ccmem admin daemon restart` does it now; without a daemon, `ccmem admin migrate`)';
+
+/** Spec §3.6: a lock row whose heartbeat is older than this is not a live daemon (shared with daemon/lock.mjs). */
+export const LOCK_STALE_MS = 60_000;
+
 export class MigrationRequiredError extends Error {
   constructor(currentVersion, targetVersion, options = {}) {
     // #593: the migration needs a stopped daemon first, and the old text named only the second step, so an operator
@@ -777,8 +786,8 @@ export class MigrationRequiredError extends Error {
       ? ` (migration ${options.blockingFile} rewrites existing data, so memory stays off until then)`
       : '';
     super(options.mutating
-      ? `schema migration required (${currentVersion} → ${targetVersion}); run \`ccmem admin daemon stop && ccmem admin migrate\` (a write needs the new schema; \`ccmem admin diagnose\`, \`ccmem stats\` and \`ccmem admin daemon status\` still answer read-only)`
-      : `schema migration required (${currentVersion} → ${targetVersion}); run \`ccmem admin daemon stop && ccmem admin migrate\`${reason}`);
+      ? `schema migration required (${currentVersion} → ${targetVersion}); ${MIGRATION_REMEDY} (a write needs the new schema; \`ccmem admin diagnose\`, \`ccmem stats\` and \`ccmem admin daemon status\` still answer read-only)`
+      : `schema migration required (${currentVersion} → ${targetVersion}); ${MIGRATION_REMEDY}${reason}`);
   }
 }
 
@@ -867,20 +876,40 @@ function migrationPlan(db) {
   return { version, pending, populated };
 }
 
-function assertDaemonStopped(db) {
+/**
+ * Spec 2026-12-20 §3.6: the lock holder counts as a running daemon only while its heartbeat is fresh and, on this host,
+ * its pid exists (EPERM: it exists). A stale row whose pid was reused no longer blocks every start. `self` is the pid of
+ * a starting daemon: a row it inherited from a killed predecessor that had the same pid is not another daemon.
+ */
+function assertDaemonStopped(db, { self = null } = {}) {
   if (!tableExists(db, 'daemon_lock')) return;
   const owner = db.prepare('SELECT holder_pid, hostname, heartbeat_at FROM daemon_lock WHERE id = 1').get();
   if (!owner) return;
-  if (owner.hostname === os.hostname() && owner.holder_pid > 0) {
-    try { process.kill(owner.holder_pid, 0); }
-    catch (error) { if (error.code === 'ESRCH') return; }
-  } else if (Date.now() - owner.heartbeat_at >= 60_000) {
-    return;
+  if (Date.now() - owner.heartbeat_at >= LOCK_STALE_MS) return;
+  if (owner.hostname === os.hostname()) {
+    if (self !== null && owner.holder_pid === self) return;
+    if (owner.holder_pid > 0) {
+      try { process.kill(owner.holder_pid, 0); }
+      catch (error) { if (error.code === 'ESRCH') return; }
+    }
   }
   throw new Error('stop the running daemon with `ccmem admin daemon stop` before upgrading');
 }
 
-function runMigration(db, { migrate = false, plan = migrationPlan(db) } = {}) {
+/** Spec §3.4: a failure inside the migration (backup, SQL, its audit row) -- the only kind the daemon records. */
+function tagMigrationFailure(error) {
+  if (error && typeof error === 'object') error.migrationFailed = true;
+  return error;
+}
+
+// Spec 2026-12-20 §3.4 (I5): every upgrade of a populated store records itself in the same transaction as its SQL.
+function recordMigration(db, { from, to, backup, by }) {
+  if (!tableExists(db, 'audit_log')) return;
+  db.prepare('INSERT INTO audit_log (ts, action, affected_ids, details) VALUES (?, ?, NULL, ?)')
+    .run(Date.now(), 'schema_migrated', JSON.stringify({ from, to, backup, by }));
+}
+
+function runMigration(db, { migrate = false, plan = migrationPlan(db), by = 'cli', self = null, report } = {}) {
   const { version, pending, populated } = plan;
   if (!pending.length) return;
   if (populated && !migrate) throw new MigrationRequiredError(version, Number(pending.at(-1).split('_', 1)[0]));
@@ -892,30 +921,65 @@ function runMigration(db, { migrate = false, plan = migrationPlan(db) } = {}) {
       const current = getSchemaVersion(db);
       const remaining = pending.filter((file) => Number(file.split('_', 1)[0]) > current);
       if (!remaining.length) return;
-      assertDaemonStopped(db);
-      createMigrationBackup(getDbPath(), null, { prune: false });
-      for (const file of remaining) db.exec(migrationSql(db, file));
+      assertDaemonStopped(db, { self });
+      try {
+        const backup = createMigrationBackup(getDbPath(), null, { prune: false });
+        for (const file of remaining) db.exec(migrationSql(db, file));
+        const to = getSchemaVersion(db);
+        recordMigration(db, { from: current, to, backup, by });
+        if (report) Object.assign(report, { from: current, to, backup });
+      } catch (error) {
+        throw tagMigrationFailure(error);
+      }
     });
   }
 
   // Legacy migration handlers own their individual transactions.
+  let backup = null;
   if (populated) {
-    assertDaemonStopped(db);
-    createMigrationBackup(getDbPath(), db, { prune: false });
+    assertDaemonStopped(db, { self });
+    try { backup = createMigrationBackup(getDbPath(), db, { prune: false }); }
+    catch (error) { throw tagMigrationFailure(error); }
   }
   let droppedLegacyFtsTriggers = 0;
-  for (const file of pending) {
-    const toVersion = Number(file.split('_', 1)[0]);
-    if (toVersion === 7) droppedLegacyFtsTriggers = runV06Migration(db, populated);
-    else if (!runSpecialMigration(db, toVersion)) runVersionedMigration(db, file);
+  try {
+    for (const file of pending) {
+      const toVersion = Number(file.split('_', 1)[0]);
+      if (toVersion === 7) droppedLegacyFtsTriggers = runV06Migration(db, populated);
+      else if (!runSpecialMigration(db, toVersion)) runVersionedMigration(db, file);
+    }
+  } catch (error) {
+    throw populated ? tagMigrationFailure(error) : error;
+  }
+  if (populated) {
+    const to = getSchemaVersion(db);
+    recordMigration(db, { from: version, to, backup, by });
+    if (report) Object.assign(report, { from: version, to, backup });
   }
   return droppedLegacyFtsTriggers;
 }
 
+/**
+ * Spec 2026-12-20 §3.2: the pending migrations of a store, read on a read-only connection (no write, no journal-mode
+ * change, no WAL checkpoint by a closing read-write probe). Null when there is no store yet.
+ */
+export function pendingMigrations(dbPath = getDbPath()) {
+  if (!existsSync(dbPath)) return null;
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    db.exec(`PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS};`);
+    const plan = migrationPlan(db);
+    const to = plan.pending.length ? Number(plan.pending.at(-1).split('_', 1)[0]) : plan.version;
+    return { from: plan.version, to, pending: plan.pending, populated: plan.populated };
+  } finally {
+    db.close();
+  }
+}
+
 export { createMigrationBackup, listMigrationBackups, pruneMigrationBackups, publishMigrationSnapshot };
 
-export function ensureSchema(db, { migrate = false, plan = migrationPlan(db) } = {}) {
-  const dropped = runMigration(db, { migrate, plan }) ?? 0;
+export function ensureSchema(db, { migrate = false, plan = migrationPlan(db), by, self, report } = {}) {
+  const dropped = runMigration(db, { migrate, plan, by, self, report }) ?? 0;
   if (!migrate && plan.version > 0) {
     dropCanonicalFtsTriggersWithoutModule(db);
     return dropped;
@@ -987,7 +1051,7 @@ function openFrozen({ requireAdditive = true } = {}) {
   return db;
 }
 
-export function openDb({ migrate = false, forDaemonStop = false, readOnly = false, readStale = false, migrationReport } = {}) {
+export function openDb({ migrate = false, forDaemonStop = false, readOnly = false, readStale = false, migrationReport, by = 'cli', self = null } = {}) {
   if (readStale || readOnly) {
     const frozen = openFrozen({ requireAdditive: !readOnly });
     if (frozen) return frozen;
@@ -1005,10 +1069,10 @@ export function openDb({ migrate = false, forDaemonStop = false, readOnly = fals
     if (plan.populated) {
       if (forDaemonStop) return db;
       if (!migrate) throw new MigrationRequiredError(plan.version, Number(plan.pending.at(-1).split('_', 1)[0]), { mutating: true });
-      assertDaemonStopped(db);
+      assertDaemonStopped(db, { self });
     }
     db.exec('PRAGMA journal_mode = WAL;');
-    const droppedLegacyFtsTriggers = ensureSchema(db, { migrate, plan });
+    const droppedLegacyFtsTriggers = ensureSchema(db, { migrate, plan, by, self, report: migrationReport });
     if (migrationReport) migrationReport.droppedLegacyFtsTriggers = droppedLegacyFtsTriggers;
     return db;
   } catch (error) {

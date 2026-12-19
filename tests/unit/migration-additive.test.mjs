@@ -47,7 +47,8 @@ const EXPECTED = {
   '022_reversible_synthesis_versions.sql': true,
   '023_explicit_expiry_and_attribution.sql': true,
   '024_pi_agent_attribution.sql': false, // copy, DROP, RENAME, triggers
-  '025_transcript_cursor.sql': false // UPDATE (legacy cursor, queued-row conversion), DROP INDEX
+  '025_transcript_cursor.sql': false, // UPDATE (legacy cursor, queued-row conversion), DROP INDEX
+  '026_query_indexes.sql': true
 };
 
 test('every shipped migration is classified, and the classification is the pinned one (spec §6 T1)', () => {

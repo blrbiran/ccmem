@@ -33,11 +33,13 @@ test('a checkout still being written restarts the settle clock on every change',
   assert.deepEqual([moved.restart, moved.reason, moved.seen.at], [false, 'settling', CODE_SETTLE_MS + 5]);
 });
 
-test('new code that needs a migration the database has not had is not restarted onto', () => {
+// Spec 2026-12-20-daemon-applies-migrations C2 (criterion rewritten under the 2026-12-20 human authorisation): new code
+// that needs a migration is restarted onto like any other code; the new process applies the migration at start.
+test('new code that needs a migration is restarted onto once it settles', () => {
   const first = codeRestartDecision({ ...base, current: B, latestMigration: 25, now: 0 });
   const later = codeRestartDecision({ ...base, current: B, latestMigration: 25, seen: first.seen, now: CODE_SETTLE_MS });
-  // mutation: drop the migration check -> restart true, and the new daemon refuses to run, red
-  assert.deepEqual([later.restart, later.reason], [false, 'migration-pending']);
+  // mutation: reinstate the migration-pending branch -> restart false, red
+  assert.deepEqual([later.restart, later.reason], [true, 'code-changed']);
 });
 
 test('self_restart_on_code_change false keeps report-only', () => {
@@ -46,15 +48,16 @@ test('self_restart_on_code_change false keeps report-only', () => {
   assert.equal(later.restart, false);
 });
 
-// #686: `current` moved to another (complete, published) tree. There is nothing to settle, but a migration the target
-// needs still holds the restart back.
-test('a root change restarts at once, unless the new tree needs a migration', () => {
+// #686: `current` moved to another (complete, published) tree. There is nothing to settle; a migration the target needs
+// no longer holds the restart back (spec 2026-12-20 C2).
+test('a root change restarts at once, also when the new tree needs a migration', () => {
   const startup = { ...A, root: '/data/releases/a' };
   const moved = codeRestartDecision({ ...base, startup, current: { root: '/data/releases/b' }, now: 0 });
   // mutation: drop the root branch -> the root-only stamp compares as different code and waits to settle, red
   assert.deepEqual(moved, { restart: true, reason: 'code-root-changed', seen: null });
   const pending = codeRestartDecision({ ...base, startup, current: { root: '/data/releases/b' }, latestMigration: 25, now: 0 });
-  assert.deepEqual([pending.restart, pending.reason], [false, 'migration-pending']);
+  // mutation: reinstate the migration-pending branch on a root change -> restart false, red
+  assert.deepEqual([pending.restart, pending.reason], [true, 'code-root-changed']);
   const same = codeRestartDecision({ ...base, startup, current: startup, now: 0 });
   assert.equal(same.restart, false);
 });

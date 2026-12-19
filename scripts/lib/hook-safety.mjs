@@ -1,3 +1,4 @@
+import { MIGRATION_REMEDY } from './db.mjs';
 import { recordMetric } from './metrics.mjs';
 
 /**
@@ -75,7 +76,7 @@ export function migrationNotice(hookName, error) {
  * migration is pending, and nothing saved. The command is the one MigrationRequiredError prints.
  */
 export function frozenNotice({ version, target }) {
-  return `ccmem: memory is read-only for this session -- schema ${version}, code expects ${target}: memories are still injected, but nothing from this session is saved. Run \`ccmem admin daemon stop && ccmem admin migrate\`.`;
+  return `ccmem: memory is read-only for this session -- schema ${version}, code expects ${target}: memories are still injected, but nothing from this session is saved; ${MIGRATION_REMEDY}.`;
 }
 
 /** The metrics field that counts prompts served read-only (spec §3.4). */

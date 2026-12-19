@@ -1,12 +1,11 @@
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { runInTransaction } from '../lib/db.mjs';
+import { LOCK_STALE_MS, runInTransaction } from '../lib/db.mjs';
 
 // The epoch and lock row are written in the same transaction and read in one SQL view.
 const EPOCH_KEY = 'daemon_owner_epoch';
 const LOCK_EPOCH = `(SELECT value FROM config_kv WHERE key = '${EPOCH_KEY}')`;
 const ACQUISITION_IS = `holder_pid = ? AND hostname = ? AND acquired_at = ? AND ${LOCK_EPOCH} IS ?`;
-const LOCK_STALE_MS = 60_000;
 
 export function readDaemonLock(db) {
   return db.prepare(

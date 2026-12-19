@@ -6,6 +6,8 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { latestMigrationVersion as latestShippedMigration } from '../../scripts/lib/db.mjs';
+const LATEST_SCHEMA = latestShippedMigration();
 
 // Transcript cursor spec R2.3/R2.8/R3.6: migration 025 must convert a live store's queued legacy rows -- several per
 // session, keyed by (session, last_message_seq) -- into one { session_id } row per session BEFORE the new unique
@@ -75,7 +77,7 @@ test('migration 025 keeps one queued row per session, sets its target, and only 
 
   const after = open();
   t.after(() => after.close());
-  assert.equal(after.prepare('SELECT version FROM schema_meta').get().version, 25);
+  assert.equal(after.prepare('SELECT version FROM schema_meta').get().version, LATEST_SCHEMA);
   assert.equal(after.prepare('SELECT COUNT(*) AS n FROM schema_migrations WHERE from_version = 24 AND to_version = 25').get().n, 1);
   const statusOf = (id) => ({ ...after.prepare('SELECT status, payload, finished_at FROM tasks WHERE id = ?').get(id) });
   // The newest queued row of each session survives with a { session_id } payload; the others are settled.

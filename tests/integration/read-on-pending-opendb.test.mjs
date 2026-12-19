@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-import { assertDbUnchanged, dbBytes, frozenStore, latestShippedVersion, scriptsCopy } from '../helpers/frozen-store.mjs';
+import { assertDbUnchanged, dbBytes, frozenStore, latestShippedVersion, newestRewritingVersion, scriptsCopy } from '../helpers/frozen-store.mjs';
 
 /**
  * Spec 2026-12-03-read-on-pending-migration-design.md §3.1 / §6 T2: `openDb({ readStale: true })`, the hooks' open.
@@ -61,17 +61,18 @@ for (const journal of ['delete', 'wal-frames']) {
   });
 }
 
-test('a pending migration that rewrites data keeps the refusal, and names the file (spec §6 T2)', (t) => {
+test('a pending migration that rewrites data keeps the refusal, and names the file (spec §6 T2)', async (t) => {
   const { root } = frozenStore(t);
   const db = new DatabaseSync(path.join(root, 'global.db'));
-  db.prepare('UPDATE schema_meta SET version = ?').run(LATEST - 1);
+  // Below the newest migration that rewrites data (025 since 026 is additive): the pending set is not readable through.
+  db.prepare('UPDATE schema_meta SET version = ?').run(await newestRewritingVersion() - 1);
   db.close();
   useRoot(t, root);
   // mutation: skip the additivity check -> a frozen connection is returned, red
   assert.throws(() => frozenDb.openDb({ readStale: true }), (error) => {
     assert.equal(error.constructor.name, 'MigrationRequiredError');
     assert.match(error.message, /migration 025_transcript_cursor\.sql rewrites existing data, so memory stays off until then/);
-    assert.match(error.message, /admin daemon stop && ccmem admin migrate/);
+    assert.match(error.message, /the ccmem daemon applies it when it moves onto the new code \(`ccmem admin daemon restart` does it now/);
     return true;
   });
 });

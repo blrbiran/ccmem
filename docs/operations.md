@@ -252,18 +252,26 @@ ccmem admin release status [--json]          # current/previous, how each instal
 A switch renames one link; no install file changes. New hook and CLI processes use the new tree at once; long-running
 agent sessions keep their loaded extension until they restart. Without `--restart` the daemon notices the switch and
 restarts onto it by itself; with it, the command reloads the job and waits until the daemon reports the new tree. A
-release that needs a migration the store has not had refuses `--restart`: switch, run `ccmem admin migrate`, and the
-daemon follows. A release older than the store's schema is refused.
+release that needs a migration the store has not had is migrated by the restarted daemon before it reports the new tree
+(the wait covers the migration while the daemon says it is migrating). A release older than the store's schema is
+refused.
 
 ## Database upgrades
 
 On a fresh install, ccmem initializes its empty database. After updating an
-existing install, run `ccmem admin migrate` when ccmem reports a pending schema
-upgrade. Stop any running daemon with `ccmem admin daemon stop`, then run the
-upgrade once from a terminal. It verifies and saves a full pre-upgrade snapshot
-as `global.db.bak.<epoch-ms>` before applying the migrations. Large stores can
-take time to back up. Start the daemon again after the upgrade. Existing backup
-retention policy still applies during daily maintenance. The same command can
+existing install, the daemon applies pending migrations itself: it restarts onto
+new code once the code has not changed for two minutes (at once after a release
+switch), and before it takes any work it verifies and saves a full pre-upgrade
+snapshot as `global.db.bak.<epoch-ms>`, applies the migrations in one transaction
+and records an `audit_log` row `schema_migrated`. `ccmem admin daemon restart`
+does it now. Until then hooks keep injecting from the old schema (or turn memory
+off for a migration that rewrites data) and save nothing. If the migration fails,
+the daemon records it in `<dataRoot>/daemon-migration.json`, does not retry it on
+the same code, and `ccmem admin daemon status` shows the error; new code or
+`ccmem admin daemon restart` retries it. Without a daemon, stop nothing and run
+`ccmem admin migrate` from a terminal: same snapshot, same transaction. Large
+stores can take time to back up. Existing backup retention policy still applies
+during daily maintenance. The same command can
 repair recognized full-text search (FTS) artifacts even when no schema upgrade
 is pending; it is not a repair for legacy table constraints.
 

@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -134,7 +134,7 @@ put.run('daemon_startup_pid', String(40000 + Math.floor(Math.random() * 1000)), 
     process.env.CCMEM_DATA_ROOT = store;
     return cmdAdminReleaseBuild({ repoRoot: tree(mkdtempSync(path.join(store, `src-${marker}-`)), marker, migrations), now: 1_900_000_000_000 + worldNo * 10_000 + marker.charCodeAt(0), label: marker });
   };
-  return { store, checkout, current, previous: path.join(store, 'previous'), surfaces, log, run: (...args) => run({}, ...args), runWith: run, surfaceBytes, build };
+  return { store, checkout, current, previous: path.join(store, 'previous'), surfaces, log, env, run: (...args) => run({}, ...args), runWith: run, surfaceBytes, build };
 }
 
 const real = file => realpathSync(file);
@@ -258,7 +258,9 @@ test('use --restart fails loudly when no daemon reports the new tree; the disk s
   assert.match(failed.stderr, /release-reload-failed/);
 });
 
-test('migrations: a target behind the store is refused; one ahead refuses --restart but switches without it (review finding 1)', async () => {
+// Criterion rewritten 2026-12-20 (human authorisation; spec 2026-12-20-daemon-applies-migrations C7): a target one
+// migration ahead is no longer refused with --restart -- the restarted daemon applies the migration at start.
+test('migrations: a target behind the store is refused; one ahead switches, with or without --restart (review finding 1)', async () => {
   const behind = world({ schema: 3 });
   const old = await behind.build('O', 1);
   const refused = behind.run('use', old.id);
@@ -269,15 +271,38 @@ test('migrations: a target behind the store is refused; one ahead refuses --rest
 
   const ahead = world({ schema: 1 });
   const next = await ahead.build('N', 2);
-  const restart = ahead.run('use', next.id, '--restart');
-  assert.equal(restart.status, 1);
-  assert.match(restart.stderr, /release-migration-pending/);
-  assert.equal(readlinkSync(ahead.current), ahead.checkout);
-  assert.deepEqual(launchctlLines(ahead), []);
   const plain = ahead.run('use', next.id);
   assert.equal(plain.status, 0, plain.stderr);
-  assert.match(plain.stdout, /needs 1 migration\(s\): run `ccmem admin migrate`/);
+  assert.match(plain.stdout, /needs 1 migration\(s\); the ccmem daemon applies it when it moves onto the new code/);
   assert.equal(real(ahead.current), real(next.dir));
+  const again = world({ schema: 1 });
+  const target = await again.build('N', 2);
+  const restart = again.run('use', target.id, '--restart');
+  // mutation: reinstate the release-migration-pending refusal -> exit 1, red
+  assert.equal(restart.status, 0, restart.stderr);
+  assert.equal(real(again.current), real(target.dir));
+  assert.match(launchctlLines(again).join('\n'), /kickstart/);
+});
+
+// Spec 2026-12-20-daemon-applies-migrations §3.5: the verify budget covers a start, not a migration's backup; while the
+// restarted daemon's marker says it is migrating, the switch keeps waiting, and times out only after the marker goes.
+test('release use --restart keeps waiting while the new daemon is migrating', async () => {
+  const w = world({ schema: 1 });
+  const b = await w.build('M', 2);
+  const marker = path.join(w.store, 'daemon-migration.json');
+  writeFileSync(marker, JSON.stringify({ state: 'running', pid: process.pid, hostname: hostname(), from: 1, to: 2, code: null, started_at: Date.now() }));
+  const started = Date.now();
+  const child = spawn(process.execPath, ['--no-warnings', '--experimental-sqlite', CLI, 'admin', 'release', 'use', b.id, '--restart'],
+    { cwd: w.store, env: { ...w.env, FAKE_LAUNCHCTL: 'silent', CCMEM_RELEASE_VERIFY_TIMEOUT_MS: '300' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  setTimeout(() => rmSync(marker, { force: true }), 2000);
+  const code = await exited;
+  assert.equal(code, 1, stderr);
+  assert.match(stderr, /release-reload-unverified/);
+  // mutation: ignore the marker in reloadAndVerify -> it gives up after 300 ms, red
+  assert.ok(Date.now() - started >= 1900, `waited ${Date.now() - started} ms while the marker said migrating`);
 });
 
 test('status reports every surface route, the current tree and v1 residue (review finding 2)', async () => {

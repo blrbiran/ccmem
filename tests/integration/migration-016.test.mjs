@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { latestMigrationVersion as latestShippedMigration } from '../../scripts/lib/db.mjs';
+const LATEST_SCHEMA = latestShippedMigration();
 
 const dataRoot = mkdtempSync(path.join(tmpdir(), 'ccmem-mig016-'));
 process.env.CCMEM_TEST_MODE = '1';
@@ -14,7 +16,7 @@ test.after(() => rmSync(dataRoot, { recursive: true, force: true }));
 
 test('migration 016 brings schema to 16 and adds embedding_sig', () => {
   const db = openDb();
-  assert.equal(getSchemaVersion(db), 25);
+  assert.equal(getSchemaVersion(db), LATEST_SCHEMA);
 
   const cols = db.prepare(`SELECT name FROM pragma_table_info('memories')`)
     .all().map((r) => r.name);
@@ -33,7 +35,7 @@ test('migration 016 records the 15 -> 16 transition', () => {
 test('migration 016 is idempotent across reopens', () => {
   openDb();
   const db = openDb();
-  assert.equal(getSchemaVersion(db), 25);
+  assert.equal(getSchemaVersion(db), LATEST_SCHEMA);
   const n = db.prepare(
     `SELECT COUNT(*) c FROM schema_migrations WHERE from_version = 15 AND to_version = 16`
   ).get().c;

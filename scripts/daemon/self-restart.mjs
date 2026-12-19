@@ -3,7 +3,7 @@ import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeAudit } from '../lib/audit.mjs';
 import { loadConfig } from '../lib/config.mjs';
-import { getSchemaVersion, latestMigrationVersion } from '../lib/db.mjs';
+import { getSchemaVersion } from '../lib/db.mjs';
 import { getCurrentLink, getDataRoot } from '../lib/paths.mjs';
 
 // #581: the files whose bytes are the running daemon's code. Recorded as a stamp at startup so
@@ -84,8 +84,9 @@ function isPublishedRelease(root) {
 
 // #581 (human ruling 2026-12-02, Orca session b1bc857e: restart on its own, not only report STALE): a daemon whose code on
 // disk changed restarts itself once the change has settled -- the same stamp seen for CODE_SETTLE_MS, so a checkout still
-// being written is not loaded half-way -- and only when the new code needs no migration the database has not had (a
-// daemon started on such code refuses to run; the stale one at least keeps working, and status names the migration).
+// being written is not loaded half-way. Spec 2026-12-20-daemon-applies-migrations §3.1: it restarts whether or not the
+// new code needs a migration -- the new process applies it at start (it used to refuse, which kept the old daemon on the
+// old code until a person ran `admin migrate`).
 export const CODE_SETTLE_MS = 120_000;
 
 const sameStamp = (a, b) => a != null && b != null && a.mtime_ms === b.mtime_ms && a.size === b.size && a.files === b.files;
@@ -94,16 +95,14 @@ const sameStamp = (a, b) => a != null && b != null && a.mtime_ms === b.mtime_ms 
  * Pure: given the stamp the daemon started with, the stamp now, the last stamp seen changing (and when), decide.
  * Returns { restart, reason, seen } -- `seen` is the {stamp, at} to carry into the next call.
  */
-export function codeRestartDecision({ startup, current, seen = null, now, schemaVersion, latestMigration, enabled = true, settleMs = CODE_SETTLE_MS }) {
+export function codeRestartDecision({ startup, current, seen = null, now, enabled = true, settleMs = CODE_SETTLE_MS }) {
   // #686: `current` moved to another tree. The switch was one rename of a complete tree, so there is nothing to settle.
   if (enabled && startup?.root != null && current?.root != null && startup.root !== current.root) {
-    if (latestMigration != null && schemaVersion != null && latestMigration > schemaVersion) return { restart: false, reason: 'migration-pending', seen: null };
     return { restart: true, reason: 'code-root-changed', seen: null };
   }
   if (!enabled || startup == null || current == null || sameStamp(startup, current)) return { restart: false, reason: null, seen: null };
   const next = seen != null && sameStamp(seen.stamp, current) ? seen : { stamp: current, at: now };
   if (now - next.at < settleMs) return { restart: false, reason: 'settling', seen: next };
-  if (latestMigration != null && schemaVersion != null && latestMigration > schemaVersion) return { restart: false, reason: 'migration-pending', seen: next };
   return { restart: true, reason: 'code-changed', seen: next };
 }
 
@@ -118,9 +117,6 @@ export function checkCodeStaleness(db, startupStamp, seen, now = Date.now()) {
     current,
     seen,
     now,
-    schemaVersion: Number(getSchemaVersion(db) ?? 0),
-    // The migrations the code it would restart onto needs, not the ones this process shipped with.
-    latestMigration: latestMigrationVersion(join(root, 'scripts', 'migrations')),
     enabled: loadConfig().daemon?.self_restart_on_code_change !== false
   });
 }

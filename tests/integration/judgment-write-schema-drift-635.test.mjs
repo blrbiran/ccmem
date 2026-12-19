@@ -28,7 +28,7 @@ writeFileSync(configPath, JSON.stringify({
 process.env.CCMEM_CONFIG_PATH = configPath;
 test.after(() => rmSync(dataRoot, { recursive: true, force: true }));
 
-const { getDbPath, openDb, ensureSchema } = await import('../../scripts/lib/db.mjs');
+const { getDbPath, openDb, ensureSchema, latestMigrationVersion } = await import('../../scripts/lib/db.mjs');
 const { modelAnswering, seedSummarizeTask } = await import('../helpers/summarize-task.mjs');
 const { runSummarizePending } = await import('../../scripts/daemon/tasks/summarize-pending.mjs');
 
@@ -79,16 +79,24 @@ function shippedDefinition(table) {
 
 // Rebuild both diagnosed tables from the requested DDL (null leaves the table absent), then settle the journal mode so
 // diagnose()'s byte comparison measures only the CLI call.
+function shippedIndexes(table) {
+  const reference = new DatabaseSync(':memory:');
+  try {
+    ensureSchema(reference);
+    return reference.prepare("SELECT sql FROM sqlite_schema WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL").all(table).map(({ sql }) => sql);
+  } finally {
+    reference.close();
+  }
+}
+
 function setSchema({ feedback = shippedDefinition('memory_feedback'), tasks = shippedDefinition('tasks') } = {}) {
   const db = openDb();
-  db.exec('DROP TABLE IF EXISTS memory_feedback');
-  if (feedback != null) db.exec(feedback);
-  db.exec('DROP TABLE IF EXISTS tasks');
-  if (tasks != null) {
-    db.exec(tasks);
-    // A table drop takes its indexes with it; a current store has the shipped unique index (rev4 R4.1 checks it).
-    db.exec(`CREATE UNIQUE INDEX uniq_tasks_summarize_session_queued ON tasks(json_extract(payload, '$.session_id'))
-      WHERE type = 'summarize_pending' AND status = 'queued'`);
+  // A table drop takes its indexes with it; a current store has the shipped ones (rev4 R4.1 checks them).
+  for (const [table, ddl] of [['memory_feedback', feedback], ['tasks', tasks]]) {
+    db.exec(`DROP TABLE IF EXISTS ${table}`);
+    if (ddl == null) continue;
+    db.exec(ddl);
+    for (const sql of shippedIndexes(table)) db.exec(sql);
   }
   deleteJournal(db);
 }
@@ -312,7 +320,7 @@ test('#635/#661 a pending migration keeps even catalogue-exact tables not_checke
   } finally {
     // Restore a current-version store for the tests that follow, even when an assertion above failed.
     const raw = new DatabaseSync(getDbPath());
-    raw.prepare('UPDATE schema_meta SET version = 25').run();
+    raw.prepare('UPDATE schema_meta SET version = ?').run(latestMigrationVersion());
     raw.close();
     setSchema();
   }

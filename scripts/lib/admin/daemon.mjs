@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { backendOrder, describeBackendState, preferredBackend } from '../../daemon/backend-state.mjs';
 import { clearStartHistory } from '../../daemon/crash-guard.mjs';
+import { clearMigrationMarker, liveRunningMigration, readMigrationMarker } from '../../daemon/migration-marker.mjs';
 import { daemonLockCredential, isLockRowAlive, readDaemonLock, releaseObservedDaemonLock } from '../../daemon/lock.mjs';
 import { ConfigError, DEFAULT_CONFIG, loadConfig } from '../config.mjs';
 import { daemonCostFile } from '../metrics.mjs';
@@ -1326,6 +1327,8 @@ async function installDaemon(db) {
     };
   }
   clearStartHistory();
+  // Spec 2026-12-20-daemon-applies-migrations §3.3: an explicit start retries a migration that failed on this code.
+  if (readMigrationMarker()?.state === 'failed') clearMigrationMarker();
 
   const bootstrapError = bootstrapDaemon();
   if (bootstrapError) {
@@ -1676,6 +1679,8 @@ async function restartDaemon(db) {
     rewrite = { written: false, blocked_by: 'plist_io', reason: `could not replace daemon plist (${error.code ?? 'unknown error'}); restarting with the installed plist` };
   }
   clearStartHistory();
+  // Spec 2026-12-20-daemon-applies-migrations §3.3: an explicit start retries a migration that failed on this code.
+  if (readMigrationMarker()?.state === 'failed') clearMigrationMarker();
 
   const started = await startDaemon(db);
   if (!['started', 'already_running'].includes(started.status)) {
@@ -1840,6 +1845,12 @@ export async function cmdAdminDaemon(db, { verb, keepBytes } = {}) {
       // #593: the daemon refuses to start on a pending migration and says so on one stderr line nobody reads; status
       // carries it so "not running" can name why.
       ...(db?.pendingMigration === undefined ? {} : { pending_migration: db.pendingMigration }),
+      // Spec 2026-12-20 §3.3: a daemon migrating the store, or a migration that failed for this code.
+      ...(() => {
+        const marker = readMigrationMarker();
+        const shown = marker?.state === 'failed' ? marker : liveRunningMigration(marker);
+        return shown ? { migration: shown } : {};
+      })(),
       plist_drift: describePlistDrift(),
       llm: describeBackendState(db, loadConfig()),
       extraction: describeExtractionHealth(db),

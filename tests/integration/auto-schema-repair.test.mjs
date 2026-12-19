@@ -271,7 +271,8 @@ const shippedIndexNames = (table) => {
 function testerStore(t) {
   const f = store(t);
   driftTasks(f.db);
-  for (const sql of [...DESIGN_DOC_INDEXES.memory_feedback, ...DESIGN_DOC_INDEXES.tasks]) f.db.exec(sql);
+  // Migration 026 ships idx_feedback_session and idx_tasks_dispatch with the same definitions, so a current store has them.
+  for (const sql of [...DESIGN_DOC_INDEXES.memory_feedback, ...DESIGN_DOC_INDEXES.tasks]) f.db.exec(sql.replace('CREATE INDEX ', 'CREATE INDEX IF NOT EXISTS '));
   addTask(f.db, null, null);
   f.db.prepare("INSERT INTO memory_feedback(session_id, injection_source, injected_ids, recorded_at) VALUES ('s', 'session_start', '[]', 1)").run();
   return f;
@@ -340,8 +341,8 @@ test('the diagnosis names index differences by name only, and names the daemon o
   t.after(() => f.db.close());
   const verdicts = describeMigrationSchemas(f.db, undefined, { differences: true });
   assert.deepEqual(verdicts.memory_feedback_schema.indexes,
-    { missing: [], extra: ['idx_feedback_outcome', 'idx_feedback_session', 'idx_feedback_unlocked'], changed: [] });
-  assert.deepEqual(verdicts.tasks_schema.indexes, { missing: [], extra: ['idx_tasks_dispatch'], changed: [] });
+    { missing: [], extra: ['idx_feedback_outcome', 'idx_feedback_unlocked'], changed: [] });
+  assert.deepEqual(verdicts.tasks_schema.indexes, { missing: [], extra: [], changed: [] });
   assert.doesNotMatch(JSON.stringify(verdicts), /CREATE|session_id, recorded_at/);
   for (const verdict of [verdicts.memory_feedback_schema, verdicts.tasks_schema]) assert.match(verdict.message, /daemon can rebuild/);
   const g = store(t, { legacy: false });
@@ -403,32 +404,30 @@ test('an analyzed store with statistics for the extra indexes converges', (t) =>
   const f = testerStore(t);
   t.after(() => f.db.close());
   f.db.exec('ANALYZE');
-  assert.ok(f.db.prepare("SELECT 1 FROM sqlite_stat1 WHERE idx = 'idx_feedback_session'").get());
+  assert.ok(f.db.prepare("SELECT 1 FROM sqlite_stat1 WHERE idx = 'idx_feedback_outcome'").get());
   const owner = acquireDaemonLock(f.db).credential;
   const result = autoRepairLegacySchema(f.db, { dbPath: f.dbPath, owner, dataRoot: f.root });
   assert.equal(result.status, 'applied', JSON.stringify(result));
-  assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_stat1 WHERE idx LIKE 'idx_feedback_%' OR idx = 'idx_tasks_dispatch'").get().n, 0);
+  // The extra (unshipped) indexes' statistics go with them; the shipped ones (026) are kept by the rebuild.
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_stat1 WHERE idx IN ('idx_feedback_outcome', 'idx_feedback_unlocked')").get().n, 0);
 });
 
-// T19 (R4.9): a shipped index name held, in another case, by another table's index refuses before any backup. The only
-// shipped index today is unique, so this runs as a preview against an injected reference with a non-unique one.
+// T19 (R4.9): a shipped index name held, in another case, by another table's index refuses before any backup.
+// Migration 026 ships the non-unique idx_tasks_dispatch, so the shipped reference is used as it is.
 test('a shipped index name held by another table refuses index_name, case-insensitively', (t) => {
   const f = store(t, { legacy: false });
   driftTasks(f.db);
-  f.db.exec('CREATE INDEX IDX_TASKS_DISPATCH ON memories(id)');
+  f.db.exec('DROP INDEX idx_tasks_dispatch; CREATE INDEX IDX_TASKS_DISPATCH ON memories(id)');
   f.db.close();
-  const reference = new DatabaseSync(':memory:');
-  t.after(() => reference.close());
-  ensureSchema(reference);
-  reference.exec('CREATE INDEX idx_tasks_dispatch ON tasks(status, scheduled_for)');
   // mutation: compare names case-sensitively -> plans a rebuild whose CREATE INDEX fails after the backup, red
-  assert.throws(() => previewLegacySchemaRepair({ dbPath: f.dbPath, tables: ['tasks'], reference }),
+  assert.throws(() => previewLegacySchemaRepair({ dbPath: f.dbPath, tables: ['tasks'] }),
     (error) => error.report?.reason === 'index_name_tasks');
   // A free name plans the shipped index's creation.
   const g = store(t, { legacy: false });
   driftTasks(g.db);
+  g.db.exec('DROP INDEX idx_tasks_dispatch');
   g.db.close();
-  const plan = previewLegacySchemaRepair({ dbPath: g.dbPath, tables: ['tasks'], reference });
+  const plan = previewLegacySchemaRepair({ dbPath: g.dbPath, tables: ['tasks'] });
   assert.ok(plan.tables[0].changes.includes('Create index idx_tasks_dispatch.'), JSON.stringify(plan.tables[0].changes));
 });
 
@@ -438,7 +437,8 @@ test('admin diagnose --migrations prints index differences by name', (t) => {
   f.db.close();
   const out = spawnSync(process.execPath, [path.join(ROOT, 'scripts/cli.mjs'), 'admin', 'diagnose', '--migrations'],
     { env: { ...process.env, CCMEM_DATA_ROOT: f.root, CCMEM_TEST_MODE: '1' }, encoding: 'utf8' });
-  assert.match(out.stdout, /ccmem: tasks indexes differ from the shipped ones \(extra: idx_tasks_dispatch\)/, out.stdout + out.stderr);
-  assert.match(out.stdout, /ccmem: memory_feedback indexes differ from the shipped ones \(extra: idx_feedback_outcome, idx_feedback_session, idx_feedback_unlocked\)/);
+  assert.match(out.stdout, /ccmem: memory_feedback indexes differ from the shipped ones \(extra: idx_feedback_outcome, idx_feedback_unlocked\)/, out.stdout + out.stderr);
+  // 026 ships idx_tasks_dispatch with the design document's definition, so tasks has no index difference left.
+  assert.doesNotMatch(out.stdout, /ccmem: tasks indexes differ/);
   assert.doesNotMatch(out.stdout, /CREATE INDEX/);
 });

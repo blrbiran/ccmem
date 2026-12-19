@@ -375,6 +375,10 @@ CREATE INDEX idx_feedback_unlocked ON memory_feedback(outcome_locked, recorded_a
   WHERE outcome_locked = 0;
 ```
 
+> 更正（2026-12-20，tester #753）：shipped migrations 直到 026 才建 `idx_tasks_dispatch` 与 `idx_feedback_session`
+> （`scripts/migrations/026_query_indexes.sql`）。`idx_feedback_outcome` 与 `idx_feedback_unlocked` 从未 shipped，
+> 也不再计划：没有查询只按 `outcome` 或 `outcome_locked` 过滤 `memory_feedback`。schema 以 `scripts/migrations/` 为准。
+
 - `session_context`: Stop hook 写 heuristic 信号供 cron 使用(具体 schema v0.2 实施时定)
 - (lineage 不建独立表;`memories.parent_ids` JSON 字段直接记录 source ids,见 §4.2.1)
 - **`memories` 表 v0.2 新增列**(C-1,§10.5 revalidation_audit / §10.6 retroactive scan 用):

@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { getCurrentLink, getDataRoot, getPreviousLink } from '../paths.mjs';
 import { getDbPath, getSchemaVersion, latestMigrationVersion } from '../db.mjs';
 import { linkTargetFor, swapLink } from '../install/current.mjs';
+import { liveRunningMigration, readMigrationMarker } from '../../daemon/migration-marker.mjs';
 import { LAUNCHD_LABEL, launchAgentPath, readSurfaces } from '../install/surfaces.mjs';
 
 /**
@@ -352,7 +353,7 @@ function readStore() {
   }
 }
 
-/** A target behind the store would run old code on a newer schema; a target ahead needs `admin migrate` first. */
+/** A target behind the store would run old code on a newer schema; a target ahead is migrated by the daemon at start. */
 function migrationGap(root, store) {
   if (store === null) return 0;
   return latestMigrationVersion(path.join(root, 'scripts', 'migrations')) - store.schema;
@@ -388,12 +389,16 @@ async function reloadAndVerify(target, { before, swappedAt }) {
   }
   const timeout = Number(process.env.CCMEM_RELEASE_VERIFY_TIMEOUT_MS ?? 30_000);
   const deadline = Date.now() + timeout;
+  // Spec 2026-12-20-daemon-applies-migrations §3.5: the budget covers a start, not the backup a migration takes first
+  // (12 s on a 1.73 GB store); while the new daemon says it is migrating, keep waiting, up to this long in all.
+  const migratingDeadline = Date.now() + Math.max(timeout, 10 * 60_000);
   for (;;) {
     let store = null;
     try { store = readStore(); } catch { store = null; }
     // Loaded, not healthy: the stamp is written once the new process holds the daemon lock.
     if (store?.stamp?.root === target && store.stampAt >= swappedAt && store.pid !== null && store.pid !== before?.pid) return store.pid;
-    if (Date.now() >= deadline) break;
+    const now = Date.now();
+    if (now >= deadline && !(now < migratingDeadline && liveRunningMigration(readMigrationMarker()))) break;
     await new Promise(resolve => setTimeout(resolve, 250));
   }
   throw new Error(`release-reload-unverified: ${target} is selected on disk, but no daemon reported loading it within ${timeout} ms. Check \`ccmem admin daemon status\` (a plist from before the current-link install needs \`ccmem admin daemon install\`); \`ccmem admin release rollback --restart\` returns to the previous tree`);
@@ -405,7 +410,6 @@ async function switchTo(fromRoot, toRoot, { restart, rollback }) {
   const store = readStore();
   const gap = migrationGap(toRoot, store);
   if (gap < 0) throw new Error(`release-schema-ahead: the store is at schema ${store.schema}, newer than ${toRoot} knows; that code would refuse it`);
-  if (gap > 0 && restart) throw new Error(`release-migration-pending: ${toRoot} needs ${gap} migration(s); run the switch without --restart, then \`ccmem admin migrate\`; the daemon moves over by itself after the migration`);
   const swappedAt = Date.now();
   if (rollback) {
     // The rollback lands first: a crash before the second rename leaves current on the target, previous on it too.

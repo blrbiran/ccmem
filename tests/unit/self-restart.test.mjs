@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { latestMigrationVersion as latestShippedMigration } from '../../scripts/lib/db.mjs';
+const LATEST_SCHEMA = latestShippedMigration();
 
 process.env.CCMEM_TEST_MODE = '1';
 process.env.CCMEM_DATA_ROOT = mkdtempSync(path.join(tmpdir(), 'ccmem-self-restart-'));
@@ -44,8 +46,8 @@ test('getStartupSchemaVersion and writeDaemonStartupState track daemon startup s
   const versionRow = db.prepare(`SELECT value FROM config_kv WHERE key = 'daemon_startup_schema_version'`).get();
   const pidRow = db.prepare(`SELECT value FROM config_kv WHERE key = 'daemon_startup_pid'`).get();
 
-  assert.equal(startupVersion, 25);
-  assert.equal(versionRow.value, '25');
+  assert.equal(startupVersion, LATEST_SCHEMA);
+  assert.equal(versionRow.value, String(LATEST_SCHEMA));
   assert.equal(pidRow.value, '4321');
   db.close();
 });
@@ -57,7 +59,7 @@ test('checkSchemaStaleness detects schema mismatches and respects config gate', 
   db.prepare(`UPDATE schema_meta SET version = 999`).run();
   const stale = checkSchemaStaleness(db, startupVersion);
   assert.equal(stale.stale, true);
-  assert.equal(stale.startup_version, 25);
+  assert.equal(stale.startup_version, LATEST_SCHEMA);
   assert.equal(stale.current_version, 999);
 
   const restoreConfig = withConfig({ daemon: { self_restart_on_schema_mismatch: false } });

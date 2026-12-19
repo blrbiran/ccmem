@@ -6,6 +6,8 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { latestMigrationVersion as latestShippedMigration } from '../../scripts/lib/db.mjs';
+const LATEST_SCHEMA = latestShippedMigration();
 
 const scripts = fileURLToPath(new URL('../../scripts/', import.meta.url));
 
@@ -82,19 +84,19 @@ for (const [mode, eventName] of [['session-start', 'SessionStart'], ['prompt-sub
  * FAIL on a stale store. What this criterion pins is "an ordinary open never upgrades", and that is still asserted below
  * (version stays 19, no backup appears) — but requiring the failure itself was the closed loop #593 documents: `stats`,
  * `admin diagnose` and `admin daemon status` are what an operator runs to find out why the store is stale, and they were
- * refused while `admin migrate` needs `daemon stop` first. The daemon must still refuse: one starting against a store it
- * cannot write through is a different, still real, failure.
+ * refused while `admin migrate` needs `daemon stop` first. Criterion rewritten 2026-12-20 (human authorisation; spec
+ * 2026-12-20-daemon-applies-migrations): the daemon left the refused list -- it applies the migration at start
+ * (tests/integration/daemon-applies-migrations.test.mjs C1). Hooks and ordinary CLI opens still never upgrade.
  */
-test('ordinary CLI and daemon startup leave upgrades for the explicit command', (t) => {
-  const { run, cli, version, backups } = fixture(t);
+test('ordinary CLI opens leave upgrades to the explicit command and the daemon', (t) => {
+  const { cli, version, backups } = fixture(t);
   const help = cli('admin', 'migrate', '--help');
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /admin migrate/);
-  // Still refused: the daemon, and a write.
-  for (const result of [run('daemon/main.mjs', []), cli('forget', '1')]) {
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /ccmem admin migrate/);
-  }
+  // Still refused: a write.
+  const write = cli('forget', '1');
+  assert.notEqual(write.status, 0);
+  assert.match(write.stderr, /ccmem admin migrate/);
   // Read-only verbs answer, say so, and upgrade nothing.
   for (const args of [['stats'], ['admin', 'diagnose'], ['admin', 'daemon', 'status']]) {
     const result = cli(...args);
@@ -111,7 +113,7 @@ test('admin migrate publishes a pre-upgrade snapshot and is idempotent', (t) => 
   for (const file of existing) copyFileSync(path.join(root, 'global.db'), path.join(root, file));
   const result = cli('admin', 'migrate');
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(version(), 25);
+  assert.equal(version(), LATEST_SCHEMA);
   const names = backups();
   const added = names.filter((name) => !existing.includes(name));
   for (const name of existing) assert.ok(names.includes(name), `keeps ${name}`);
@@ -182,7 +184,7 @@ test('admin migrate completes on a version-18 store that already has a column a 
   db.close();
   const result = cli('admin', 'migrate');
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(version(), 25);
+  assert.equal(version(), LATEST_SCHEMA);
   const after = open();
   try {
     const columns = (table) => after.prepare(`SELECT name FROM pragma_table_info('${table}')`).all().map((row) => row.name);
@@ -212,7 +214,7 @@ test('admin migrate completes on a version-16 store that already holds the table
   db.close();
   const result = cli('admin', 'migrate');
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(version(), 25);
+  assert.equal(version(), LATEST_SCHEMA);
   const after = open();
   try {
     // IF NOT EXISTS leaves an existing table as it is: the rows already there survive the upgrade.
@@ -385,7 +387,7 @@ test('migration 22 adds reversible synthesis lineage without rewriting existing 
     ALTER TABLE memories DROP COLUMN parent_id;
     ALTER TABLE memories DROP COLUMN root_id;
     ALTER TABLE memories DROP COLUMN version;
-    DELETE FROM schema_migrations WHERE to_version IN (22, 23, 24, 25);
+    DELETE FROM schema_migrations WHERE to_version >= 22;
     UPDATE schema_meta SET version = 21;
     COMMIT;`);
   const now = Date.now();
@@ -399,7 +401,7 @@ test('migration 22 adds reversible synthesis lineage without rewriting existing 
   assert.equal(version(), 21);
   const migrated = cli('admin', 'migrate');
   assert.equal(migrated.status, 0, migrated.stderr);
-  assert.equal(version(), 25);
+  assert.equal(version(), LATEST_SCHEMA);
 
   const db = open();
   try {
@@ -435,7 +437,7 @@ test('migration 22 adds reversible synthesis lineage without rewriting existing 
       ALTER TABLE memories DROP COLUMN parent_id;
       ALTER TABLE memories DROP COLUMN root_id;
       ALTER TABLE memories DROP COLUMN version;
-      DELETE FROM schema_migrations WHERE to_version IN (22, 23, 24, 25);
+      DELETE FROM schema_migrations WHERE to_version >= 22;
       UPDATE schema_meta SET version = 21;
       COMMIT;`);
     assert.equal(rollback.prepare('SELECT version FROM schema_meta').get().version, 21);

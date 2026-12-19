@@ -15,7 +15,7 @@ import { cmdRetrievalCheck } from './lib/admin/retrieval-check.mjs';
 import { applyLegacySchemaRepair, parseRepairLegacySchemaArgs, previewLegacySchemaRepair } from './lib/admin/repair-legacy-schema.mjs';
 import { candidateLine, lexicalLine, shadowOrLine } from './lib/admin/retrievalReadouts.mjs';
 import { cmdAdminSemantic } from './lib/admin/semantic.mjs';
-import { DB_BUSY_TIMEOUT_MS, getDbPath, getSchemaVersion, latestMigrationVersion, MigrationRequiredError, openDb } from './lib/db.mjs';
+import { DB_BUSY_TIMEOUT_MS, getDbPath, getSchemaVersion, latestMigrationVersion, MIGRATION_REMEDY, MigrationRequiredError, openDb } from './lib/db.mjs';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { cmdAuditShow } from './lib/cmd/audit.mjs';
 import { cmdExport, cmdRunMemoryExport } from './lib/cmd/export.mjs';
@@ -91,7 +91,7 @@ function isReadOnlyVerb(currentVerb, currentArgs) {
 function warnStaleSchema(stream = process.stdout) {
   if (db?.pendingMigration === undefined) return;
   const { version, target } = db.pendingMigration;
-  stream.write(`ccmem: schema ${version}, code expects ${target} — read-only view; run \`ccmem admin daemon stop && ccmem admin migrate\`\n`);
+  stream.write(`ccmem: schema ${version}, code expects ${target} — read-only view; ${MIGRATION_REMEDY}\n`);
 }
 
 function printHelp() {
@@ -169,9 +169,18 @@ if (verb === 'admin' && args[0] === 'migrate') {
     (help ? process.stdout : process.stderr).write('Usage: ccmem admin migrate\n');
     process.exit(help ? 0 : 64);
   }
+  // Spec 2026-12-20-daemon-applies-migrations §3.7: a daemon that is migrating the store right now is named, not met
+  // as SQLITE_BUSY after the busy timeout; a successful run clears a daemon's failed record (§3.3).
+  const { clearMigrationMarker, liveRunningMigration, readMigrationMarker } = await import('./daemon/migration-marker.mjs');
+  const migrating = liveRunningMigration(readMigrationMarker());
+  if (migrating) {
+    process.stderr.write(`ccmem: the daemon (pid ${migrating.pid}) is migrating the store (${migrating.from} → ${migrating.to}) since ${new Date(migrating.started_at).toISOString()}; \`ccmem admin daemon status\` shows when it is done\n`);
+    process.exit(1);
+  }
   try {
     const migrationReport = {};
     const migrated = openDb({ migrate: true, migrationReport });
+    if (readMigrationMarker()?.state === 'failed') clearMigrationMarker();
     try {
       process.stdout.write(`ccmem: database schema is ${getSchemaVersion(migrated)}\n`);
       process.stdout.write(`ccmem: dropped ${migrationReport.droppedLegacyFtsTriggers} legacy FTS triggers\n`);
@@ -1385,9 +1394,13 @@ try {
         process.stderr.write(`ccmem: installed Claude is in a session directory: ${JSON.stringify(session_claude_dir)}. Remove or replace any explicit Claude override, then run \`ccmem admin daemon install\`.\n`);
       }
       if (!result.alive && result.pending_migration) {
-        // #593: a stopped daemon on an older store is not a crash to chase: it refuses to start until the migration runs.
+        // #593 / spec 2026-12-20 §3.3: a daemon that is not running on an older store is either migrating it right now,
+        // or its migration failed for this code, or it simply has not started on the new code yet.
         const { version, target } = result.pending_migration;
-        process.stdout.write(`ccmem: daemon not running -- it refuses to start until the schema is migrated (${version} → ${target}); run \`ccmem admin daemon stop && ccmem admin migrate\`\n`);
+        const marker = result.migration;
+        if (marker?.state === 'running') process.stdout.write(`ccmem: daemon migrating the schema (${marker.from} → ${marker.to}) since ${new Date(marker.started_at).toISOString()}, pid ${marker.pid}\n`);
+        else if (marker?.state === 'failed') process.stdout.write(`ccmem: FAIL daemon migration ${marker.from} → ${marker.to} failed at ${new Date(marker.started_at).toISOString()}: ${marker.error}; fix the cause, then ${MIGRATION_REMEDY}\n`);
+        else process.stdout.write(`ccmem: daemon not running; the schema is behind the code (${version} → ${target}): ${MIGRATION_REMEDY}\n`);
       } else if (!result.alive) {
         process.stdout.write('ccmem: daemon not running\n');
       } else {
@@ -1736,7 +1749,7 @@ try {
     if (result.alreadySelected) process.stdout.write(`ccmem: release ${result.id} is already current; rollback edge unchanged\n`);
     else if (args[1] === 'use') process.stdout.write(`ccmem: ${result.current} -> release ${result.id} (rollback returns to ${result.previous})\n`);
     else process.stdout.write(`ccmem: ${getCurrentLink()} -> ${result.restored} (rollback again returns to ${result.previous})\n`);
-    if (result.migrationPending) process.stdout.write(`ccmem: this code needs ${result.migrationPending} migration(s): run \`ccmem admin migrate\`; the daemon moves over by itself after it\n`);
+    if (result.migrationPending) process.stdout.write(`ccmem: this code needs ${result.migrationPending} migration(s); ${MIGRATION_REMEDY}\n`);
     else if (result.restarted) process.stdout.write(`ccmem: daemon pid ${result.pid} loaded it\n`);
     else process.stdout.write('ccmem: new hook and CLI processes use it now; the daemon restarts onto it by itself (or pass --restart to wait for it)\n');
   } else if (verb === 'admin' && args[0] === 'store' && args[1] === 'backup') {

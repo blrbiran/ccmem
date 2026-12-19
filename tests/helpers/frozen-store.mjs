@@ -26,6 +26,15 @@ export function latestShippedVersion() {
     .map((file) => Number(file.split('_', 1)[0])));
 }
 
+/** The newest shipped migration that rewrites data (not additive): a store just below it has memory off while pending. */
+export async function newestRewritingVersion() {
+  const { isAdditiveMigration } = await import('../../scripts/lib/db.mjs');
+  const dir = path.join(REPO, 'scripts', 'migrations');
+  return Math.max(...readdirSync(dir).filter((file) => /\.(sql|cjs)$/.test(file))
+    .filter((file) => !isAdditiveMigration(file, file.endsWith('.sql') ? readFileSync(path.join(dir, file), 'utf8') : ''))
+    .map((file) => Number(file.split('_', 1)[0])));
+}
+
 export function additiveMigration(version) {
   return [
     '-- test-only additive migration (spec 2026-12-03 §6): one new column, nothing rewritten',

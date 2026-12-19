@@ -7,6 +7,8 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { latestMigrationVersion as latestShippedMigration } from '../../scripts/lib/db.mjs';
+const LATEST_SCHEMA = latestShippedMigration();
 
 // Spec 2026-12-01-pi-omp-coverage-design.md §2.5 (a), criterion 15. SQLite cannot alter a CHECK, so 024 rebuilds each
 // attribution column (add a widened copy, copy, drop, rename). The risk is the copy: a rebuilt column that silently
@@ -125,7 +127,7 @@ test('migration 024 admits pi in the three attribution columns and keeps every r
 
   const after = open();
   try {
-    assert.equal(after.prepare('SELECT version FROM schema_meta').get().version, 25);
+    assert.equal(after.prepare('SELECT version FROM schema_meta').get().version, LATEST_SCHEMA);
     assert.equal(after.prepare('SELECT COUNT(*) AS n FROM schema_migrations WHERE from_version = 23 AND to_version = 24').get().n, 1);
     // mutation: delete one `UPDATE … SET <c>_v24 = <c>` copy -> that table's hash red
     for (const [table, column] of COLUMNS) assert.equal(hashOf(after, table, column), before[table], `${table}.${column} values kept`);

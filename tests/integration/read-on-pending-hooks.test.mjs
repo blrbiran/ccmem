@@ -58,7 +58,7 @@ for (const journal of ['delete', 'wal-frames']) {
     const payload = JSON.parse(out.stdout);
     // mutation: drop the frozen notice -> red
     assert.match(payload.systemMessage ?? '', /memory is read-only for this session/);
-    assert.match(payload.systemMessage ?? '', /admin daemon stop && ccmem admin migrate/);
+    assert.match(payload.systemMessage ?? '', /the ccmem daemon applies it when it moves onto the new code \(`ccmem admin daemon restart` does it now/);
     assert.match(payload.hookSpecificOutput.additionalContext, /ccmem context/, 'the read instruction is given as on a migrated store');
     assertDbUnchanged(before, dbBytes(root), `(${journal})`);
     const line = metricsLines(root).find((entry) => entry.hook === 'session_start');
@@ -83,7 +83,7 @@ for (const journal of ['delete', 'wal-frames']) {
   });
 }
 
-test('writes stay gated while frozen: Stop records nothing, save and the daemon refuse (spec §6 T8)', (t) => {
+test('writes stay gated while frozen: Stop records nothing, save refuses (spec §6 T8)', (t) => {
   const copy = scriptsCopy(t);
   const { root, project } = frozenStore(t);
   const transcript = path.join(root, 'transcript.jsonl');
@@ -102,11 +102,10 @@ test('writes stay gated while frozen: Stop records nothing, save and the daemon 
   }
   const save = spawnSync(process.execPath, ['--no-warnings', copy.cli, 'save', 'x'], { encoding: 'utf8', env: isolatedEnv(root), timeout: 20_000, cwd: project });
   assert.equal(save.status, 1, save.stdout);
-  assert.match(save.stderr, /schema migration required.*admin daemon stop && ccmem admin migrate/);
-  const daemon = spawnSync(process.execPath, ['--no-warnings', path.join(copy.scripts, 'daemon', 'main.mjs')], { encoding: 'utf8', env: isolatedEnv(root), timeout: 20_000 });
-  assert.equal(daemon.status, 1, daemon.stderr);
-  assert.match(daemon.stderr, /daemon not starting.*schema migration required/);
-  assertDbUnchanged(before, dbBytes(root), '(save, daemon)');
+  assert.match(save.stderr, /schema migration required.*the ccmem daemon applies it when it moves onto the new code \(`ccmem admin daemon restart` does it now/);
+  // Criterion rewritten 2026-12-20 (spec 2026-12-20-daemon-applies-migrations, human authorisation): the daemon no
+  // longer refuses a pending store -- it applies the migration at start (tests/integration/daemon-applies-migrations).
+  assertDbUnchanged(before, dbBytes(root), '(save)');
 });
 
 // Spec §2.2 / §6 T7: code that reads what its own pending migration adds (the GAP 2 shape) fails at prepare on the old

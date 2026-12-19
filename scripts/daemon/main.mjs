@@ -1,6 +1,8 @@
+import os from 'node:os';
 import { ConfigError, loadConfig } from '../lib/config.mjs';
 import { autoRepairLegacySchema } from '../lib/admin/auto-schema-repair.mjs';
-import { MigrationRequiredError, getDataRoot, getDbPath, openDb } from '../lib/db.mjs';
+import { MIGRATION_REMEDY, getDataRoot, getDbPath, openDb, pendingMigrations } from '../lib/db.mjs';
+import { clearMigrationMarker, failedForThisCode, readMigrationMarker, writeMigrationMarker } from './migration-marker.mjs';
 import { getProvider } from '../lib/embedding/provider.mjs';
 import { currentEmbeddingSig } from '../lib/embedding/signature.mjs';
 import { recordDaemonStart } from './crash-guard.mjs';
@@ -85,13 +87,49 @@ try {
   process.exit(1);
 }
 
+// #581: the code this process loaded, compared on every heartbeat (checkCodeStaleness). Spec 2026-12-20 §3.2 step 1:
+// computed before the store opens, because it is also the code identity a failed migration is recorded against.
+const startupCode = startupCodeStamp();
+
+// Spec 2026-12-20-daemon-applies-migrations rev3 §3.2: the daemon applies pending migrations before it claims the lock.
+// A stop that arrives meanwhile does not kill the migration (node:sqlite runs it synchronously; the flag is read after).
+let stopBeforeLock = false;
+const onEarlyStop = () => { stopBeforeLock = true; };
+process.on('SIGTERM', onEarlyStop);
+const pending = pendingMigrations();
 let db;
-try {
+if (pending?.populated && pending.pending.length > 0) {
+  const { from, to } = pending;
+  const failed = failedForThisCode(readMigrationMarker(), { from, to, code: startupCode });
+  if (failed) {
+    process.stderr.write(`ccmem: daemon not starting — migration ${from} → ${to} failed earlier on this code (${failed.error}); fix the cause, then ${MIGRATION_REMEDY}\n`);
+    process.exit(1);
+  }
+  writeMigrationMarker({ state: 'running', pid: process.pid, hostname: os.hostname(), from, to, code: startupCode, started_at: Date.now() });
+  const migrationReport = {};
+  try {
+    db = openDb({ migrate: true, by: 'daemon', self: process.pid, migrationReport });
+  } catch (error) {
+    // Only a failure inside the migration is kept from being retried; a live daemon or a busy store is transient (§3.4).
+    if (error?.migrationFailed) {
+      writeMigrationMarker({ state: 'failed', pid: process.pid, hostname: os.hostname(), from, to, code: startupCode, started_at: Date.now(), error: String(error?.message ?? error) });
+    } else {
+      clearMigrationMarker();
+    }
+    process.stderr.write(`ccmem: daemon not starting — schema migration ${from} → ${to}: ${error?.message ?? error}\n`);
+    process.exit(1);
+  }
+  clearMigrationMarker();
+  if (migrationReport.to !== undefined) {
+    process.stderr.write(`ccmem: schema migrated ${migrationReport.from} → ${migrationReport.to} (backup ${migrationReport.backup ?? 'none'})\n`);
+  }
+} else {
   db = openDb();
-} catch (error) {
-  if (!(error instanceof MigrationRequiredError)) throw error;
-  process.stderr.write(`ccmem: daemon not starting — ${error.message}\n`);
-  process.exit(1);
+}
+process.off('SIGTERM', onEarlyStop);
+if (stopBeforeLock) {
+  db.close();
+  process.exit(0);
 }
 let currentTask = null;
 let stop = false;
@@ -153,8 +191,6 @@ sweepSummarizeBacklog(db);
 const startedAt = Date.now();
 const startupVersion = getStartupSchemaVersion(db);
 writeDaemonStartupState(db, startupVersion, process.pid);
-// #581: the code this process loaded, compared on every heartbeat (checkCodeStaleness).
-const startupCode = startupCodeStamp();
 let codeSeen = null;
 await warmSemanticProvider(db);
 if (loadConfig().hook_service?.enabled === true) {

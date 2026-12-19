@@ -5,6 +5,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { latestMigrationVersion as latestShippedMigration } from '../../scripts/lib/db.mjs';
+const LATEST_SCHEMA = latestShippedMigration();
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const CLI = path.join(ROOT, 'scripts/cli.mjs');
@@ -29,7 +31,7 @@ function cli(...args) {
 
 test('migration 017 brings a fresh root to 17 with the new columns and tables', () => {
   const db = openDb();
-  assert.equal(getSchemaVersion(db), 25);
+  assert.equal(getSchemaVersion(db), LATEST_SCHEMA);
   assert.ok(cols(db, 'memories').includes('origin_agent'));
   assert.ok(cols(db, 'session_context').includes('agent'));
   assert.deepEqual(cols(db, 'llm_backend_state'), ['backend', 'exhausted_until', 'last_error', 'updated_at']);
@@ -43,7 +45,7 @@ test('migration 017 brings a fresh root to 17 with the new columns and tables', 
 test('migration 017 is idempotent across reopens', () => {
   openDb().close();
   const db = openDb();
-  assert.equal(getSchemaVersion(db), 25);
+  assert.equal(getSchemaVersion(db), LATEST_SCHEMA);
   const n = db.prepare(`SELECT COUNT(*) c FROM schema_migrations WHERE to_version = 17`).get().c;
   assert.equal(n, 1);
   db.close();
@@ -64,7 +66,7 @@ test('a v16 database is upgraded to 17 using the documented rollback as the down
     ALTER TABLE memories DROP COLUMN origin_agent;
     ALTER TABLE tasks DROP COLUMN reclaimed_ms;
     DELETE FROM schema_migrations WHERE to_version IN (20, 21);
-    DELETE FROM schema_migrations WHERE to_version IN (22, 23, 24, 25);
+    DELETE FROM schema_migrations WHERE to_version >= 22;
     ALTER TABLE memory_feedback DROP COLUMN agent;
     ALTER TABLE recent_injections DROP COLUMN agent;
     ALTER TABLE memories DROP COLUMN expire_reason;
@@ -83,7 +85,7 @@ test('a v16 database is upgraded to 17 using the documented rollback as the down
   db.close();
 
   const upgraded = openDb({ migrate: true });
-  assert.equal(getSchemaVersion(upgraded), 25);
+  assert.equal(getSchemaVersion(upgraded), LATEST_SCHEMA);
   assert.ok(cols(upgraded, 'memories').includes('origin_agent'));
   assert.ok(cols(upgraded, 'session_context').includes('agent'));
   upgraded.close();

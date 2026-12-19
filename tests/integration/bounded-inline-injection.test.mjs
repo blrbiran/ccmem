@@ -208,8 +208,9 @@ test('prompt submit fits inlined retrieved rows to the character cap by dropping
                            status, decay_status, created_at, updated_at, last_touched_at)
      VALUES ('project', ?, 'fact', ?, 'auto_inferred', 0.5, 0, 'active', 'active', ?, ?, ?)`
   );
-  // 14 rows of ~830 ASCII characters: ~11.8 KB, within the file cap and over the inline cap.
-  for (let i = 0; i < 14; i += 1) insert.run(PROJECT_KEY, `zebrafish research notes ${i} ${'x'.repeat(800)}`, now, now, now);
+  // Retrieval returns 10 of these; 10 rows of ~1 080 ASCII characters fit the 12 288-byte file but not the inline cap.
+  const filler = 'x'.repeat(1050);
+  for (let i = 0; i < 14; i += 1) insert.run(PROJECT_KEY, `zebrafish research notes ${i} ${filler}`, now, now, now);
   rebuildInjectionCache(db, PROJECT_KEY);
   db.close();
   writeConfig({ inline_retrieved: true });
@@ -222,7 +223,9 @@ test('prompt submit fits inlined retrieved rows to the character cap by dropping
   // refused by the guard and the match above is red; drop the inline budget in fitRetrievedRows -> same
   assert.ok(additionalContext.length <= INLINE_MAX_CHARS, `${additionalContext.length} chars`);
   const inlined = [...additionalContext.matchAll(/\[m(\d+)\]/g)].map((m) => Number(m[1]));
-  assert.ok(inlined.length >= 10 && inlined.length < 14, `inlined ${inlined.length} rows`);
+  // Only as many rows as needed are dropped: one more line (the filler plus under 100 characters of id, type, scope and
+  // label) would not have fitted.
+  assert.ok(inlined.length > 0 && additionalContext.length + filler.length + 100 > INLINE_MAX_CHARS, `inlined ${inlined.length} rows, ${additionalContext.length} chars`);
   const file = readFileSync(getContextFilePath(CWD, SESSION_ID), 'utf8');
   assert.deepEqual([...file.matchAll(/\[m(\d+)\]/g)].map((m) => Number(m[1])), inlined, 'file and inline carry the same rows');
   const check = openDb();

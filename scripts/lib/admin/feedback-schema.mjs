@@ -102,11 +102,14 @@ const LEGACY_MESSAGES = {
 };
 
 /** The table's writable layout: its `pragma_table_list` row and its `pragma_table_xinfo` columns. */
+// Direct PRAGMA statements, not the pragma_table_* table-valued functions: a catalog object with such a name could shadow
+// a function in SELECT, never a PRAGMA. `name` is always a fixed table name of the caller, quoted here anyway.
 export function tableLayout(db, name) {
+  const quoted = `"${name.replaceAll('"', '""')}"`;
+  const listed = db.prepare(`PRAGMA main.table_list(${quoted})`).all().find((row) => row.schema === 'main' && row.name === name);
   return {
-    table: db.prepare("SELECT type, ncol, wr, strict FROM pragma_table_list(?) WHERE schema = 'main' AND name = ?")
-      .get(name, name),
-    columns: db.prepare("SELECT * FROM pragma_table_xinfo(?, 'main') ORDER BY cid").all(name)
+    table: listed ? { type: listed.type, ncol: listed.ncol, wr: listed.wr, strict: listed.strict } : undefined,
+    columns: db.prepare(`PRAGMA main.table_xinfo(${quoted})`).all().sort((a, b) => a.cid - b.cid)
   };
 }
 

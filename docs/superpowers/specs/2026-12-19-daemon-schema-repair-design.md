@@ -244,7 +244,7 @@ that match pay nothing). The rest is rev2's cost.
   apply; a moved plan id costs one `stale_plan` start without a backup. After the fill those rows read `0`, so
   duration aggregates over old rows drop; I6 accepts this (ruling 2026-12-19).
 
-## 9. Revision 4 (2026-12-19 night, Orca session `d6a1e0c2`, ccmem base `e26c376`; supersedes I2, R3.5's "the index gate … unchanged", and the four index rows of the refusal table in `admin-repair-legacy-schema.test.mjs`)
+## 9. Revision 4 (2026-12-19 night, Orca session `720b1b8c`, ccmem base `e26c376`; supersedes I2, R3.5's "the index gate … unchanged", and the four index rows of the refusal table in `admin-repair-legacy-schema.test.mjs`)
 
 Human ruling 2026-12-19 night (agent recommendation accepted): a rebuild converges the table's indexes to the shipped
 ones; the two tables are previewed and repaired independently.
@@ -267,7 +267,7 @@ gate adds is only "a person has seen these indexes", which is the same mistake r
 column flags. An allowlist of the four names would have to grow with every historical index; preserving extra indexes
 would fix drift in place forever (every later diagnosis and repair would have to tolerate it).
 
-Measured (development store copy, Orca session `d6a1e0c2` scratchpad; 18,047 `tasks` rows; 3 runs × 200 queries):
+Measured (development store copy, Orca session `720b1b8c` scratchpad; 18,047 `tasks` rows; 3 runs × 200 queries):
 without `idx_tasks_dispatch` the daemon's due-task query (`loop.mjs` `WHERE status='queued' AND scheduled_for <= ?
 ORDER BY scheduled_for`) scans and sorts, ~1.2 ms per query; with it a covering-index search, ~0.05 ms; the index is
 ~430 KB. The query runs once per daemon wake (30 s or 300 s idle), so the saving is negligible today. Adding the index

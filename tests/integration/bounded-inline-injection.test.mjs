@@ -211,7 +211,7 @@ test('prompt submit fits inlined retrieved rows to the character cap by dropping
   // Retrieval returns 10 of these; 10 rows of ~1 080 ASCII characters fit the 12 288-byte file but not the inline cap.
   const filler = 'x'.repeat(1050);
   for (let i = 0; i < 14; i += 1) insert.run(PROJECT_KEY, `zebrafish research notes ${i} ${filler}`, now, now, now);
-  rebuildInjectionCache(db, PROJECT_KEY);
+  // No injection cache, so no stable section: the whole file budget is left to the retrieved rows.
   db.close();
   writeConfig({ inline_retrieved: true });
   await sessionStart();

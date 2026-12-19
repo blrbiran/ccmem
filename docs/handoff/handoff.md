@@ -64,7 +64,21 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-19 下午（Orca 会话 `cacc0708`）—— 周矛盾审计从代码退役；约束漂移 daemon 启动时自动修复
+### 1.最新 2026-12-19 晚（Orca 会话 `ce93dd9a`）—— 启动自修扩到「列标志漂移」（#635/#661 测试者旧库）、inline 按宿主字符预算整条填充（#744）、过期 ccmem marketplace 条目（#686）
+
+- **人裁（本会话）**：按 agent 建议——同名同序同类型的列收敛到 shipped 定义，shipped 为 `NOT NULL` 且有默认值的列里的 NULL 写成该默认值；授权改写必要判据、本地合入、推四仓。
+- **#635/#661 rev3**（spec `2026-12-19-daemon-schema-repair-design.md` §8，独立复审 1 阻断 6 应修 5 nit 全收；plan `2026-12-19-daemon-schema-repair-rev3-plan.md`）：测试者第五十二轮实读，其 `tasks` 只差 `attempts` 缺 `NOT NULL`、`duration_ms` 缺 `NOT NULL` 与 `DEFAULT 0`，rev2 当「列布局不同」拒绝（`shape_tasks`），抽取判定仍 100% 写不进。现在：
+  - 一个谓词 `convergibleLayout`（`feedback-schema.mjs`，与 `tableLayout` 同处、直接 `PRAGMA main.table_list/table_xinfo`，目录对象不能遮蔽）同时管修复的两道闸和诊断文案：表类型（ncol/WITHOUT ROWID/STRICT）与每列 cid/name/**精确声明类型**/pk/hidden 必须相同；NOT NULL 与 DEFAULT 收敛。
+  - 预检对收紧的列数 NULL：shipped 有**字面量**默认值→重建时按绑定值 `coalesce(col, $v)` 填（整数按 BigInt 绑，否则 node:sqlite 会存成 REAL），记入 plan 的 `fills` 与 audit 行；shipped 无默认值→`null_<表>_<列>` 拒绝，**不写备份**；默认值不是常量字面量→`fill_<表>_<列>` 拒绝。
+  - 只有重建后的逐行核对按 `coalesce(快照值, $v)` 比，重建前那次仍逐字节比（复审阻断）；`PLAN_REVISION` v2；`CHECK_CHANGES` 删掉，变更说明由两份定义推出；诊断说「daemon 下次启动**可以**重建，`--dry-run` 看会不会」（其它闸门仍可能拒）。
+  - 新判据 T6–T11（测试者形状带 NULL 自修、无 NULL 不填、修复填了计划外列时核对回滚、改类型/换列序仍拒、诊断与闸门同口径、无默认值 NULL 预检拒且无备份）；变异 7 条全红、`git clone --local` 副本还原 0/0。全量 **1,957/1,957**（换直接 PRAGMA 之前那次 1 红正是「目录对象不能遮蔽诊断」判据，修后全绿）。
+  - 开发机真库：daemon 重启后 0 行 `legacy_schema_repair`、无标记（表已匹配，什么都不写）。**测试者拉新代码重启 daemon 后**：看 audit 行 `fills` 与 `admin diagnose --migrations` 两张表都 `match`；会改值的只有 NULL→0（`duration_ms` 的旧行平均会降，已接受）。
+- **#744 inline 预算**：`INLINE_MAX_CHARS = 10_000`（Claude Code hook `additionalContext` 上限按字符，出处 `code.claude.com/docs/en/hooks`「JSON output」，超出被换成文件路径＋2,000 字预览），按最终字符串 `.length` 量；一个整条填充器 `fillWholeUnits` 同时守文件字节上限与（开 inline 时）字符上限，放不下的整条跳过，不再整块回退；文件、inline、`recent_injections` 是同一组行。spec `2026-11-25-bounded-inline-injection-design.md` 追加具名更正。
+- **#686 marketplace**：`install claude` 从不用 marketplace；`release status` 新增 `marketplace` 行（stale/absent/foreign/unreadable/路由），stale 提示 `ccmem install claude`；install 只删「名叫 ccmem、`directory` 源、目录已不存在」的条目（`settings.json` 的 `extraKnownMarketplaces.ccmem` 与 `enabledPlugins` 里 `*@ccmem`、`plugins/known_marketplaces.json`），先 `.bak.<ms>` 再原子替换；路径随 `CCMEM_PLUGIN_LINK` 重定向；AGENTS.md 外部写者表已登记。开发机该条目已不存在。
+- **门**：两支各自全量 1,957/1,957 与 1,961/1,961（rebase 后），合入 main 后 daemon `restart` 到新代码。另有一次 Orca checkpoint 的 measure 跑全量时 `v015-timeout-cost-visibility` 1 红（多套件并发、负载高；已登记的计时类），未当作门。
+- 本轮 ccmem 两个 worktree 已合入并不带 force 删除。
+
+### 1.上一轮 2026-12-19 下午（Orca 会话 `cacc0708`）—— 周矛盾审计从代码退役；约束漂移 daemon 启动时自动修复
 
 - **周矛盾审计退役**（人裁「按建议走」，`feat(daemon): retire the weekly contradiction audit and its auto-resolve (#698)`）：上轮只改了开发机 `config.json`，测试者那台照跑（测试者第五十一轮报的就是这个）——产品决定不能落在本机配置里。删掉：调度入口、`contradiction-audit` 任务与 prompt、`admin cron run contradiction_audit`、`contradiction.audit`／`auto_resolve` 配置、auto-resolve 解析器与 `scripts/analysis/supersession-verdict.mjs`。保留：`contradiction_alerts` 表、`resurrect --contradictions` 确认存量告警、daily maintenance 的 60 天保留（表会自己排空）；删表等 12-26 S2 决定。旧 daemon 已入队的 `contradiction_audit` 行结算为 skipped。全量 1,943/1,943。
 - **约束漂移启动时自动修复**（`feat(daemon): constraint-only drift of memory_feedback and tasks is repaired at start (#635 #661 #693)`，spec `docs/superpowers/specs/2026-12-19-daemon-schema-repair-design.md` rev2，独立复审 3 阻断 6 应修全收）：
@@ -76,13 +90,11 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 - **事故（已修）**：退役审计那笔 `git add -A` 提交了 worktree 的 `node_modules` 软链（`.gitignore` 的 `node_modules/` 不匹配软链），快进时 git 把主检出被忽略的真实 `node_modules` 目录换成了软链。已：`chore(git): untrack the node_modules symlink …`（忽略规则改为 `node_modules`）；主检出 `npm ci` 重装；`sharp` install script 被 npm 策略拦下（只有 transformers 嵌入需要，当前 ollama）。daemon 全程健康，已重载到新代码。
 - 本轮自己的两个 ccmem worktree 已合入并不带 force 删除。
 
-### 1.上一轮 2026-12-19 白天（Orca 会话 `c918ac51`）—— 周矛盾审计停掉、repair-legacy-schema 跟随最新迁移、测试者台账 ccmem 部分复核
+### 1.上一轮 2026-12-19 白天（Orca 会话 `c918ac51`）—— 已压成结论（2026-12-19 晚 Orca 会话 `ce93dd9a`；被 `cacc0708` 的审计退役取代的「本机关审计」过程删去，原文取本次提交的父提交）
 
-- **周矛盾审计已停**（人裁「按建议走」；**更正 2026-12-19 会话 `cacc0708`：这只在开发机生效，测试者那台照跑；审计代码已退役，见 1.最新**）：`~/.claude/ccmem/config.json` 加 `contradiction.audit.enabled: false`（备份 `config.json.bak.1797647626000`；daemon 每轮 `loadConfig()`，未重启）。依据：`contradiction_alerts` 2,735 条（2026-11-07 → 12-12）零确认，唯一读者是 `stats` 计数；`daemon-cost.jsonl` 最近 4 次审计 172.8＋107.9＋16.5＋115.8 ≈ 413 USD（12-18 的 100 次／周上限之前）。替代路径是写入期收敛（S1 shadow 在跑）：12-26 后看数据定 S2；开 apply 时周审计代码与告警表一起退役（#705 的第一个可删候选）。
-- **已快进 main**：`fix(admin): repair-legacy-schema follows the latest migration instead of a pinned version`——`REPAIR_VERSION` 从写死 25 改为 `latestMigrationVersion()`（每加一次迁移修复工具就整体拒绝的坑），判据按版本相对写，`admin-repair-legacy-schema`＋`admin-diagnose-command` 149/149（Node 22）。只改 admin 脚本，daemon 无需重启。
-- **台账复核结论**（测试者 `orca_archived_files/issue-20261023.md`，转发意见在 Orca 会话总结里）：#593/#744 关闭；#695 决定不改；#635/#661/#693 本机 schema `match`、已有 531 行 summarize_pending，建议合并关闭（测试者旧库用修复命令）；#576 新行归因 100%，存量 12,691 行无 session 回填不可能，判据改「新行 ≥95%」；#656 近 7 天 761 次 Stop 0 报错 0 锁冲突，降 P3；#662 5 份迁移备份对 5 次迁移，不改；#697 收窄为只读 explain（未做）；#701 删 `memory.*` 工具判据；#702–#705 延后；#696 真实 case 42/50 < 80，补 case 要付费 judge（未做）；#742/#743 等 12-26 S1 报告。#671 实为 Orca 问题，已在 Orca 修。
-- **#700 落在 Orca**：私有包 `~/.claude/ccmem-eval/orca-run-20261218` 现测，Orca 默认 run 包对每个任务都是同样 15 条最受信任的全局「跟人交互」规则，精度 0.18；Orca 已改为 run 包只收项目作用域行（ccmem 未改）。judge 的 RUBRIC 把 orca-goal 当成面向人的 agent（「用中文回复」被判相关 16 次）——若以后要用这个包评 run 记忆，先给 orca-goal 换 worker 视角的 rubric（Orca spec `2026-12-19-run-bundle-task-knowledge-design.md` 的 R4，未实现）。
-- **新现测数字**（供 S1 报告参考）：prompt hook 近 3 天 p50 约 440 ms（embed 303 ms），94% 注满 6 条，几乎不弃权；旧 243 ms 基线已不成立。
+- `fix(admin): repair-legacy-schema follows the latest migration instead of a pinned version` 仍成立：修复工具跟随最新迁移版本。
+- 仍成立的现测：#576 新行归因 100%，存量 12,691 行无 `session_id` 无法回填；#656 近 7 天 761 次 Stop 0 报错；prompt hook 近 3 天 p50 约 440 ms（embed 303 ms），94% 注满 6 条。
+- #700 落在 Orca（run 包只收项目作用域行）；若以后用 `~/.claude/ccmem-eval/orca-run-20261218` 评 run 记忆，先给 orca-goal 换 worker 视角的 rubric（Orca spec `2026-12-19-run-bundle-task-knowledge-design.md` R4，未实现）。
 
 ### 1.上一轮 2026-12-19 上午（Orca 会话 `ad13735d`）—— daemon 扫尾：会话最后一次 Stop 写丢时补排它的尾巴（#656 #743）
 

@@ -2,7 +2,7 @@ import { ensureSummarizeQueued } from '../../daemon/tasks/summarize-queue.mjs';
 import { isDaemonAlive } from '../../daemon/lock.mjs';
 import { dayKey, weeklyLeaseKey } from '../../daemon/loop.mjs';
 import { loadConfig } from '../config.mjs';
-import { RAN_BY, tryClaimLease } from '../task-runs.mjs';
+import { LEGACY_SKIP_SQL, RAN_BY, tryClaimLease } from '../task-runs.mjs';
 import { touchWakeFile } from '../../daemon/wake.mjs';
 
 const TRACKED_TYPES = [
@@ -209,13 +209,13 @@ function loadRecentFailures(db, now) {
   const rows = db.prepare(
     `SELECT type, count(*) AS failed, max(finished_at) AS last_at
      FROM tasks
-     WHERE status = 'failed' AND finished_at >= ?
+     WHERE status = 'failed' AND NOT ${LEGACY_SKIP_SQL} AND finished_at >= ?
      GROUP BY type`
   ).all(now - FAILED_WINDOW_MS);
   const byType = new Map();
   for (const row of rows) {
     const last = db.prepare(
-      `SELECT error_excerpt FROM tasks WHERE type = ? AND status = 'failed' AND finished_at = ? ORDER BY id DESC LIMIT 1`
+      `SELECT error_excerpt FROM tasks WHERE type = ? AND status = 'failed' AND NOT ${LEGACY_SKIP_SQL} AND finished_at = ? ORDER BY id DESC LIMIT 1`
     ).get(row.type, row.last_at);
     byType.set(row.type, { failed: Number(row.failed), last_at: Number(row.last_at), last_error: last?.error_excerpt ?? null });
   }

@@ -1,11 +1,21 @@
-// Reserved for summarize_pending skips on stores whose status CHECK predates 'skipped'.
-export const EXTRACTION_SKIP_PREFIX = 'skipped: ';
-export const LEGACY_EXTRACTION_SKIP_SUFFIX = " (this tasks.status CHECK cannot store 'skipped')";
+// Tester #750: a dispatch that answers `{skipped: reason}` settles 'skipped' with `skipped: <reason>`, whatever the task
+// type. On a store whose tasks.status CHECK predates 'skipped' the row stays 'failed' with this reserved suffix, and every
+// reader of failures excludes it through LEGACY_SKIP_SQL (one definition; a real error that looks like it is prefixed).
+export const SKIP_PREFIX = 'skipped: ';
+export const LEGACY_SKIP_SUFFIX = " (this tasks.status CHECK cannot store 'skipped')";
 
-export function isLegacyExtractionSkip(message) {
-  return message.length > EXTRACTION_SKIP_PREFIX.length + LEGACY_EXTRACTION_SKIP_SUFFIX.length
-    && message.startsWith(EXTRACTION_SKIP_PREFIX) && message.endsWith(LEGACY_EXTRACTION_SKIP_SUFFIX);
+export function isLegacySkip(message) {
+  return typeof message === 'string' && message.length > SKIP_PREFIX.length + LEGACY_SKIP_SUFFIX.length
+    && message.startsWith(SKIP_PREFIX) && message.endsWith(LEGACY_SKIP_SUFFIX);
 }
+
+const sqlText = (text) => `'${text.replaceAll("'", "''")}'`;
+const bytes = (text) => Buffer.byteLength(text);
+// BLOB slices keep the comparison case-sensitive and include any embedded NULs; a NULL excerpt is never a skip.
+export const LEGACY_SKIP_SQL = `(typeof(error_excerpt) = 'text'
+  AND octet_length(error_excerpt) > ${bytes(SKIP_PREFIX) + bytes(LEGACY_SKIP_SUFFIX)}
+  AND substr(CAST(error_excerpt AS BLOB), 1, ${bytes(SKIP_PREFIX)}) = CAST(${sqlText(SKIP_PREFIX)} AS BLOB)
+  AND substr(CAST(error_excerpt AS BLOB), -${bytes(LEGACY_SKIP_SUFFIX)}) = CAST(${sqlText(LEGACY_SKIP_SUFFIX)} AS BLOB))`;
 
 export const RAN_BY = Object.freeze({
   DAEMON: 'daemon',

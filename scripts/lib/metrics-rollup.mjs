@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getDataRoot } from './db.mjs';
+import { LEGACY_SKIP_SQL } from './task-runs.mjs';
 import { loadConfig } from './config.mjs';
 import { countNeverInjected, parseInjectionScores } from './recent-injections.mjs';
 import { writeAudit } from './audit.mjs';
@@ -86,7 +87,8 @@ function aggregateHookLatencies(startMs, endMs) {
 // This rollup uses settled generative task rows as a proxy for calls. Embedding,
 // probes, and heuristic maintenance have their own metrics and audit actions.
 const LLM_TASK = `type IN ('summarize_pending', 'weekly_synthesis', 'monthly_meta_synthesis',
-  'security_audit', 'contradiction_audit') AND status NOT IN ('skipped', 'superseded')`;
+  'security_audit', 'contradiction_audit') AND status NOT IN ('skipped', 'superseded')
+  AND NOT (status = 'failed' AND ${LEGACY_SKIP_SQL})`;
 
 function detectLLMDeadLetters(db, startMs, endMs) {
   const rows = db.prepare(

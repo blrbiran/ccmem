@@ -3,7 +3,7 @@ import { isDatabaseBusy } from '../lib/db.mjs';
 import { writeAudit } from '../lib/audit.mjs';
 import { getMode } from '../lib/mode.mjs';
 import {
-  EXTRACTION_SKIP_PREFIX, LEGACY_EXTRACTION_SKIP_SUFFIX, RAN_BY, failLeaseOfTask, isLegacyExtractionSkip,
+  LEGACY_SKIP_SUFFIX, RAN_BY, SKIP_PREFIX, failLeaseOfTask, isLegacySkip,
   reclaimOrphanedLeases, tryClaimLease
 } from '../lib/task-runs.mjs';
 import { idleSleep, wakeRecently } from './wake.mjs';
@@ -420,6 +420,30 @@ export function reclaimOrphanedTasks(db) {
   return Number(result?.changes ?? 0);
 }
 
+const SETTLE_SKIPPED_SQL = `UPDATE tasks
+   SET status = ?,
+       finished_at = ?,
+       duration_ms = CASE
+         WHEN started_at IS NOT NULL AND ? >= started_at THEN ? - started_at
+         ELSE 0
+       END,
+       error_excerpt = ?
+   WHERE id = ? AND status = 'running'`;
+
+/**
+ * Tester #750: the one settlement of a skipped dispatch, for every task type. A legacy tasks.status CHECK cannot store
+ * 'skipped' (see #444 in runTask); that store keeps the compatible 'failed' with the reserved suffix, which every reader
+ * of failures excludes (task-runs.mjs LEGACY_SKIP_SQL).
+ */
+function settleSkipped(db, id, reason, finishedAt) {
+  try {
+    db.prepare(SETTLE_SKIPPED_SQL).run('skipped', finishedAt, finishedAt, finishedAt, `${SKIP_PREFIX}${reason}`, id);
+  } catch (error) {
+    if (!/CHECK constraint failed/.test(String(error?.message))) throw error;
+    db.prepare(SETTLE_SKIPPED_SQL).run('failed', finishedAt, finishedAt, finishedAt, `${SKIP_PREFIX}${reason}${LEGACY_SKIP_SUFFIX}`, id);
+  }
+}
+
 /**
  * Returns false, without dispatching, when another connection holds the write
  * lock at the start: the row stays 'queued' with its attempts unchanged, so a
@@ -453,49 +477,12 @@ export async function runTask(db, task, dispatch, { afterTask } = {}) {
   try {
     const finishedAt = Date.now();
     if (dispatched) {
-      // Tester #496: a summarize task settles 'skipped' whenever its input was
-      // unusable (no transcript, empty/short session, incomplete snapshot) -- the
-      // run never extracted anything, so it must not count as the success the
-      // health read treats as "extraction worked". The reason is kept on the row.
+      // Tester #496/#750: a dispatch that answers `{skipped: reason}` never ran its work (no input, retired type, disabled
+      // probe, below threshold), so it must not count as the success health reads and the LLM rollup treat as work done.
       const skippedReason = dispatchResult?.skipped;
-      if (task.type === 'summarize_pending' && typeof skippedReason === 'string' && skippedReason) {
-        try {
-          db.prepare(
-            `UPDATE tasks
-             SET status = 'skipped',
-                 finished_at = ?,
-                 duration_ms = CASE
-                   WHEN started_at IS NOT NULL AND ? >= started_at THEN ? - started_at
-                   ELSE 0
-                 END,
-                 error_excerpt = ?
-             WHERE id = ? AND status = 'running'`
-          ).run(finishedAt, finishedAt, finishedAt, `${EXTRACTION_SKIP_PREFIX}${skippedReason}`, task.id);
-          return true;
-        } catch (error) {
-          // A legacy tasks.status CHECK cannot store 'skipped' (see #444 below).
-          // Keep the compatible 'failed' status, with the reserved marker that
-          // extraction health reads as a skip.
-          if (!/CHECK constraint failed/.test(String(error?.message))) throw error;
-          db.prepare(
-            `UPDATE tasks
-             SET status = 'failed',
-                 finished_at = ?,
-                 duration_ms = CASE
-                   WHEN started_at IS NOT NULL AND ? >= started_at THEN ? - started_at
-                   ELSE 0
-                 END,
-                 error_excerpt = ?
-             WHERE id = ? AND status = 'running'`
-          ).run(
-            finishedAt,
-            finishedAt,
-            finishedAt,
-            `${EXTRACTION_SKIP_PREFIX}${skippedReason}${LEGACY_EXTRACTION_SKIP_SUFFIX}`,
-            task.id
-          );
-          return true;
-        }
+      if (typeof skippedReason === 'string' && skippedReason) {
+        settleSkipped(db, task.id, skippedReason, finishedAt);
+        return true;
       }
 
       // Issue #444: this write is deliberately OUTSIDE the dispatch catch. A database
@@ -520,7 +507,7 @@ export async function runTask(db, task, dispatch, { afterTask } = {}) {
 
     let message = errorMessage(dispatchError).slice(0, ERROR_EXCERPT_MAX);
     // Check the stored excerpt, not the full error: truncation can produce a collision too.
-    if (task.type === 'summarize_pending' && isLegacyExtractionSkip(message)) {
+    if (isLegacySkip(message)) {
       message = `error: ${message}`.slice(0, ERROR_EXCERPT_MAX);
     }
     const currentAttempt = Number(task.attempts ?? 0) + 1;

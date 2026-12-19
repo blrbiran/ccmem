@@ -64,7 +64,21 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-19 晚（Orca 会话 `ce93dd9a`）—— 启动自修扩到「列标志漂移」（#635/#661 测试者旧库）、inline 按宿主字符预算整条填充（#744）、过期 ccmem marketplace 条目（#686）
+### 1.最新 2026-12-19 夜（Orca 会话 `720b1b8c`）—— 修复重建把索引收敛到 shipped 定义、两张表各自修（#752，解开 #635/#661 在测试者旧库上的阻塞）；任何任务的 skipped 都按 skipped 结算（#750）
+
+- **人裁（本会话）**：按 agent 建议——重建时索引一律收敛到 shipped 定义（不保留多出的、不设名单）；两张表各自预检、能修的先修。授权改写必要判据、本地合入、推四仓。
+- **#752**（spec `docs/superpowers/specs/2026-12-19-daemon-schema-repair-design.md` §9 rev4，独立复审 0 阻断 4 应修 6 nit 全收，§9.7）：测试者真库带 v0.1/v0.2 设计文档的 4 个索引（`idx_tasks_dispatch`、`idx_feedback_session/outcome/unlocked`，从没有 migration 建过），精确索引闸门拒绝，且两表一起预检时一张拒绝连带另一张。现在：
+  - 一处规则在 `feedback-schema.mjs`：`tableIndexes`／`indexDifference`（只给名字，不给 SQL）／`indexBlocker`；修复闸门、重建后校验、诊断三处都用它。只在「shipped 唯一索引缺失或定义不同」（`unique_index_<表>`，坏库）或「shipped 索引名被别的表占用」（`index_name_<表>`，按 NOCASE）时在备份前拒绝；其它差异重建时收敛（多出的随旧表删掉，缺的建上）。`verifyRebuild` 断言重建后索引等于 shipped（不对就回滚）。
+  - 未选中的表只在**缺表**时拒绝；daemon 逐表预检，能过的一起修，被拒的写进同一行 audit 的 `refused: [{table, reason}]`，marker 改记剩余拒绝（下次启动不重复记 audit）。组合预检的拒绝也走 marker，不会每次启动写 error。
+  - 诊断：带 `differences` 时每个 verdict（含 match）都有 `indexes: {missing, extra, changed}`；「daemon 下次启动可以重建」只在两道闸都放行时出现；文本输出多一行 `<表> indexes differ from the shipped ones (…)`。
+  - 判据：`admin-repair-legacy-schema` 的四行索引用例按 R4.10 改（缺/改唯一索引、同名在别表 → `unique_index_tasks`；多出索引 → 收敛，见 T14），两条 feedback 形状用例改为选中 `memory_feedback`，「未选中表形状未知」改成正向用例；`judgment-write-schema-drift-635` 的健康夹具补上 shipped 唯一索引（手工建表会丢索引）；`admin-migration-shape-details` 期望显式的空索引差异。新判据 T12–T19＋文本诊断一条。变异 11 条全红（`git clone --local` 副本，还原 0）。
+  - **不加 migration 的决定（§9.2、R4.14）**：派发查询缺 `(status, scheduled_for)` 索引、Stop hook 的按 session 查 `memory_feedback` 缺 `(session_id, recorded_at)` 索引——开发机副本实测各约 1.2 ms／1.1 ms 全表扫描 vs 约 0.05 ms（3 次×200 条，同负载）。这是**所有 shipped 库**的缺口，不是 rev4 造成的；但加 migration 会让每个有数据的库在人跑 `ccmem admin migrate` 前 daemon 起不来，为这点收益不值，留给下一次本来就要做的 migration 一起加（已作为新问题告诉测试者）。
+- **#750**（`fix(daemon): every skipped dispatch settles skipped, and failure reads exclude the legacy marker (#750)`）：`runTask` 只给 `summarize_pending` 结算 skipped，退役的 `contradiction_audit`、`embed_latency_probe`、`monthly_meta_synthesis` 的跳过被记成 success 并算进 LLM 调用。现在一个 `settleSkipped` 管所有类型；旧 CHECK 库仍写带保留后缀的 failed，后缀与 SQL 判定只在 `task-runs.mjs`（`SKIP_PREFIX`／`LEGACY_SKIP_SUFFIX`／`isLegacySkip`／`LEGACY_SKIP_SQL`），daemon 健康、`admin cron` 的 24h 失败、metrics 日汇总都排除它；真实错误长得像标记时一律加 `error: ` 前缀。变异 5 条全红。**更正**：上轮 §1.上一轮（`cacc0708`）里「旧 daemon 已入队的 `contradiction_audit` 行结算为 skipped」在本修复前不成立（当时记成 success）。
+- **门**：合并分支（#752＋#750）全量 **1,976/1,976**；#752 单独全量 1,972 中 1 红（`admin-migration-shape-details` 期望旧形状，已改）。合入 main 后 `ccmem admin daemon restart`：pid 新、`code_stale=false`、schema 25；开发机真库两表 `match`、索引差异为空、无 marker、近 1 小时 0 行 `legacy_schema_repair`（什么都不写，符合 I1）。
+- **测试者拉新代码重启 daemon 后应看到**：一行 `legacy_schema_repair` audit `applied`（`tables` 含两表、`fills` 含 `tasks.attempts`／`duration_ms`）、`admin diagnose --migrations` 两表 `match`、`memory_feedback` 出现 `injection_source='summarize_pending'` 行、`summarize_pending_judgment_failed` 停止增长。若仍被拒，audit 行的 `refused` 会点名哪张表、什么原因。
+- 本轮 ccmem 两个 worktree 已合入，不带 force 删除，分支 `-d` 已删。
+
+### 1.上一轮 2026-12-19 晚（Orca 会话 `ce93dd9a`）—— 启动自修扩到「列标志漂移」（#635/#661 测试者旧库）、inline 按宿主字符预算整条填充（#744）、过期 ccmem marketplace 条目（#686）
 
 - **人裁（本会话）**：按 agent 建议——同名同序同类型的列收敛到 shipped 定义，shipped 为 `NOT NULL` 且有默认值的列里的 NULL 写成该默认值；授权改写必要判据、本地合入、推四仓。
 - **#635/#661 rev3**（spec `2026-12-19-daemon-schema-repair-design.md` §8，独立复审 1 阻断 6 应修 5 nit 全收；plan `2026-12-19-daemon-schema-repair-rev3-plan.md`）：测试者第五十二轮实读，其 `tasks` 只差 `attempts` 缺 `NOT NULL`、`duration_ms` 缺 `NOT NULL` 与 `DEFAULT 0`，rev2 当「列布局不同」拒绝（`shape_tasks`），抽取判定仍 100% 写不进。现在：
@@ -78,17 +92,11 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 - **门**：两支各自全量 1,957/1,957 与 1,961/1,961（rebase 后），合入 main 后 daemon `restart` 到新代码。另有一次 Orca checkpoint 的 measure 跑全量时 `v015-timeout-cost-visibility` 1 红（多套件并发、负载高；已登记的计时类），未当作门。
 - 本轮 ccmem 两个 worktree 已合入并不带 force 删除。
 
-### 1.上一轮 2026-12-19 下午（Orca 会话 `cacc0708`）—— 周矛盾审计从代码退役；约束漂移 daemon 启动时自动修复
+### 1.上一轮 2026-12-19 下午（Orca 会话 `cacc0708`）—— 已压成结论（2026-12-19 夜 Orca 会话 `720b1b8c`；原文取本次提交的父提交）
 
-- **周矛盾审计退役**（人裁「按建议走」，`feat(daemon): retire the weekly contradiction audit and its auto-resolve (#698)`）：上轮只改了开发机 `config.json`，测试者那台照跑（测试者第五十一轮报的就是这个）——产品决定不能落在本机配置里。删掉：调度入口、`contradiction-audit` 任务与 prompt、`admin cron run contradiction_audit`、`contradiction.audit`／`auto_resolve` 配置、auto-resolve 解析器与 `scripts/analysis/supersession-verdict.mjs`。保留：`contradiction_alerts` 表、`resurrect --contradictions` 确认存量告警、daily maintenance 的 60 天保留（表会自己排空）；删表等 12-26 S2 决定。旧 daemon 已入队的 `contradiction_audit` 行结算为 skipped。全量 1,943/1,943。
-- **约束漂移启动时自动修复**（`feat(daemon): constraint-only drift of memory_feedback and tasks is repaired at start (#635 #661 #693)`，spec `docs/superpowers/specs/2026-12-19-daemon-schema-repair-design.md` rev2，独立复审 3 阻断 6 应修全收）：
-  - 修复计划：未登记的表定义只要**列布局与索引和 shipped 一致**就算「只差约束」，与 known_legacy 一样重建；缺表或列不同（选中与否）仍按名拒绝。
-  - daemon 拿到锁之后（锁本来就会接管崩溃前任的陈旧行）、心跳与 hook 服务启动之前调用；apply 只放行 daemon 自己的锁行（`owner` 凭据）、不做 rehearsal 副本（live 事务提交前完整校验）、备份按迁移备份修剪；数据根 `legacy-schema-repair.json` 标记在备份前写入，同一 plan id 失败或被杀最多一份备份；每个结果一行 `legacy_schema_repair` audit；任何异常都不让 daemon 起不来；表已匹配时什么都不写（开发机真库读回：daemon 重启后 0 行 audit、无标记）。
-  - 实测：315 MB 合成库（5 万行 feedback）2.1–3.2 s（3 次，负载 ~20），低于 hook 的 5 s busy timeout。
-  - 门：全量 1,951 中 2 红（`llm-failover` A10、`v015-timeout-cost-visibility` 计时类，负载 ~79），两文件重跑 44/44（**重跑，不是门**）；变异在 `git clone --local` 副本做。
-  - 测试者那台仍可能被 `invalid_migration_ledger` 等其它闸门拒——audit 行会写原因；请测试者拉新代码后看 `ccmem admin repair-legacy-schema --table tasks --table memory_feedback --dry-run`。
-- **事故（已修）**：退役审计那笔 `git add -A` 提交了 worktree 的 `node_modules` 软链（`.gitignore` 的 `node_modules/` 不匹配软链），快进时 git 把主检出被忽略的真实 `node_modules` 目录换成了软链。已：`chore(git): untrack the node_modules symlink …`（忽略规则改为 `node_modules`）；主检出 `npm ci` 重装；`sharp` install script 被 npm 策略拦下（只有 transformers 嵌入需要，当前 ollama）。daemon 全程健康，已重载到新代码。
-- 本轮自己的两个 ccmem worktree 已合入并不带 force 删除。
+- 周矛盾审计与 auto-resolve 已从代码退役（`feat(daemon): retire the weekly contradiction audit and its auto-resolve (#698)`），`contradiction_alerts` 表保留，S2 时再定。旧 daemon 入队的 `contradiction_audit` 行要到 #750（本会话）之后才按 skipped 结算。
+- 约束漂移 daemon 启动时自动修复（spec `2026-12-19-daemon-schema-repair-design.md` rev2：拿锁后修、marker 在备份前写、同一 plan id 最多一份备份、不做 rehearsal、任何异常不阻止 daemon 起来；315 MB 合成库 2.1–3.2 s）；rev3 扩到列标志，rev4 扩到索引（见 §1.最新）。
+- worktree 里给 `node_modules` 建软链后不要 `git add -A`（忽略规则已改为 `node_modules`）；`sharp` install script 被 npm 策略拦下，只有 transformers 嵌入需要。
 
 ### 1.上一轮 2026-12-19 白天（Orca 会话 `c918ac51`）—— 已压成结论（2026-12-19 晚 Orca 会话 `ce93dd9a`；被 `cacc0708` 的审计退役取代的「本机关审计」过程删去，原文取本次提交的父提交）
 

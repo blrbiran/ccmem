@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { backendOrder, describeBackendState, preferredBackend } from '../../daemon/backend-state.mjs';
 import { clearStartHistory } from '../../daemon/crash-guard.mjs';
-import { clearMigrationMarker, liveRunningMigration, readMigrationMarker } from '../../daemon/migration-marker.mjs';
+import { clearMigrationMarker, liveRunningMigration, readMigrationMarker, waitForStartAllowingMigration } from '../../daemon/migration-marker.mjs';
 import { daemonLockCredential, isLockRowAlive, readDaemonLock, releaseObservedDaemonLock } from '../../daemon/lock.mjs';
 import { ConfigError, DEFAULT_CONFIG, loadConfig } from '../config.mjs';
 import { daemonCostFile } from '../metrics.mjs';
@@ -1420,10 +1420,11 @@ async function startDaemon(db) {
 
   if (isFallbackInstalled()) {
     const child = spawnFallbackWrapper(installed?.nodePath ?? fallbackNodePath(), installed);
-    const started = await waitFor(() => {
+    // Spec 2026-12-20 §3.5: a start that first migrates the store takes longer than a start.
+    const started = await waitForStartAllowingMigration(() => {
       const next = loadDaemonStatus(db);
       return next.alive && next.wrapper_pid === child.pid ? next : null;
-    }, START_WAIT_TIMEOUT_MS);
+    }, START_WAIT_TIMEOUT_MS, { intervalMs: WAIT_INTERVAL_MS });
 
     return started
       ? { status: 'started', via: 'wrapper', ...started }
@@ -1439,10 +1440,10 @@ async function startDaemon(db) {
       }
     }
 
-    const started = await waitFor(() => {
+    const started = await waitForStartAllowingMigration(() => {
       const next = loadDaemonStatus(db);
       return next.alive ? next : null;
-    }, START_WAIT_TIMEOUT_MS);
+    }, START_WAIT_TIMEOUT_MS, { intervalMs: WAIT_INTERVAL_MS });
 
     if (!started) {
       return { status: 'start_timeout', via: 'launchctl' };

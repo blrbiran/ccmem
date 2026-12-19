@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { getCurrentLink, getDataRoot, getPreviousLink } from '../paths.mjs';
 import { getDbPath, getSchemaVersion, latestMigrationVersion } from '../db.mjs';
 import { linkTargetFor, swapLink } from '../install/current.mjs';
-import { liveRunningMigration, readMigrationMarker } from '../../daemon/migration-marker.mjs';
+import { waitForStartAllowingMigration } from '../../daemon/migration-marker.mjs';
 import { LAUNCHD_LABEL, launchAgentPath, readSurfaces } from '../install/surfaces.mjs';
 
 /**
@@ -388,22 +388,15 @@ async function reloadAndVerify(target, { before, swappedAt }) {
     }
   }
   const timeout = Number(process.env.CCMEM_RELEASE_VERIFY_TIMEOUT_MS ?? 30_000);
-  const deadline = Date.now() + timeout;
   // Spec 2026-12-20-daemon-applies-migrations §3.5: the budget covers a start, not the backup a migration takes first
-  // (12 s on a 1.73 GB store); while the new daemon says it is migrating, keep waiting, up to this long in all.
-  const migratingDeadline = Date.now() + Math.max(timeout, 10 * 60_000);
-  // The marker goes before the lock is taken and the startup stamp written: a full budget runs from its last sighting.
-  let lastMigratingAt = 0;
-  for (;;) {
+  // (12 s on a 1.73 GB store); while the new daemon says it is migrating, the wait goes on.
+  const pid = await waitForStartAllowingMigration(() => {
     let store = null;
     try { store = readStore(); } catch { store = null; }
     // Loaded, not healthy: the stamp is written once the new process holds the daemon lock.
-    if (store?.stamp?.root === target && store.stampAt >= swappedAt && store.pid !== null && store.pid !== before?.pid) return store.pid;
-    const now = Date.now();
-    if (now < migratingDeadline && liveRunningMigration(readMigrationMarker())) lastMigratingAt = now;
-    if (now >= Math.max(deadline, Math.min(migratingDeadline, lastMigratingAt + timeout))) break;
-    await new Promise(resolve => setTimeout(resolve, 250));
-  }
+    return store?.stamp?.root === target && store.stampAt >= swappedAt && store.pid !== null && store.pid !== before?.pid ? store.pid : null;
+  }, timeout);
+  if (pid !== null) return pid;
   throw new Error(`release-reload-unverified: ${target} is selected on disk, but no daemon reported loading it within ${timeout} ms. Check \`ccmem admin daemon status\` (a plist from before the current-link install needs \`ccmem admin daemon install\`); \`ccmem admin release rollback --restart\` returns to the previous tree`);
 }
 

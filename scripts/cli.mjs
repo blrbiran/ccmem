@@ -54,7 +54,9 @@ function getDb() {
   if (!db) {
     try {
       db = openDb({
-        forDaemonStop: verb === 'admin' && args[0] === 'daemon' && args[1] === 'stop',
+        // Spec 2026-12-20 §3.7: stop, start and restart work on a store the code is ahead of -- the remedy for a pending
+        // migration is a daemon (re)start, which then migrates. They only read and write the daemon_lock row.
+        forDaemonStop: verb === 'admin' && args[0] === 'daemon' && ['stop', 'start', 'restart'].includes(args[1]),
         // #593: diagnosis must work on a store the code is ahead of. These verbs only read, and the migration gate stays
         // for every write path. `admin migrate` is its own verb above and never reaches this function.
         readOnly: isReadOnlyVerb(verb, args)

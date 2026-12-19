@@ -57,6 +57,26 @@ export function liveRunningMigration(marker, { now = Date.now(), host = osHostna
   return pidExists(marker.pid) ? marker : null;
 }
 
+/**
+ * Spec §3.5: wait for a daemon start to show (`check` returns a value), with a budget for the start itself; while the
+ * new daemon says it is migrating, the budget restarts from the last sighting, up to `capMs` in all. Shared by
+ * `admin daemon start` / `restart` and `release use --restart`.
+ */
+export async function waitForStartAllowingMigration(check, timeoutMs, { intervalMs = 250, capMs = 10 * 60_000, dataRoot } = {}) {
+  const started = Date.now();
+  const deadline = started + timeoutMs;
+  const cap = started + Math.max(timeoutMs, capMs);
+  let lastMigratingAt = 0;
+  for (;;) {
+    const value = check();
+    if (value) return value;
+    const now = Date.now();
+    if (now < cap && liveRunningMigration(readMigrationMarker(dataRoot))) lastMigratingAt = now;
+    if (now >= Math.max(deadline, Math.min(cap, lastMigratingAt + timeoutMs))) return null;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+}
+
 /** The code identity a record is keyed by (§3.2 step 1): the startup code stamp, compared as a whole. */
 export function sameCode(a, b) {
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);

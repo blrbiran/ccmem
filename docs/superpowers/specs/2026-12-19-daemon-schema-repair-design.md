@@ -132,3 +132,81 @@ Noise: machine load average 20–22 during the runs (other test suites). The hoo
 the window waits and proceeds; on a store several times larger a hook could time out once. Script: Orca session
 `cacc0708` scratchpad `measure-repair.mjs` (not kept). The shared reference is built once for the shape check and the
 preview; the apply builds its own (one more in-memory migration run, small next to the backup).
+
+## 8. Revision 3 (2026-12-19 evening, Orca session `ce93dd9a`, ccmem base `8eb28f2`; supersedes R2.4's column rule and R2.7's "nullable attempts" line)
+
+Human ruling 2026-12-19 (agent recommendation accepted): a table whose columns have the shipped names, order and
+declared types converges to the shipped definition; a NULL in a column the shipped schema declares `NOT NULL` with a
+default becomes that default.
+
+### 8.1 Failing observation (tester, 52nd round)
+
+The tester's store, after the rev2 daemon start: `legacy-schema-repair.json` `planId: refused:shape_tasks:…`, audit
+`{status:"refused", reason:"shape_tasks"}`. `admin diagnose --migrations` reports
+`tasks_schema.difference.changedColumns = [{name:"attempts", fields:["notNull"]}, {name:"duration_ms",
+fields:["notNull","default"]}]`, `missingColumns: []`, `extraColumnCount: 0`. The live columns lack `NOT NULL` (and, for
+`duration_ms`, `DEFAULT 0`); everything else equals the shipped layout. Rev2 refuses this (R2.7 "nullable attempts →
+`layout_tasks`"), so the judgment writes of #635 keep failing on that machine.
+
+### 8.2 Why the rule changes rather than the list growing
+
+Rev1 replaced an exact-text list with a layout gate; rev2 made the gate cover constraint text. Each round admitted one
+more kind of drift the tester actually had. `NOT NULL` and `DEFAULT` are constraints too: they describe which rows may be
+written, not which data a row holds. The data-shape facts that a rebuild must not change are the column names, their
+order, their declared types (affinity), the primary key and hidden-ness. Those stay the gate; every other column
+attribute converges, and whether the existing rows fit the shipped constraints is decided by the rows themselves, once,
+inside the verified transaction (as rev2 already does for CHECK).
+
+### 8.3 Design
+
+- R3.1 **One predicate, one place.** `feedback-schema.mjs` exports `convergibleColumns(live, shipped)` over
+  `pragma_table_xinfo` rows: true when both have the same column count and, per position, equal `cid`, `name`, `type`,
+  `pk`, `hidden` (`notnull` and `dflt_value` may differ). The diagnosis (R2.9's "the daemon repairs it at its next start"
+  message) and the repair plan's layout gate both call it; `pragma_table_list` (`ncol`, `wr`, `strict`) still has to be
+  equal. A missing table, a missing/extra/renamed/retyped/reordered column still refuses `shape_<table>`/`layout_<table>`.
+- R3.2 **Fill, decided in preflight.** For each selected rebuild column whose shipped `notnull = 1` while the live
+  `notnull = 0`, the plan counts live NULLs (`SELECT count(*) … WHERE col IS NULL`). If the count is non-zero and the
+  shipped column has a default, the copy fills them: `INSERT … SELECT …, coalesce(col, <shipped dflt_value>), …`. The
+  default text comes from the shipped reference schema (`pragma_table_xinfo.dflt_value` of the in-memory migration run),
+  never from the live store. If the shipped column has no default and NULLs exist, preflight refuses
+  `null_<table>_<column>` (before any backup, so I4/I5 hold and the daemon records a precise reason).
+- R3.3 **Verification knows the fill.** `checkSelectedRows` compares each rebuilt row with the snapshot row through the
+  same expression: for a filled column the expected value is `coalesce(b.col, <default>)`; every other column stays
+  byte-exact. A rebuild that fills a column it did not plan to fill, or fails to fill one, fails verification and rolls
+  back.
+- R3.4 **The plan says what changes.** Each rebuilt table's `changes` lists, derived from the two definitions:
+  `Replace the table definition with the shipped one.` plus one line per column whose `NOT NULL`/`DEFAULT` changes, and
+  `Fill N NULL <column> rows with the shipped default <dflt>.` when N > 0. `fills: [{column, rows, value}]` joins the
+  plan contract (so the plan id changes when the NULL count does) and the daemon's audit row. `CHECK_CHANGES` (the
+  per-table prose for the two registered legacy texts) is removed: the derived text covers them.
+- R3.5 **Unchanged.** The index gate, ledger gate, sequence checks, owner-admitted lock, marker, `rehearse: false` for the
+  daemon, backup pruning, audit row and the manual command's preview/confirm flow.
+
+### 8.4 Invariants (added to §2.3)
+
+- I6. A rebuild changes no value except NULLs in planned fill columns, each to the shipped default.
+- I7. The diagnosis says "the daemon repairs it at its next start" exactly when the repair plan's layout gate admits the
+  table (same predicate).
+
+### 8.5 Tests (each names the mutation it catches)
+
+- T6 the tester's shape (`attempts INTEGER DEFAULT 0`, `duration_ms INTEGER`, shipped otherwise) with rows holding NULL
+  in both: the daemon start applies; afterwards the columns are `NOT NULL`, the NULL rows read `0`, every other value is
+  unchanged, the audit row lists both fills with their counts. Mutation: keep comparing `notnull`/`dflt_value` in the
+  gate (refuses `layout_tasks`).
+- T7 the same shape without NULLs: applies, no `fills`. Mutation: always coalesce (the plan reports fills of 0 rows /
+  the contract changes).
+- T8 verification: a rebuild that coalesces a column not in `fills` fails verification and rolls back. Mutation: compare
+  filled columns with plain equality (the expected-value expression is ignored).
+- T9 a retyped column (`attempts TEXT`) and a reordered column still refuse `layout_tasks`. Mutation: drop `type`/`cid`
+  from the predicate.
+- T10 diagnosis: the T6 store's verdict carries the "daemon repairs it at its next start" message. Mutation: diagnosis
+  keeps its own column comparison.
+- T11 shipped `tasks.type` is `NOT NULL` without a default: a live `type TEXT` (nullable) with one NULL row makes
+  preflight refuse `null_tasks_type` with no backup written; without NULL rows the same store applies. Mutation: fill
+  with NULL / skip the count (the insert fails after the backup).
+
+### 8.6 Cost
+
+The NULL counts are one scan per filled column of the selected tables, only when a rebuild is already planned (stores
+that match pay nothing). The rest is rev2's cost.

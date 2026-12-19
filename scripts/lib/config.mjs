@@ -336,7 +336,9 @@ export const DEFAULT_CONFIG = {
   // the service's queue is refused `busy` at once and runs inline (250 = the measured gain of service over inline).
   hook_service: { enabled: true, max_queue_wait_ms: 250 },
   migration_backup: {
-    max_keep: 5
+    // Spec 2026-12-20-release-surfaces-and-backup-retention R4: the newest two pre-images of any destructive operation
+    // (each a whole copy of the store); an older one would discard every memory saved since, so nobody restores it.
+    max_keep: 2
   },
   context_history: {
     retention_days: 30

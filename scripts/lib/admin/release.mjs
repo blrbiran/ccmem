@@ -11,7 +11,7 @@ import { getCurrentLink, getDataRoot, getPreviousLink } from '../paths.mjs';
 import { getDbPath, getSchemaVersion, latestMigrationVersion } from '../db.mjs';
 import { linkTargetFor, swapLink } from '../install/current.mjs';
 import { waitForStartAllowingMigration } from '../../daemon/migration-marker.mjs';
-import { LAUNCHD_LABEL, launchAgentPath, readSurfaces } from '../install/surfaces.mjs';
+import { LAUNCHD_LABEL, launchAgentPath, readSurfaces, remedyLine, surfacesOutside } from '../install/surfaces.mjs';
 
 /**
  * Issue #644 round eleven (master spec 2026-12-07 §9.16.D, S11-2): ccmem has no `dist` and is loaded from a working-tree
@@ -400,10 +400,26 @@ async function reloadAndVerify(target, { before, swappedAt }) {
   throw new Error(`release-reload-unverified: ${target} is selected on disk, but no daemon reported loading it within ${timeout} ms. Check \`ccmem admin daemon status\` (a plist from before the current-link install needs \`ccmem admin daemon install\`); \`ccmem admin release rollback --restart\` returns to the previous tree`);
 }
 
+/**
+ * Spec 2026-12-20-release-surfaces-and-backup-retention R2/R2b: refuse a switch that would leave code running outside
+ * its target -- a place that names a tree directly, or a daemon that did not start through `current` and so would not
+ * follow it without a restart. Checked before the first rename; nothing changes on a refusal.
+ */
+function assertSwitchFollowed(toRoot, store, restart) {
+  const outside = surfacesOutside(readSurfaces({ current: getCurrentLink() }), toRoot);
+  if (outside.length) {
+    throw new Error(`release-surfaces-outside-target: after this switch ${outside.map((e) => `${e.name} would still load ${e.loads}`).join('; ')}. ${remedyLine(outside)}, then switch again`);
+  }
+  if (!restart && store?.stamp?.via_current === false) {
+    throw new Error('release-daemon-not-via-current: the running daemon did not start through current, so it would not follow this switch; add --restart (it loads the plist), or run `ccmem admin daemon install` first');
+  }
+}
+
 async function switchTo(fromRoot, toRoot, { restart, rollback }) {
   const current = getCurrentLink();
   const previous = getPreviousLink();
   const store = readStore();
+  assertSwitchFollowed(toRoot, store, restart);
   const gap = migrationGap(toRoot, store);
   if (gap < 0) throw new Error(`release-schema-ahead: the store is at schema ${store.schema}, newer than ${toRoot} knows; that code would refuse it`);
   const swappedAt = Date.now();
@@ -494,9 +510,10 @@ export function formatReleaseStatus(report) {
   if (report.path_ccmem) lines.push(`ccmem on PATH: ${report.path_ccmem.path} (${report.path_ccmem.route})`);
   const d = report.daemon;
   lines.push(`daemon loaded: ${d.loaded_root ?? 'unknown'}${d.matches_current === true ? ' (matches current)' : d.matches_current === false ? ` (NOT current${d.via_current === false ? '; started without current: run `ccmem admin daemon install`' : ''})` : ''}`);
-  // A live marketplace is the human's choice; only a stale one is ccmem's to fix.
-  const direct = report.surfaces.filter(row => row.route === 'direct' && row.name !== 'marketplace').map(row => row.name);
-  if (direct.length) lines.push(`not through current: ${direct.join(', ')} -- re-run their installs (ccmem install claude|codex|omp|pi, ccmem admin daemon install)`);
+  // A live marketplace is the human's choice; only a stale one is ccmem's to fix. R3: each direct surface, then the exact
+  // de-duplicated commands that move them (the same table the switch refusal names).
+  const direct = report.surfaces.filter(row => row.route === 'direct' && row.name !== 'marketplace');
+  if (direct.length) lines.push(`not through current: ${direct.map(row => row.name).join(', ')} -- ${remedyLine(direct)}`);
   const stale = report.surfaces.find(row => row.name === 'marketplace' && row.route === 'stale');
   if (stale) lines.push(`stale marketplace: ${stale.file} names ccmem at ${stale.points}, which is gone -- run \`ccmem install claude\` to remove it`);
   if (report.legacy.length) lines.push(`legacy v1 release files (no longer used): ${report.legacy.join(', ')}`);

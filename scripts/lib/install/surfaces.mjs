@@ -212,6 +212,71 @@ function planMarketplaceRepair(claudeDir) {
   return edits;
 }
 
+/**
+ * Spec 2026-12-20-release-surfaces-and-backup-retention R1: the one table from a code-loading place to what moves it onto
+ * `<dataRoot>/current`. `release status` and the switch refusal both read it.
+ */
+export const INSTALL_COMMAND = {
+  plugin: 'ccmem install claude',
+  bin: 'ccmem install claude',
+  plist: 'ccmem admin daemon install',
+  codex: 'ccmem install codex',
+  omp: 'ccmem install omp',
+  pi: 'ccmem install pi'
+};
+const REMEDY_NOTE = {
+  codex: 'Codex then asks you to approve the changed hooks in /hooks; until then it skips them',
+  omp: 'if it says the file changed since install, run `ccmem uninstall omp` first',
+  pi: 'if it says the file changed since install, run `ccmem uninstall pi` first'
+};
+
+/** What moves one code-loading place onto `current`: a command, or (marketplace) the edit a person makes. */
+export function remedyOf(entry) {
+  if (entry.name === 'path') return `ccmem install claude --bin-link ${entry.path}`;
+  if (entry.name === 'marketplace') return `remove the "ccmem" marketplace that names ${entry.points} from Claude Code's settings`;
+  return INSTALL_COMMAND[entry.name];
+}
+
+/** The de-duplicated remedies of `entries`, in order, joined for one line, with each one's caveat. */
+export function remedyLine(entries) {
+  const commands = [...new Set(entries.map(remedyOf))];
+  const notes = [...new Set(entries.map((entry) => REMEDY_NOTE[entry.name]).filter(Boolean))];
+  return `run: ${commands.join(' && ')}${notes.length ? ` (${notes.join('; ')})` : ''}`;
+}
+
+/** The real path of what a place loads, or null when it is gone (a place naming nothing loads no ccmem code). */
+function realOrNull(file) {
+  try {
+    return realpathSync(file);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * R2: the code-loading places that would still load a tree other than `toRoot` after `current` moves there. A place
+ * routed through `current` follows the switch; a direct one is outside when its real path is not inside the target's.
+ * The PATH's first `ccmem` counts when it is not the bin surface itself. Absent, dangling, unreadable and foreign
+ * places, and a direct one naming a path that is gone, load no ccmem code (or nothing can be said) and never count.
+ */
+export function surfacesOutside(report, toRoot) {
+  const target = realOrNull(toRoot) ?? path.resolve(toRoot);
+  const inside = (file) => file === null || file === target || file.startsWith(`${target}${path.sep}`);
+  const out = [];
+  for (const row of report.surfaces) {
+    if (row.route !== 'direct') continue;
+    const loads = realOrNull(row.points);
+    if (!inside(loads)) out.push({ name: row.name, path: row.path, points: row.points, loads });
+  }
+  const onPath = report.pathCcmem;
+  const bin = report.surfaces.find((row) => row.name === 'bin');
+  if (onPath && onPath.route === 'direct' && onPath.path !== bin?.path) {
+    const loads = realOrNull(onPath.points);
+    if (!inside(loads)) out.push({ name: 'path', path: onPath.path, points: onPath.points, loads });
+  }
+  return out;
+}
+
 /** Every surface that loads ccmem code, with its route. `env` only selects paths; nothing is written. */
 export function readSurfaces({ current = getCurrentLink() } = {}) {
   let bin;

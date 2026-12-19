@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 const { createMigrationBackup, listMigrationBackups, pruneMigrationBackups, publishMigrationSnapshot } = await import('../../scripts/lib/db.mjs');
+const awaitConfig = await import('../../scripts/lib/config.mjs');
 
 function withRoot(run) {
   const previous = process.env.CCMEM_DATA_ROOT;
@@ -162,4 +163,19 @@ test('rotation deletes a backup together with its -wal/-shm/-journal and sweeps 
   writeFileSync(path.join(root, 'global.db.bak-manual-before-x'), 'hand');
   pruneMigrationBackups(dbPath, 1);
   assert.deepEqual(readdirSync(root).sort(), ['global.db.bak-manual-before-x', 'global.db.bak-manual-before-x-wal', 'global.db.bak.2']);
+}));
+
+// Spec 2026-12-20-release-surfaces-and-backup-retention R4/I8: the default keeps the newest two backups of any producer,
+// and the default lives in the config only (no fallback in db.mjs).
+test('the default rotation keeps the newest two numeric backups', () => withRoot((root, dbPath) => {
+  const { loadConfig } = awaitConfig;
+  assert.equal(loadConfig().migration_backup.max_keep, 2);
+  for (const ts of [100, 200, 300]) {
+    const db = new DatabaseSync(path.join(root, `global.db.bak.${ts}`));
+    db.exec('CREATE TABLE sample(value TEXT);');
+    db.close();
+  }
+  pruneMigrationBackups(dbPath);
+  // mutation: max_keep back to 5 in config.mjs/config.default.json -> all three stay, red
+  assert.deepEqual(readdirSync(root).filter(name => /^global\.db\.bak\.\d+$/.test(name)).sort(), ['global.db.bak.200', 'global.db.bak.300']);
 }));

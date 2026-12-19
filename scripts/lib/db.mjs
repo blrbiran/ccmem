@@ -84,7 +84,7 @@ function listMigrationBackups(dbPath = getDbPath()) {
     .sort((a, b) => b.ts - a.ts);
 }
 
-function pruneMigrationBackups(dbPath = getDbPath(), maxKeep = Number(loadConfig().migration_backup?.max_keep ?? 5)) {
+function pruneMigrationBackups(dbPath = getDbPath(), maxKeep = Number(loadConfig().migration_backup.max_keep)) {
   if (!Number.isFinite(maxKeep) || maxKeep < 0) {
     return;
   }

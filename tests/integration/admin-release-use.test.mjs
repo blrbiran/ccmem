@@ -124,7 +124,9 @@ put.run('daemon_startup_pid', String(40000 + Math.floor(Math.random() * 1000)), 
     CODEX_HOME: codexHome,
     CCMEM_OMP_AGENT_DIR: ompDir,
     CCMEM_PI_AGENT_DIR: piDir,
-    CCMEM_RELEASE_VERIFY_TIMEOUT_MS: '1500'
+    CCMEM_RELEASE_VERIFY_TIMEOUT_MS: '1500',
+    // The PATH's first ccmem is a code-loading place (spec 2026-12-20 R2); the host's must never be this world's.
+    PATH: [path.join(home, 'bin'), '/usr/bin', '/bin'].join(path.delimiter)
   };
   const run = (extraEnv, ...args) => spawnSync(process.execPath, ['--no-warnings', '--experimental-sqlite', CLI, 'admin', 'release', ...args],
     { cwd: store, env: { ...env, ...extraEnv }, encoding: 'utf8', timeout: 20_000 });
@@ -351,4 +353,77 @@ test('status reports a stale ccmem marketplace read-only and names the fix', () 
   assert.equal(readFileSync(settings, 'utf8'), settingsText);
   assert.equal(readFileSync(known, 'utf8'), knownText);
   assert.deepEqual(readdirSync(home).filter(name => name.includes('.bak.')), []);
+});
+
+// Spec 2026-12-20-release-surfaces-and-backup-retention R2/R2b/R3: a switch refuses only what would leave code running
+// outside its target; status names the exact commands.
+const codexHooks = root => `${JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: `/usr/local/bin/node --no-warnings --experimental-sqlite ${root}/scripts/hook.mjs stop --agent codex`, timeout: 5 }] }] } }, null, 2)}\n`;
+
+test('I1: use refuses while a surface still names the tree it is leaving; nothing changes', async () => {
+  const w = world();
+  const b = await w.build('B');
+  writeFileSync(w.surfaces.codex, codexHooks(w.checkout));
+  const before = w.surfaceBytes();
+  const used = w.run('use', b.id);
+  // mutation: drop assertSwitchFollowed from switchTo -> exit 0 and current moves to B while codex runs the checkout, red
+  assert.equal(used.status, 1, used.stdout);
+  assert.match(used.stderr, /release-surfaces-outside-target: after this switch codex would still load .*checkout\/scripts\/hook\.mjs/);
+  assert.match(used.stderr, /run: ccmem install codex \(Codex then asks you to approve the changed hooks/);
+  assert.equal(real(w.current), real(w.checkout));
+  assert.equal(existsSync(w.previous), false);
+  assert.deepEqual(w.surfaceBytes(), before);
+});
+
+test('I2/I3: rollback onto the tree a direct surface names is allowed; rolling away from it is refused', async () => {
+  const w = world();
+  const b = await w.build('B');
+  assert.equal(w.run('use', b.id).status, 0);
+  writeFileSync(w.surfaces.codex, codexHooks(w.checkout));
+  const back = w.run('rollback');
+  // mutation: refuse any direct surface whatever the target (rev1 R2) -> this healing rollback is refused, red
+  assert.equal(back.status, 0, back.stderr);
+  assert.equal(real(w.current), real(w.checkout));
+  const away = w.run('rollback');
+  assert.equal(away.status, 1, away.stdout);
+  assert.match(away.stderr, /release-surfaces-outside-target: after this switch codex would still load/);
+  assert.equal(real(w.current), real(w.checkout));
+});
+
+test('I5: absent codex hooks, an unconfigured bin and a loader naming a gone tree do not refuse', async () => {
+  const w = world();
+  const b = await w.build('B');
+  unlinkSync(w.surfaces.codex);
+  writeFileSync(w.surfaces.omp, `import { createCcmemExtension } from '${path.join(w.store, 'gone')}/integrations/omp/ccmem-extension.ts';\n`);
+  const used = w.runWith({ CCMEM_BIN_LINK: '' }, 'use', b.id);
+  // mutation: count a direct place whose path is gone as outside -> omp refuses, red
+  assert.equal(used.status, 0, used.stderr);
+  assert.equal(real(w.current), real(b.dir));
+});
+
+test('I6: a daemon that did not start through current refuses a switch without --restart', async () => {
+  const w = world();
+  const b = await w.build('B');
+  const db = new DatabaseSync(path.join(w.store, 'global.db'));
+  db.prepare('INSERT INTO config_kv (key, value, set_at) VALUES (?, ?, ?)').run('daemon_startup_code_stamp', JSON.stringify({ root: real(w.checkout), via_current: false }), Date.now());
+  db.close();
+  const plain = w.run('use', b.id);
+  // mutation: drop the via_current check -> exit 0 and the old daemon keeps the checkout, red
+  assert.equal(plain.status, 1, plain.stdout);
+  assert.match(plain.stderr, /release-daemon-not-via-current: .*--restart/);
+  assert.equal(real(w.current), real(w.checkout));
+  const restarted = w.run('use', b.id, '--restart');
+  assert.equal(restarted.status, 0, restarted.stderr);
+  assert.equal(real(w.current), real(b.dir));
+});
+
+test('I7: status names each direct surface and the de-duplicated commands that move them', () => {
+  const w = world();
+  for (const link of [w.surfaces.plugin, w.surfaces.bin]) unlinkSync(link);
+  symlinkSync(w.checkout, w.surfaces.plugin);
+  symlinkSync(path.join(w.checkout, 'bin', 'ccmem'), w.surfaces.bin);
+  writeFileSync(w.surfaces.plist, plistText(path.join(w.checkout, 'scripts', 'daemon', 'main.mjs')));
+  const text = w.run('status');
+  assert.equal(text.status, 0, text.stderr);
+  // mutation: drop the Set in remedyLine -> "ccmem install claude && ccmem install claude && ...", red
+  assert.match(text.stdout, /not through current: plugin, bin, plist -- run: ccmem install claude && ccmem admin daemon install\n/);
 });

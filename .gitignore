@@ -18,7 +18,7 @@
 .codegraph/
 
 
-node_modules/
+node_modules
 reference/
 
 .worktrees/

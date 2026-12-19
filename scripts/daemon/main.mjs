@@ -113,7 +113,8 @@ if (pending?.populated && pending.pending.length > 0) {
     // Only a failure inside the migration is kept from being retried; a live daemon or a busy store is transient (§3.4).
     if (error?.migrationFailed) {
       writeMigrationMarker({ state: 'failed', pid: process.pid, hostname: os.hostname(), from, to, code: startupCode, started_at: Date.now(), error: String(error?.message ?? error) });
-    } else {
+    } else if (readMigrationMarker()?.pid === process.pid) {
+      // Transient (a live daemon, a busy store): only this start's own record goes, never another starter's.
       clearMigrationMarker();
     }
     process.stderr.write(`ccmem: daemon not starting — schema migration ${from} → ${to}: ${error?.message ?? error}\n`);
@@ -126,6 +127,9 @@ if (pending?.populated && pending.pending.length > 0) {
 } else {
   db = openDb();
 }
+// A signal handler runs on the event loop: give a SIGTERM that arrived during the synchronous migration its turn before the
+// early handler goes, or the signal is dropped (review B1 of the implementation).
+await new Promise((resolve) => setImmediate(resolve));
 process.off('SIGTERM', onEarlyStop);
 if (stopBeforeLock) {
   db.close();

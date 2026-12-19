@@ -244,3 +244,18 @@ One blocker, four should-fix, two nits; resolved in rev3.
 - S3 (SIGTERM during the migration; old daemon gone after a failure) → §3.2 step 2, §4 rows.
 - S4 (criteria cannot run while the migration is uncommitted) → moot with the git check dropped.
 - N1 (stamp computed when) → §3.2 step 1. N2 (`admin migrate` never writes the marker) → §3.3.
+
+## Implementation review record (2026-12-20, one independent reviewer, commit of the first implementation)
+
+One blocker, four should-fix, six nits. Fixed: B1 (the early SIGTERM handler could not run during the synchronous
+migration and the signal was dropped; a `setImmediate` turn before removing it, with a criterion that signals into a
+60 MB backup), S1 (`release use --restart` now waits a full budget from the marker's last sighting), S2 (`BEGIN
+IMMEDIATE` is reserved outside the failure tag; everything after it through `COMMIT`, the live-daemon refusal excepted,
+is tagged, so a failed `COMMIT` is not retried with a new backup every minute), S4 (the release output says the daemon
+loaded the release after applying the migrations), N2 (a transient failure clears only this start's own marker), N5
+(criterion for the `self` exemption), N6 (the backup's own read-only source has the busy timeout).
+Accepted as stated: S3 -- on a store below version 15 (legacy `.cjs` handlers own their transactions) the
+`schema_migrated` row is written after the handlers, not inside one transaction; such stores predate every current
+install. N1 (the FTS reconcile after a migration passes no `self`; transient), N3 (`writeDaemonStartupState`
+recomputes the same stamp), N4 (unused inputs kept in old decision tests). S1 has no dedicated criterion; the
+existing "keeps waiting while the new daemon is migrating" criterion covers the branch.

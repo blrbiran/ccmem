@@ -195,6 +195,8 @@ function createMigrationBackup(dbPath = getDbPath(), sourceDb = null, {
   // An interrupted snapshot must not even match a person's global.db.bak.* glob.
   const snapshotPath = path.join(path.dirname(dbPath), `.${path.basename(dbPath)}.backup-${randomUUID()}.partial`);
   const db = sourceDb ?? new DatabaseSync(dbPath, { readOnly: true });
+  // Its own read-only source waits on a lock like every other connection (a BUSY here is now a recorded failure).
+  if (sourceDb === null) db.exec(`PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS};`);
   let failed = false;
   try {
     const oldUmask = process.umask(0o077);
@@ -893,12 +895,15 @@ function assertDaemonStopped(db, { self = null } = {}) {
       catch (error) { if (error.code === 'ESRCH') return; }
     }
   }
-  throw new Error('stop the running daemon with `ccmem admin daemon stop` before upgrading');
+  const error = new Error('stop the running daemon with `ccmem admin daemon stop` before upgrading');
+  error.daemonAlive = true;
+  throw error;
 }
 
 /** Spec §3.4: a failure inside the migration (backup, SQL, its audit row) -- the only kind the daemon records. */
 function tagMigrationFailure(error) {
-  if (error && typeof error === 'object') error.migrationFailed = true;
+  // A live daemon found inside the transaction is a refusal, not a failed migration (it is transient).
+  if (error && typeof error === 'object' && !error.daemonAlive) error.migrationFailed = true;
   return error;
 }
 
@@ -917,21 +922,26 @@ function runMigration(db, { migrate = false, plan = migrationPlan(db), by = 'cli
   if (version >= 15 && pending.every((file) => file.endsWith('.sql'))) {
     // Reserve the writer before taking the snapshot through a separate reader.
     // The snapshot and all the pending SQL see the same committed starting state.
-    return runInTransaction(db, () => {
+    // BEGIN IMMEDIATE is reserved outside the tag: a busy store is transient. Everything after it -- the live-daemon
+    // check excepted -- through COMMIT is the migration's own failure (review S2: a failed COMMIT, e.g. SQLITE_FULL).
+    db.exec('BEGIN IMMEDIATE');
+    try {
       const current = getSchemaVersion(db);
       const remaining = pending.filter((file) => Number(file.split('_', 1)[0]) > current);
-      if (!remaining.length) return;
-      assertDaemonStopped(db, { self });
-      try {
+      if (remaining.length) {
+        assertDaemonStopped(db, { self });
         const backup = createMigrationBackup(getDbPath(), null, { prune: false });
         for (const file of remaining) db.exec(migrationSql(db, file));
         const to = getSchemaVersion(db);
         recordMigration(db, { from: current, to, backup, by });
         if (report) Object.assign(report, { from: current, to, backup });
-      } catch (error) {
-        throw tagMigrationFailure(error);
       }
-    });
+      db.exec('COMMIT');
+      return;
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw tagMigrationFailure(error);
+    }
   }
 
   // Legacy migration handlers own their individual transactions.

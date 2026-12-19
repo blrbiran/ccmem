@@ -1749,8 +1749,8 @@ try {
     if (result.alreadySelected) process.stdout.write(`ccmem: release ${result.id} is already current; rollback edge unchanged\n`);
     else if (args[1] === 'use') process.stdout.write(`ccmem: ${result.current} -> release ${result.id} (rollback returns to ${result.previous})\n`);
     else process.stdout.write(`ccmem: ${getCurrentLink()} -> ${result.restored} (rollback again returns to ${result.previous})\n`);
-    if (result.migrationPending) process.stdout.write(`ccmem: this code needs ${result.migrationPending} migration(s); ${MIGRATION_REMEDY}\n`);
-    else if (result.restarted) process.stdout.write(`ccmem: daemon pid ${result.pid} loaded it\n`);
+    if (result.restarted) process.stdout.write(`ccmem: daemon pid ${result.pid} loaded it${result.migrationPending ? ` after applying ${result.migrationPending} migration(s)` : ''}\n`);
+    else if (result.migrationPending) process.stdout.write(`ccmem: this code needs ${result.migrationPending} migration(s); ${MIGRATION_REMEDY}\n`);
     else process.stdout.write('ccmem: new hook and CLI processes use it now; the daemon restarts onto it by itself (or pass --restart to wait for it)\n');
   } else if (verb === 'admin' && args[0] === 'store' && args[1] === 'backup') {
     const result = await cmdAdminStoreBackup(getDb(), { dbPath: getDbPath() });

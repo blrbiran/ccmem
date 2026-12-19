@@ -156,3 +156,51 @@ test('C8: after 026 the dispatch and per-session feedback reads use their indexe
   assert.match(plans[0], /USING INDEX idx_tasks_dispatch/);
   assert.match(plans[1], /USING INDEX idx_feedback_session/);
 });
+
+// Implementation review B1: a SIGTERM that arrives while the (synchronous) migration runs must not be dropped -- the
+// daemon finishes the migration and exits before taking the lock.
+test('a stop during the migration lets it finish, then the daemon exits without taking the lock', async (t) => {
+  const f = fixture(t);
+  // About 60 MB of filler, so the pre-migration backup takes long enough to signal into.
+  const db = new DatabaseSync(f.dbPath);
+  db.exec(`CREATE TABLE filler (b BLOB); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000)
+           INSERT INTO filler SELECT randomblob(2000) FROM n;`);
+  db.close();
+  const child = spawn(process.execPath, ['--no-warnings', MAIN], { env: f.env, stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+  for (let i = 0; i < 1000 && f.marker()?.state !== 'running'; i += 1) await sleep(5);
+  assert.equal(f.marker()?.state, 'running', `the migration started: ${stderr}`);
+  child.kill('SIGTERM');
+  const timer = setTimeout(() => child.kill('SIGKILL'), 15_000);
+  const { code, signal } = await exited;
+  clearTimeout(timer);
+  // mutation: remove the setImmediate before dropping the early handler -> the signal is lost, the daemon runs on, red
+  assert.deepEqual({ code, signal }, { code: 0, signal: null }, stderr);
+  assert.equal(f.version(), 26, 'the migration finished');
+  assert.equal(f.read((ro) => ro.prepare('SELECT COUNT(*) AS n FROM daemon_lock').get().n), 0, 'no lock taken');
+});
+
+// Implementation review N5 / spec §3.6: a lock row left with the starting daemon's own pid does not refuse it.
+test('C5: a fresh lock row holding the starting process pid is not another daemon', (t) => {
+  const f = fixture(t);
+  const script = `
+    import { openDb } from ${JSON.stringify(path.join(scripts, 'lib', 'db.mjs'))};
+    import { DatabaseSync } from 'node:sqlite';
+    import { hostname } from 'node:os';
+    const raw = new DatabaseSync(${JSON.stringify(f.dbPath)});
+    raw.prepare('INSERT OR REPLACE INTO daemon_lock (id, holder_pid, hostname, acquired_at, heartbeat_at, alive) VALUES (1, ?, ?, ?, ?, 1)')
+      .run(process.pid, hostname(), Date.now(), Date.now());
+    raw.close();
+    const self = process.argv.includes('--self') ? process.pid : null;
+    try { openDb({ migrate: true, self }).close(); process.stdout.write('migrated'); }
+    catch (error) { process.stdout.write('refused: ' + error.message); }
+  `;
+  const run = (...extra) => spawnSync(process.execPath, ['--no-warnings', '--input-type=module', '-e', script, '--', ...extra], { env: f.env, encoding: 'utf8' });
+  // Without self the row is a live daemon (this very pid exists and its heartbeat is fresh).
+  assert.match(run().stdout, /^refused: stop the running daemon/);
+  // mutation: drop the self clause in assertDaemonStopped -> refused again, red
+  assert.equal(run('--self').stdout, 'migrated');
+  assert.equal(f.version(), 26);
+});

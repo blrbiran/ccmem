@@ -64,7 +64,22 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-20 凌晨第二轮（Orca 会话 `5eb5da52`）—— daemon 自己应用待迁移，升级不再等人；migration 026 加两个查询索引（#753）；diagnose 统计所有 `*_error`/`*_failed` audit（#635）
+### 1.最新 2026-12-20 第三轮（Orca 会话 `3f05b6b8`）—— 切换不再留下第二份代码；status 给确切命令；迁移备份默认留 2 份；开发机安装面迁到 `current`（4/6）
+
+- **人裁（本会话）**：按 agent 建议——只保留一种安装模式（全部经过 `<dataRoot>/current`），把直连遗留迁一次；备份默认留 2 份。授权改写判据、本地合入、推四仓。
+- **更正（agent 自己的）**：agent 先说「迁到 current 会破坏开发循环」，错了：首次 install 让 `current → checkout`（dev 模式），`git pull` 照样生效、daemon 照样自重启。
+- **切换检查**（spec `2026-12-20-release-surfaces-and-backup-retention-design.md` rev2，独立复审 2 阻断 5 应修全收；`fix(release): a switch refuses to leave code running outside its target …(#686, #662)`）：
+  - 以前 `release use/rollback` 只看 `current` 在不在。只重跑过 `install claude` 的机器上，`use B` 会让插件跑 B、daemon 和 Codex/omp/pi 还跑 checkout，两份代码写同一个库。
+  - 现在 `switchTo` 先调 `surfacesOutside`：直连面（含 PATH 上第一个 ccmem、目录 marketplace）的**真实路径不在目标树里**就拒绝 `release-surfaces-outside-target`，逐个点名「X 还会跑 Y」并给去重后的命令；所以把各面带回 checkout 的 rollback 是允许的。路径已不存在的面不算（它不加载代码）。daemon 的启动戳 `via_current:false` 且没带 `--restart` 时拒绝 `release-daemon-not-via-current`。
+  - `release status` 的 `not through current` 行按面给出 `run: …`，命令表只在 `surfaces.mjs` 的 `INSTALL_COMMAND` 一处，含 Codex 需重新批准、omp/pi 清单不符先 uninstall 的说明。
+- **备份**：`migration_backup.max_keep` 默认 5 → 2（`config.mjs` 与 `config.default.json`，`db.mjs` 的 `?? 5` 兜底删掉）。规则如实写明：保留的是任何生产者最新的两份 `global.db.bak.<ms>`（迁移、FTS 修复、tasks-prune、trust 修复、自动 schema 修复、`admin store backup`）；迁移后再有两次破坏性操作，迁移前那份就会被轮掉。部署流程不再需要手动 `store backup`（daemon 迁移前自己备份）。
+- **顺带修的旧判据**：`daemon-applies-migrations` C1 在每天 03:00 之后会红（daemon 第一次 tick 跑当日维护，多一份迁移后的备份）；改为只数迁移前那份。`daemon-loop` 的日常维护判据改为默认 2 份。
+- **门**：全量 **2,006/2,006**（Node 24.22.3）；变异 6 条全红（`git clone --local` 副本，还原后 diff 0）。
+- **开发机**：跑了 `install codex/omp/pi` 和 `admin daemon install`（之前把 `~/.codex/hooks.json` 与 plist 备份在会话 scratchpad，installer 自己也留了 `.bak`）；`current → /Users/biran/code/skills/orca/ccmem`，codex/omp/pi/plist 经过 current，daemon `matches current`、schema 26。plugin 与 bin 仍直连：`/usr/local/bin` 不可写，`install claude` 写之前就整体拒绝，要人跑 `sudo ln -sfn ~/.claude/ccmem/current/bin/ccmem /usr/local/bin/ccmem && ccmem install claude`。Codex 要在 `/hooks` 重新批准。现有 5 份迁移备份会在下一次日常维护（12-21 03:00）减到 2 份。
+- **测试者**：拉代码后先 `ccmem admin daemon restart` 一次（上一轮的一次性要求，旧 daemon 不会自己迁移）；想用 `release use` 再按 `ccmem admin release status` 给的命令迁一次安装面。
+- 本轮 ccmem worktree 已合入，不带 force 删除，分支已 `-d`。
+
+### 1.上一轮 2026-12-20 凌晨第二轮（Orca 会话 `5eb5da52`）—— daemon 自己应用待迁移，升级不再等人；migration 026 加两个查询索引（#753）；diagnose 统计所有 `*_error`/`*_failed` audit（#635）
 
 - **人裁（本会话）**：按 agent 建议——推翻 12-19 夜「为 #753 不加 migration」的决定，改为消掉它背后的人工步骤；授权改写判据、本地合入、推四仓。
 - **自动迁移**（spec `docs/superpowers/specs/2026-12-20-daemon-applies-migrations-design.md` rev3，两轮独立复审＋一轮实现复审，记录在 spec 末尾；plan `docs/superpowers/plans/2026-12-20-daemon-applies-migrations.md`）：
@@ -81,19 +96,11 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 - **测试者**：拉代码后也需要跑一次 `ccmem admin daemon restart`，之后的 migration 都不用人管。
 - 本轮 ccmem 两个 worktree 已合入，不带 force 删除，分支已 `-d`。
 
-### 1.上一轮 2026-12-20 凌晨（Orca 会话 `c7baf892`）—— 每个 hook 都登记 transcript，没有 Stop 的会话也会被抽取（#656）；派生记忆继承父记忆的 agent（#576）
+### 1.上一轮 2026-12-20 凌晨（Orca 会话 `c7baf892`）—— 已压成结论（2026-12-20 第三轮 Orca 会话 `3f05b6b8`；原文取本次提交的父提交）
 
-- **人裁（本会话）**：按 agent 建议——#656 不做「单写者＋持久队列」，用设计消掉它要防的丢失；#576 存量做不了回填，只修派生记忆。授权改写判据、必要付费真跑（本轮只用了一次约 7k token 的 `codex exec` 探针）、本地合入、推四仓。
-- **#656**（spec `2026-12-18-transcript-cursor-design.md` Rev7＋独立复审 0 阻断 4 应修 4 nit 全收；plan `docs/superpowers/plans/2026-12-20-session-registration.md`）：
-  - 以前只有 Stop 写 `session_context.transcript_path`，而 lost-Stop sweep 只看有路径的行，所以一个 Stop 都没跑成的会话永远不会被抽取。开发机 7 天内有 4 个真实交互会话属于这种（像是中断后直接退出）；Stop 自身出错率是 1,295 次中 2 次。
-  - 现在 SessionStart/UserPromptSubmit 都经 `scripts/lib/session-context.mjs` 的 `registerSession` 登记路径与 parser（两份 `upsertSessionContext` 已删）。路径规则只有一个 SQL 片段 `TRANSCRIPT_PATH_ASSIGN`，与 Stop 共用：不带路径的 hook 不会清空已登记的路径。登记不碰 `target_byte`/`observed_*`。
-  - sweep 去掉 legacy 排除：没有 cursor 的旧行也会被扫到，由任务按首次 Stop 的规则做种子。
-  - hook 写清单（spec R7.4/R7.R6）：都可重放或只是诊断；记忆本身只由 daemon 任务和人跑的 CLI 写。所以单写者队列、幂等键、`queue_depth` 都不需要。
-  - **观测**：Codex 0.176.1 的 hook 公共输入带 `transcript_path`（二进制字符串里看到的）。用临时 `CODEX_HOME` 实抓失败：未被信任的 hook 会被静默跳过，trusted_hash 的算法没复现出来。
-- **#576**（`fix(attribution): a derived memory inherits the agent its parents agree on (#576)`）：唯一的 INSERT（`memory-row.mjs`）在调用方没给 `origin_agent` 时，取父记忆一致的 agent；任一父记忆没有 agent 或互相不一致则为 NULL。存量 14,629 行没有 session、没有 transcript，无从回填。
-- **门**：合并分支全量 **1,987/1,987**。新判据：#656 有 8 条（C1 是 2 个 hook × 2 种召回模式），在旧代码上 8 条全红；#576 有 3 条。变异：#656 六条、#576 一条，都在 `git clone --local` 副本里跑、全部变红，还原后 diff 0。
-- **部署**：`ccmem admin daemon restart` → pid 新、`code_stale=false`、schema 25。重启后 sweep 一次扫到 38 个会话（36 个 legacy 加 2 个新的），都排队抽取。这些会话在 cursor 迁移后有过 hook 活动、但之后没有 Stop，所以这次是把真实没抽过的内容补上；一次性约 36 次模型调用，受 72 h 回看窗口限制。`stop_swept_24h` 因此是 55。
-- 本轮 ccmem 两个 worktree 已合入，不带 force 删除，分支已 `-d`。
+- #656 Rev7：SessionStart/UserPromptSubmit/Stop 都经 `registerSession` 登记 transcript 路径（规则只在 `TRANSCRIPT_PATH_ASSIGN` 一处），sweep 不再排除 legacy 行；hook 写清单证明单写者队列、幂等键、`queue_depth` 都不需要。
+- #576：唯一的 INSERT 让派生记忆继承父记忆一致的 agent；存量没有 transcript 路径，无从回填（保持 unknown）。
+- Codex 未被信任的 hook 会被静默跳过；改 hook 命令需要人在 `/hooks` 重新批准。
 
 ### 1.上一轮 2026-12-19 夜（Orca 会话 `720b1b8c`）—— 已压成结论（2026-12-20 凌晨第二轮 Orca 会话 `5eb5da52`；原文取本次提交的父提交）
 
@@ -546,7 +553,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-20 凌晨第二轮，Orca 会话 `5eb5da52`：Orca 这一轮不改 ccmem 接口（`export` 字段、`work.memory`、correction 写回都不变）。ccmem 侧（daemon 自动迁移、026、diagnose 的 `failures_24h`）见本仓 §1.最新；Orca 侧（`status --disk` 的「其他占用」行）见 Orca handoff §3.最新。待人项见 Orca §八 第一条（current-link 真机迁移；S1 周约 12-26 复看）。
+- 2026-12-20 第三轮，Orca 会话 `3f05b6b8`：Orca 这一轮不改 ccmem 接口（`export` 字段、`work.memory`、correction 写回都不变）。ccmem 侧（切换检查、status 命令、备份留 2 份、开发机安装面迁移）见本仓 §1.最新；Orca 侧（release 共享未变文件）见 Orca handoff §3.最新。待人项见 Orca §八 第一条（一次 sudo 迁 plugin/bin、Codex `/hooks` 重新批准；S1 周约 12-26 复看）。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

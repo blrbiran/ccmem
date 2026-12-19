@@ -32,7 +32,8 @@ test('migration diagnosis names only shipped columns and changed metadata fields
   const f = fixture(t);
   const before = f.cli('--json');
   assert.equal(before.status, 0, before.stderr);
-  assert.deepEqual(JSON.parse(before.stdout).tasks_schema, { status: 'match' });
+  // Rev4 R4.3 (spec 2026-12-19-daemon-schema-repair-design.md): the diagnosis also declares the indexes, by name only.
+  assert.deepEqual(JSON.parse(before.stdout).tasks_schema, { status: 'match', indexes: { missing: [], extra: [], changed: [] } });
   replaceTasks(f.db, sql => sql.replace('attempts INTEGER NOT NULL DEFAULT 0', 'attempts INTEGER DEFAULT 8'));
   const privateName = 'private_schema_identifier_not_for_report';
   const privateValue = 'private_schema_literal_not_for_report';

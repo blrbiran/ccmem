@@ -210,3 +210,36 @@ inside the verified transaction (as rev2 already does for CHECK).
 
 The NULL counts are one scan per filled column of the selected tables, only when a rebuild is already planned (stores
 that match pay nothing). The rest is rev2's cost.
+
+### 8.7 Revision 3 review (independent reviewer, same day): 1 blocker, 6 should-fix, 5 nits; all taken. Supersedes §8.3–§8.5 where it says so.
+
+- R3.6 (blocker B1) **Fills apply to the post-rebuild check only.** `checkInventory` runs before the rebuild (live vs.
+  backup, must stay byte-exact) and inside `verifyRebuild` (rebuilt vs. backup). Fills travel on `plan.rebuild` entries
+  (`{ name, sql, columns, indexes, fills }`), and only `verifyRebuild → checkInventory(…, plan.rebuild)` passes them to
+  `checkSelectedRows`; the pre-rebuild call passes none.
+- R3.7 (S1) **The default is a value, computed once and bound.** The preflight evaluates the shipped default on the
+  reference connection (`SELECT <dflt_value>`), and admits a fill only when that is a constant literal (`dflt_value`
+  is a numeric, string or NULL literal, not an expression such as `CURRENT_TIMESTAMP`) whose `typeof` equals the type
+  the shipped column stores it as (`SELECT typeof(CAST(? AS <declared type>))` agrees). Otherwise it refuses
+  `fill_<table>_<column>`. The INSERT and the verification bind the value as a parameter (`coalesce(col, ?)`), and
+  `fills` records `{ column, rows, value }` with the value, not the text.
+- R3.8 (S2) **One predicate over the whole layout.** `convergibleLayout(live, shipped)` takes two `tableLayout` results
+  (`pragma_table_list` row and `pragma_table_xinfo` rows) and lives in `feedback-schema.mjs` with `tableLayout` moved
+  there; the repair's two gates (the target loop and the per-table `layout_<table>` check) and the diagnosis all call it.
+- R3.9 (S3) The diagnosis message for an admitted layout says "the ccmem daemon can rebuild it at its next start;
+  `ccmem admin repair-legacy-schema --table <t> --dry-run` shows whether it will" (other gates, NULL refusals and the
+  audit row decide the rest). I7 is restated: the message names the daemon exactly when the column gate admits the table.
+  `LEGACY_MESSAGES` for `known_legacy` (N4) gets the same wording.
+- R3.10 (S4) Types compare exactly (`pragma_table_xinfo.type`, upper-cased by SQLite); §8.2's "(affinity)" is wrong: `INT
+  PRIMARY KEY` is not a rowid alias, so an affinity rule would change rowid semantics.
+- R3.11 (S5) T8 is replaced: a fixture whose NULL sits in a column the shipped schema leaves nullable (e.g.
+  `tasks.started_at`) and a test-only rebuild hook that also coalesces that column; verification must reject it and
+  roll back. The mutation is verification that coalesces every column with a default, or both sides
+  (`coalesce(a.c, ?) IS coalesce(b.c, ?)`); with it the test goes green.
+- R3.12 (S6) Existing tests that change: `admin-repair-legacy-schema.test.mjs` "nullable attempts" (today
+  `shape_tasks`) now plans a rebuild; `judgment-write-schema-drift-635.test.mjs` keeps `mismatch` with the new message.
+- R3.13 (N1) `PLAN_REVISION` becomes `v2`; every contract carries `fills` (empty when none).
+- R3.14 (N2, N3) Noted: some writers insert `tasks` rows without `duration_ms` (`scripts/daemon/loop.mjs`,
+  `daily-maintenance.mjs`, `vec-backfill.mjs`), so on the tester's table the NULL count grows between a preview and an
+  apply; a moved plan id costs one `stale_plan` start without a backup. After the fill those rows read `0`, so
+  duration aggregates over old rows drop; I6 accepts this (ruling 2026-12-19).

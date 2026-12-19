@@ -7,8 +7,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { createMigrationBackup, DB_BUSY_TIMEOUT_MS, fileHash, FTS_TRIGGER_SQL, latestMigrationVersion } from '../db.mjs';
 import { buildMigrationSchemaReference, describeMigrationSchemas, normalizeSchemaSql } from './feedback-schema.mjs';
 
-// The shipped schema version this repair understands; migration 025 (transcript cursor) moved it from 24.
-const REPAIR_VERSION = 25;
+// The shipped schema version: the repair rebuilds the two tables from the shipped migrations' own reference schema, so it
+// follows the latest migration instead of a constant every new migration had to bump (it refused every repair until then).
+const REPAIR_VERSION = latestMigrationVersion();
 const PLAN_REVISION = 'v1';
 const TARGETS = ['memory_feedback', 'tasks'];
 const METADATA = ['schema_meta', 'daemon_lock', 'config_kv', 'schema_migrations'];
@@ -192,8 +193,7 @@ function readTableSize(db, name, verdicts) {
 // The caller supplies a transaction on the target and owns both connections.
 function buildLegacySchemaRepairPlan(db, reference, store, tables) {
   const recorded = readVersion(db, reference);
-  const expectedVersion = latestMigrationVersion();
-  if (expectedVersion !== REPAIR_VERSION) refusal('unsupported_repair_version', `This repair supports shipped version ${REPAIR_VERSION} only.`);
+  const expectedVersion = REPAIR_VERSION;
   if (recorded < BigInt(REPAIR_VERSION)) refusal('pending_migration', 'The store has a pending migration.');
   if (recorded > BigInt(REPAIR_VERSION)) refusal('newer_store', 'The store is newer than the supported repair version.');
   const version = Number(recorded);

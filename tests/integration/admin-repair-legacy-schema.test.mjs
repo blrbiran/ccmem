@@ -10,7 +10,10 @@ import test from 'node:test';
 import { acquireDaemonLock, currentOwnerEpoch } from '../../scripts/daemon/lock.mjs';
 import { runSummarizePending } from '../../scripts/daemon/tasks/summarize-pending.mjs';
 import { buildMigrationSchemaReference, describeMigrationSchemas } from '../../scripts/lib/admin/feedback-schema.mjs';
-import { createMigrationBackup, ensureSchema, listMigrationBackups } from '../../scripts/lib/db.mjs';
+import { createMigrationBackup, ensureSchema, latestMigrationVersion, listMigrationBackups } from '../../scripts/lib/db.mjs';
+
+// The repair follows the shipped schema version; the cases are stated relative to it, so a new migration needs no edit.
+const V = latestMigrationVersion();
 import * as repair from '../../scripts/lib/admin/repair-legacy-schema.mjs';
 
 const { parseRepairLegacySchemaArgs, previewLegacySchemaRepair } = repair;
@@ -274,10 +277,10 @@ test('help_and_usage_are_pure', () => {
 test('refuses ambiguous metadata, unreviewed DDL and unsafe dependencies', async (t) => {
   const legacy = { feedback: 'known_legacy', tasks: 'known_legacy' };
   const cases = [
-    ['pending version', 'pending_migration', 'UPDATE schema_meta SET version = 24'],
-    ['future version', 'newer_store', 'UPDATE schema_meta SET version = 26'],
+    ['pending version', 'pending_migration', `UPDATE schema_meta SET version = ${V - 1}`],
+    ['future version', 'newer_store', `UPDATE schema_meta SET version = ${V + 1}`],
     ['missing schema_meta', 'metadata_schema_meta', 'DROP TABLE schema_meta'],
-    ['schema_meta replaced by a view', 'metadata_schema_meta', 'DROP TABLE schema_meta; CREATE VIEW schema_meta AS SELECT 25 AS version, 0 AS applied_at'],
+    ['schema_meta replaced by a view', 'metadata_schema_meta', `DROP TABLE schema_meta; CREATE VIEW schema_meta AS SELECT ${V} AS version, 0 AS applied_at`],
     ['weak schema_meta', 'metadata_schema_meta', 'DROP TABLE schema_meta; CREATE TABLE schema_meta (version INTEGER, applied_at INTEGER NOT NULL); INSERT INTO schema_meta VALUES (25, 0)'],
     ['missing daemon_lock', 'metadata_daemon_lock', 'DROP TABLE daemon_lock'],
     ['daemon_lock replaced by a view', 'metadata_daemon_lock', 'DROP TABLE daemon_lock; CREATE VIEW daemon_lock AS SELECT 1 AS id WHERE 0'],
@@ -287,13 +290,13 @@ test('refuses ambiguous metadata, unreviewed DDL and unsafe dependencies', async
     ['empty schema_meta', 'invalid_schema_meta', 'DELETE FROM schema_meta'],
     ['duplicate schema_meta rows', 'invalid_schema_meta', 'INSERT INTO schema_meta VALUES (24, 0)'],
     ['noninteger schema_meta timestamp', 'invalid_schema_meta', "UPDATE schema_meta SET applied_at = 'bad'"],
-    ['missing v25 entry', 'invalid_migration_ledger', 'DELETE FROM schema_migrations WHERE to_version = 25', legacy],
-    ['duplicate v25 entry', 'invalid_migration_ledger', 'INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) SELECT from_version, to_version, description, applied_at, applied_by FROM schema_migrations WHERE to_version = 25', legacy],
-    ['malformed v25 entry', 'invalid_migration_ledger', "UPDATE schema_migrations SET applied_at = 'bad' WHERE to_version = 25", legacy],
-    ['wrong v25 source', 'invalid_migration_ledger', 'UPDATE schema_migrations SET from_version = 23 WHERE to_version = 25', legacy],
-    ['future ledger destination', 'invalid_migration_ledger', "INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) VALUES (25, 26, 'future', 0, 'manual')", legacy],
-    ['future ledger source with historical destination', 'invalid_migration_ledger', "INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) VALUES (26, 24, 'future source', 0, 'manual')", legacy],
-    ['noninteger ledger source with historical destination', 'invalid_migration_ledger', "INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) VALUES (23.5, 24, 'invalid source', 0, 'manual')", legacy],
+    [`missing v${V} entry`, 'invalid_migration_ledger', `DELETE FROM schema_migrations WHERE to_version = ${V}`, legacy],
+    [`duplicate v${V} entry`, 'invalid_migration_ledger', `INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) SELECT from_version, to_version, description, applied_at, applied_by FROM schema_migrations WHERE to_version = ${V}`, legacy],
+    [`malformed v${V} entry`, 'invalid_migration_ledger', `UPDATE schema_migrations SET applied_at = 'bad' WHERE to_version = ${V}`, legacy],
+    [`wrong v${V} source`, 'invalid_migration_ledger', `UPDATE schema_migrations SET from_version = ${V - 2} WHERE to_version = ${V}`, legacy],
+    ['future ledger destination', 'invalid_migration_ledger', `INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) VALUES (${V}, ${V + 1}, 'future', 0, 'manual')`, legacy],
+    ['future ledger source with historical destination', 'invalid_migration_ledger', `INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) VALUES (${V + 1}, ${V - 1}, 'future source', 0, 'manual')`, legacy],
+    ['noninteger ledger source with historical destination', 'invalid_migration_ledger', `INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) VALUES (${V - 1.5}, ${V - 1}, 'invalid source', 0, 'manual')`, legacy],
     ['missing unselected feedback', 'shape_memory_feedback', 'DROP TABLE memory_feedback', { ...legacy, feedback: 'mismatch' }],
     ['missing tasks', 'shape_tasks', 'DROP TABLE tasks', { ...legacy, tasks: 'mismatch' }],
     ['no-agent feedback', 'shape_memory_feedback', `DROP TABLE memory_feedback; ${LEGACY_FEEDBACK.replace(/  agent .+\n/, '')}`, { ...legacy, feedback: 'mismatch' }],
@@ -357,8 +360,8 @@ test('store resolution requires a regular single-link leaf and resolves only the
     symlinkSync(f.dir, alias);
     const report = preview({ dbPath: path.join(alias, 'global.db') }, ['tasks', 'memory_feedback']);
     assert.equal(report.path, f.dbPath);
-    assert.equal(report.version, 25);
-    assert.equal(report.expectedVersion, 25);
+    assert.equal(report.version, V);
+    assert.equal(report.expectedVersion, V);
     assert.deepEqual(report.tables.map(({ action, rows, sequence }) => [action, rows, sequence]), [
       ['already_current', '0', null], ['already_current', '0', null]
     ]);

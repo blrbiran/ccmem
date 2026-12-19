@@ -243,3 +243,99 @@ that match pay nothing). The rest is rev2's cost.
   `daily-maintenance.mjs`, `vec-backfill.mjs`), so on the tester's table the NULL count grows between a preview and an
   apply; a moved plan id costs one `stale_plan` start without a backup. After the fill those rows read `0`, so
   duration aggregates over old rows drop; I6 accepts this (ruling 2026-12-19).
+
+## 9. Revision 4 (2026-12-19 night, Orca session `d6a1e0c2`, ccmem base `e26c376`; supersedes I2, R3.5's "the index gate … unchanged", and the four index rows of the refusal table in `admin-repair-legacy-schema.test.mjs`)
+
+Human ruling 2026-12-19 night (agent recommendation accepted): a rebuild converges the table's indexes to the shipped
+ones; the two tables are previewed and repaired independently.
+
+### 9.1 Failing observation (tester, 55th round, #752)
+
+The tester's store after rev3: `legacy-schema-repair.json` `planId: refused:indexes_memory_feedback:memory_feedback,tasks`,
+audit `{status:"refused", reason:"indexes_memory_feedback"}`. `memory_feedback` carries `idx_feedback_session`,
+`idx_feedback_outcome` and `idx_feedback_unlocked`; `tasks` carries `idx_tasks_dispatch` next to the shipped
+`uniq_tasks_summarize_session_queued`. All four come from the v0.1/v0.2 design documents (`docs/ccmem-v0.1-spec.md:278`,
+`docs/ccmem-v0.2-spec.md:251-253`); no migration ever created them. The index gate (`isDeepStrictEqual` of the live and
+shipped index lists) refuses both tables, and because the daemon previews both together, `memory_feedback`'s refusal also
+stops `tasks`. `admin diagnose --migrations` does not mention indexes and still says the daemon can rebuild the tables.
+
+### 9.2 Why the gate goes rather than a list growing
+
+An index holds no data. `rebuildTables` already drops the old table (its indexes go with it) and creates exactly the shipped
+indexes, so after any rebuild the table's indexes **are** the shipped ones whatever the live store had. What the exact
+gate adds is only "a person has seen these indexes", which is the same mistake rev1 and rev3 removed for CHECK text and
+column flags. An allowlist of the four names would have to grow with every historical index; preserving extra indexes
+would fix drift in place forever (every later diagnosis and repair would have to tolerate it).
+
+Measured (development store copy, Orca session `d6a1e0c2` scratchpad; 18,047 `tasks` rows; 3 runs × 200 queries):
+without `idx_tasks_dispatch` the daemon's due-task query (`loop.mjs` `WHERE status='queued' AND scheduled_for <= ?
+ORDER BY scheduled_for`) scans and sorts, ~1.2 ms per query; with it a covering-index search, ~0.05 ms; the index is
+~430 KB. The query runs once per daemon wake (30 s or 300 s idle), so the saving is negligible today. Adding the index
+through a migration would make every populated store refuse to start the daemon until a person runs `ccmem admin
+migrate` (`openDb` throws `MigrationRequiredError`; `release use` only reports `migrationPending`). Not worth it alone:
+the index joins the next migration that is needed for another reason. The three `idx_feedback_*` indexes serve no shipped
+query (no reader filters `memory_feedback` by `session_id`, `outcome` or `outcome_locked`), so dropping them costs nothing.
+
+### 9.3 Design
+
+- R4.1 **The index rule, one place.** `feedback-schema.mjs` gains `tableIndexes(db, name)` (moved from the repair) and
+  `indexDifference(live, shipped)` → `{ missing: [name], extra: [name], changed: [name] }` (names only; equality on
+  `unique`, `origin`, `partial` and the normalized `sql`), and `indexBlocker(db, reference, name)` → `null` or
+  `{ reason, message }`. A rebuild is refused before any backup only when:
+  - `unique_index_<table>`: a shipped **unique** index (explicit or from a table constraint) is missing on the live table
+    or differs from the live one of the same name. Its rows may not satisfy it; the `INSERT … SELECT` + `CREATE UNIQUE
+    INDEX` would fail after the backup. (A store at the shipped version ran the migration that creates it, so this is a
+    damaged store, not drift.)
+  - `index_name_<table>`: a shipped index name is taken by an object that does not belong to the table (`CREATE INDEX`
+    would fail after the backup).
+  Every other difference converges: extra indexes (unique or not) are dropped with the old table, missing non-unique
+  shipped indexes are created, a changed non-unique shipped index is replaced.
+- R4.2 **The plan says what changes.** A rebuilt table's `changes` add, from `indexDifference`: `Drop index <n> (not in the
+  shipped schema).`, `Create index <n>.`, `Replace index <n> with the shipped definition.` The live index list stays in the
+  plan contract (`definitions[].indexes`), so the plan id changes when the indexes do.
+- R4.3 **Diagnosis uses the same rule.** With `differences`, every verdict (including `match` and `known_legacy`) carries
+  `indexes: { missing, extra, changed }` (names only, no SQL). The "the daemon can rebuild it at its next start" wording
+  (R3.9) appears exactly when `convergibleLayout` admits the table **and** `indexBlocker` is null; a blocked table's message
+  names the blocker (`a shipped unique index … is missing or changed; back up and ask a maintainer`). A `match` table with
+  index-only drift is not rebuilt (no constraint differs; the difference is performance only) and the diagnosis reports
+  it; the next rebuild for another reason or the next migration converges it.
+- R4.4 **Tables are independent.** `buildLegacySchemaRepairPlan` refuses an **unselected** target only when it is missing
+  (`shape_<table>`, unchanged); its other shape problems belong to its own repair. `autoRepairLegacySchema` previews each
+  non-matching table alone, applies the set whose solo previews passed (one preview of that set for the plan id, one
+  backup, one transaction, as today), and records the others in the same audit row as `refused: [{ table, reason }]`.
+  With nothing admitted it behaves as today (one audit row per distinct refusal key, `refused:<table>:<reason>|…`).
+- R4.5 **Unchanged.** Layout predicate and fills (rev3), ledger gate, sequence checks, owner-admitted lock, marker,
+  `rehearse: false` in the daemon, backup pruning, verification (it re-plans the rebuilt store, whose indexes now equal the
+  shipped ones, and compares every preserved object outside the rebuilt tables).
+
+### 9.4 Invariants (I2 replaced)
+
+- I2'. A rebuild happens only when the column layout is convergible and `indexBlocker` is null; afterwards the table's
+  indexes equal the shipped ones.
+- I8. One table's refusal never prevents the other table's repair at daemon start.
+- I9. The diagnosis says the daemon can rebuild a table exactly when the repair's two table gates admit it (same functions).
+
+### 9.5 Tests (each names the mutation it catches)
+
+- T12 the tester's store (design-doc `memory_feedback` + its three `idx_feedback_*`, legacy-flag `tasks` with NULLs +
+  `idx_tasks_dispatch`): the daemon start applies both; afterwards each table's index list equals the shipped one, the
+  fills are recorded, a `summarize_pending` judgment inserts. Mutation: restore the deep-equal index gate (refuses
+  `indexes_memory_feedback`).
+- T13 refusal rows: a missing shipped unique index and a changed unique predicate refuse `unique_index_tasks`; the shipped
+  unique name created on `memories` refuses `unique_index_tasks` (it is missing on `tasks`); a free shipped name taken by
+  another table's index is covered by a test-only reference with a non-unique shipped index → `index_name_tasks`. No
+  backup is written in any. Mutation: drop the unique check (the apply fails after a backup / a duplicate row survives).
+- T14 an extra non-unique index and an extra unique index on a legacy `tasks` plan a rebuild whose `changes` say `Drop
+  index …`; afterwards the index is gone. Mutation: preserve extra indexes in `rebuildTables`.
+- T15 diagnosis on the T12 store: both verdicts list the extra index names, no `sql`, and carry the daemon wording; on the
+  T13 store the `tasks` verdict names the unique blocker and does not. Mutation: the diagnosis keeps its own condition
+  (`convergibleLayout` only).
+- T16 independence: `memory_feedback` with an extra column (refused `layout_memory_feedback`) and a legacy `tasks`: the
+  daemon start repairs `tasks`, leaves `memory_feedback` byte-identical, and the audit row has `status: applied`,
+  `tables: ["tasks"]`, `refused: [{table: "memory_feedback", reason: "layout_memory_feedback"}]`; the next start writes one
+  `refused` row and the one after writes none. Mutation: preview both tables together (nothing applies).
+
+### 9.6 Cost
+
+One extra read-only preview per non-matching table at a daemon start that has something to repair (stores that match pay
+nothing, I1). Index creation after a rebuild is the existing cost.

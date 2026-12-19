@@ -170,11 +170,11 @@ test('#635 diagnoses a hand-built feedback CHECK without changing the current DE
   // Independent review disposition §9.3 keeps only this observed shape in the catalogue; the ruling permitting this
   // narrower assertion (Orca session `1c853cf1`) covers the prior `mismatch` expectation's status wording only.
   assert.equal(report.memory_feedback_schema.status, 'known_legacy');
-  assert.match(report.memory_feedback_schema.message, /injection_source CHECK.*summarize_pending.*migrate.*maintainer/is);
+  assert.match(report.memory_feedback_schema.message, /injection_source CHECK.*summarize_pending.*migrate.*daemon can rebuild.*--dry-run/is);
   assert.equal(report.tasks_schema.status, 'match');
   const text = diagnoseText();
   assert.equal(text.status, 1);
-  assert.match(text.stdout, /^ccmem: memory_feedback .*injection_source CHECK.*refuses summarize_pending judgment writes.*maintainer/m);
+  assert.match(text.stdout, /^ccmem: memory_feedback .*injection_source CHECK.*refuses summarize_pending judgment writes.*daemon can rebuild.*--dry-run/m);
 });
 
 test('#635 a migrated feedback table matches, but changing only a CHECK literal’s case is drift', () => {
@@ -243,10 +243,10 @@ test('#661 a legacy tasks status CHECK alone is named and makes the command nonz
   assert.deepEqual(report.memory_feedback_schema, { status: 'match' });
   assert.equal(report.tasks_schema.status, 'known_legacy');
   assert.match(report.tasks_schema.message,
-    /status CHECK.*'skipped'.*'failed'.*error_excerpt.*migrate.*maintainer/is);
+    /status CHECK.*'skipped'.*'failed'.*error_excerpt.*migrate.*daemon can rebuild.*--dry-run/is);
   const text = diagnoseText();
   assert.equal(text.status, 1);
-  assert.match(text.stdout, /^ccmem: tasks .*status CHECK.*'skipped'.*'failed'.*error_excerpt.*maintainer/m);
+  assert.match(text.stdout, /^ccmem: tasks .*status CHECK.*'skipped'.*'failed'.*error_excerpt.*daemon can rebuild.*--dry-run/m);
 });
 
 test('#635/#661 exact catalogue equality keeps near misses unknown', () => {

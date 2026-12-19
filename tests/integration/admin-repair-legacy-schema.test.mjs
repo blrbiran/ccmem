@@ -301,7 +301,10 @@ test('refuses ambiguous metadata, unreviewed DDL and unsafe dependencies', async
     ['missing tasks', 'shape_tasks', 'DROP TABLE tasks', { ...legacy, tasks: 'mismatch' }],
     ['no-agent feedback', 'shape_memory_feedback', `DROP TABLE memory_feedback; ${LEGACY_FEEDBACK.replace(/  agent .+\n/, '')}`, { ...legacy, feedback: 'mismatch' }],
     ['NBSP in a feedback column name', 'shape_memory_feedback', `DROP TABLE memory_feedback; ${LEGACY_FEEDBACK.replace('evidence TEXT', 'evidence TEXT')}`, { ...legacy, feedback: 'mismatch' }],
-    ['nullable attempts', 'shape_tasks', `DROP TABLE tasks; ${LEGACY_TASKS.replace('attempts INTEGER NOT NULL', 'attempts INTEGER')}`, { ...legacy, tasks: 'mismatch' }],
+    // Rev3 R3.12: a nullable attempts column now converges (auto-schema-repair.test.mjs T6/T7); a retyped or reordered
+    // column is still refused by the layout gate (T9).
+    ['retyped attempts', 'shape_tasks', `DROP TABLE tasks; ${LEGACY_TASKS.replace('attempts INTEGER NOT NULL', 'attempts TEXT NOT NULL')}`, { ...legacy, tasks: 'mismatch' }],
+    ['reordered tasks columns', 'shape_tasks', `DROP TABLE tasks; ${LEGACY_TASKS.replace('  attempts INTEGER NOT NULL DEFAULT 0,\n', '').replace('  error_excerpt TEXT,', '  error_excerpt TEXT,\n  attempts INTEGER NOT NULL DEFAULT 0,')}`, { ...legacy, tasks: 'mismatch' }],
     ['missing index', 'indexes_tasks', `DROP INDEX ${TASK_INDEX}`, legacy],
     ['extra index', 'indexes_tasks', 'CREATE INDEX tasks_extra ON tasks(status)', legacy],
     ['changed expression index predicate', 'indexes_tasks', `DROP INDEX ${TASK_INDEX}; CREATE UNIQUE INDEX ${TASK_INDEX} ON tasks(json_extract(payload, '$.session_id')) WHERE type = 'summarize_pending' AND status IN ('queued', 'running')`, legacy],
@@ -528,7 +531,12 @@ function observeWriter(observe, configure = () => {}) {
     configure(db);
     return {
       exec: (sql) => observe(db, sql, () => db.exec(sql), uri),
-      prepare: db.prepare.bind(db),
+      // Rev3: the rebuild's INSERT binds fill values, so it is a prepared statement; observe its run like an exec.
+      prepare: (sql) => {
+        const statement = db.prepare(sql);
+        if (!/^INSERT INTO main\./.test(sql)) return statement;
+        return { run: (...args) => observe(db, sql, () => statement.run(...args), uri) };
+      },
       close: db.close.bind(db)
     };
   };

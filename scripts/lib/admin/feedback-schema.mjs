@@ -88,15 +88,37 @@ const KNOWN_LEGACY_SHAPES = {
   tasks: [normalizeSchemaSql(SHIPPED_TASKS_WITH_STATUS_CHECK)]
 };
 
+// Spec rev3 R3.9 / N4: a registered legacy text has the shipped layout, so the daemon can rebuild it at its next start.
+const DAEMON_REBUILDS = (table) => `the ccmem daemon can rebuild ${table} to the shipped definition at its next start (backup `
+  + `first); \`ccmem admin repair-legacy-schema --table ${table} --dry-run\` shows whether it will.`;
 const LEGACY_MESSAGES = {
   memory_feedback: 'memory_feedback matches the v0.2 design document\'s definition: its injection_source CHECK admits '
     + 'only \'user_prompt_submit\' and \'session_start\', so it refuses summarize_pending judgment writes. '
-    + '`ccmem admin migrate` leaves that CHECK in place. Back up the database and ask a ccmem maintainer to help.',
+    + '`ccmem admin migrate` leaves that CHECK in place; ' + DAEMON_REBUILDS('memory_feedback'),
   tasks: 'tasks uses the legacy status CHECK on the shipped column layout. The status CHECK admits only \'queued\', '
     + '\'running\', \'success\', \'failed\' and \'superseded\'. A summarize task that should settle \'skipped\' is '
-    + 'recorded \'failed\', with the reason kept in error_excerpt. `ccmem admin migrate` leaves that CHECK in place. '
-    + 'Back up the database and ask a ccmem maintainer to help.'
+    + 'recorded \'failed\', with the reason kept in error_excerpt. `ccmem admin migrate` leaves that CHECK in place; '
+    + DAEMON_REBUILDS('tasks')
 };
+
+/** The table's writable layout: its `pragma_table_list` row and its `pragma_table_xinfo` columns. */
+export function tableLayout(db, name) {
+  return {
+    table: db.prepare("SELECT type, ncol, wr, strict FROM pragma_table_list(?) WHERE schema = 'main' AND name = ?")
+      .get(name, name),
+    columns: db.prepare("SELECT * FROM pragma_table_xinfo(?, 'main') ORDER BY cid").all(name)
+  };
+}
+
+// Spec 2026-12-19-daemon-schema-repair-design.md rev3 R3.1/R3.8/R3.10: the facts a rebuild must not change are the table
+// kind (ncol, WITHOUT ROWID, STRICT) and, per position, each column's name, exact declared type, primary key and
+// hidden-ness. NOT NULL and DEFAULT are constraints and converge. The repair's gates and the diagnosis both ask this.
+const LAYOUT_FIELDS = ['cid', 'name', 'type', 'pk', 'hidden'];
+export function convergibleLayout(live, shipped) {
+  if (!live?.table || !shipped?.table || !isDeepStrictEqual(live.table, shipped.table)) return false;
+  if (live.columns.length !== shipped.columns.length) return false;
+  return live.columns.every((column, index) => LAYOUT_FIELDS.every((field) => column[field] === shipped.columns[index][field]));
+}
 
 function tableDefinition(db, table) {
   return db.prepare("SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = ?").get(table)?.sql || null;
@@ -149,13 +171,11 @@ function describeShape(db, table, reference, differences) {
   const difference = schemaDifference(db, reference, table, actualSql === null);
   // Spec 2026-12-19-daemon-schema-repair-design.md rev2 R2.9: the shipped columns with other constraints is what the
   // daemon repairs at start (its index and ledger gates permitting); anything else still needs a person.
-  const columnsMatch = actual != null && difference.missingColumns.length === 0 && difference.changedColumns.length === 0
-    && difference.extraColumnCount === 0;
+  const columnsMatch = actual != null && convergibleLayout(tableLayout(db, table), tableLayout(reference, table));
   const verdict = {
     status: 'mismatch',
     message: columnsMatch
-      ? `${table} has the shipped columns but other constraints; the ccmem daemon rebuilds it to the shipped definition `
-        + 'at its next start (backup first), or run `ccmem admin repair-legacy-schema` to preview it.'
+      ? `${table} has the shipped columns but other constraints; ${DAEMON_REBUILDS(table)}`
       : `${table} ${problem} compared with the shipped migrations; it is not a known legacy shape. `
         + 'Back up the database and ask a ccmem maintainer to help repair it.'
   };

@@ -5,21 +5,17 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { createMigrationBackup, DB_BUSY_TIMEOUT_MS, fileHash, FTS_TRIGGER_SQL, latestMigrationVersion } from '../db.mjs';
-import { buildMigrationSchemaReference, describeMigrationSchemas, normalizeSchemaSql } from './feedback-schema.mjs';
+import { buildMigrationSchemaReference, convergibleLayout, describeMigrationSchemas, normalizeSchemaSql, tableLayout } from './feedback-schema.mjs';
 import { matchesDaemonCredential, readDaemonLock } from '../../daemon/lock.mjs';
 
 // The shipped schema version: the repair rebuilds the two tables from the shipped migrations' own reference schema, so it
 // follows the latest migration instead of a constant every new migration had to bump (it refused every repair until then).
 const REPAIR_VERSION = latestMigrationVersion();
-const PLAN_REVISION = 'v1';
+const PLAN_REVISION = 'v2';
 const TARGETS = ['memory_feedback', 'tasks'];
 const METADATA = ['schema_meta', 'daemon_lock', 'config_kv', 'schema_migrations'];
-const CHECK_CHANGES = {
-  memory_feedback: ['Remove the legacy injection_source and outcome CHECKs, allowing summarize_pending judgments. Keep the shipped agent CHECK.'],
-  tasks: ['Remove the legacy status CHECK, allowing future tasks to settle as skipped.']
-};
-// Spec 2026-12-19-daemon-schema-repair-design.md §2.1: an unregistered definition with the shipped columns and indexes.
-const CONSTRAINT_CHANGE = 'Replace the table definition with the shipped one (same columns and indexes; its constraints differ).';
+// Spec 2026-12-19-daemon-schema-repair-design.md rev3 R3.4: what a rebuild changes is derived from the two definitions.
+const DEFINITION_CHANGE = 'Replace the table definition with the shipped one (same columns and indexes; its constraints differ).';
 
 function usage(message) {
   throw Object.assign(new Error(message), { exitCode: 64 });
@@ -90,12 +86,52 @@ function tableSql(db, name) {
     .get(name, name)?.sql;
 }
 
-function tableLayout(db, name) {
-  return {
-    table: db.prepare("SELECT type, ncol, wr, strict FROM pragma_table_list(?) WHERE schema = 'main' AND name = ?")
-      .get(name, name),
-    columns: db.prepare("SELECT * FROM pragma_table_xinfo(?, 'main') ORDER BY cid").all(name)
-  };
+// Rev3 R3.7: a default is filled only when it is a constant literal; anything else (CURRENT_TIMESTAMP, an expression)
+// could evaluate differently in the INSERT and in the verification.
+const LITERAL_DEFAULT = /^(?:[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|'(?:[^']|'')*'|NULL)$/i;
+
+// node:sqlite binds a JS number as REAL; an integer default must be bound as a BigInt to be stored and compared as INTEGER.
+function fillValue({ value, type }) {
+  return type === 'integer' ? BigInt(value) : value;
+}
+
+function describeColumnChanges(live, shipped) {
+  const changes = [];
+  shipped.columns.forEach((column, index) => {
+    const observed = live.columns[index];
+    if (observed.notnull !== column.notnull) changes.push(`Make ${column.name} ${column.notnull ? 'NOT NULL' : 'nullable'}.`);
+    if (observed.dflt_value !== column.dflt_value) {
+      changes.push(`Set ${column.name}'s default to ${column.dflt_value ?? 'none'} (was ${observed.dflt_value ?? 'none'}).`);
+    }
+  });
+  return changes;
+}
+
+// Rev3 R3.2/R3.7: for each column the shipped schema makes NOT NULL while the live one is nullable, count the live NULLs.
+// They take the shipped default, evaluated once on the reference as a bound value, or the plan refuses before any backup.
+function planFills(db, reference, name, live, shipped, verdicts) {
+  const fills = [];
+  shipped.columns.forEach((column, index) => {
+    if (!column.notnull || live.columns[index].notnull) return;
+    const quoted = `"${column.name.replaceAll('"', '""')}"`;
+    const count = db.prepare(`SELECT count(*) AS rows FROM main.${name} WHERE ${quoted} IS NULL`);
+    count.setReadBigInts(true);
+    const rows = count.get().rows;
+    if (rows === 0n) return;
+    if (column.dflt_value == null) {
+      refusal(`null_${name}_${column.name}`, `${name}.${column.name} has NULL rows and the shipped column is NOT NULL without a default.`, verdicts);
+    }
+    if (!LITERAL_DEFAULT.test(column.dflt_value)) {
+      refusal(`fill_${name}_${column.name}`, `The shipped default of ${name}.${column.name} is not a constant literal.`, verdicts);
+    }
+    const value = reference.prepare(`SELECT ${column.dflt_value} AS value, typeof(${column.dflt_value}) AS type,
+      typeof(CAST(${column.dflt_value} AS ${column.type || 'BLOB'})) AS stored`).get();
+    if (value.value === null || value.type !== value.stored) {
+      refusal(`fill_${name}_${column.name}`, `The shipped default of ${name}.${column.name} is not stored as its own type.`, verdicts);
+    }
+    fills.push({ column: column.name, rows: rows.toString(), value: value.value, type: value.type });
+  });
+  return fills;
 }
 
 function readVersion(db, reference) {
@@ -212,7 +248,7 @@ function buildLegacySchemaRepairPlan(db, reference, store, tables) {
   for (const name of TARGETS) {
     const verdict = verdicts[`${name}_schema`];
     const constraintsOnly = verdict.status === 'mismatch' && tableSql(db, name)
-      && isDeepStrictEqual(tableLayout(db, name), tableLayout(reference, name));
+      && convergibleLayout(tableLayout(db, name), tableLayout(reference, name));
     if (verdict.status !== 'match' && verdict.status !== 'known_legacy' && !constraintsOnly) {
       refusal(`shape_${name}`, verdict.message, verdicts);
     }
@@ -227,8 +263,9 @@ function buildLegacySchemaRepairPlan(db, reference, store, tables) {
     const before = tableSql(db, name);
     const sql = tableSql(reference, name);
     const layout = tableLayout(reference, name);
-    if (!isDeepStrictEqual(tableLayout(db, name), layout)) {
-      refusal(`layout_${name}`, `${name} does not have the shipped writable column layout.`, verdicts);
+    const liveLayout = tableLayout(db, name);
+    if (!convergibleLayout(liveLayout, layout)) {
+      refusal(`layout_${name}`, `${name} does not have the shipped column names, order, types and table kind.`, verdicts);
     }
     // The layout and index gates cannot see column COLLATE, conflict clauses or AUTOINCREMENT; the rebuild converges them
     // to the shipped definition, and the rows and sqlite_sequence are verified against the snapshot (rev2 R2.4).
@@ -240,18 +277,20 @@ function buildLegacySchemaRepairPlan(db, reference, store, tables) {
     const size = readTableSize(db, name, verdicts);
     const status = verdicts[`${name}_schema`].status;
     const requiresRebuild = status !== 'match';
+    const fills = requiresRebuild ? planFills(db, reference, name, liveLayout, layout, verdicts) : [];
     if (requiresRebuild) {
-      rebuild.push({ name, sql, columns: layout.columns.map((column) => column.name), indexes: indexes.map(({ name, sql }) => ({ name, sql })) });
+      rebuild.push({ name, sql, columns: layout.columns.map((column) => column.name), indexes: indexes.map(({ name, sql }) => ({ name, sql })), fills });
     }
     selected.push({
-      name, action: requiresRebuild ? 'rebuild' : 'already_current', ...size,
-      changes: !requiresRebuild ? [] : status === 'known_legacy' ? [...CHECK_CHANGES[name]] : [CONSTRAINT_CHANGE],
+      name, action: requiresRebuild ? 'rebuild' : 'already_current', ...size, fills,
+      changes: !requiresRebuild ? [] : [DEFINITION_CHANGE, ...describeColumnChanges(liveLayout, layout),
+        ...fills.map(({ column, rows, value }) => `Fill ${rows} NULL ${column} rows with the shipped default ${JSON.stringify(value)}.`)],
       dependencies: {
         indexes: checkedIndexes.map(({ name, unique, origin, partial }) => ({ name, unique, origin, partial })),
         triggers: triggers.map(({ name }) => name), views: [], foreignKeys: []
       }
     });
-    definitions.push({ name, before: normalizeSchemaSql(before), after: normalizeSchemaSql(sql), indexes: checkedIndexes, ...size });
+    definitions.push({ name, before: normalizeSchemaSql(before), after: normalizeSchemaSql(sql), indexes: checkedIndexes, ...size, fills });
   }
   // SQL orders variable inventories by binary names and the caller sorts the explicit selection.
   const contract = {
@@ -352,10 +391,19 @@ function exactValue(column) {
   return `CASE WHEN typeof(${column}) IN ('text', 'blob') THEN CAST(${column} AS BLOB) ELSE ${column} END`;
 }
 
-function checkSelectedRows(db, { name, columns }) {
+// Rev3 R3.3/R3.6: after a rebuild a planned fill column is expected to read coalesce(snapshot value, the bound default);
+// every other column, and every column before the rebuild, is compared byte-exact.
+function checkSelectedRows(db, { name, columns }, fills = []) {
+  const params = {};
   const different = columns.map((name) => {
     const column = quoteIdentifier(name);
-    return `typeof(a.${column}) <> typeof(b.${column}) OR ${exactValue(`a.${column}`)} IS NOT ${exactValue(`b.${column}`)}`;
+    const fill = fills.findIndex((entry) => entry.column === name);
+    let expected = `b.${column}`;
+    if (fill !== -1) {
+      params[`fill${fill}`] = fillValue(fills[fill]);
+      expected = `coalesce(b.${column}, $fill${fill})`;
+    }
+    return `typeof(a.${column}) <> typeof(${expected}) OR ${exactValue(`a.${column}`)} IS NOT ${exactValue(expected)}`;
   }).join(' OR ');
   if (db.prepare(`
     SELECT 1 FROM main.${name} AS a LEFT JOIN repair_source.${name} AS b ON b.id = a.id
@@ -363,7 +411,7 @@ function checkSelectedRows(db, { name, columns }) {
     UNION ALL
     SELECT 1 FROM repair_source.${name} AS b WHERE NOT EXISTS (SELECT 1 FROM main.${name} AS a WHERE a.id = b.id)
     LIMIT 1
-  `).get()) throw new Error(`Rows in ${name} differ from the starting snapshot.`);
+  `).get(params)) throw new Error(`Rows in ${name} differ from the starting snapshot.`);
 }
 
 function sqliteSchema(db, schema) {
@@ -408,7 +456,7 @@ function checkInventory(db, reference, selected, rebuilt = []) {
   if (!isDeepStrictEqual(main.filter(isPreserved).filter((object) => !statsCreated(object)), saved.filter(isPreserved))) {
     throw new Error('Preserved schema definitions differ from the starting snapshot.');
   }
-  for (const entry of selected) checkSelectedRows(db, entry);
+  for (const entry of selected) checkSelectedRows(db, entry, rebuilt.find(({ name }) => name === entry.name)?.fills);
   checkMultiset(db, 'sqlite_sequence', ['name', 'seq']);
   for (const name of METADATA) {
     checkMultiset(db, name, tableLayout(reference, name).columns.map((column) => column.name));
@@ -429,11 +477,18 @@ function checkIntegrity(db, schema) {
 
 function rebuildTables(db, rebuild) {
   const stats = sqliteSchema(db, 'repair_source');
-  for (const { name, sql, columns, indexes } of rebuild) {
+  for (const { name, sql, columns, indexes, fills = [] } of rebuild) {
     const columnList = columns.map(quoteIdentifier).join(', ');
+    const params = {};
+    const selectList = columns.map((column) => {
+      const fill = fills.findIndex((entry) => entry.column === column);
+      if (fill === -1) return quoteIdentifier(column);
+      params[`fill${fill}`] = fillValue(fills[fill]);
+      return `coalesce(${quoteIdentifier(column)}, $fill${fill})`;
+    }).join(', ');
     db.exec(`DROP TABLE main.${name}`);
     db.exec(sql);
-    db.exec(`INSERT INTO main.${name} (${columnList}) SELECT ${columnList} FROM repair_source.${name}`);
+    db.prepare(`INSERT INTO main.${name} (${columnList}) SELECT ${selectList} FROM repair_source.${name}`).run(params);
     for (const index of indexes) db.exec(index.sql);
     db.prepare('DELETE FROM main.sqlite_sequence WHERE name = ?').run(name);
     db.prepare('INSERT INTO main.sqlite_sequence (name, seq) SELECT name, seq FROM repair_source.sqlite_sequence WHERE name = ?').run(name);

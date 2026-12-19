@@ -69,7 +69,9 @@ export function autoRepairLegacySchema(db, { dbPath, owner, dataRoot = getDataRo
     if (result.status === 'applied' || result.status === 'no_change') rmSync(marker, { force: true });
     return record({
       status: result.status, tables, ...(result.reason ? { reason: result.reason } : {}), ...(result.error ? { error: result.error } : {}),
-      ...(result.phase ? { phase: result.phase } : {}), backup: result.backup?.path ?? null
+      ...(result.phase ? { phase: result.phase } : {}), backup: result.backup?.path ?? null,
+      // Rev3 R3.4: which NULLs took the shipped default, per table and column.
+      fills: (result.tables ?? []).flatMap(({ name, fills = [] }) => fills.map((fill) => ({ table: name, ...fill })))
     });
   } catch (error) {
     return record({ status: 'error', error: String(error?.message ?? error).slice(0, 300), ...(planId ? { planId } : {}) });

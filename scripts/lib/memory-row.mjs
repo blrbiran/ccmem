@@ -11,7 +11,13 @@ export function writeMemoryRow(db, row) {
       $scope, $project_key, $type, $content, $temporal_type, $expires_at, $expire_reason,
       $summary_meta, $embedding, $embedding_sig, $pinned, $source, $trust_score,
       $consolidation_depth, $parent_ids, $status, $tags, $decay_status, $quarantined_at,
-      $last_touched_at, $origin_agent, $session_id, $transcript_path, $created_at, $updated_at
+      $last_touched_at, coalesce($origin_agent, (
+        -- Tester #576: a memory derived from others carries the agent its parents agree on; parents that disagree, or
+        -- any parent without one, leave it NULL. One rule, here, for every parentIds caller (synthesis, resurrect).
+        SELECT CASE WHEN count(*) > 0 AND count(origin_agent) = count(*) AND count(DISTINCT origin_agent) = 1
+          THEN max(origin_agent) END
+        FROM memories WHERE id IN (SELECT value FROM json_each($parent_ids))
+      )), $session_id, $transcript_path, $created_at, $updated_at
     )`).run(row);
   } catch (error) {
     error.ccmemInsertFailure = true;

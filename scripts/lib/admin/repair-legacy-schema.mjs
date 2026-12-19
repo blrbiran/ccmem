@@ -5,7 +5,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { createMigrationBackup, DB_BUSY_TIMEOUT_MS, fileHash, FTS_TRIGGER_SQL, latestMigrationVersion } from '../db.mjs';
-import { buildMigrationSchemaReference, convergibleLayout, describeMigrationSchemas, normalizeSchemaSql, tableLayout } from './feedback-schema.mjs';
+import {
+  buildMigrationSchemaReference, convergibleLayout, describeMigrationSchemas, indexBlocker, indexDifference, indexDifferenceIsEmpty,
+  normalizedIndexes, normalizeSchemaSql, tableIndexes, tableLayout
+} from './feedback-schema.mjs';
 import { matchesDaemonCredential, readDaemonLock } from '../../daemon/lock.mjs';
 
 // The shipped schema version: the repair rebuilds the two tables from the shipped migrations' own reference schema, so it
@@ -15,7 +18,7 @@ const PLAN_REVISION = 'v2';
 const TARGETS = ['memory_feedback', 'tasks'];
 const METADATA = ['schema_meta', 'daemon_lock', 'config_kv', 'schema_migrations'];
 // Spec 2026-12-19-daemon-schema-repair-design.md rev3 R3.4: what a rebuild changes is derived from the two definitions.
-const DEFINITION_CHANGE = 'Replace the table definition with the shipped one (same columns and indexes; its constraints differ).';
+const DEFINITION_CHANGE = 'Replace the table definition with the shipped one (same columns; its constraints differ).';
 
 function usage(message) {
   throw Object.assign(new Error(message), { exitCode: 64 });
@@ -166,19 +169,6 @@ function hasValidMigrationLedger(db) {
   return entries.length === 1 && entries[0].valid === 1;
 }
 
-function tableIndexes(db, name) {
-  return db.prepare(`
-    SELECT i.name, i."unique", i.origin, i.partial, s.type, s.tbl_name, s.sql
-    FROM pragma_index_list(?, 'main') AS i
-    LEFT JOIN main.sqlite_schema AS s ON s.name = i.name AND s.type = 'index'
-    ORDER BY i.name COLLATE BINARY
-  `).all(name);
-}
-
-function normalizedIndexes(indexes) {
-  return indexes.map((index) => ({ ...index, sql: index.sql == null ? index.sql : normalizeSchemaSql(index.sql) }));
-}
-
 function inspectViewsAndTriggers(db, verdicts) {
   const objects = db.prepare(`
     SELECT type, name, tbl_name, sql FROM main.sqlite_schema
@@ -242,14 +232,16 @@ function buildLegacySchemaRepairPlan(db, reference, store, tables) {
   if (!validLedger) {
     refusal('invalid_migration_ledger', `Expected one valid ${REPAIR_VERSION - 1}→${REPAIR_VERSION} migration entry and no later or ambiguous entry.`, verdicts);
   }
-  // Spec 2026-12-19-daemon-schema-repair-design.md §2.1 / rev2 R2.4: an unregistered definition with the shipped column
-  // layout is constraint-only drift, repairable when the index gate below holds; any other target shape (missing, other
-  // columns), selected or not, is still refused by name.
+  // Spec §2.1 / rev2 R2.4 / rev4 R4.4: an unregistered definition with the shipped column layout is constraint-only drift,
+  // repairable when the index rule below holds; a selected target of any other shape is refused by name. An unselected
+  // target is refused only when it is missing (a store without it is not a ccmem store); its other problems belong to its
+  // own repair, so one table never blocks the other's.
   for (const name of TARGETS) {
     const verdict = verdicts[`${name}_schema`];
-    const constraintsOnly = verdict.status === 'mismatch' && tableSql(db, name)
+    const present = Boolean(tableSql(db, name));
+    const constraintsOnly = verdict.status === 'mismatch' && present
       && convergibleLayout(tableLayout(db, name), tableLayout(reference, name));
-    if (verdict.status !== 'match' && verdict.status !== 'known_legacy' && !constraintsOnly) {
+    if (!tables.includes(name) ? !present : verdict.status !== 'match' && verdict.status !== 'known_legacy' && !constraintsOnly) {
       refusal(`shape_${name}`, verdict.message, verdicts);
     }
   }
@@ -267,13 +259,15 @@ function buildLegacySchemaRepairPlan(db, reference, store, tables) {
     if (!convergibleLayout(liveLayout, layout)) {
       refusal(`layout_${name}`, `${name} does not have the shipped column names, order, types and table kind.`, verdicts);
     }
-    // The layout and index gates cannot see column COLLATE, conflict clauses or AUTOINCREMENT; the rebuild converges them
-    // to the shipped definition, and the rows and sqlite_sequence are verified against the snapshot (rev2 R2.4).
+    // The layout gate cannot see column COLLATE, conflict clauses or AUTOINCREMENT; the rebuild converges them to the
+    // shipped definition, and the rows and sqlite_sequence are verified against the snapshot (rev2 R2.4). Rev4 R4.1: the
+    // rebuild also converges the indexes (the old ones go with the old table, the shipped ones are created), refused only
+    // by the shared index rule.
     const indexes = tableIndexes(reference, name);
     const checkedIndexes = normalizedIndexes(tableIndexes(db, name));
-    if (!isDeepStrictEqual(checkedIndexes, normalizedIndexes(indexes))) {
-      refusal(`indexes_${name}`, `${name} does not have the shipped index definitions and flags.`, verdicts);
-    }
+    const blocker = indexBlocker(db, reference, name);
+    if (blocker) refusal(blocker.reason, blocker.message, verdicts);
+    const indexChanges = indexDifference(checkedIndexes, indexes);
     const size = readTableSize(db, name, verdicts);
     const status = verdicts[`${name}_schema`].status;
     const requiresRebuild = status !== 'match';
@@ -284,7 +278,10 @@ function buildLegacySchemaRepairPlan(db, reference, store, tables) {
     selected.push({
       name, action: requiresRebuild ? 'rebuild' : 'already_current', ...size, fills,
       changes: !requiresRebuild ? [] : [DEFINITION_CHANGE, ...describeColumnChanges(liveLayout, layout),
-        ...fills.map(({ column, rows, value }) => `Fill ${rows} NULL ${column} rows with the shipped default ${JSON.stringify(value)}.`)],
+        ...fills.map(({ column, rows, value }) => `Fill ${rows} NULL ${column} rows with the shipped default ${JSON.stringify(value)}.`),
+        ...indexChanges.extra.map((index) => `Drop index ${index} (not in the shipped schema).`),
+        ...indexChanges.missing.map((index) => `Create index ${index}.`),
+        ...indexChanges.changed.map((index) => `Replace index ${index} with the shipped definition.`)],
       dependencies: {
         indexes: checkedIndexes.map(({ name, unique, origin, partial }) => ({ name, unique, origin, partial })),
         triggers: triggers.map(({ name }) => name), views: [], foreignKeys: []
@@ -489,7 +486,8 @@ function rebuildTables(db, rebuild) {
     db.exec(`DROP TABLE main.${name}`);
     db.exec(sql);
     db.prepare(`INSERT INTO main.${name} (${columnList}) SELECT ${selectList} FROM repair_source.${name}`).run(params);
-    for (const index of indexes) db.exec(index.sql);
+    // Rev4 R4.7: a table constraint's index (no SQL) comes with the table definition.
+    for (const index of indexes) if (index.sql != null) db.exec(index.sql);
     db.prepare('DELETE FROM main.sqlite_sequence WHERE name = ?').run(name);
     db.prepare('INSERT INTO main.sqlite_sequence (name, seq) SELECT name, seq FROM repair_source.sqlite_sequence WHERE name = ?').run(name);
     if (Object.keys(PLANNER_STATS).some((table) => stats.some((object) => object.name === table)
@@ -502,6 +500,12 @@ function rebuildTables(db, rebuild) {
 function verifyRebuild(db, reference, store, selected, plan) {
   const { report, rebuild } = buildLegacySchemaRepairPlan(db, reference, store, selected.map(({ name }) => name));
   if (rebuild.length) throw new Error('A selected table still has a legacy schema.');
+  // Rev4 R4.6: the re-plan sees `match`, so the index rule is checked here: a rebuilt table has exactly the shipped indexes.
+  for (const { name } of plan.rebuild) {
+    if (!indexDifferenceIsEmpty(indexDifference(tableIndexes(db, name), tableIndexes(reference, name)))) {
+      throw new Error(`${name}'s indexes differ from the shipped ones after the rebuild.`);
+    }
+  }
   checkInventory(db, reference, selected, plan.rebuild);
   checkIntegrity(db, 'main');
   return Object.fromEntries(TARGETS.map((name) => [`${name}_schema`, report[`${name}_schema`]]));

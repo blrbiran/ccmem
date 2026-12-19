@@ -94,11 +94,10 @@ const DAEMON_REBUILDS = (table) => `the ccmem daemon can rebuild ${table} to the
 const LEGACY_MESSAGES = {
   memory_feedback: 'memory_feedback matches the v0.2 design document\'s definition: its injection_source CHECK admits '
     + 'only \'user_prompt_submit\' and \'session_start\', so it refuses summarize_pending judgment writes. '
-    + '`ccmem admin migrate` leaves that CHECK in place; ' + DAEMON_REBUILDS('memory_feedback'),
+    + '`ccmem admin migrate` leaves that CHECK in place; ',
   tasks: 'tasks uses the legacy status CHECK on the shipped column layout. The status CHECK admits only \'queued\', '
     + '\'running\', \'success\', \'failed\' and \'superseded\'. A summarize task that should settle \'skipped\' is '
     + 'recorded \'failed\', with the reason kept in error_excerpt. `ccmem admin migrate` leaves that CHECK in place; '
-    + DAEMON_REBUILDS('tasks')
 };
 
 /** The table's writable layout: its `pragma_table_list` row and its `pragma_table_xinfo` columns. */
@@ -121,6 +120,62 @@ export function convergibleLayout(live, shipped) {
   if (!live?.table || !shipped?.table || !isDeepStrictEqual(live.table, shipped.table)) return false;
   if (live.columns.length !== shipped.columns.length) return false;
   return live.columns.every((column, index) => LAYOUT_FIELDS.every((field) => column[field] === shipped.columns[index][field]));
+}
+
+/** A table's indexes as `pragma_index_list` sees them, with their stored SQL (null for a table constraint's index). */
+export function tableIndexes(db, name) {
+  return db.prepare(`
+    SELECT i.name, i."unique", i.origin, i.partial, s.type, s.tbl_name, s.sql
+    FROM pragma_index_list(?, 'main') AS i
+    LEFT JOIN main.sqlite_schema AS s ON s.name = i.name AND s.type = 'index'
+    ORDER BY i.name COLLATE BINARY
+  `).all(name);
+}
+
+export function normalizedIndexes(indexes) {
+  return indexes.map((index) => ({ ...index, sql: index.sql == null ? index.sql : normalizeSchemaSql(index.sql) }));
+}
+
+const sameIndex = (a, b) => a.unique === b.unique && a.origin === b.origin && a.partial === b.partial
+  && (a.sql == null ? null : normalizeSchemaSql(a.sql)) === (b.sql == null ? null : normalizeSchemaSql(b.sql));
+
+// Spec rev4 R4.1: how a table's indexes differ from the shipped ones, by name only (never SQL).
+export function indexDifference(live, shipped) {
+  const byName = new Map(live.map((index) => [index.name, index]));
+  const shippedNames = new Set(shipped.map(({ name }) => name));
+  return {
+    missing: shipped.filter(({ name }) => !byName.has(name)).map(({ name }) => name),
+    extra: live.filter(({ name }) => !shippedNames.has(name)).map(({ name }) => name),
+    changed: shipped.filter((index) => byName.has(index.name) && !sameIndex(byName.get(index.name), index)).map(({ name }) => name)
+  };
+}
+
+export const indexDifferenceIsEmpty = ({ missing, extra, changed }) => missing.length + extra.length + changed.length === 0;
+
+/**
+ * Spec rev4 R4.1/R4.8/R4.9: a rebuild converges the table's indexes to the shipped ones and is refused only when a shipped
+ * unique index is missing or changed (a damaged store; its rows may not satisfy it) or a shipped index name is held by
+ * another table's object (CREATE INDEX would fail after the backup). Returns null or `{ reason, message }`. The repair's
+ * gate and the diagnosis both ask this.
+ */
+export function indexBlocker(db, reference, table) {
+  const live = tableIndexes(db, table);
+  const byName = new Map(live.map((index) => [index.name, index]));
+  for (const index of tableIndexes(reference, table)) {
+    if (!index.unique) continue;
+    const observed = byName.get(index.name);
+    if (!observed || !sameIndex(observed, index)) {
+      return { reason: `unique_index_${table}`, message: `${table} is missing the shipped unique index ${index.name}, or it differs; the store looks damaged.` };
+    }
+  }
+  for (const index of tableIndexes(reference, table)) {
+    if (index.sql == null) continue;
+    const holder = db.prepare('SELECT tbl_name FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE LIMIT 1').get(index.name);
+    if (holder && holder.tbl_name.toLowerCase() !== table.toLowerCase()) {
+      return { reason: `index_name_${table}`, message: `The shipped index name ${index.name} of ${table} is held by an object of ${holder.tbl_name}.` };
+    }
+  }
+  return null;
 }
 
 function tableDefinition(db, table) {
@@ -160,27 +215,36 @@ function schemaDifference(db, reference, table, tableMissing) {
     extraColumnCount: live.size - shipped.length + missingColumns.length, changedColumns };
 }
 
+// Spec rev4 R4.3/I9: the "daemon can rebuild" wording appears exactly when the repair's two table gates admit the table.
+function rebuildWording(db, reference, table) {
+  const blocker = indexBlocker(db, reference, table);
+  return blocker ? `${blocker.message} Back up the database and ask a ccmem maintainer to help repair it.` : DAEMON_REBUILDS(table);
+}
+
 function describeShape(db, table, reference, differences) {
   if (!reference) return { status: 'not_checked', message: `${table} shape check requires the current schema version` };
   const expectedSql = tableDefinition(reference, table);
   if (!expectedSql) throw new Error(`migrations did not create ${table}`);
   const actualSql = tableDefinition(db, table);
   const actual = actualSql == null ? null : normalizeSchemaSql(actualSql);
-  if (actual === normalizeSchemaSql(expectedSql)) return { status: 'match' };
+  // Rev4 R4.3: with differences, every verdict names how the table's indexes differ from the shipped ones (names only).
+  const indexes = differences && actualSql != null ? { indexes: indexDifference(tableIndexes(db, table), tableIndexes(reference, table)) } : {};
+  if (actual === normalizeSchemaSql(expectedSql)) return { status: 'match', ...indexes };
   if (actual != null && KNOWN_LEGACY_SHAPES[table].includes(actual)) {
-    return { status: 'known_legacy', message: LEGACY_MESSAGES[table] };
+    return { status: 'known_legacy', message: `${LEGACY_MESSAGES[table]}${rebuildWording(db, reference, table)}`, ...indexes };
   }
   const problem = actual == null ? 'is missing' : 'definition differs (check its columns or CHECK constraints)';
   const difference = schemaDifference(db, reference, table, actualSql === null);
-  // Spec 2026-12-19-daemon-schema-repair-design.md rev2 R2.9: the shipped columns with other constraints is what the
-  // daemon repairs at start (its index and ledger gates permitting); anything else still needs a person.
+  // Spec rev2 R2.9 / rev3 R3.9 / rev4 R4.3: the shipped columns with other constraints is what the daemon repairs at start
+  // (its unique-index, ledger and NULL gates permitting); anything else still needs a person.
   const columnsMatch = actual != null && convergibleLayout(tableLayout(db, table), tableLayout(reference, table));
   const verdict = {
     status: 'mismatch',
     message: columnsMatch
-      ? `${table} has the shipped columns but other constraints; ${DAEMON_REBUILDS(table)}`
+      ? `${table} has the shipped columns but other constraints; ${rebuildWording(db, reference, table)}`
       : `${table} ${problem} compared with the shipped migrations; it is not a known legacy shape. `
-        + 'Back up the database and ask a ccmem maintainer to help repair it.'
+        + 'Back up the database and ask a ccmem maintainer to help repair it.',
+    ...indexes
   };
   if (differences) {
     verdict.difference = difference;

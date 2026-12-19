@@ -1855,8 +1855,14 @@ try {
       days: Number(getOptionValue('--days') ?? (args.includes('--context-history') ? 7 : 14))
     });
 
-    for (const schema of [result.memory_feedback_schema, result.tasks_schema]) {
+    for (const [table, schema] of [['memory_feedback', result.memory_feedback_schema], ['tasks', result.tasks_schema]]) {
       if (schema?.status === 'mismatch' || schema?.status === 'known_legacy') process.exitCode = 1;
+      // Spec 2026-12-19-daemon-schema-repair-design.md rev4 R4.3: index differences by name only.
+      const indexes = schema?.indexes;
+      if (!args.includes('--json') && indexes && indexes.missing.length + indexes.extra.length + indexes.changed.length > 0) {
+        const parts = Object.entries(indexes).filter(([, names]) => names.length).map(([kind, names]) => `${kind}: ${names.join(', ')}`);
+        process.stdout.write(`ccmem: ${table} indexes differ from the shipped ones (${parts.join('; ')})\n`);
+      }
       if (!args.includes('--json') && schema?.message) {
         process.stdout.write(`ccmem: ${schema.message}\n`);
         if (schema.difference) {

@@ -84,7 +84,12 @@ function setSchema({ feedback = shippedDefinition('memory_feedback'), tasks = sh
   db.exec('DROP TABLE IF EXISTS memory_feedback');
   if (feedback != null) db.exec(feedback);
   db.exec('DROP TABLE IF EXISTS tasks');
-  if (tasks != null) db.exec(tasks);
+  if (tasks != null) {
+    db.exec(tasks);
+    // A table drop takes its indexes with it; a current store has the shipped unique index (rev4 R4.1 checks it).
+    db.exec(`CREATE UNIQUE INDEX uniq_tasks_summarize_session_queued ON tasks(json_extract(payload, '$.session_id'))
+      WHERE type = 'summarize_pending' AND status = 'queued'`);
+  }
   deleteJournal(db);
 }
 
@@ -228,8 +233,9 @@ test('#635/#661 a current healthy store matches both diagnosed tables and exits 
   setSchema();
   const { status, report } = diagnose();
   assert.equal(status, 0);
-  assert.deepEqual(report.memory_feedback_schema, { status: 'match' });
-  assert.deepEqual(report.tasks_schema, { status: 'match' });
+  // Rev4 R4.3: the diagnosis declares the indexes equal to the shipped ones.
+  assert.deepEqual(report.memory_feedback_schema, { status: 'match', indexes: { missing: [], extra: [], changed: [] } });
+  assert.deepEqual(report.tasks_schema, { status: 'match', indexes: { missing: [], extra: [], changed: [] } });
   const text = diagnoseText();
   assert.equal(text.status, 0);
   assert.doesNotMatch(text.stdout, /matches the v0\.(1\/v0\.)?2 design document/);
@@ -240,7 +246,7 @@ test('#661 a legacy tasks status CHECK alone is named and makes the command nonz
   const { status, report } = diagnose();
   // tasks-only: memory_feedback is the shipped shape, so the nonzero exit can only come from tasks_schema.
   assert.equal(status, 1);
-  assert.deepEqual(report.memory_feedback_schema, { status: 'match' });
+  assert.deepEqual(report.memory_feedback_schema, { status: 'match', indexes: { missing: [], extra: [], changed: [] } });
   assert.equal(report.tasks_schema.status, 'known_legacy');
   assert.match(report.tasks_schema.message,
     /status CHECK.*'skipped'.*'failed'.*error_excerpt.*migrate.*daemon can rebuild.*--dry-run/is);

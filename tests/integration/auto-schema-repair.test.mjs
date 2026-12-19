@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -251,4 +251,194 @@ test('a NULL in a shipped NOT NULL column without a default refuses in preflight
   f.db.prepare('DELETE FROM tasks WHERE type IS NULL').run();
   rmSync(path.join(f.root, REPAIR_MARKER), { force: true });
   assert.equal(autoRepairLegacySchema(f.db, { dbPath: f.dbPath, owner, dataRoot: f.root }).status, 'applied');
+});
+
+// Spec rev4 (§9): a rebuild converges each table's indexes to the shipped ones; the two tables repair independently.
+const DESIGN_DOC_INDEXES = {
+  memory_feedback: [
+    'CREATE INDEX idx_feedback_session ON memory_feedback(session_id, recorded_at)',
+    "CREATE INDEX idx_feedback_outcome ON memory_feedback(outcome) WHERE outcome != 'unknown'",
+    'CREATE INDEX idx_feedback_unlocked ON memory_feedback(outcome_locked, recorded_at) WHERE outcome_locked = 0'
+  ],
+  tasks: ['CREATE INDEX idx_tasks_dispatch ON tasks(status, scheduled_for)']
+};
+const indexNames = (db, table) => db.prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = ? ORDER BY name").all(table).map(({ name }) => name);
+const shippedIndexNames = (table) => {
+  const reference = new DatabaseSync(':memory:');
+  try { ensureSchema(reference); return indexNames(reference, table); } finally { reference.close(); }
+};
+
+function testerStore(t) {
+  const f = store(t);
+  driftTasks(f.db);
+  for (const sql of [...DESIGN_DOC_INDEXES.memory_feedback, ...DESIGN_DOC_INDEXES.tasks]) f.db.exec(sql);
+  addTask(f.db, null, null);
+  f.db.prepare("INSERT INTO memory_feedback(session_id, injection_source, injected_ids, recorded_at) VALUES ('s', 'session_start', '[]', 1)").run();
+  return f;
+}
+
+// T12
+test('the tester\'s store with design-document indexes converges both tables to the shipped indexes', (t) => {
+  const f = testerStore(t);
+  t.after(() => f.db.close());
+  const owner = acquireDaemonLock(f.db).credential;
+  // mutation: restore the deep-equal index gate -> refused indexes_memory_feedback, red
+  const result = autoRepairLegacySchema(f.db, { dbPath: f.dbPath, owner, dataRoot: f.root });
+  assert.equal(result.status, 'applied', JSON.stringify(result));
+  assert.deepEqual(result.tables, ['memory_feedback', 'tasks']);
+  for (const table of ['memory_feedback', 'tasks']) assert.deepEqual(indexNames(f.db, table), shippedIndexNames(table), table);
+  const verdicts = describeMigrationSchemas(f.db);
+  assert.equal(verdicts.memory_feedback_schema.status, 'match');
+  assert.equal(verdicts.tasks_schema.status, 'match');
+  insertJudgment(f.db);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM memory_feedback').get().n, 2);
+  assert.deepEqual(result.fills.map(({ table, column }) => `${table}.${column}`), ['tasks.attempts', 'tasks.duration_ms']);
+  assert.equal(existsSync(path.join(f.root, REPAIR_MARKER)), false);
+});
+
+// T13
+test('a missing or changed shipped unique index refuses before any backup', async (t) => {
+  for (const [name, sql] of [
+    ['missing', 'DROP INDEX uniq_tasks_summarize_session_queued'],
+    ['changed predicate', "DROP INDEX uniq_tasks_summarize_session_queued; CREATE UNIQUE INDEX uniq_tasks_summarize_session_queued ON tasks(json_extract(payload, '$.session_id')) WHERE type = 'summarize_pending' AND status IN ('queued', 'running')"],
+    ['name on another table', 'DROP INDEX uniq_tasks_summarize_session_queued; CREATE UNIQUE INDEX uniq_tasks_summarize_session_queued ON memories(id)']
+  ]) {
+    await t.test(name, (t) => {
+      const f = store(t, { legacy: false });
+      t.after(() => f.db.close());
+      driftTasks(f.db);
+      f.db.exec(sql);
+      const owner = acquireDaemonLock(f.db).credential;
+      // mutation: drop the unique check -> the apply fails after a backup (a backup file appears), red
+      const result = autoRepairLegacySchema(f.db, { dbPath: f.dbPath, owner, dataRoot: f.root });
+      assert.equal(result.status, 'refused', JSON.stringify(result));
+      assert.equal(result.reason, 'unique_index_tasks');
+      assert.deepEqual(backups(f.root), []);
+    });
+  }
+});
+
+// T14
+test('extra indexes on a rebuilt table, unique or not, are dropped and the plan says so', (t) => {
+  const f = store(t, { legacy: false });
+  t.after(() => f.db.close());
+  driftTasks(f.db);
+  f.db.exec('CREATE INDEX tasks_extra ON tasks(status); CREATE UNIQUE INDEX tasks_extra_unique ON TASKS(id, type)');
+  const preview = previewLegacySchemaRepair({ dbPath: f.dbPath, tables: ['tasks'] });
+  for (const name of ['tasks_extra', 'tasks_extra_unique']) {
+    assert.ok(preview.tables[0].changes.includes(`Drop index ${name} (not in the shipped schema).`), JSON.stringify(preview.tables[0].changes));
+  }
+  const owner = acquireDaemonLock(f.db).credential;
+  // mutation: rebuildTables keeps the live extra indexes -> verification (R4.6) rolls back / the names survive, red
+  assert.equal(autoRepairLegacySchema(f.db, { dbPath: f.dbPath, owner, dataRoot: f.root }).status, 'applied');
+  assert.deepEqual(indexNames(f.db, 'tasks'), shippedIndexNames('tasks'));
+});
+
+// T15
+test('the diagnosis names index differences by name only, and names the daemon only when no unique index blocks', (t) => {
+  const f = testerStore(t);
+  t.after(() => f.db.close());
+  const verdicts = describeMigrationSchemas(f.db, undefined, { differences: true });
+  assert.deepEqual(verdicts.memory_feedback_schema.indexes,
+    { missing: [], extra: ['idx_feedback_outcome', 'idx_feedback_session', 'idx_feedback_unlocked'], changed: [] });
+  assert.deepEqual(verdicts.tasks_schema.indexes, { missing: [], extra: ['idx_tasks_dispatch'], changed: [] });
+  assert.doesNotMatch(JSON.stringify(verdicts), /CREATE|session_id, recorded_at/);
+  for (const verdict of [verdicts.memory_feedback_schema, verdicts.tasks_schema]) assert.match(verdict.message, /daemon can rebuild/);
+  const g = store(t, { legacy: false });
+  t.after(() => g.db.close());
+  driftTasks(g.db);
+  g.db.exec('DROP INDEX uniq_tasks_summarize_session_queued');
+  const blocked = describeMigrationSchemas(g.db, undefined, { differences: true }).tasks_schema;
+  // mutation: the diagnosis keeps its own condition (convergibleLayout only) -> "daemon can rebuild", red
+  assert.doesNotMatch(blocked.message, /daemon can rebuild/);
+  assert.match(blocked.message, /unique index uniq_tasks_summarize_session_queued/);
+  assert.deepEqual(blocked.indexes, { missing: ['uniq_tasks_summarize_session_queued'], extra: [], changed: [] });
+});
+
+// T16
+test('one table\'s refusal does not stop the other table\'s repair, and is audited once', (t) => {
+  const f = store(t);
+  t.after(() => f.db.close());
+  f.db.exec(`DROP TABLE memory_feedback; ${LEGACY_FEEDBACK.replace('  agent TEXT', '  extra TEXT,\n  agent TEXT')}`);
+  driftTasks(f.db);
+  const feedbackBefore = f.db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'memory_feedback'").get().sql;
+  const owner = acquireDaemonLock(f.db).credential;
+  // mutation: preview both tables together -> refused shape_memory_feedback, nothing applied, red
+  const result = autoRepairLegacySchema(f.db, { dbPath: f.dbPath, owner, dataRoot: f.root });
+  assert.equal(result.status, 'applied', JSON.stringify(result));
+  assert.deepEqual(result.tables, ['tasks']);
+  assert.deepEqual(result.refused, [{ table: 'memory_feedback', reason: 'shape_memory_feedback' }]);
+  assert.equal(describeMigrationSchemas(f.db).tasks_schema.status, 'match');
+  assert.equal(f.db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'memory_feedback'").get().sql, feedbackBefore);
+  // R4.12: the refusal already audited in the applied row is not audited again.
+  assert.equal(autoRepairLegacySchema(f.db, { dbPath: f.dbPath, owner, dataRoot: f.root }).status, 'skipped');
+  assert.deepEqual(audits(f.db).map((row) => row.status), ['applied']);
+  assert.equal(backups(f.root).length, 1);
+});
+
+// T17 (R4.6): a rebuild that keeps an index the shipped schema does not have fails verification and rolls back.
+test('verification rejects a rebuild whose indexes are not the shipped ones', (t) => {
+  const f = store(t, { legacy: false });
+  driftTasks(f.db);
+  f.db.close();
+  const preview = previewLegacySchemaRepair({ dbPath: f.dbPath, tables: ['tasks'] });
+  const result = applyLegacySchemaRepair({ dbPath: f.dbPath, tables: ['tasks'], confirm: preview.planId, rehearse: false }, {
+    openExistingWriter: (uri) => {
+      const db = new DatabaseSync(uri);
+      return {
+        exec: (sql) => { db.exec(sql); if (/^CREATE UNIQUE INDEX uniq_tasks_summarize_session_queued/i.test(sql.trim())) db.exec('CREATE INDEX tasks_kept ON tasks(type)'); },
+        prepare: (sql) => db.prepare(sql),
+        close: () => db.close()
+      };
+    }
+  });
+  // mutation: verifyRebuild without the index check -> applied with tasks_kept, red
+  assert.equal(result.report.status, 'failed', JSON.stringify(result.report));
+  assert.equal(result.report.phase, 'verification');
+  assert.equal(result.report.transaction, 'rolled_back');
+});
+
+// T18: an ANALYZEd store whose extra indexes have planner statistics converges through a daemon apply.
+test('an analyzed store with statistics for the extra indexes converges', (t) => {
+  const f = testerStore(t);
+  t.after(() => f.db.close());
+  f.db.exec('ANALYZE');
+  assert.ok(f.db.prepare("SELECT 1 FROM sqlite_stat1 WHERE idx = 'idx_feedback_session'").get());
+  const owner = acquireDaemonLock(f.db).credential;
+  const result = autoRepairLegacySchema(f.db, { dbPath: f.dbPath, owner, dataRoot: f.root });
+  assert.equal(result.status, 'applied', JSON.stringify(result));
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_stat1 WHERE idx LIKE 'idx_feedback_%' OR idx = 'idx_tasks_dispatch'").get().n, 0);
+});
+
+// T19 (R4.9): a shipped index name held, in another case, by another table's index refuses before any backup. The only
+// shipped index today is unique, so this runs as a preview against an injected reference with a non-unique one.
+test('a shipped index name held by another table refuses index_name, case-insensitively', (t) => {
+  const f = store(t, { legacy: false });
+  driftTasks(f.db);
+  f.db.exec('CREATE INDEX IDX_TASKS_DISPATCH ON memories(id)');
+  f.db.close();
+  const reference = new DatabaseSync(':memory:');
+  t.after(() => reference.close());
+  ensureSchema(reference);
+  reference.exec('CREATE INDEX idx_tasks_dispatch ON tasks(status, scheduled_for)');
+  // mutation: compare names case-sensitively -> plans a rebuild whose CREATE INDEX fails after the backup, red
+  assert.throws(() => previewLegacySchemaRepair({ dbPath: f.dbPath, tables: ['tasks'], reference }),
+    (error) => error.report?.reason === 'index_name_tasks');
+  // A free name plans the shipped index's creation.
+  const g = store(t, { legacy: false });
+  driftTasks(g.db);
+  g.db.close();
+  const plan = previewLegacySchemaRepair({ dbPath: g.dbPath, tables: ['tasks'], reference });
+  assert.ok(plan.tables[0].changes.includes('Create index idx_tasks_dispatch.'), JSON.stringify(plan.tables[0].changes));
+});
+
+// R4.3: the text diagnosis prints index differences by name, without SQL.
+test('admin diagnose --migrations prints index differences by name', (t) => {
+  const f = testerStore(t);
+  f.db.close();
+  const out = spawnSync(process.execPath, [path.join(ROOT, 'scripts/cli.mjs'), 'admin', 'diagnose', '--migrations'],
+    { env: { ...process.env, CCMEM_DATA_ROOT: f.root, CCMEM_TEST_MODE: '1' }, encoding: 'utf8' });
+  assert.match(out.stdout, /ccmem: tasks indexes differ from the shipped ones \(extra: idx_tasks_dispatch\)/, out.stdout + out.stderr);
+  assert.match(out.stdout, /ccmem: memory_feedback indexes differ from the shipped ones \(extra: idx_feedback_outcome, idx_feedback_session, idx_feedback_unlocked\)/);
+  assert.doesNotMatch(out.stdout, /CREATE INDEX/);
 });

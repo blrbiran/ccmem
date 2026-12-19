@@ -299,16 +299,17 @@ test('refuses ambiguous metadata, unreviewed DDL and unsafe dependencies', async
     ['noninteger ledger source with historical destination', 'invalid_migration_ledger', `INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) VALUES (${V - 1.5}, ${V - 1}, 'invalid source', 0, 'manual')`, legacy],
     ['missing unselected feedback', 'shape_memory_feedback', 'DROP TABLE memory_feedback', { ...legacy, feedback: 'mismatch' }],
     ['missing tasks', 'shape_tasks', 'DROP TABLE tasks', { ...legacy, tasks: 'mismatch' }],
-    ['no-agent feedback', 'shape_memory_feedback', `DROP TABLE memory_feedback; ${LEGACY_FEEDBACK.replace(/  agent .+\n/, '')}`, { ...legacy, feedback: 'mismatch' }],
-    ['NBSP in a feedback column name', 'shape_memory_feedback', `DROP TABLE memory_feedback; ${LEGACY_FEEDBACK.replace('evidence TEXT', 'evidence TEXT')}`, { ...legacy, feedback: 'mismatch' }],
+    // Rev4 R4.4/R4.10: an unselected target's shape no longer refuses another table's repair; selected, it does.
+    ['no-agent feedback', 'shape_memory_feedback', `DROP TABLE memory_feedback; ${LEGACY_FEEDBACK.replace(/  agent .+\n/, '')}`, { ...legacy, feedback: 'mismatch', tables: ['memory_feedback'] }],
+    ['NBSP in a feedback column name', 'shape_memory_feedback', `DROP TABLE memory_feedback; ${LEGACY_FEEDBACK.replace('evidence TEXT', 'evidence TEXT')}`, { ...legacy, feedback: 'mismatch', tables: ['memory_feedback'] }],
     // Rev3 R3.12: a nullable attempts column now converges (auto-schema-repair.test.mjs T6/T7); a retyped or reordered
     // column is still refused by the layout gate (T9).
     ['retyped attempts', 'shape_tasks', `DROP TABLE tasks; ${LEGACY_TASKS.replace('attempts INTEGER NOT NULL', 'attempts TEXT NOT NULL')}`, { ...legacy, tasks: 'mismatch' }],
     ['reordered tasks columns', 'shape_tasks', `DROP TABLE tasks; ${LEGACY_TASKS.replace('  attempts INTEGER NOT NULL DEFAULT 0,\n', '').replace('  error_excerpt TEXT,', '  error_excerpt TEXT,\n  attempts INTEGER NOT NULL DEFAULT 0,')}`, { ...legacy, tasks: 'mismatch' }],
-    ['missing index', 'indexes_tasks', `DROP INDEX ${TASK_INDEX}`, legacy],
-    ['extra index', 'indexes_tasks', 'CREATE INDEX tasks_extra ON tasks(status)', legacy],
-    ['changed expression index predicate', 'indexes_tasks', `DROP INDEX ${TASK_INDEX}; CREATE UNIQUE INDEX ${TASK_INDEX} ON tasks(json_extract(payload, '$.session_id')) WHERE type = 'summarize_pending' AND status IN ('queued', 'running')`, legacy],
-    ['same index name on wrong table', 'indexes_tasks', `DROP INDEX ${TASK_INDEX}; CREATE UNIQUE INDEX ${TASK_INDEX} ON memories(id)`, legacy],
+    // Rev4 R4.1/R4.10: only a missing or changed shipped unique index refuses; an extra index converges (T14).
+    ['missing index', 'unique_index_tasks', `DROP INDEX ${TASK_INDEX}`, legacy],
+    ['changed expression index predicate', 'unique_index_tasks', `DROP INDEX ${TASK_INDEX}; CREATE UNIQUE INDEX ${TASK_INDEX} ON tasks(json_extract(payload, '$.session_id')) WHERE type = 'summarize_pending' AND status IN ('queued', 'running')`, legacy],
+    ['same index name on wrong table', 'unique_index_tasks', `DROP INDEX ${TASK_INDEX}; CREATE UNIQUE INDEX ${TASK_INDEX} ON memories(id)`, legacy],
     ['target trigger', 'unexpected_trigger', 'CREATE TRIGGER tasks_trigger AFTER UPDATE ON tasks BEGIN SELECT 1; END', legacy],
     ['other-table trigger', 'unexpected_trigger', 'CREATE TRIGGER bridge AFTER UPDATE ON config_kv BEGIN UPDATE tasks SET status = status; END', legacy],
     ['view referencing tasks', 'unexpected_view', 'CREATE VIEW task_view AS SELECT id FROM tasks', legacy],
@@ -669,8 +670,7 @@ test('apply_rechecks_confirmation_and_admission_before_backup', async (t) => {
       renameSync(f.dbPath, original);
       symlinkSync(original, f.dbPath);
     }],
-    ['weak owner table', 'metadata_daemon_lock', (f) => f.db.exec('DROP TABLE daemon_lock; CREATE TABLE daemon_lock (id INTEGER)')],
-    ['unknown unselected shape', 'shape_memory_feedback', (f) => f.db.exec('ALTER TABLE memory_feedback ADD COLUMN drift TEXT')]
+    ['weak owner table', 'metadata_daemon_lock', (f) => f.db.exec('DROP TABLE daemon_lock; CREATE TABLE daemon_lock (id INTEGER)')]
   ];
   for (const [name, reason, change, tables = ['tasks']] of cases) {
     await t.test(name, (t) => {
@@ -684,6 +684,17 @@ test('apply_rechecks_confirmation_and_admission_before_backup', async (t) => {
       if (name === 'ASCII inbound FK') assert.equal(f.db.prepare('SELECT count(*) AS n FROM child').get().n, 1);
     });
   }
+  // Rev4 R4.4/R4.10: a memory_feedback of unknown shape (unselected) no longer blocks a tasks repair.
+  await t.test('an unselected table of unknown shape does not block the selected repair', (t) => {
+    const f = fixture(t);
+    f.db.exec(ADD_TASK);
+    f.db.exec('ALTER TABLE memory_feedback ADD COLUMN drift TEXT');
+    const token = preview(f).planId;
+    const { exitCode, report } = apply(f, ['tasks'], { confirm: token });
+    assert.equal(exitCode, 0, JSON.stringify(report));
+    assert.equal(report.status, 'applied');
+    assert.deepEqual(report.rebuiltTables, ['tasks']);
+  });
   await t.test('mode=rw refuses disappearance after lstat without creating the missing file', (t) => {
     const f = fixture(t, { special: true });
     const token = preview(f).planId;

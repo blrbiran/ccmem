@@ -51,27 +51,51 @@ export function autoRepairLegacySchema(db, { dbPath, owner, dataRoot = getDataRo
     const verdicts = describeMigrationSchemas(db, reference);
     const tables = TARGETS.filter((name) => verdicts[`${name}_schema`]?.status !== 'match');
     if (tables.length === 0) return null;
-    let report;
-    try {
-      report = previewLegacySchemaRepair({ dbPath, tables, reference });
-    } catch (error) {
-      if (!error.report) throw error;
-      // A refusal from the preview leaves the store untouched; the marker keeps one audit row per distinct refusal.
-      const key = `refused:${error.report.reason}:${tables.join(',')}`;
-      if (readMarker(marker)?.planId === key) return { status: 'skipped', reason: error.report.reason, tables };
-      writeMarker(marker, key, now());
-      return record({ status: 'refused', reason: error.report.reason, tables });
+    // Rev4 R4.4: each table is previewed alone, so one table's refusal never stops the other's repair (I8).
+    const admitted = [];
+    const refused = [];
+    for (const name of tables) {
+      try {
+        previewLegacySchemaRepair({ dbPath, tables: [name], reference });
+        admitted.push(name);
+      } catch (error) {
+        if (!error.report) throw error;
+        refused.push({ table: name, reason: error.report.reason });
+      }
+    }
+    let report = null;
+    if (admitted.length > 0) {
+      try {
+        report = previewLegacySchemaRepair({ dbPath, tables: admitted, reference });
+      } catch (error) {
+        // Tables that pass alone can still refuse together (a shipped index name held by the other table, rev4 R4.9).
+        if (!error.report) throw error;
+        refused.push(...admitted.map((table) => ({ table, reason: error.report.reason })));
+      }
+    }
+    // A refusal leaves the store untouched; the marker keeps one audit row per distinct set of refusals.
+    const refusalKey = refused.length ? `refused:${refused.map(({ table, reason }) => `${table}:${reason}`).join('|')}` : null;
+    const refusedDetails = refused.length ? { refused } : {};
+    if (report === null) {
+      if (readMarker(marker)?.planId === refusalKey) return { status: 'skipped', reason: refused[0].reason, tables, ...refusedDetails };
+      writeMarker(marker, refusalKey, now());
+      return record({ status: 'refused', reason: refused[0].reason, tables, ...refusedDetails });
     }
     planId = report.planId;
-    if (readMarker(marker)?.planId === planId) return { status: 'skipped', reason: 'attempted', tables, planId };
+    if (readMarker(marker)?.planId === planId) return { status: 'skipped', reason: 'attempted', tables: admitted, planId, ...refusedDetails };
     writeMarker(marker, planId, now());
-    const { report: result } = apply({ dbPath, tables, confirm: planId, owner, rehearse: false, prune: true });
-    if (result.status === 'applied' || result.status === 'no_change') rmSync(marker, { force: true });
+    const { report: result } = apply({ dbPath, tables: admitted, confirm: planId, owner, rehearse: false, prune: true });
+    if (result.status === 'applied' || result.status === 'no_change') {
+      // Rev4 R4.12: the refusals recorded in this row are not audited again at the next start.
+      if (refusalKey) writeMarker(marker, refusalKey, now());
+      else rmSync(marker, { force: true });
+    }
     return record({
-      status: result.status, tables, ...(result.reason ? { reason: result.reason } : {}), ...(result.error ? { error: result.error } : {}),
+      status: result.status, tables: admitted, ...(result.reason ? { reason: result.reason } : {}), ...(result.error ? { error: result.error } : {}),
       ...(result.phase ? { phase: result.phase } : {}), backup: result.backup?.path ?? null,
       // Rev3 R3.4: which NULLs took the shipped default, per table and column.
-      fills: (result.tables ?? []).flatMap(({ name, fills = [] }) => fills.map((fill) => ({ table: name, ...fill })))
+      fills: (result.tables ?? []).flatMap(({ name, fills = [] }) => fills.map((fill) => ({ table: name, ...fill }))),
+      ...refusedDetails
     });
   } catch (error) {
     return record({ status: 'error', error: String(error?.message ?? error).slice(0, 300), ...(planId ? { planId } : {}) });

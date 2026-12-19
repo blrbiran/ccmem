@@ -64,9 +64,21 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-19 白天（Orca 会话 `c918ac51`）—— 周矛盾审计停掉、repair-legacy-schema 跟随最新迁移、测试者台账 ccmem 部分复核
+### 1.最新 2026-12-19 下午（Orca 会话 `cacc0708`）—— 周矛盾审计从代码退役；约束漂移 daemon 启动时自动修复
 
-- **周矛盾审计已停**（人裁「按建议走」）：`~/.claude/ccmem/config.json` 加 `contradiction.audit.enabled: false`（备份 `config.json.bak.1797647626000`；daemon 每轮 `loadConfig()`，未重启）。依据：`contradiction_alerts` 2,735 条（2026-11-07 → 12-12）零确认，唯一读者是 `stats` 计数；`daemon-cost.jsonl` 最近 4 次审计 172.8＋107.9＋16.5＋115.8 ≈ 413 USD（12-18 的 100 次／周上限之前）。替代路径是写入期收敛（S1 shadow 在跑）：12-26 后看数据定 S2；开 apply 时周审计代码与告警表一起退役（#705 的第一个可删候选）。
+- **周矛盾审计退役**（人裁「按建议走」，`feat(daemon): retire the weekly contradiction audit and its auto-resolve (#698)`）：上轮只改了开发机 `config.json`，测试者那台照跑（测试者第五十一轮报的就是这个）——产品决定不能落在本机配置里。删掉：调度入口、`contradiction-audit` 任务与 prompt、`admin cron run contradiction_audit`、`contradiction.audit`／`auto_resolve` 配置、auto-resolve 解析器与 `scripts/analysis/supersession-verdict.mjs`。保留：`contradiction_alerts` 表、`resurrect --contradictions` 确认存量告警、daily maintenance 的 60 天保留（表会自己排空）；删表等 12-26 S2 决定。旧 daemon 已入队的 `contradiction_audit` 行结算为 skipped。全量 1,943/1,943。
+- **约束漂移启动时自动修复**（`feat(daemon): constraint-only drift of memory_feedback and tasks is repaired at start (#635 #661 #693)`，spec `docs/superpowers/specs/2026-12-19-daemon-schema-repair-design.md` rev2，独立复审 3 阻断 6 应修全收）：
+  - 修复计划：未登记的表定义只要**列布局与索引和 shipped 一致**就算「只差约束」，与 known_legacy 一样重建；缺表或列不同（选中与否）仍按名拒绝。
+  - daemon 拿到锁之后（锁本来就会接管崩溃前任的陈旧行）、心跳与 hook 服务启动之前调用；apply 只放行 daemon 自己的锁行（`owner` 凭据）、不做 rehearsal 副本（live 事务提交前完整校验）、备份按迁移备份修剪；数据根 `legacy-schema-repair.json` 标记在备份前写入，同一 plan id 失败或被杀最多一份备份；每个结果一行 `legacy_schema_repair` audit；任何异常都不让 daemon 起不来；表已匹配时什么都不写（开发机真库读回：daemon 重启后 0 行 audit、无标记）。
+  - 实测：315 MB 合成库（5 万行 feedback）2.1–3.2 s（3 次，负载 ~20），低于 hook 的 5 s busy timeout。
+  - 门：全量 1,951 中 2 红（`llm-failover` A10、`v015-timeout-cost-visibility` 计时类，负载 ~79），两文件重跑 44/44（**重跑，不是门**）；变异在 `git clone --local` 副本做。
+  - 测试者那台仍可能被 `invalid_migration_ledger` 等其它闸门拒——audit 行会写原因；请测试者拉新代码后看 `ccmem admin repair-legacy-schema --table tasks --table memory_feedback --dry-run`。
+- **事故（已修）**：退役审计那笔 `git add -A` 提交了 worktree 的 `node_modules` 软链（`.gitignore` 的 `node_modules/` 不匹配软链），快进时 git 把主检出被忽略的真实 `node_modules` 目录换成了软链。已：`chore(git): untrack the node_modules symlink …`（忽略规则改为 `node_modules`）；主检出 `npm ci` 重装；`sharp` install script 被 npm 策略拦下（只有 transformers 嵌入需要，当前 ollama）。daemon 全程健康，已重载到新代码。
+- 本轮自己的两个 ccmem worktree 已合入并不带 force 删除。
+
+### 1.上一轮 2026-12-19 白天（Orca 会话 `c918ac51`）—— 周矛盾审计停掉、repair-legacy-schema 跟随最新迁移、测试者台账 ccmem 部分复核
+
+- **周矛盾审计已停**（人裁「按建议走」；**更正 2026-12-19 会话 `cacc0708`：这只在开发机生效，测试者那台照跑；审计代码已退役，见 1.最新**）：`~/.claude/ccmem/config.json` 加 `contradiction.audit.enabled: false`（备份 `config.json.bak.1797647626000`；daemon 每轮 `loadConfig()`，未重启）。依据：`contradiction_alerts` 2,735 条（2026-11-07 → 12-12）零确认，唯一读者是 `stats` 计数；`daemon-cost.jsonl` 最近 4 次审计 172.8＋107.9＋16.5＋115.8 ≈ 413 USD（12-18 的 100 次／周上限之前）。替代路径是写入期收敛（S1 shadow 在跑）：12-26 后看数据定 S2；开 apply 时周审计代码与告警表一起退役（#705 的第一个可删候选）。
 - **已快进 main**：`fix(admin): repair-legacy-schema follows the latest migration instead of a pinned version`——`REPAIR_VERSION` 从写死 25 改为 `latestMigrationVersion()`（每加一次迁移修复工具就整体拒绝的坑），判据按版本相对写，`admin-repair-legacy-schema`＋`admin-diagnose-command` 149/149（Node 22）。只改 admin 脚本，daemon 无需重启。
 - **台账复核结论**（测试者 `orca_archived_files/issue-20261023.md`，转发意见在 Orca 会话总结里）：#593/#744 关闭；#695 决定不改；#635/#661/#693 本机 schema `match`、已有 531 行 summarize_pending，建议合并关闭（测试者旧库用修复命令）；#576 新行归因 100%，存量 12,691 行无 session 回填不可能，判据改「新行 ≥95%」；#656 近 7 天 761 次 Stop 0 报错 0 锁冲突，降 P3；#662 5 份迁移备份对 5 次迁移，不改；#697 收窄为只读 explain（未做）；#701 删 `memory.*` 工具判据；#702–#705 延后；#696 真实 case 42/50 < 80，补 case 要付费 judge（未做）；#742/#743 等 12-26 S1 报告。#671 实为 Orca 问题，已在 Orca 修。
 - **#700 落在 Orca**：私有包 `~/.claude/ccmem-eval/orca-run-20261218` 现测，Orca 默认 run 包对每个任务都是同样 15 条最受信任的全局「跟人交互」规则，精度 0.18；Orca 已改为 run 包只收项目作用域行（ccmem 未改）。judge 的 RUBRIC 把 orca-goal 当成面向人的 agent（「用中文回复」被判相关 16 次）——若以后要用这个包评 run 记忆，先给 orca-goal 换 worker 视角的 rubric（Orca spec `2026-12-19-run-bundle-task-knowledge-design.md` 的 R4，未实现）。

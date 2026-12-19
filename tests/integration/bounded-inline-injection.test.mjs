@@ -21,7 +21,7 @@ const { rebuildInjectionCache } = await import('../../scripts/lib/injection-cach
 const {
   boundedInlineContext,
   getContextFilePath,
-  INLINE_MAX_BYTES,
+  INLINE_MAX_CHARS,
   MAX_CONTEXT_FILE_BYTES,
   STABLE_SECTION_MAX_BYTES
 } = await import('../../scripts/lib/context-file.mjs');
@@ -104,7 +104,7 @@ test('switch on: prompt submit inlines only the retrieved rows, within the retri
   assert.match(additionalContext, /zebrafish research notes/);
   // The stable section is inlined once at session start, not every turn.
   assert.doesNotMatch(additionalContext, /PINNED-MARKER|stable context|HUGE-CACHE/);
-  // mutation: inline every retrieved row untrimmed (40 x ~470 B) -> over the 12288 B guard, which falls back to ''
+  // mutation: inline every retrieved row untrimmed (40 x ~470 B) -> over the 10 000-character guard, which falls back to ''
   // and the first assertion above is red (seen); the cap below is what the guard enforces for smaller overruns
   assert.ok(bytes(additionalContext) <= bytes('## ccmem context\n') + RETRIEVED_BOUND, `${bytes(additionalContext)} B`);
 
@@ -178,17 +178,60 @@ test('an explicit channel switch overrides inline_bounded for that channel only'
   assert.match((await promptSubmit()).additionalContext, /retrieved for current prompt/);
 });
 
-test('the inline guard refuses anything over the bound and keeps the fallback', () => {
-  assert.equal(INLINE_MAX_BYTES, MAX_CONTEXT_FILE_BYTES);
+test('the inline guard measures characters, the unit the host caps, and keeps the fallback over it', () => {
   const original = process.stderr.write.bind(process.stderr);
   let stderr = '';
   process.stderr.write = (chunk) => { stderr += String(chunk); return true; };
   try {
-    // mutation: drop the byte check -> the 20 KB text comes back, red
+    // mutation: drop the length check -> the 20 000-character text comes back, red
     assert.equal(boundedInlineContext(['z'.repeat(20000)], 'FALLBACK'), 'FALLBACK');
+    // 9 000 CJK characters are 27 000 UTF-8 bytes but within the host's 10 000-character cap.
+    // mutation: measure Buffer.byteLength instead of length -> FALLBACK, red
+    const cjk = '记'.repeat(9000);
+    assert.equal(boundedInlineContext([cjk], 'FALLBACK'), `## ccmem context\n${cjk}`);
   } finally {
     process.stderr.write = original;
   }
   assert.match(stderr, /not inlined/);
   assert.equal(boundedInlineContext(['', null], 'FALLBACK'), '');
+});
+
+// #744: the host replaces an additionalContext over 10 000 characters with a file path and a 2 000-character preview the
+// model is not asked to read. Retrieved rows that fit the 12 288-byte file but not that cap are dropped whole from the
+// tail, never the whole block, and the file carries the same rows so the recorded delivery is one set.
+test('prompt submit fits inlined retrieved rows to the character cap by dropping whole trailing rows', async () => {
+  const db = openDb();
+  for (const table of ['memories', 'injection_cache', 'recent_injections', 'context_write_log']) db.exec(`DELETE FROM ${table}`);
+  const now = Date.now();
+  const insert = db.prepare(
+    `INSERT INTO memories (scope, project_key, type, content, source, trust_score, pinned,
+                           status, decay_status, created_at, updated_at, last_touched_at)
+     VALUES ('project', ?, 'fact', ?, 'auto_inferred', 0.5, 0, 'active', 'active', ?, ?, ?)`
+  );
+  // 14 rows of ~830 ASCII characters: ~11.8 KB, within the file cap and over the inline cap.
+  for (let i = 0; i < 14; i += 1) insert.run(PROJECT_KEY, `zebrafish research notes ${i} ${'x'.repeat(800)}`, now, now, now);
+  rebuildInjectionCache(db, PROJECT_KEY);
+  db.close();
+  writeConfig({ inline_retrieved: true });
+  await sessionStart();
+  const { additionalContext } = await promptSubmit();
+
+  // mutation: return fallback '' from the fill instead of trimming (the old whole-block fallback) -> red
+  assert.match(additionalContext, /^## ccmem context\n=== ccmem: retrieved for current prompt ===/);
+  // mutation: drop inlineRetrieved from prompt-submit's writeContextFile call -> the file-fitted block (> 10 000) is
+  // refused by the guard and the match above is red; drop the inline budget in fitRetrievedRows -> same
+  assert.ok(additionalContext.length <= INLINE_MAX_CHARS, `${additionalContext.length} chars`);
+  const inlined = [...additionalContext.matchAll(/\[m(\d+)\]/g)].map((m) => Number(m[1]));
+  assert.ok(inlined.length >= 10 && inlined.length < 14, `inlined ${inlined.length} rows`);
+  const file = readFileSync(getContextFilePath(CWD, SESSION_ID), 'utf8');
+  assert.deepEqual([...file.matchAll(/\[m(\d+)\]/g)].map((m) => Number(m[1])), inlined, 'file and inline carry the same rows');
+  const check = openDb();
+  try {
+    const recorded = check.prepare(
+      "SELECT mem_ids FROM recent_injections WHERE inject_source = 'user_prompt_submit' ORDER BY id DESC LIMIT 1"
+    ).get();
+    assert.deepEqual(JSON.parse(recorded.mem_ids), inlined);
+  } finally {
+    check.close();
+  }
 });

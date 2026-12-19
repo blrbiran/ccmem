@@ -159,18 +159,30 @@ function buildHashedContent(stableText, rows, notice = null) {
   };
 }
 
-// #744: one budget, the file cap, measured on the formatter's own output. Rows are taken in rank order and each is
-// written whole or not at all: a row that does not fit is skipped and the fill goes on with the next (the stable
-// section's rule, buildStableSection). Retrieved rows number at most inject.max_per_prompt, so re-rendering per
-// candidate stays a handful of renders.
-function fitRetrievedRows(rows, stableText, notice) {
+// #744: whole units in rank order. A unit is kept when every budget still holds with it, else it is skipped and the
+// fill goes on with the next (the stable section's rule, buildStableSection) -- never cut to a prefix. Each budget is
+// `{ size(kept) -> number, max }`, measured on the final rendered output in the unit its consumer enforces. Retrieved
+// rows number at most inject.max_per_prompt, so re-rendering per candidate stays a handful of renders.
+function fillWholeUnits(units, budgets) {
   const kept = [];
   let skipped = 0;
-  for (const row of rows) {
-    const candidate = buildHashedContent(stableText, [...kept, row], notice);
-    if (Buffer.byteLength(candidate.fullContent, 'utf8') <= MAX_CONTEXT_FILE_BYTES) kept.push(row);
+  for (const unit of units) {
+    const candidate = [...kept, unit];
+    if (budgets.every((budget) => budget.size(candidate) <= budget.max)) kept.push(unit);
     else skipped += 1;
   }
+  return { kept, skipped };
+}
+
+// The file cap in UTF-8 bytes on the whole file; with retrieved inlining on, also the host's character cap on the
+// inline payload, so the file and the conversation carry the same rows and the delivered ids stay one set.
+function fitRetrievedRows(rows, stableText, notice, { inline = false } = {}) {
+  const budgets = [{
+    max: MAX_CONTEXT_FILE_BYTES,
+    size: (kept) => Buffer.byteLength(buildHashedContent(stableText, kept, notice).fullContent, 'utf8')
+  }];
+  if (inline) budgets.push({ max: INLINE_MAX_CHARS, size: (kept) => inlineText([renderRetrievedBlock(kept)]).length });
+  const { kept, skipped } = fillWholeUnits(rows, budgets);
   return { ...buildHashedContent(stableText, kept, notice), rows: kept, skipped };
 }
 
@@ -429,23 +441,27 @@ function recordWriteHistory(db, sessionId, contentHash, content, bytes, written)
   }
 }
 
-// #453 (injection.inline_bounded): the most a hook may inline. The texts inlined are the file's own
-// capped sections (stable <= STABLE_SECTION_MAX_BYTES, the whole file <= MAX_CONTEXT_FILE_BYTES), so this cannot
-// be reached today; it is checked on the final string so a later change to those builders cannot bring
-// back the unbounded 1.9 MB SessionStart output (codex-omp spec §5.2).
-export const INLINE_MAX_BYTES = MAX_CONTEXT_FILE_BYTES;
+// #453 / #744 (injection.inline_*): the most a hook may inline, in the unit the host enforces. Claude Code caps a
+// hook's additionalContext string at 10,000 characters and replaces a longer one with a file path and a 2,000-character
+// preview it does not ask the model to read (https://code.claude.com/docs/en/hooks, "JSON output"). The field is
+// measured on its own, so the budget covers the whole string this module returns, framing included. `.length` counts
+// UTF-16 code units, never fewer than the characters the host counts.
+export const INLINE_MAX_CHARS = 10_000;
+const INLINE_HEADER = '## ccmem context';
 
-// The inline payload for `additionalContext`: '' when there is nothing to say, `fallback` (today's
-// output) when over the bound.
-export function boundedInlineContext(sections, fallback) {
+function inlineText(sections) {
   const body = sections.filter(Boolean).join('\n\n');
-  if (!body) {
-    return '';
-  }
-  const text = `## ccmem context\n${body}`;
-  const bytes = Buffer.byteLength(text, 'utf8');
-  if (bytes > INLINE_MAX_BYTES) {
-    process.stderr.write(`ccmem: inline context ${bytes}B > ${INLINE_MAX_BYTES}B, not inlined\n`);
+  return body ? `${INLINE_HEADER}\n${body}` : '';
+}
+
+// The inline payload for `additionalContext`: '' when there is nothing to say. Retrieved rows arrive already fitted to
+// INLINE_MAX_CHARS (writeContextFile with `inlineRetrieved`); the stable section is capped at STABLE_SECTION_MAX_BYTES,
+// below the bound. The check on the final string keeps a later change to those builders from bringing back the
+// unbounded 1.9 MB SessionStart output (codex-omp spec §5.2): over the bound, `fallback` (today's output) is returned.
+export function boundedInlineContext(sections, fallback) {
+  const text = inlineText(sections);
+  if (text.length > INLINE_MAX_CHARS) {
+    process.stderr.write(`ccmem: inline context ${text.length} chars > ${INLINE_MAX_CHARS}, not inlined\n`);
     return fallback;
   }
   return text;
@@ -454,16 +470,17 @@ export function boundedInlineContext(sections, fallback) {
 // stableIds in the result are the stable rows that actually landed in the
 // file (after the byte cap), for injection telemetry. stableText and
 // retrievedText are the capped sections as written, for inline injection.
-export function writeContextFile(cwd, rows, sessionId = null, db = null, { stableRows = null, projectKey = null, notice = null, deliveredStableIds = null, retrievedLimit, preparedStable } = {}) {
+export function writeContextFile(cwd, rows, sessionId = null, db = null, { stableRows = null, projectKey = null, notice = null, deliveredStableIds = null, retrievedLimit, preparedStable, inlineRetrieved = false } = {}) {
   const dir = getContextDir(cwd);
   mkdirSync(dir, { recursive: true });
 
   const filePath = getContextFilePath(cwd, sessionId);
   const stable = preparedStable ?? buildStableSection(projectKey, stableRows);
   const stableIds = new Set(deliveredStableIds === null ? stable.ids : stable.ids.filter((id) => deliveredStableIds.has(id)));
-  const truncated = fitRetrievedRows(rows.filter((row) => !stableIds.has(row.id)).slice(0,retrievedLimit), stable.text, notice);
+  const truncated = fitRetrievedRows(rows.filter((row) => !stableIds.has(row.id)).slice(0,retrievedLimit), stable.text, notice, { inline: inlineRetrieved });
   if (truncated.skipped > 0) {
-    process.stderr.write(`ccmem: ${contextFileName(sessionId)} would exceed ${MAX_CONTEXT_FILE_BYTES}B, skipped ${truncated.skipped} of ${truncated.skipped + truncated.rows.length} mems\n`);
+    const bound = inlineRetrieved ? `${MAX_CONTEXT_FILE_BYTES}B or the ${INLINE_MAX_CHARS}-char inline bound` : `${MAX_CONTEXT_FILE_BYTES}B`;
+    process.stderr.write(`ccmem: ${contextFileName(sessionId)} would exceed ${bound}, skipped ${truncated.skipped} of ${truncated.skipped + truncated.rows.length} mems\n`);
   }
 
   const sections = {

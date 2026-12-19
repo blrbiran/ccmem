@@ -157,7 +157,7 @@ export async function handlePromptSubmit(hookData, deps = {}) {
           const deliveredStableIds = replace ? replacement.deliveredStableIds
             : inlineStable ? deliveredInlineStableIds(db,hookData.session_id) : null;
           const result = writeContextFile(hookData.cwd, rows, hookData.session_id, frozen ? null : db, {
-            stableRows, projectKey, notice, deliveredStableIds, retrievedLimit, preparedStable
+            stableRows, projectKey, notice, deliveredStableIds, retrievedLimit, preparedStable, inlineRetrieved: inlineBounded
           });
           contextFileWritten = result.written;
           contextFileBytes = result.bytes;

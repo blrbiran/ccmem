@@ -102,3 +102,11 @@ later prompt counts as delivered); `injection.inline_retrieved` controls the per
 overrides `inline_bounded` for its channel only. Neither applies with `file_based: false`. The resolver is
 `inlineSwitches()` in `scripts/lib/config.mjs`; the injection format is unchanged. Tests: the three #701 cases in
 `tests/integration/bounded-inline-injection.test.mjs`.
+
+**Correction (2026-12-19, #744).** The hard guard in the table above is no longer `MAX_CONTEXT_FILE_BYTES` bytes. Claude
+Code caps a hook's `additionalContext` at 10,000 characters and replaces a longer string with a file path and a
+2,000-character preview (https://code.claude.com/docs/en/hooks, "JSON output"), so the bound is `INLINE_MAX_CHARS`
+(10,000, measured with `String.length` on the whole returned string, header included). With retrieved inlining on,
+`writeContextFile` fits retrieved rows to both the file's byte cap and this character cap with one whole-row filler
+(`fillWholeUnits`): rows that do not fit are skipped whole instead of the block falling back to `''`, and the file and
+the inline payload carry the same rows. The final-string guard and its fallback remain for the stable section.

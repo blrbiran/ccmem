@@ -2201,15 +2201,11 @@ test('dispatchTask runs daily_maintenance maintenance SQL', async () => {
   assert.equal(lease.status, 'completed');
   assert.equal(typeof lease.completed_at, 'number');
   assert.deepEqual(cacheHashes, ['fresh-cache']);
-  // #570: the first daily run takes the one-time repair's verified backup (newest); pruning still keeps 5.
-  assert.equal(backupTimestamps.length, 5);
+  // #570: the first daily run takes the one-time repair's verified backup (newest); pruning keeps the default two
+  // (spec 2026-12-20-release-surfaces-and-backup-retention R4; was five).
+  assert.equal(backupTimestamps.length, 2);
   assert.ok(backupTimestamps[0] >= now, 'the repair backup is the newest');
-  assert.deepEqual(backupTimestamps.slice(1), [
-    1700000000007,
-    1700000000006,
-    1700000000005,
-    1700000000004
-  ]);
+  assert.deepEqual(backupTimestamps.slice(1), [1700000000007]);
   db.close();
 });
 

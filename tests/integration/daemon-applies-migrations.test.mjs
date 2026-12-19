@@ -77,9 +77,11 @@ test('C1: a daemon starting on code one migration ahead applies it, backs up fir
   const { stderr } = await f.runUntilLocked();
   assert.equal(f.version(), 26, stderr);
   assert.equal(f.read((ro) => ro.prepare('SELECT value FROM migration_sentinel').get().value), 'preserve me');
-  const backups = f.backups();
+  // Exactly one pre-migration image. Not "one backup": the daemon's first tick after it holds the lock runs daily
+  // maintenance once the day's maintenance time has passed (03:00 by default), and that backup is of the migrated store
+  // -- counting every file made this criterion fail from 03:00 to midnight (found 2026-12-20).
+  const backups = f.backups().filter((file) => f.version(file) === 25);
   assert.equal(backups.length, 1, stderr);
-  assert.equal(f.version(backups[0]), 25, 'the backup is the pre-migration store');
   const audit = f.read((ro) => ro.prepare("SELECT details FROM audit_log WHERE action = 'schema_migrated'").all()).map((row) => JSON.parse(row.details));
   // mutation: write the audit row outside the migration transaction or drop it -> missing, red
   assert.deepEqual(audit, [{ from: 25, to: 26, backup: path.join(f.root, backups[0]), by: 'daemon' }]);

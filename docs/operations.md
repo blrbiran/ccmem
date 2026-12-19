@@ -122,20 +122,18 @@ ccmem admin recall-report
 ```
 
 `admin cron run` accepts `daily_maintenance`, `summarize_pending`, `weekly_synthesis`, `security_audit`,
-`contradiction_audit`, `cross_project_patterns`, `monthly_meta_synthesis`, `revalidation_audit` and `vec_backfill`.
+`cross_project_patterns`, `monthly_meta_synthesis`, `revalidation_audit` and `vec_backfill`.
 `summarize_pending` is the one job that turns transcripts into memories; a manual run names the session it is for
 (`ccmem admin cron run summarize_pending --session <id>`), and the payload comes from what the Stop hook recorded.
 `list` takes `--issues`, `--history N --task <type>` and `--verbose`; a type that never takes a lease
 (`summarize_pending`) reports its last run from the task rows themselves, not from an empty lease table. An unknown
 subcommand is refused with exit 64 and a usage line rather than exiting 0 in silence.
 
-`contradiction_audit` is a bounded backstop: it checks only memories written in the last
-`contradiction.audit.recent_days` (default 7), each against its `neighbours_per_memory` (default 3) nearest memories of
-the same scope at or above `cosine_threshold`, sends the closest pairs first in batches, and spends at most
-`contradiction.audit.max_llm_calls_per_week` calls (default 100) per week, retries and manual runs included. A failed
-batch is skipped and counted. The fact-supersession resolver runs over the stored alerts either way. Unacknowledged
-alerts are a record for that resolver, not a to-do list; `stats` reports their count without asking for action.
-The audit row `contradiction_audit_run` records failures and whether the pass stopped.
+The weekly `contradiction_audit` and its fact-supersession resolver were retired on 2026-12-19 (#698): 2,735 alerts in
+five weeks, none confirmed by a person, about 100 USD a week of model calls. Write-time convergence (`converge.mjs`)
+replaces them. Alerts already stored stay readable with `resurrect --contradictions` and leave by
+`contradiction.alert_retention_days` (60); a `contradiction_audit` row an older daemon queued settles as skipped.
+A `contradiction.audit` or `contradiction.auto_resolve` key left in `config.json` is no longer read.
 
 Prune old task rows with explicit age limits. The command previews by default; `--apply` makes a database backup before deleting eligible rows:
 

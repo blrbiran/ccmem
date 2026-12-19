@@ -35,7 +35,6 @@ function toPendingMap(rows) {
     summarize_pending: 0,
     weekly_synthesis: 0,
     security_audit: 0,
-    contradiction_audit: 0,
     monthly_meta_synthesis: 0,
     revalidation_audit: 0,
     vec_backfill: 0,

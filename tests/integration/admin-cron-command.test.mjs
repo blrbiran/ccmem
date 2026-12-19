@@ -24,7 +24,7 @@ const CLI = path.join(ROOT, 'scripts/cli.mjs');
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { dispatchTask } = await import('../../scripts/daemon/dispatch.mjs');
-const { contradictionAuditLeaseKey, dayKey, monthlyMetaLeaseKey, weeklyLeaseKey, runTask } = await import('../../scripts/daemon/loop.mjs');
+const { dayKey, monthlyMetaLeaseKey, weeklyLeaseKey, runTask } = await import('../../scripts/daemon/loop.mjs');
 const { cmdAdminCron } = await import('../../scripts/lib/admin/cron.mjs');
 const { insertMemory } = await import('../../scripts/lib/cmd/save.mjs');
 const { fallbackProjectKey } = await import('../../scripts/lib/project-key.mjs');
@@ -1300,101 +1300,20 @@ test('manual cross_project_patterns run creates promote candidate for similar me
   db.close();
 });
 
-test('cmdAdminCron run enqueues contradiction_audit with the anchored manual week lease key', async () => {
-  const db = openDb();
-  resetCronTables(db);
-  const fixedNow = new Date(2026, 5, 8, 4, 18, 0, 0);
-  const fixedNowMs = fixedNow.getTime();
-
-  const restoreDate = installFixedDate(fixedNow);
-
-  try {
-    const result = await cmdAdminCron(db, { verb: 'run', taskType: 'contradiction_audit' });
-    const task = db.prepare(
-      `SELECT type, payload, scheduled_for, status
-       FROM tasks
-       WHERE id = ?`
-    ).get(result.task_id);
-    const lease = db.prepare(
-      `SELECT date_key, ran_by, status
-       FROM task_runs
-       WHERE type = 'contradiction_audit'
-       ORDER BY id DESC
-       LIMIT 1`
-    ).get();
-
-    assert.equal(result.type, 'contradiction_audit');
-    assert.equal(task.type, 'contradiction_audit');
-    assert.equal(task.scheduled_for, fixedNowMs);
-    assert.equal(task.status, 'queued');
-    assert.deepEqual(JSON.parse(task.payload), { lease_key: contradictionAuditLeaseKey(fixedNow) });
-    assert.equal(lease.date_key, contradictionAuditLeaseKey(fixedNow));
-    assert.equal(lease.ran_by, 'manual');
-    assert.equal(lease.status, 'running');
-  } finally {
-    restoreDate();
-    db.close();
-  }
+test('a contradiction_audit row an older daemon queued settles without a model call (#698 retired)', async () => {
+  const result = await dispatchTask(null, { id: 1, type: 'contradiction_audit', payload: '{}' });
+  assert.deepEqual(result, { skipped: 'retired' });
 });
 
-test('dispatchTask runs contradiction_audit and records alerts', async () => {
+test('cmdAdminCron run refuses contradiction_audit now that it is retired (#698)', async () => {
   const db = openDb();
   resetCronTables(db);
-  const now = Date.now();
-  const first = db.prepare(
-    `INSERT INTO memories (
-      scope, project_key, type, content, embedding, pinned, source, trust_score,
-      status, decay_status, helpful_count, unhelpful_count, last_touched_at, created_at, updated_at, tags
-     ) VALUES ('project', 'demo/repo', 'rule', 'Use 4 spaces', ?, 0, 'auto_inferred', 0.5, 'active', 'active', 0, 0, ?, ?, ?, '[]')`
-  ).run(Buffer.alloc(16, 1), now, now, now);
-  const second = db.prepare(
-    `INSERT INTO memories (
-      scope, project_key, type, content, embedding, pinned, source, trust_score,
-      status, decay_status, helpful_count, unhelpful_count, last_touched_at, created_at, updated_at, tags
-     ) VALUES ('project', 'demo/repo', 'rule', 'Use 2 spaces', ?, 0, 'auto_inferred', 0.5, 'active', 'active', 0, 0, ?, ?, ?, '[]')`
-  ).run(Buffer.alloc(16, 1), now, now, now);
-  const memAId = Number(first.lastInsertRowid);
-  const memBId = Number(second.lastInsertRowid);
-  const leaseKey = contradictionAuditLeaseKey(new Date());
-  db.prepare(
-    `INSERT INTO task_runs (type, date_key, started_at, status, ran_by)
-     VALUES ('contradiction_audit', ?, ?, 'running', 'manual')`
-  ).run(leaseKey, now);
-  const llmOutput = JSON.stringify({
-    contradictions: [{ id_a: memAId, id_b: memBId, reason: 'indentation conflict' }],
-    compatible: []
-  });
-  const taskInsert = insertQueuedTask(db, 'contradiction_audit', JSON.stringify({ lease_key: leaseKey, llm_output: llmOutput }), now - 1000, now - 1000);
-  const task = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(Number(taskInsert.lastInsertRowid));
-
-  await runTask(db, task, dispatchTask);
-
-  const alert = db.prepare(
-    `SELECT mem_id_a, mem_id_b, scope
-     FROM contradiction_alerts
-     ORDER BY id DESC
-     LIMIT 1`
-  ).get();
-  const audit = db.prepare(
-    `SELECT details
-     FROM audit_log
-     WHERE action = 'contradiction_audit_run'
-     ORDER BY id DESC
-     LIMIT 1`
-  ).get();
-  const lease = db.prepare(
-    `SELECT status, completed_at
-     FROM task_runs
-     WHERE type = 'contradiction_audit' AND date_key = ?`
-  ).get(leaseKey);
-
-  assert.equal(alert.mem_id_a, memAId);
-  assert.equal(alert.mem_id_b, memBId);
-  assert.equal(alert.scope, 'demo/repo');
-  assert.equal(JSON.parse(audit.details).contradictions_found, 1);
-  assert.equal(lease.status, 'completed');
-  assert.equal(typeof lease.completed_at, 'number');
-  db.close();
+  try {
+    await assert.rejects(() => cmdAdminCron(db, { verb: 'run', taskType: 'contradiction_audit' }), /unsupported cron task: contradiction_audit/);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM tasks WHERE type = 'contradiction_audit'").get().n, 0);
+  } finally {
+    db.close();
+  }
 });
 
 test('cmdAdminCron run enqueues monthly_meta_synthesis without a lease payload', async () => {

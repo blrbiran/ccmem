@@ -103,10 +103,6 @@ export function securityAuditLeaseKey(date, hour = 3, minute = 47) {
   return weekKey(weeklyLeaseAnchor(date, 0, hour, minute));
 }
 
-export function contradictionAuditLeaseKey(date, hour = 4, minute = 17) {
-  return weekKey(weeklyLeaseAnchor(date, 0, hour, minute));
-}
-
 export function monthlyMetaLeaseKey(date, scope) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}_${scope}`;
 }
@@ -212,9 +208,6 @@ export function scheduleCronTasks(db, now = new Date()) {
   const auditHour = Number(auditCfg.schedule_hour ?? 3);
   const auditMinute = Number(auditCfg.schedule_minute ?? 47);
   const catchUpDays = Number(auditCfg.catch_up_days ?? 7);
-  const contradictionCfg = cfg.contradiction?.audit ?? {};
-  const contradictionHour = Number(contradictionCfg.schedule_hour ?? 4);
-  const contradictionMinute = Number(contradictionCfg.schedule_minute ?? 17);
   const crossProjectCfg = cfg.cross_project?.audit ?? {};
 
   const probeCfg = cfg.embedding?.latency_probe ?? {};
@@ -271,21 +264,6 @@ export function scheduleCronTasks(db, now = new Date()) {
       db.prepare(
         `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
          VALUES ('security_audit', ?, ?, ?, 'queued')`
-      ).run(JSON.stringify({ lease_key: leaseKey }), nowMs, nowMs);
-    }
-  }
-
-  if (
-    contradictionCfg.enabled !== false
-    && now.getDay() === Number(contradictionCfg.schedule_weekday ?? 0)
-    && timeReached(now, contradictionHour, contradictionMinute)
-  ) {
-    const leaseKey = contradictionAuditLeaseKey(now, contradictionHour, contradictionMinute);
-
-    if (tryClaimLease(db, 'contradiction_audit', leaseKey, RAN_BY.DAEMON)) {
-      db.prepare(
-        `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
-         VALUES ('contradiction_audit', ?, ?, ?, 'queued')`
       ).run(JSON.stringify({ lease_key: leaseKey }), nowMs, nowMs);
     }
   }

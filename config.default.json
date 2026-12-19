@@ -173,7 +173,6 @@
       "summarize_pending": 180000,
       "weekly_synthesis": 180000,
       "security_audit": 180000,
-      "contradiction_audit": 180000,
       "monthly_meta_synthesis": 180000,
       "contradiction_merge": 60000
     },
@@ -198,22 +197,6 @@
     "weekly_at": "Sun 03:17"
   },
   "contradiction": {
-    "audit": {
-      "enabled": true,
-      "schedule_weekday": 0,
-      "schedule_hour": 4,
-      "schedule_minute": 17,
-      "cosine_threshold": 0.7,
-      "max_pairs_per_batch": 30,
-      "dedup_window_days": 30,
-      "recent_days": 7,
-      "neighbours_per_memory": 3,
-      "max_llm_calls_per_week": 100
-    },
-    "auto_resolve": {
-      "mode": "shadow",
-      "max_per_run": 100
-    },
     "alert_retention_days": 60
   },
   "security": {

@@ -43,7 +43,6 @@ const { ISOLATION_ARGS } = await import('../../scripts/daemon/backends/claude.mj
 const { codexBackend } = await import('../../scripts/daemon/backends/codex.mjs');
 const { ompBackend } = await import('../../scripts/daemon/backends/omp.mjs');
 const { buildSummarizePrompt, SUMMARIZE_PENDING_JSON_SCHEMA } = await import('../../scripts/daemon/tasks/summarize-pending.mjs');
-const { CONTRADICTION_SCHEMA } = await import('../../scripts/lib/llm-prompts/contradiction-audit.mjs');
 const { MONTHLY_META_SCHEMA } = await import('../../scripts/lib/llm-prompts/monthly-meta-synthesis.mjs');
 const { MERGE_SCHEMA } = await import('../../scripts/lib/llm-prompts/contradiction-merge.mjs');
 const { SYNTHESIS_V2_SCHEMA } = await import('../../scripts/lib/llm-prompts/weekly-synthesis-v2.mjs');
@@ -453,7 +452,6 @@ test('the summarize prompt does not tell a non-Claude model it is Claude Code', 
 // captured from a real refineContentToLimit call because it is built inline.
 const NAMED_SCHEMAS = {
   SUMMARIZE_PENDING_JSON_SCHEMA,
-  CONTRADICTION_SCHEMA,
   MONTHLY_META_SCHEMA,
   MERGE_SCHEMA,
   SYNTHESIS_V2_SCHEMA,

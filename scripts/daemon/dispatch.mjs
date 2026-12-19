@@ -1,4 +1,3 @@
-import { runContradictionAudit } from './tasks/contradiction-audit.mjs';
 import { runCrossProjectPatterns } from './tasks/cross-project-patterns.mjs';
 import { runDailyMaintenance } from './tasks/daily-maintenance.mjs';
 import { runEmbedLatencyProbe } from './tasks/embed-latency-probe.mjs';
@@ -30,8 +29,10 @@ export async function dispatchTask(db, task) {
     return runSecurityAudit(db, task);
   }
 
+  // #698: the weekly contradiction audit is retired (2,735 alerts, none confirmed; write-time convergence replaces it).
+  // A row an older daemon queued settles here without a model call instead of failing as an unknown type.
   if (task.type === 'contradiction_audit') {
-    return runContradictionAudit(db, task);
+    return { skipped: 'retired' };
   }
 
   if (task.type === 'cross_project_patterns') {

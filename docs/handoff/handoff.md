@@ -64,7 +64,15 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-19 上午（Orca 会话 `ad13735d`）—— daemon 扫尾：会话最后一次 Stop 写丢时补排它的尾巴（#656 #743）
+### 1.最新 2026-12-19 白天（Orca 会话 `c918ac51`）—— 周矛盾审计停掉、repair-legacy-schema 跟随最新迁移、测试者台账 ccmem 部分复核
+
+- **周矛盾审计已停**（人裁「按建议走」）：`~/.claude/ccmem/config.json` 加 `contradiction.audit.enabled: false`（备份 `config.json.bak.1797647626000`；daemon 每轮 `loadConfig()`，未重启）。依据：`contradiction_alerts` 2,735 条（2026-11-07 → 12-12）零确认，唯一读者是 `stats` 计数；`daemon-cost.jsonl` 最近 4 次审计 172.8＋107.9＋16.5＋115.8 ≈ 413 USD（12-18 的 100 次／周上限之前）。替代路径是写入期收敛（S1 shadow 在跑）：12-26 后看数据定 S2；开 apply 时周审计代码与告警表一起退役（#705 的第一个可删候选）。
+- **已快进 main**：`fix(admin): repair-legacy-schema follows the latest migration instead of a pinned version`——`REPAIR_VERSION` 从写死 25 改为 `latestMigrationVersion()`（每加一次迁移修复工具就整体拒绝的坑），判据按版本相对写，`admin-repair-legacy-schema`＋`admin-diagnose-command` 149/149（Node 22）。只改 admin 脚本，daemon 无需重启。
+- **台账复核结论**（测试者 `orca_archived_files/issue-20261023.md`，转发意见在 Orca 会话总结里）：#593/#744 关闭；#695 决定不改；#635/#661/#693 本机 schema `match`、已有 531 行 summarize_pending，建议合并关闭（测试者旧库用修复命令）；#576 新行归因 100%，存量 12,691 行无 session 回填不可能，判据改「新行 ≥95%」；#656 近 7 天 761 次 Stop 0 报错 0 锁冲突，降 P3；#662 5 份迁移备份对 5 次迁移，不改；#697 收窄为只读 explain（未做）；#701 删 `memory.*` 工具判据；#702–#705 延后；#696 真实 case 42/50 < 80，补 case 要付费 judge（未做）；#742/#743 等 12-26 S1 报告。#671 实为 Orca 问题，已在 Orca 修。
+- **#700 落在 Orca**：私有包 `~/.claude/ccmem-eval/orca-run-20261218` 现测，Orca 默认 run 包对每个任务都是同样 15 条最受信任的全局「跟人交互」规则，精度 0.18；Orca 已改为 run 包只收项目作用域行（ccmem 未改）。judge 的 RUBRIC 把 orca-goal 当成面向人的 agent（「用中文回复」被判相关 16 次）——若以后要用这个包评 run 记忆，先给 orca-goal 换 worker 视角的 rubric（Orca spec `2026-12-19-run-bundle-task-knowledge-design.md` 的 R4，未实现）。
+- **新现测数字**（供 S1 报告参考）：prompt hook 近 3 天 p50 约 440 ms（embed 303 ms），94% 注满 6 条，几乎不弃权；旧 243 ms 基线已不成立。
+
+### 1.上一轮 2026-12-19 上午（Orca 会话 `ad13735d`）—— daemon 扫尾：会话最后一次 Stop 写丢时补排它的尾巴（#656 #743）
 
 - **为什么够**：游标上线后 Stop 只把 `target_byte` 往大推（取 max），中间某次 Stop 因锁超时丢写，下一次 Stop 会覆盖它，**内容不丢**；唯一缺口是会话最后一次 Stop 丢了。所以 #656（单写者）优先级下调，先补这个洞。
 - **已快进 main**：`docs(spec): Rev6 -- a daemon sweep queues the tail a lost last Stop left (#656 #743)`、`fix(summarize): the daemon queues the tail a lost last Stop left (#656 #743)`。`scripts/daemon/tasks/summarize-queue.mjs` 的 `NEXT_TARGET_BYTE_SQL` 是 target 推进的唯一规则（Stop 与扫尾共用），`queueIfBehindTarget` 是「落后才排」的唯一判断；`sweepLostStops` 每 5 分钟最多一次：`updated_at` 在 72 h 内且静默 ≥60 min、transcript 静默 ≥60 min 且长于 target 的会话，只回读尾部找最后完整行（≤2 MiB，64 KiB 一步），`UPDATE … WHERE updated_at=<读到的值>`（期间有 hook 就让位）、写审计 `summarize_stop_swept`、排队。旧 legacy 行（target 与 observed 都空）不碰。配置 `summarize.stop_sweep.{quiet_ms,lookback_ms}`。`admin daemon status --json` 的 `extraction.stop_swept_24h`。无迁移。

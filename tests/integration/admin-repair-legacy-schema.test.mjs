@@ -300,9 +300,7 @@ test('refuses ambiguous metadata, unreviewed DDL and unsafe dependencies', async
     ['missing unselected feedback', 'shape_memory_feedback', 'DROP TABLE memory_feedback', { ...legacy, feedback: 'mismatch' }],
     ['missing tasks', 'shape_tasks', 'DROP TABLE tasks', { ...legacy, tasks: 'mismatch' }],
     ['no-agent feedback', 'shape_memory_feedback', `DROP TABLE memory_feedback; ${LEGACY_FEEDBACK.replace(/  agent .+\n/, '')}`, { ...legacy, feedback: 'mismatch' }],
-    ['extra feedback CHECK', 'shape_memory_feedback', `DROP TABLE memory_feedback; ${LEGACY_FEEDBACK.replace('CHECK (injection_source', "CHECK (session_id <> ''), CHECK (injection_source")}`, { ...legacy, feedback: 'mismatch' }],
     ['NBSP in a feedback column name', 'shape_memory_feedback', `DROP TABLE memory_feedback; ${LEGACY_FEEDBACK.replace('evidence TEXT', 'evidence TEXT')}`, { ...legacy, feedback: 'mismatch' }],
-    ['feedback literal case', 'shape_memory_feedback', `DROP TABLE memory_feedback; ${LEGACY_FEEDBACK.replace("'pi'", "'PI'")}`, { ...legacy, feedback: 'mismatch' }],
     ['nullable attempts', 'shape_tasks', `DROP TABLE tasks; ${LEGACY_TASKS.replace('attempts INTEGER NOT NULL', 'attempts INTEGER')}`, { ...legacy, tasks: 'mismatch' }],
     ['missing index', 'indexes_tasks', `DROP INDEX ${TASK_INDEX}`, legacy],
     ['extra index', 'indexes_tasks', 'CREATE INDEX tasks_extra ON tasks(status)', legacy],
@@ -714,6 +712,36 @@ test('apply_rechecks_confirmation_and_admission_before_backup', async (t) => {
     assert.equal(result.report.backup.state, 'none');
     assertNoRepairFiles(f.dir);
   });
+});
+
+// Spec 2026-12-19-daemon-schema-repair-design.md (#635/#661/#693): a definition no one registered, with the shipped
+// columns and indexes, is constraint-only drift -- planned and applied like a known legacy shape. The tester's `tasks`
+// carried a status CHECK variant not in KNOWN_LEGACY_SHAPES and was refused `shape_tasks` with no way out.
+test('constraint_only_drift_is_planned_and_applied', async (t) => {
+  const variants = [
+    ['tasks', `DROP TABLE tasks; ${LEGACY_TASKS.replace("'superseded'))", "'superseded', 'cancelled'))")}`, (db) => {
+      db.prepare("INSERT INTO tasks(type, payload, scheduled_for, enqueued_at, status) VALUES ('t', 'p', 1, 1, 'skipped')").run();
+    }],
+    ['memory_feedback', `DROP TABLE memory_feedback; ${LEGACY_FEEDBACK.replace('CHECK (injection_source', "CHECK (session_id <> ''), CHECK (injection_source")}`, (db) => {
+      db.prepare("INSERT INTO memory_feedback(session_id, injection_source, injected_ids, recorded_at) VALUES ('s', 'summarize_pending', '[]', 1)").run();
+    }],
+    ['memory_feedback', `DROP TABLE memory_feedback; ${LEGACY_FEEDBACK.replace("'pi'", "'PI'")}`, null]
+  ];
+  for (const [table, sql, write] of variants) {
+    await t.test(`${table}: ${sql.slice(0, 60)}`, (t) => {
+      const f = fixture(t);
+      const index = f.db.prepare('SELECT sql FROM main.sqlite_schema WHERE name = ?').get(TASK_INDEX).sql;
+      f.db.exec(sql);
+      if (table === 'tasks') f.db.exec(index);
+      assert.equal(describeMigrationSchemas(f.db)[`${table}_schema`].status, 'mismatch');
+      // mutation: refuse `mismatch` again (the pre-spec gate) -> preview throws shape_*, red
+      const planned = preview(f, [table]);
+      assert.equal(planned.tables[0].action, 'rebuild');
+      assertApplied(apply(f, [table], { confirm: planned.planId }));
+      assert.equal(describeMigrationSchemas(f.db)[`${table}_schema`].status, 'match');
+      if (write) write(f.db);
+    });
+  }
 });
 
 test('repaired_copies_accept_future_writes_and_preserve_empty_sequences', async (t) => {

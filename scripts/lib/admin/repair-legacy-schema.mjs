@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { createMigrationBackup, DB_BUSY_TIMEOUT_MS, fileHash, FTS_TRIGGER_SQL, latestMigrationVersion } from '../db.mjs';
 import { buildMigrationSchemaReference, describeMigrationSchemas, normalizeSchemaSql } from './feedback-schema.mjs';
+import { matchesDaemonCredential, readDaemonLock } from '../../daemon/lock.mjs';
 
 // The shipped schema version: the repair rebuilds the two tables from the shipped migrations' own reference schema, so it
 // follows the latest migration instead of a constant every new migration had to bump (it refused every repair until then).
@@ -17,6 +18,8 @@ const CHECK_CHANGES = {
   memory_feedback: ['Remove the legacy injection_source and outcome CHECKs, allowing summarize_pending judgments. Keep the shipped agent CHECK.'],
   tasks: ['Remove the legacy status CHECK, allowing future tasks to settle as skipped.']
 };
+// Spec 2026-12-19-daemon-schema-repair-design.md §2.1: an unregistered definition with the shipped columns and indexes.
+const CONSTRAINT_CHANGE = 'Replace the table definition with the shipped one (same columns and indexes; its constraints differ).';
 
 function usage(message) {
   throw Object.assign(new Error(message), { exitCode: 64 });
@@ -203,9 +206,14 @@ function buildLegacySchemaRepairPlan(db, reference, store, tables) {
   if (!validLedger) {
     refusal('invalid_migration_ledger', `Expected one valid ${REPAIR_VERSION - 1}→${REPAIR_VERSION} migration entry and no later or ambiguous entry.`, verdicts);
   }
+  // Spec 2026-12-19-daemon-schema-repair-design.md §2.1 / rev2 R2.4: an unregistered definition with the shipped column
+  // layout is constraint-only drift, repairable when the index gate below holds; any other target shape (missing, other
+  // columns), selected or not, is still refused by name.
   for (const name of TARGETS) {
     const verdict = verdicts[`${name}_schema`];
-    if (verdict.status !== 'match' && verdict.status !== 'known_legacy') {
+    const constraintsOnly = verdict.status === 'mismatch' && tableSql(db, name)
+      && isDeepStrictEqual(tableLayout(db, name), tableLayout(reference, name));
+    if (verdict.status !== 'match' && verdict.status !== 'known_legacy' && !constraintsOnly) {
       refusal(`shape_${name}`, verdict.message, verdicts);
     }
   }
@@ -222,20 +230,22 @@ function buildLegacySchemaRepairPlan(db, reference, store, tables) {
     if (!isDeepStrictEqual(tableLayout(db, name), layout)) {
       refusal(`layout_${name}`, `${name} does not have the shipped writable column layout.`, verdicts);
     }
-    // The exact shape matcher already established the INTEGER PRIMARY KEY AUTOINCREMENT definition.
+    // The layout and index gates cannot see column COLLATE, conflict clauses or AUTOINCREMENT; the rebuild converges them
+    // to the shipped definition, and the rows and sqlite_sequence are verified against the snapshot (rev2 R2.4).
     const indexes = tableIndexes(reference, name);
     const checkedIndexes = normalizedIndexes(tableIndexes(db, name));
     if (!isDeepStrictEqual(checkedIndexes, normalizedIndexes(indexes))) {
       refusal(`indexes_${name}`, `${name} does not have the shipped index definitions and flags.`, verdicts);
     }
     const size = readTableSize(db, name, verdicts);
-    const requiresRebuild = verdicts[`${name}_schema`].status === 'known_legacy';
+    const status = verdicts[`${name}_schema`].status;
+    const requiresRebuild = status !== 'match';
     if (requiresRebuild) {
       rebuild.push({ name, sql, columns: layout.columns.map((column) => column.name), indexes: indexes.map(({ name, sql }) => ({ name, sql })) });
     }
     selected.push({
       name, action: requiresRebuild ? 'rebuild' : 'already_current', ...size,
-      changes: requiresRebuild ? [...CHECK_CHANGES[name]] : [],
+      changes: !requiresRebuild ? [] : status === 'known_legacy' ? [...CHECK_CHANGES[name]] : [CONSTRAINT_CHANGE],
       dependencies: {
         indexes: checkedIndexes.map(({ name, unique, origin, partial }) => ({ name, unique, origin, partial })),
         triggers: triggers.map(({ name }) => name), views: [], foreignKeys: []
@@ -273,7 +283,7 @@ function selectedTables(tables) {
   return [...tables].sort();
 }
 
-export function previewLegacySchemaRepair({ dbPath, tables }) {
+export function previewLegacySchemaRepair({ dbPath, tables, reference: shared }) {
   const selection = selectedTables(tables);
   const store = resolveLegacySchemaStore(dbPath);
   let db;
@@ -281,14 +291,14 @@ export function previewLegacySchemaRepair({ dbPath, tables }) {
   try {
     db = new DatabaseSync(store.path, { readOnly: true });
     db.exec('BEGIN');
-    reference = buildMigrationSchemaReference();
+    reference = shared ?? buildMigrationSchemaReference();
     return buildLegacySchemaRepairPlan(db, reference, store, selection).report;
   } catch (error) {
     if (error.report) throw error;
     refusal('store_read_failed', 'Could not read the repair plan from the database snapshot.', undefined, error);
   } finally {
     try {
-      reference?.close();
+      if (reference !== shared) reference?.close();
     } finally {
       db?.close();
     }
@@ -446,7 +456,10 @@ function removeOwnedScratch(dir) {
   rmSync(dir, { recursive: true });
 }
 
-export function applyLegacySchemaRepair({ dbPath, tables, confirm, onVerifiedBackup }, {
+// `owner` (the daemon's credential, rev2 R2.1) admits exactly that daemon_lock row; `rehearse: false` (the daemon path,
+// R2.3) skips the scratch-copy rehearsal, the live transaction being verified before COMMIT either way; `prune` passes to
+// the backup (R2.5).
+export function applyLegacySchemaRepair({ dbPath, tables, confirm, onVerifiedBackup, owner, rehearse = true, prune = false }, {
   openExistingWriter = (uri) => new DatabaseSync(uri),
   createBackup = createMigrationBackup,
   removeScratch = removeOwnedScratch
@@ -478,7 +491,8 @@ export function applyLegacySchemaRepair({ dbPath, tables, confirm, onVerifiedBac
     reference = buildMigrationSchemaReference();
     const plan = buildLegacySchemaRepairPlan(writer, reference, store, selection);
     report = plan.report;
-    if (writer.prepare('SELECT 1 FROM main.daemon_lock LIMIT 1').get()) {
+    if (writer.prepare('SELECT 1 FROM main.daemon_lock LIMIT 1').get()
+      && !(owner !== undefined && matchesDaemonCredential(readDaemonLock(writer), owner))) {
       refusal('daemon_lock_present', 'A daemon_lock row blocks repair. Keep clients stopped and drain daemon ownership.');
     }
     if (confirm !== report.planId) refusal('stale_plan', 'The confirmation no longer matches the store or selection. Run a fresh preview.');
@@ -492,7 +506,7 @@ export function applyLegacySchemaRepair({ dbPath, tables, confirm, onVerifiedBac
       phase = 'backup';
       checkStoreIdentity(store);
       const file = createBackup(store.path, null, {
-        prune: false,
+        prune,
         fresh: true,
         onLinked(linked) { backup = { state: 'unverified', path: linked, sha256: null }; }
       });
@@ -514,6 +528,7 @@ export function applyLegacySchemaRepair({ dbPath, tables, confirm, onVerifiedBac
       backup = { state: 'verified', path: file, sha256 };
       onVerifiedBackup?.({ path: file, sha256 });
 
+      if (rehearse) {
       phase = 'rehearsal';
       scratchDir = mkdtempSync(path.join(path.dirname(store.path), '.global.db.repair-'));
       chmodSync(scratchDir, 0o700);
@@ -535,6 +550,7 @@ export function applyLegacySchemaRepair({ dbPath, tables, confirm, onVerifiedBac
       verifyRebuild(scratch, reference, store, selected, plan);
       scratch.close();
       scratch = null;
+      }
       recheckBackup();
       checkStoreIdentity(store);
 

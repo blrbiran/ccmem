@@ -146,13 +146,21 @@ function describeShape(db, table, reference, differences) {
     return { status: 'known_legacy', message: LEGACY_MESSAGES[table] };
   }
   const problem = actual == null ? 'is missing' : 'definition differs (check its columns or CHECK constraints)';
+  const difference = schemaDifference(db, reference, table, actualSql === null);
+  // Spec 2026-12-19-daemon-schema-repair-design.md rev2 R2.9: the shipped columns with other constraints is what the
+  // daemon repairs at start (its index and ledger gates permitting); anything else still needs a person.
+  const columnsMatch = actual != null && difference.missingColumns.length === 0 && difference.changedColumns.length === 0
+    && difference.extraColumnCount === 0;
   const verdict = {
     status: 'mismatch',
-    message: `${table} ${problem} compared with the shipped migrations; it is not a known legacy shape. `
-      + 'Back up the database and ask a ccmem maintainer to help repair it.'
+    message: columnsMatch
+      ? `${table} has the shipped columns but other constraints; the ccmem daemon rebuilds it to the shipped definition `
+        + 'at its next start (backup first), or run `ccmem admin repair-legacy-schema` to preview it.'
+      : `${table} ${problem} compared with the shipped migrations; it is not a known legacy shape. `
+        + 'Back up the database and ask a ccmem maintainer to help repair it.'
   };
   if (differences) {
-    verdict.difference = schemaDifference(db, reference, table, actualSql === null);
+    verdict.difference = difference;
     const liveChecks = actualSql == null ? null : checkClauses(actualSql);
     const shippedChecks = checkClauses(expectedSql);
     if (liveChecks !== null && shippedChecks !== null && !isDeepStrictEqual(liveChecks, shippedChecks)) {

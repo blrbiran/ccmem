@@ -1,4 +1,5 @@
 import { ConfigError, loadConfig } from '../lib/config.mjs';
+import { autoRepairLegacySchema } from '../lib/admin/auto-schema-repair.mjs';
 import { MigrationRequiredError, getDataRoot, getDbPath, openDb } from '../lib/db.mjs';
 import { getProvider } from '../lib/embedding/provider.mjs';
 import { currentEmbeddingSig } from '../lib/embedding/signature.mjs';
@@ -134,6 +135,12 @@ process.on('SIGTERM', () => {
 });
 
 ownerCredential = acquireDaemonLock(db).credential;
+// Spec 2026-12-19-daemon-schema-repair-design.md rev2: constraint-only drift of memory_feedback / tasks is rebuilt to the
+// shipped definition here, holding the lock and before the heartbeat or hook service start; it never stops the daemon.
+{
+  const repaired = autoRepairLegacySchema(db, { dbPath: getDbPath(), owner: ownerCredential });
+  if (repaired !== null) process.stderr.write(`ccmem: legacy schema repair ${repaired.status}${repaired.reason ? ` (${repaired.reason})` : ''}${repaired.error ? `: ${repaired.error}` : ''}\n`);
+}
 // Must run before warmSemanticProvider: its vec_backfill re-queue guard counts
 // 'running' rows, so a leftover orphan would suppress the queue for good.
 const reclaimed = reclaimOrphanedTasks(db);

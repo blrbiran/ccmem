@@ -64,7 +64,24 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-20 凌晨（Orca 会话 `c7baf892`）—— 每个 hook 都登记 transcript，没有 Stop 的会话也会被抽取（#656）；派生记忆继承父记忆的 agent（#576）
+### 1.最新 2026-12-20 凌晨第二轮（Orca 会话 `5eb5da52`）—— daemon 自己应用待迁移，升级不再等人；migration 026 加两个查询索引（#753）；diagnose 统计所有 `*_error`/`*_failed` audit（#635）
+
+- **人裁（本会话）**：按 agent 建议——推翻 12-19 夜「为 #753 不加 migration」的决定，改为消掉它背后的人工步骤；授权改写判据、本地合入、推四仓。
+- **自动迁移**（spec `docs/superpowers/specs/2026-12-20-daemon-applies-migrations-design.md` rev3，两轮独立复审＋一轮实现复审，记录在 spec 末尾；plan `docs/superpowers/plans/2026-12-20-daemon-applies-migrations.md`）：
+  - 以前：旧 daemon 看到新代码要 migration 就不重启（`migration-pending`），手动起的新 daemon 也拒绝；hook 在这段时间只读或关记忆，直到人跑 `daemon stop && admin migrate`。
+  - 现在：代码变化稳定 120 s（或 current 切换）就重启；新 daemon 在拿锁之前，在一个事务里先备份、再迁移，同一事务写 `audit_log` `schema_migrated {from,to,backup,by}`。迁移本身失败（备份、SQL、COMMIT）写进 `<dataRoot>/daemon-migration.json` 的 `failed`，同一代码不再重试（不会每分钟多一份整库备份）；活着的 daemon 或库忙属于暂时性失败，不记。新代码、`admin daemon restart`/`install`、成功的 `admin migrate` 都会清掉 `failed`。
+  - `assertDaemonStopped` 现在要求心跳新鲜：pid 被复用的陈旧锁行不再挡住每次启动；启动中的 daemon 传 `self`。
+  - `admin daemon start/restart` 能在待迁移的库上打开（部署时发现：补救文字推荐的 restart 本身被迁移闸门拒绝）。`release use --restart` 不再拒绝领先的目标；daemon start/restart 与 release verify 共用一个「迁移中就继续等」的函数（`waitForStartAllowingMigration`，上限 10 分钟）。
+  - 补救文字只在 `db.mjs` 的 `MIGRATION_REMEDY` 一处。
+  - 测试里写死「最新 schema = 25」的断言改为读 migrations 目录；需要「记忆关闭」的夹具停在最新的改写型 migration 之下（`newestRewritingVersion`）。
+- **026**：`idx_tasks_dispatch(status, scheduled_for)`、`idx_feedback_session(session_id, recorded_at)`，`IF NOT EXISTS`，只加不改。#752 的修复闸门只比较表 SQL，所以 026 只让这两个名字不再算「多出」、重建时保留。v0.2 文档里的 `idx_feedback_outcome/unlocked` 不做，`docs/ccmem-design.md` 加了更正。
+- **#635 判据 4**（`fix(diagnose): every audited *_error / *_failed action …`）：`diagnose` 的 `failures_24h` 取代 `summarize_insert_errors_24h`，按动作、kind、错误类统计所有 `_error`/`_failed` 结尾的 audit（`LIKE … ESCAPE`），save gate 的拒绝单独一行。
+- **门**：合并后的分支全量 **2,000/2,000**（Node 24.22.3）。变异：自动迁移 16 条、#635 3 条，都在 `git clone --local` 副本里跑，全部变红，还原后 diff 0。
+- **部署（开发机）**：快进 main 后跑一次 `ccmem admin daemon restart`（这一版仍需要一次，因为旧 daemon 带着 guard，spec §5）。读回：schema 26；audit `{"from":25,"to":26,"backup":".../global.db.bak.1797702257488","by":"daemon"}`；备份 316 MB；两条查询的 `EXPLAIN QUERY PLAN` 分别走 `idx_tasks_dispatch` 和 `idx_feedback_session`；没有 marker。合入到重启之间约 10 分钟，有 2 个 summarize 任务因库待迁移按 `chunk_retry` 跳过，会重试。
+- **测试者**：拉代码后也需要跑一次 `ccmem admin daemon restart`，之后的 migration 都不用人管。
+- 本轮 ccmem 两个 worktree 已合入，不带 force 删除，分支已 `-d`。
+
+### 1.上一轮 2026-12-20 凌晨（Orca 会话 `c7baf892`）—— 每个 hook 都登记 transcript，没有 Stop 的会话也会被抽取（#656）；派生记忆继承父记忆的 agent（#576）
 
 - **人裁（本会话）**：按 agent 建议——#656 不做「单写者＋持久队列」，用设计消掉它要防的丢失；#576 存量做不了回填，只修派生记忆。授权改写判据、必要付费真跑（本轮只用了一次约 7k token 的 `codex exec` 探针）、本地合入、推四仓。
 - **#656**（spec `2026-12-18-transcript-cursor-design.md` Rev7＋独立复审 0 阻断 4 应修 4 nit 全收；plan `docs/superpowers/plans/2026-12-20-session-registration.md`）：
@@ -78,19 +95,11 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 - **部署**：`ccmem admin daemon restart` → pid 新、`code_stale=false`、schema 25。重启后 sweep 一次扫到 38 个会话（36 个 legacy 加 2 个新的），都排队抽取。这些会话在 cursor 迁移后有过 hook 活动、但之后没有 Stop，所以这次是把真实没抽过的内容补上；一次性约 36 次模型调用，受 72 h 回看窗口限制。`stop_swept_24h` 因此是 55。
 - 本轮 ccmem 两个 worktree 已合入，不带 force 删除，分支已 `-d`。
 
-### 1.上一轮 2026-12-19 夜（Orca 会话 `720b1b8c`）—— 修复重建把索引收敛到 shipped 定义、两张表各自修（#752，解开 #635/#661 在测试者旧库上的阻塞）；任何任务的 skipped 都按 skipped 结算（#750）
+### 1.上一轮 2026-12-19 夜（Orca 会话 `720b1b8c`）—— 已压成结论（2026-12-20 凌晨第二轮 Orca 会话 `5eb5da52`；原文取本次提交的父提交）
 
-- **人裁（本会话）**：按 agent 建议——重建时索引一律收敛到 shipped 定义（不保留多出的、不设名单）；两张表各自预检、能修的先修。授权改写必要判据、本地合入、推四仓。
-- **#752**（spec `docs/superpowers/specs/2026-12-19-daemon-schema-repair-design.md` §9 rev4，独立复审 0 阻断 4 应修 6 nit 全收，§9.7）：测试者真库带 v0.1/v0.2 设计文档的 4 个索引（`idx_tasks_dispatch`、`idx_feedback_session/outcome/unlocked`，从没有 migration 建过），精确索引闸门拒绝，且两表一起预检时一张拒绝连带另一张。现在：
-  - 一处规则在 `feedback-schema.mjs`：`tableIndexes`／`indexDifference`（只给名字，不给 SQL）／`indexBlocker`；修复闸门、重建后校验、诊断三处都用它。只在「shipped 唯一索引缺失或定义不同」（`unique_index_<表>`，坏库）或「shipped 索引名被别的表占用」（`index_name_<表>`，按 NOCASE）时在备份前拒绝；其它差异重建时收敛（多出的随旧表删掉，缺的建上）。`verifyRebuild` 断言重建后索引等于 shipped（不对就回滚）。
-  - 未选中的表只在**缺表**时拒绝；daemon 逐表预检，能过的一起修，被拒的写进同一行 audit 的 `refused: [{table, reason}]`，marker 改记剩余拒绝（下次启动不重复记 audit）。组合预检的拒绝也走 marker，不会每次启动写 error。
-  - 诊断：带 `differences` 时每个 verdict（含 match）都有 `indexes: {missing, extra, changed}`；「daemon 下次启动可以重建」只在两道闸都放行时出现；文本输出多一行 `<表> indexes differ from the shipped ones (…)`。
-  - 判据：`admin-repair-legacy-schema` 的四行索引用例按 R4.10 改（缺/改唯一索引、同名在别表 → `unique_index_tasks`；多出索引 → 收敛，见 T14），两条 feedback 形状用例改为选中 `memory_feedback`，「未选中表形状未知」改成正向用例；`judgment-write-schema-drift-635` 的健康夹具补上 shipped 唯一索引（手工建表会丢索引）；`admin-migration-shape-details` 期望显式的空索引差异。新判据 T12–T19＋文本诊断一条。变异 11 条全红（`git clone --local` 副本，还原 0）。
-  - **不加 migration 的决定（§9.2、R4.14）**：派发查询缺 `(status, scheduled_for)` 索引、Stop hook 的按 session 查 `memory_feedback` 缺 `(session_id, recorded_at)` 索引——开发机副本实测各约 1.2 ms／1.1 ms 全表扫描 vs 约 0.05 ms（3 次×200 条，同负载）。这是**所有 shipped 库**的缺口，不是 rev4 造成的；但加 migration 会让每个有数据的库在人跑 `ccmem admin migrate` 前 daemon 起不来，为这点收益不值，留给下一次本来就要做的 migration 一起加（已作为新问题告诉测试者）。
-- **#750**（`fix(daemon): every skipped dispatch settles skipped, and failure reads exclude the legacy marker (#750)`）：`runTask` 只给 `summarize_pending` 结算 skipped，退役的 `contradiction_audit`、`embed_latency_probe`、`monthly_meta_synthesis` 的跳过被记成 success 并算进 LLM 调用。现在一个 `settleSkipped` 管所有类型；旧 CHECK 库仍写带保留后缀的 failed，后缀与 SQL 判定只在 `task-runs.mjs`（`SKIP_PREFIX`／`LEGACY_SKIP_SUFFIX`／`isLegacySkip`／`LEGACY_SKIP_SQL`），daemon 健康、`admin cron` 的 24h 失败、metrics 日汇总都排除它；真实错误长得像标记时一律加 `error: ` 前缀。变异 5 条全红。**更正**：上轮 §1.上一轮（`cacc0708`）里「旧 daemon 已入队的 `contradiction_audit` 行结算为 skipped」在本修复前不成立（当时记成 success）。
-- **门**：合并分支（#752＋#750）全量 **1,976/1,976**；#752 单独全量 1,972 中 1 红（`admin-migration-shape-details` 期望旧形状，已改）。合入 main 后 `ccmem admin daemon restart`：pid 新、`code_stale=false`、schema 25；开发机真库两表 `match`、索引差异为空、无 marker、近 1 小时 0 行 `legacy_schema_repair`（什么都不写，符合 I1）。
-- **测试者拉新代码重启 daemon 后应看到**：一行 `legacy_schema_repair` audit `applied`（`tables` 含两表、`fills` 含 `tasks.attempts`／`duration_ms`）、`admin diagnose --migrations` 两表 `match`、`memory_feedback` 出现 `injection_source='summarize_pending'` 行、`summarize_pending_judgment_failed` 停止增长。若仍被拒，audit 行的 `refused` 会点名哪张表、什么原因。
-- 本轮 ccmem 两个 worktree 已合入，不带 force 删除，分支 `-d` 已删。
+- #752 rev4：重建时索引一律收敛到 shipped 定义；规则只在 `feedback-schema.mjs`（`tableIndexes`／`indexDifference`／`indexBlocker`），只在 shipped 唯一索引缺失或改动（`unique_index_<表>`）、或 shipped 索引名被别的表占用（`index_name_<表>`）时于备份前拒绝；两表各自预检，被拒的写进 audit 的 `refused`。诊断带 `indexes: {missing, extra, changed}`。
+- 当时「不加 migration」的决定已被下一轮推翻：daemon 自动迁移，026 补上两个索引（见 §1.最新）。
+- #750：所有任务类型的跳过都由一个 `settleSkipped` 结算；旧 CHECK 库的保留标记与 SQL 判定只在 `task-runs.mjs`。
 
 ### 1.上一轮 2026-12-19 晚（Orca 会话 `ce93dd9a`）—— 已压成结论（2026-12-20 Orca 会话 `c7baf892`；原文取本次提交的父提交）
 
@@ -537,7 +546,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-19 凌晨，Orca 会话 `d82914f6`：Orca 这轮不改 ccmem 接口（`export` 字段、`work.memory`、correction 写回都不变）。Orca 侧改动（#723/#717/#730/#741、CLI 文本）见 Orca handoff §3.最新；ccmem 侧（transcript cursor、迁移 025）见本仓 §1.最新。待人项见 Orca §八 第 0000／000 条（current-link 真机迁移、S1 周约 12-26 复看）。
+- 2026-12-20 凌晨第二轮，Orca 会话 `5eb5da52`：Orca 这一轮不改 ccmem 接口（`export` 字段、`work.memory`、correction 写回都不变）。ccmem 侧（daemon 自动迁移、026、diagnose 的 `failures_24h`）见本仓 §1.最新；Orca 侧（`status --disk` 的「其他占用」行）见 Orca handoff §3.最新。待人项见 Orca §八 第一条（current-link 真机迁移；S1 周约 12-26 复看）。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

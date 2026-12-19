@@ -78,15 +78,13 @@ test('a live or unswept-able session is left alone (criterion 2)', () => {
   const writing = lostStopSession({ now, fileAgeMs: 60_000 });
   // mutation: drop `updated_at <= now - quiet` -> a session that just had a hook is swept, red
   const recentHook = lostStopSession({ now, hookAgeMs: 60_000 });
-  // R3.2: a legacy row with no target waits for its next Stop. mutation: drop the legacy clause -> red
-  const legacy = lostStopSession({ now, observed: null, target: null });
   const outside = lostStopSession({ now, hookAgeMs: 100 * HOUR, fileAgeMs: 100 * HOUR });
   const missing = lostStopSession({ now });
   rmSync(missing.file);
   const before = {};
-  for (const { s } of [writing, recentHook, legacy, outside, missing]) before[s] = targetOf(s);
+  for (const { s } of [writing, recentHook, outside, missing]) before[s] = targetOf(s);
   sweepLostStops(db, { now });
-  for (const { s } of [writing, recentHook, legacy, outside, missing]) {
+  for (const { s } of [writing, recentHook, outside, missing]) {
     assert.equal(targetOf(s), before[s], s);
     assert.equal(queued(s).length, 0, s);
     assert.equal(swept(s).length, 0, s);

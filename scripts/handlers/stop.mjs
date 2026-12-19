@@ -6,6 +6,7 @@ import { attributionOf } from '../lib/agents.mjs';
 import { resolveProjectKey } from '../lib/project-key.mjs';
 import { computeSessionStatsOf, parseTranscriptWindow } from '../lib/transcript.mjs';
 import { NEXT_TARGET_BYTE_SQL, queueIfBehindTarget } from '../daemon/tasks/summarize-queue.mjs';
+import { TRANSCRIPT_PATH_ASSIGN, transcriptPathOf } from '../lib/session-context.mjs';
 
 const SHADOW_NOTICE = 'ccmem: mode=shadow (read-only diagnostic — no writes, no inject)\n';
 
@@ -58,8 +59,7 @@ export async function handleStop(db, hookData, deps = {}) {
       last_seq = excluded.last_seq,
       updated_at = excluded.updated_at,
       agent = excluded.agent,
-      transcript_path = excluded.transcript_path,
-      transcript_agent = excluded.transcript_agent,
+      ${TRANSCRIPT_PATH_ASSIGN},
       target_byte = ${NEXT_TARGET_BYTE_SQL}`
   ).run({
     sid: hookData.session_id,
@@ -68,7 +68,7 @@ export async function handleStop(db, hookData, deps = {}) {
     messages: stats.messageCount,
     now: Date.now(),
     agent: attribution ?? null,
-    path: hookData.transcript_path ?? null,
+    path: transcriptPathOf(hookData),
     parser: agent,
     complete_end: completeEnd,
     size

@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { openDb } from '../lib/db.mjs';
 import { inlineSwitches, loadConfig, replacementRecallEnabled } from '../lib/config.mjs';
 import { getMode } from '../lib/mode.mjs';
+import { registerSession, sessionOf } from '../lib/session-context.mjs';
 import { resolveProjectKey } from '../lib/project-key.mjs';
 import { writeRecentInjection } from '../lib/recent-injections.mjs';
 import { attributionOf, storableAgent } from '../lib/agents.mjs';
@@ -70,29 +71,6 @@ function parseMemberIds(memberIds) {
   }
 }
 
-function upsertSessionContext(db, sessionId, projectKey, agent) {
-  if (!sessionId) {
-    return;
-  }
-
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id,
-      project_key,
-      tool_calls,
-      message_count,
-      duration_ms,
-      last_seq,
-      updated_at,
-      agent
-    ) VALUES (?, ?, 0, 0, 0, 0, ?, ?)
-    ON CONFLICT(session_id) DO UPDATE SET
-      project_key = excluded.project_key,
-      updated_at = excluded.updated_at,
-      agent = excluded.agent`
-  ).run(sessionId, projectKey, Date.now(), agent);
-}
-
 export async function handleSessionStart(hookData) {
   const agent = hookData.ccmem_agent ?? 'claude-code';
   // #577: what the rows record; NULL for an unrecognised --agent, and only a CHECK-admitted value in recent_injections.
@@ -154,7 +132,7 @@ export async function handleSessionStart(hookData) {
       return { additionalContext: '' };
     }
 
-    if (!replace && !frozen) upsertSessionContext(db, hookData.session_id, projectKey, attribution);
+    if (!replace && !frozen) registerSession(db, sessionOf(hookData, projectKey, attribution));
 
     let notice = null;
     let inlineStable = '';
@@ -195,7 +173,7 @@ export async function handleSessionStart(hookData) {
       if (replace) {
         try {
           recordStart();
-          upsertSessionContext(db,hookData.session_id,projectKey,attribution);
+          registerSession(db, sessionOf(hookData, projectKey, attribution));
         } catch {
           process.stderr.write('ccmem: replacement session bookkeeping unavailable\n');
         }

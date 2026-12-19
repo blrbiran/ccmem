@@ -94,7 +94,9 @@ function positiveMs(value, fallback) {
  * (no hook, and the transcript itself unwritten that long) within `lookback_ms`, whose transcript grew past its
  * target, this does what that Stop would have: the target moves by NEXT_TARGET_BYTE_SQL and the session is queued.
  * The update holds only while `updated_at` is still the value read, so a hook that ran meanwhile (a live Stop) wins.
- * A legacy row with no target waits for its next Stop (R3.2). Returns { candidates, advanced }.
+ * Every hook registers the transcript (Rev7), so this also finds a session none of whose Stops ran; a legacy row
+ * (no cursor yet) is swept like any other and its task seeds it as for a first Stop (Rev7 R7.R5).
+ * Returns { candidates, advanced }.
  */
 export function sweepLostStops(db, { now = Date.now(), quietMs, lookbackMs, io = fs } = {}) {
   const quiet = positiveMs(quietMs, STOP_SWEEP_DEFAULTS.quiet_ms);
@@ -102,8 +104,7 @@ export function sweepLostStops(db, { now = Date.now(), quietMs, lookbackMs, io =
   const candidates = db.prepare(
     `SELECT session_id, transcript_path, target_byte, updated_at FROM session_context
      WHERE updated_at >= ? AND updated_at <= ?
-       AND transcript_path IS NOT NULL AND transcript_path <> ''
-       AND NOT (observed_byte IS NULL AND target_byte IS NULL)`
+       AND transcript_path IS NOT NULL AND transcript_path <> ''`
   ).all(now - lookback, now - quiet);
   let advanced = 0;
   for (const row of candidates) {

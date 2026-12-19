@@ -4,6 +4,7 @@ import { inlineSwitches, loadConfig, replacementRecallEnabled } from '../lib/con
 import { boundedInlineContext, buildStableSection, clearContextFile, contextFileName, selectStableRows, writeContextFile } from '../lib/context-file.mjs';
 import { frozenError, frozenMetricFields } from '../lib/hook-safety.mjs';
 import { getMode } from '../lib/mode.mjs';
+import { registerSession, sessionOf } from '../lib/session-context.mjs';
 import { resolveProjectKey } from '../lib/project-key.mjs';
 import { getNextPromptIdx, writeRecentInjection } from '../lib/recent-injections.mjs';
 import { attributionOf, storableAgent } from '../lib/agents.mjs';
@@ -12,29 +13,6 @@ import { computeAhead, replayAhead, retrieveMemories } from '../lib/retrieval.mj
 import { augmentApplicableRecall, retrieveWithIntent, selectTaskRecall } from '../lib/recall-intent.mjs';
 
 const SHADOW_NOTICE = 'ccmem: mode=shadow (read-only diagnostic — no writes, no inject)\n';
-
-function upsertSessionContext(db, sessionId, projectKey, agent) {
-  if (!sessionId) {
-    return;
-  }
-
-  db.prepare(
-    `INSERT INTO session_context (
-      session_id,
-      project_key,
-      tool_calls,
-      message_count,
-      duration_ms,
-      last_seq,
-      updated_at,
-      agent
-    ) VALUES (?, ?, 0, 0, 0, 0, ?, ?)
-    ON CONFLICT(session_id) DO UPDATE SET
-      project_key = excluded.project_key,
-      updated_at = excluded.updated_at,
-      agent = excluded.agent`
-  ).run(sessionId, projectKey, Date.now(), agent);
-}
 
 function deliveredInlineStableIds(db, sessionId) {
   const delivered = db.prepare(`SELECT mem_ids FROM recent_injections
@@ -110,7 +88,7 @@ export async function handlePromptSubmit(hookData, deps = {}) {
       if (replacement?.rows == null) process.stderr.write('ccmem: replacement recall unavailable\n');
       retrieval = {rows:replacement?.rows ?? [], retrievalPath:'applicable-replacement'};
     } else {
-      if (!frozen) upsertSessionContext(db, hookData.session_id, projectKey, attribution);
+      if (!frozen) registerSession(db, sessionOf(hookData, projectKey, attribution));
       // Read while embedding is in flight; report errors at the original read position.
       const retrieve = config.retrieval?.intent?.enabled === true ? retrieveWithIntent : retrieveMemories;
       retrieval = await retrieve(db, prompt, projectKey, config, {
@@ -180,7 +158,7 @@ export async function handlePromptSubmit(hookData, deps = {}) {
     if (replace && !frozen && !replacementFailure) {
       // A stale/busy auxiliary write must not precede clearing the prior turn's file.
       try {
-        upsertSessionContext(db,hookData.session_id,projectKey,attribution);
+        registerSession(db, sessionOf(hookData, projectKey, attribution));
       } catch {
         process.stderr.write('ccmem: replacement recall bookkeeping unavailable\n');
       }

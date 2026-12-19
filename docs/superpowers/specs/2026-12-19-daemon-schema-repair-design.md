@@ -339,3 +339,48 @@ query (no reader filters `memory_feedback` by `session_id`, `outcome` or `outcom
 
 One extra read-only preview per non-matching table at a daemon start that has something to repair (stores that match pay
 nothing, I1). Index creation after a rebuild is the existing cost.
+
+### 9.7 Revision 4 review (independent reviewer, same session): 0 blockers, 4 should-fix, 6 nits; all taken. Supersedes §9.2–§9.5 where it says so.
+
+- R4.6 (S1) **Verification checks the index rule.** The exact gate was the only check that a rebuilt table's indexes equal
+  the shipped ones; the re-plan now sees `match`. `verifyRebuild` asserts `indexDifference(live, shipped)` is empty for
+  every rebuilt table, so a `rebuildTables` that keeps an extra index or skips a shipped one rolls back (test T17).
+- R4.7 (N1) `rebuildTables` creates only shipped indexes that have SQL (an index from a table constraint is created by the
+  table definition itself).
+- R4.8 (S2) **Why unique is refused before the backup while a stricter CHECK may fail after it (R2.4).** A store at the
+  shipped version ran the migration that creates the shipped unique index; its absence or change means a damaged store,
+  which the diagnosis can name and a person should look at, not drift the daemon should silently re-impose. A CHECK
+  difference is ordinary history (rev1–rev3). Named, not guarded: a fill on a column a shipped unique index covers could
+  make `CREATE UNIQUE INDEX` fail after the backup; the two tables' fillable columns (`attempts`, `duration_ms`, and any
+  NOT NULL column with a literal default) are not covered by `uniq_tasks_summarize_session_queued` (`type`, `status`,
+  `payload`, all NOT NULL without a fillable NULL in the tester's store); the marker bounds it to one backup.
+- R4.9 (N2) The `index_name_<table>` lookup is `COLLATE NOCASE` (SQLite object names collide case-insensitively). It is
+  unreachable with today's reference (the only shipped index is unique and is reported as `unique_index_tasks` first) and
+  is tested in preview only, with an injected reference (applyLegacySchemaRepair builds its own). A name held by an index
+  of the other target table being rebuilt in the same plan still refuses (harmless; the next start repairs one table).
+- R4.10 (S3) **Existing rows that change** (R4.4 narrows R2.4/R2.7's "selected or not" to "missing"): in
+  `admin-repair-legacy-schema.test.mjs` the refusal rows "no-agent feedback" and "NBSP in a feedback column name" (preview
+  of `tasks` only) stop refusing `shape_memory_feedback` and are re-pointed at a `memory_feedback` selection
+  (`layout_memory_feedback`); the apply case "unknown unselected shape" becomes a successful `tasks` repair; the four index
+  rows become: missing unique / changed unique predicate / unique name on another table → `unique_index_tasks`, extra
+  index → plans a rebuild (T14). `DEFINITION_CHANGE` loses "same columns and indexes". §1 and §2.1's index-gate
+  sentences are superseded by R4.1.
+- R4.11 (S4) **I8 is narrowed:** one table's **preflight** refusal never prevents the other table's repair. A failure after
+  the backup of a two-table apply keeps the marker on that plan id (R2.2); both wait until the store changes or a person
+  removes the marker, as today.
+- R4.12 (N3) After a partial apply (some tables refused), the marker is set to the remaining refusal key instead of being
+  removed, so the refusal recorded in the `applied` row's `refused[]` is not audited again on the next start.
+- R4.13 (N4) R4.3's "the next rebuild for another reason or the next migration converges it" → "the next rebuild for
+  another reason converges it" (migrations do not rebuild these tables).
+- R4.14 (S3/§5 correction of §9.2) **`idx_feedback_session` is read.** `feedback.mjs` `getLastUnknownFeedback` and
+  `isAlreadyBoostedInSession` (Stop hook, the latter once per referenced memory) and `summarize-pending.mjs`
+  `extractionRow` filter `memory_feedback` by `session_id`. Measured on the development store copy (17,763 rows; 3 runs
+  × 200 queries; same session as §9.2): full scan + sort ~1.1 ms per lookup, ~0.05 ms with
+  `(session_id, recorded_at)`. `memory_feedback` has no delete path, so it grows. Shipped stores never had the index, so
+  dropping it on the tester's store makes it behave like every shipped store (no regression against shipped behaviour);
+  the shipped schema's missing `memory_feedback(session_id, recorded_at)` and `tasks(status, scheduled_for)` indexes are a
+  separate finding (reported to the tester as a new issue) for the next migration that is needed anyway. The two other
+  `idx_feedback_*` indexes (`outcome`, `outcome_locked`) serve no shipped query.
+- R4.15 (N5) T13's mutation signal is "a backup was written / the apply fails after the backup", not a surviving
+  duplicate. Added tests: T17 (R4.6 mutant), T18 an ANALYZEd store with `sqlite_stat1` rows for the extra indexes
+  through a daemon apply, T19 a case-variant shipped index name held by another table (preview, injected reference).

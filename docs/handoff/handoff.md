@@ -64,7 +64,21 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-19 夜（Orca 会话 `720b1b8c`）—— 修复重建把索引收敛到 shipped 定义、两张表各自修（#752，解开 #635/#661 在测试者旧库上的阻塞）；任何任务的 skipped 都按 skipped 结算（#750）
+### 1.最新 2026-12-20 凌晨（Orca 会话 `c7baf892`）—— 每个 hook 都登记 transcript，没有 Stop 的会话也会被抽取（#656）；派生记忆继承父记忆的 agent（#576）
+
+- **人裁（本会话）**：按 agent 建议——#656 不做「单写者＋持久队列」，用设计消掉它要防的丢失；#576 存量做不了回填，只修派生记忆。授权改写判据、必要付费真跑（本轮只用了一次约 7k token 的 `codex exec` 探针）、本地合入、推四仓。
+- **#656**（spec `2026-12-18-transcript-cursor-design.md` Rev7＋独立复审 0 阻断 4 应修 4 nit 全收；plan `docs/superpowers/plans/2026-12-20-session-registration.md`）：
+  - 以前只有 Stop 写 `session_context.transcript_path`，而 lost-Stop sweep 只看有路径的行，所以一个 Stop 都没跑成的会话永远不会被抽取。开发机 7 天内有 4 个真实交互会话属于这种（像是中断后直接退出）；Stop 自身出错率是 1,295 次中 2 次。
+  - 现在 SessionStart/UserPromptSubmit 都经 `scripts/lib/session-context.mjs` 的 `registerSession` 登记路径与 parser（两份 `upsertSessionContext` 已删）。路径规则只有一个 SQL 片段 `TRANSCRIPT_PATH_ASSIGN`，与 Stop 共用：不带路径的 hook 不会清空已登记的路径。登记不碰 `target_byte`/`observed_*`。
+  - sweep 去掉 legacy 排除：没有 cursor 的旧行也会被扫到，由任务按首次 Stop 的规则做种子。
+  - hook 写清单（spec R7.4/R7.R6）：都可重放或只是诊断；记忆本身只由 daemon 任务和人跑的 CLI 写。所以单写者队列、幂等键、`queue_depth` 都不需要。
+  - **观测**：Codex 0.176.1 的 hook 公共输入带 `transcript_path`（二进制字符串里看到的）。用临时 `CODEX_HOME` 实抓失败：未被信任的 hook 会被静默跳过，trusted_hash 的算法没复现出来。
+- **#576**（`fix(attribution): a derived memory inherits the agent its parents agree on (#576)`）：唯一的 INSERT（`memory-row.mjs`）在调用方没给 `origin_agent` 时，取父记忆一致的 agent；任一父记忆没有 agent 或互相不一致则为 NULL。存量 14,629 行没有 session、没有 transcript，无从回填。
+- **门**：合并分支全量 **1,987/1,987**。新判据：#656 有 8 条（C1 是 2 个 hook × 2 种召回模式），在旧代码上 8 条全红；#576 有 3 条。变异：#656 六条、#576 一条，都在 `git clone --local` 副本里跑、全部变红，还原后 diff 0。
+- **部署**：`ccmem admin daemon restart` → pid 新、`code_stale=false`、schema 25。重启后 sweep 一次扫到 38 个会话（36 个 legacy 加 2 个新的），都排队抽取。这些会话在 cursor 迁移后有过 hook 活动、但之后没有 Stop，所以这次是把真实没抽过的内容补上；一次性约 36 次模型调用，受 72 h 回看窗口限制。`stop_swept_24h` 因此是 55。
+- 本轮 ccmem 两个 worktree 已合入，不带 force 删除，分支已 `-d`。
+
+### 1.上一轮 2026-12-19 夜（Orca 会话 `720b1b8c`）—— 修复重建把索引收敛到 shipped 定义、两张表各自修（#752，解开 #635/#661 在测试者旧库上的阻塞）；任何任务的 skipped 都按 skipped 结算（#750）
 
 - **人裁（本会话）**：按 agent 建议——重建时索引一律收敛到 shipped 定义（不保留多出的、不设名单）；两张表各自预检、能修的先修。授权改写必要判据、本地合入、推四仓。
 - **#752**（spec `docs/superpowers/specs/2026-12-19-daemon-schema-repair-design.md` §9 rev4，独立复审 0 阻断 4 应修 6 nit 全收，§9.7）：测试者真库带 v0.1/v0.2 设计文档的 4 个索引（`idx_tasks_dispatch`、`idx_feedback_session/outcome/unlocked`，从没有 migration 建过），精确索引闸门拒绝，且两表一起预检时一张拒绝连带另一张。现在：
@@ -78,19 +92,11 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 - **测试者拉新代码重启 daemon 后应看到**：一行 `legacy_schema_repair` audit `applied`（`tables` 含两表、`fills` 含 `tasks.attempts`／`duration_ms`）、`admin diagnose --migrations` 两表 `match`、`memory_feedback` 出现 `injection_source='summarize_pending'` 行、`summarize_pending_judgment_failed` 停止增长。若仍被拒，audit 行的 `refused` 会点名哪张表、什么原因。
 - 本轮 ccmem 两个 worktree 已合入，不带 force 删除，分支 `-d` 已删。
 
-### 1.上一轮 2026-12-19 晚（Orca 会话 `ce93dd9a`）—— 启动自修扩到「列标志漂移」（#635/#661 测试者旧库）、inline 按宿主字符预算整条填充（#744）、过期 ccmem marketplace 条目（#686）
+### 1.上一轮 2026-12-19 晚（Orca 会话 `ce93dd9a`）—— 已压成结论（2026-12-20 Orca 会话 `c7baf892`；原文取本次提交的父提交）
 
-- **人裁（本会话）**：按 agent 建议——同名同序同类型的列收敛到 shipped 定义，shipped 为 `NOT NULL` 且有默认值的列里的 NULL 写成该默认值；授权改写必要判据、本地合入、推四仓。
-- **#635/#661 rev3**（spec `2026-12-19-daemon-schema-repair-design.md` §8，独立复审 1 阻断 6 应修 5 nit 全收；plan `2026-12-19-daemon-schema-repair-rev3-plan.md`）：测试者第五十二轮实读，其 `tasks` 只差 `attempts` 缺 `NOT NULL`、`duration_ms` 缺 `NOT NULL` 与 `DEFAULT 0`，rev2 当「列布局不同」拒绝（`shape_tasks`），抽取判定仍 100% 写不进。现在：
-  - 一个谓词 `convergibleLayout`（`feedback-schema.mjs`，与 `tableLayout` 同处、直接 `PRAGMA main.table_list/table_xinfo`，目录对象不能遮蔽）同时管修复的两道闸和诊断文案：表类型（ncol/WITHOUT ROWID/STRICT）与每列 cid/name/**精确声明类型**/pk/hidden 必须相同；NOT NULL 与 DEFAULT 收敛。
-  - 预检对收紧的列数 NULL：shipped 有**字面量**默认值→重建时按绑定值 `coalesce(col, $v)` 填（整数按 BigInt 绑，否则 node:sqlite 会存成 REAL），记入 plan 的 `fills` 与 audit 行；shipped 无默认值→`null_<表>_<列>` 拒绝，**不写备份**；默认值不是常量字面量→`fill_<表>_<列>` 拒绝。
-  - 只有重建后的逐行核对按 `coalesce(快照值, $v)` 比，重建前那次仍逐字节比（复审阻断）；`PLAN_REVISION` v2；`CHECK_CHANGES` 删掉，变更说明由两份定义推出；诊断说「daemon 下次启动**可以**重建，`--dry-run` 看会不会」（其它闸门仍可能拒）。
-  - 新判据 T6–T11（测试者形状带 NULL 自修、无 NULL 不填、修复填了计划外列时核对回滚、改类型/换列序仍拒、诊断与闸门同口径、无默认值 NULL 预检拒且无备份）；变异 7 条全红、`git clone --local` 副本还原 0/0。全量 **1,957/1,957**（换直接 PRAGMA 之前那次 1 红正是「目录对象不能遮蔽诊断」判据，修后全绿）。
-  - 开发机真库：daemon 重启后 0 行 `legacy_schema_repair`、无标记（表已匹配，什么都不写）。**测试者拉新代码重启 daemon 后**：看 audit 行 `fills` 与 `admin diagnose --migrations` 两张表都 `match`；会改值的只有 NULL→0（`duration_ms` 的旧行平均会降，已接受）。
-- **#744 inline 预算**：`INLINE_MAX_CHARS = 10_000`（Claude Code hook `additionalContext` 上限按字符，出处 `code.claude.com/docs/en/hooks`「JSON output」，超出被换成文件路径＋2,000 字预览），按最终字符串 `.length` 量；一个整条填充器 `fillWholeUnits` 同时守文件字节上限与（开 inline 时）字符上限，放不下的整条跳过，不再整块回退；文件、inline、`recent_injections` 是同一组行。spec `2026-11-25-bounded-inline-injection-design.md` 追加具名更正。
-- **#686 marketplace**：`install claude` 从不用 marketplace；`release status` 新增 `marketplace` 行（stale/absent/foreign/unreadable/路由），stale 提示 `ccmem install claude`；install 只删「名叫 ccmem、`directory` 源、目录已不存在」的条目（`settings.json` 的 `extraKnownMarketplaces.ccmem` 与 `enabledPlugins` 里 `*@ccmem`、`plugins/known_marketplaces.json`），先 `.bak.<ms>` 再原子替换；路径随 `CCMEM_PLUGIN_LINK` 重定向；AGENTS.md 外部写者表已登记。开发机该条目已不存在。
-- **门**：两支各自全量 1,957/1,957 与 1,961/1,961（rebase 后），合入 main 后 daemon `restart` 到新代码。另有一次 Orca checkpoint 的 measure 跑全量时 `v015-timeout-cost-visibility` 1 红（多套件并发、负载高；已登记的计时类），未当作门。
-- 本轮 ccmem 两个 worktree 已合入并不带 force 删除。
+- #635/#661 rev3：一个谓词 `convergibleLayout`（`feedback-schema.mjs`）同时管修复闸门与诊断；同名同序同精确类型的列收敛 NOT NULL/DEFAULT，收紧列里的 NULL 按 shipped 字面量默认值填（整数按 BigInt 绑），记进 plan 与 audit 的 `fills`；shipped 无默认值则备份前拒绝。rev4（下一轮）再扩到索引。
+- #744：inline 按宿主字符上限 `INLINE_MAX_CHARS = 10_000` 用整条填充器 `fillWholeUnits`，放不下的整条跳过；文件、inline、`recent_injections` 是同一组行。
+- #686：`release status` 有 `marketplace` 行；`install claude` 只删「名叫 ccmem、directory 源、目录已不存在」的条目，先备份再原子替换。
 
 ### 1.上一轮 2026-12-19 下午（Orca 会话 `cacc0708`）—— 已压成结论（2026-12-19 夜 Orca 会话 `720b1b8c`；原文取本次提交的父提交）
 

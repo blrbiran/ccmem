@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -49,6 +49,66 @@ test('install claude links the plugin and the CLI through a newly created curren
   assert.equal(again.status, 0, again.stderr);
   assert.match(again.stdout, /plugin .* \(unchanged\)/);
   assert.match(again.stdout, /bin .* \(unchanged\)/);
+});
+
+// #686 residue: ccmem installs as the plugin link, never through a marketplace, so a `ccmem` marketplace whose directory
+// is gone only makes Claude Code name a dead checkout. install claude removes that entry -- and only that one.
+test('install claude removes a stale ccmem marketplace entry, backed up, and leaves every other entry alone', () => {
+  const c = fresh();
+  const claudeDir = path.join(c.home, '.claude');
+  mkdirSync(path.join(claudeDir, 'plugins'), { recursive: true });
+  const gone = path.join(c.base, 'old-ccmem-checkout');
+  const settings = path.join(claudeDir, 'settings.json');
+  const known = path.join(claudeDir, 'plugins', 'known_marketplaces.json');
+  const other = { source: { source: 'directory', path: c.base } };
+  const settingsText = `${JSON.stringify({
+    model: 'keep-me',
+    extraKnownMarketplaces: { ccmem: { source: { source: 'directory', path: gone } }, other },
+    enabledPlugins: { 'ccmem@ccmem': true, 'tool@other': true }
+  }, null, 2)}\n`;
+  const knownText = `${JSON.stringify({ ccmem: { source: { source: 'directory', path: gone }, installLocation: gone }, other }, null, 2)}\n`;
+  writeFileSync(settings, settingsText, { mode: 0o644 });
+  writeFileSync(known, knownText);
+
+  const result = c.run(['install', 'claude']);
+  assert.equal(result.status, 0, result.stderr);
+  // mutation: skip the repair writes -> the ccmem entries remain, red
+  assert.deepEqual(JSON.parse(readFileSync(settings, 'utf8')), {
+    model: 'keep-me', extraKnownMarketplaces: { other }, enabledPlugins: { 'tool@other': true }
+  });
+  assert.deepEqual(JSON.parse(readFileSync(known, 'utf8')), { other });
+  assert.equal(statSync(settings).mode & 0o777, 0o644, 'an existing file keeps its mode');
+  // mutation: drop backupFile -> no .bak, red
+  const backups = readdirSync(claudeDir).filter((name) => name.startsWith('settings.json.bak.'));
+  assert.equal(backups.length, 1);
+  assert.equal(readFileSync(path.join(claudeDir, backups[0]), 'utf8'), settingsText);
+  assert.equal(readdirSync(path.join(claudeDir, 'plugins')).filter((name) => name.startsWith('known_marketplaces.json.bak.')).length, 1);
+  assert.match(result.stdout, /removed marketplace ccmem, enabledPlugins ccmem@ccmem from .*settings\.json .*old-ccmem-checkout.*backed up/);
+
+  // Idempotent: nothing stale is left, so a second run writes nothing.
+  const again = c.run(['install', 'claude']);
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(readdirSync(claudeDir).filter((name) => name.startsWith('settings.json.bak.')).length, 1);
+  assert.doesNotMatch(again.stdout, /removed marketplace/);
+});
+
+test('install claude leaves a ccmem marketplace alone while its directory exists or its source is remote', () => {
+  const c = fresh();
+  const claudeDir = path.join(c.home, '.claude');
+  mkdirSync(path.join(claudeDir, 'plugins'), { recursive: true });
+  const settings = path.join(claudeDir, 'settings.json');
+  const known = path.join(claudeDir, 'plugins', 'known_marketplaces.json');
+  const settingsText = `${JSON.stringify({ extraKnownMarketplaces: { ccmem: { source: { source: 'directory', path: c.base } } }, enabledPlugins: { 'ccmem@ccmem': true } }, null, 2)}\n`;
+  const knownText = `${JSON.stringify({ ccmem: { source: { source: 'github', repo: 'someone/ccmem' } } }, null, 2)}\n`;
+  writeFileSync(settings, settingsText);
+  writeFileSync(known, knownText);
+  const result = c.run(['install', 'claude']);
+  assert.equal(result.status, 0, result.stderr);
+  // mutation: drop the existsSync check (any directory source is stale) -> settings.json rewritten, red
+  assert.equal(readFileSync(settings, 'utf8'), settingsText);
+  // mutation: treat a source without a directory as stale -> known_marketplaces.json rewritten, red
+  assert.equal(readFileSync(known, 'utf8'), knownText);
+  assert.deepEqual(readdirSync(claudeDir).filter((name) => name.includes('.bak.')), []);
 });
 
 test('install claude refuses an unwritable bin directory before any write and names the sudo command', { skip: process.getuid?.() === 0 }, () => {

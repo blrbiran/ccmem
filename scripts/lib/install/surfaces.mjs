@@ -1,4 +1,4 @@
-import { accessSync, constants, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { getCurrentLink } from '../paths.mjs';
@@ -8,6 +8,7 @@ import { getOmpAgentDir } from './omp.mjs';
 import { getPiAgentDir } from './pi.mjs';
 import { loaderPath } from './extension-loader.mjs';
 import { parseProgramArguments, splitPlist } from '../admin/plist-drift.mjs';
+import { backupFile, writeOwnedFile } from './manifest.mjs';
 
 /**
  * #686 (spec 2026-12-18-current-link-install-design.md): the one list of places that load ccmem code, how each names
@@ -135,6 +136,82 @@ function routeOfLoader(file, current) {
   return imported ? routeOfPath(imported[1], current) : { route: 'foreign', points: file };
 }
 
+/**
+ * #686: a Claude Code plugin marketplace named `ccmem`. ccmem never installs through a marketplace (`install claude`
+ * links `<claude dir>/plugins/ccmem`), but an older setup may have added one; when its directory is gone Claude Code
+ * keeps naming a ccmem checkout that no longer exists. Claude Code keeps the entry in two files, both under the
+ * directory that holds the plugin link, so CCMEM_PLUGIN_LINK redirects them with it: `<claude dir>/settings.json`
+ * (`extraKnownMarketplaces`, plus the `enabledPlugins` key `<plugin>@ccmem` that installs from it) and
+ * `<claude dir>/plugins/known_marketplaces.json` (top level).
+ */
+const MARKETPLACE = 'ccmem';
+
+/** Claude Code's config directory: the one holding `plugins/`, where the plugin link lives. */
+function claudeDirOf(pluginLink) {
+  return path.dirname(path.dirname(pluginLink));
+}
+
+function marketplaceFiles(claudeDir) {
+  return [
+    { file: path.join(claudeDir, 'settings.json'), table: (json) => json.extraKnownMarketplaces, settings: true },
+    { file: path.join(claudeDir, 'plugins', 'known_marketplaces.json'), table: (json) => json }
+  ];
+}
+
+const isTable = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+/** The `ccmem` entry of one file: { json, dir, stale } when present, { route } when absent or unreadable. */
+function readMarketplaceEntry({ file, table }) {
+  let json;
+  try {
+    // Followed through a symlink (a managed dotfile); writeOwnedFile writes through it too.
+    json = JSON.parse(readFileSync(file, 'utf8'));
+  } catch (error) {
+    return { route: error?.code === 'ENOENT' ? 'absent' : 'unreadable' };
+  }
+  const entries = isTable(json) ? table(json) : null;
+  const entry = isTable(entries) ? entries[MARKETPLACE] : undefined;
+  if (entry === undefined) return { route: 'absent' };
+  // A directory source names a path on this machine; any other source (git, github, url) is Claude Code's to fetch.
+  const dir = entry?.source?.source === 'directory' && typeof entry.source.path === 'string' ? entry.source.path : null;
+  return { json, dir, stale: dir !== null && !existsSync(dir) };
+}
+
+/** The marketplace surface: 'stale' when any file names a ccmem directory that is gone (`install claude` removes it). */
+function routeOfMarketplace(claudeDir, current) {
+  let found = null;
+  for (const spec of marketplaceFiles(claudeDir)) {
+    const entry = readMarketplaceEntry(spec);
+    if (entry.stale) return { route: 'stale', points: entry.dir, file: spec.file };
+    if (found !== null) continue;
+    if (entry.route === 'unreadable') found = { route: 'unreadable', points: spec.file };
+    else if (entry.json) found = entry.dir === null ? { route: 'foreign', points: spec.file } : routeOfPath(entry.dir, current);
+  }
+  return found ?? { route: 'absent', points: claudeDir };
+}
+
+/** Plan the removal of every stale `ccmem` marketplace entry; nothing is written. */
+function planMarketplaceRepair(claudeDir) {
+  const edits = [];
+  for (const spec of marketplaceFiles(claudeDir)) {
+    const entry = readMarketplaceEntry(spec);
+    if (!entry.stale) continue;
+    const { json } = entry;
+    delete spec.table(json)[MARKETPLACE];
+    const removed = [`marketplace ${MARKETPLACE}`];
+    if (spec.settings && isTable(json.enabledPlugins)) {
+      for (const key of Object.keys(json.enabledPlugins)) {
+        if (key.endsWith(`@${MARKETPLACE}`)) {
+          delete json.enabledPlugins[key];
+          removed.push(`enabledPlugins ${key}`);
+        }
+      }
+    }
+    edits.push({ file: spec.file, dir: entry.dir, removed, text: `${JSON.stringify(json, null, 2)}\n` });
+  }
+  return edits;
+}
+
 /** Every surface that loads ccmem code, with its route. `env` only selects paths; nothing is written. */
 export function readSurfaces({ current = getCurrentLink() } = {}) {
   let bin;
@@ -149,7 +226,8 @@ export function readSurfaces({ current = getCurrentLink() } = {}) {
     { name: 'plist', path: launchAgentPath(), read: routeOfPlist },
     { name: 'codex', path: path.join(getCodexHome(), 'hooks.json'), read: routeOfCodex },
     { name: 'omp', path: loaderPath(getOmpAgentDir()), read: routeOfLoader },
-    { name: 'pi', path: loaderPath(getPiAgentDir()), read: routeOfLoader }
+    { name: 'pi', path: loaderPath(getPiAgentDir()), read: routeOfLoader },
+    { name: 'marketplace', path: claudeDirOf(pluginLinkPath()), read: routeOfMarketplace }
   ];
   const surfaces = rows.map(({ name, path: file, read }) => file === null
     ? { name, path: null, route: 'unconfigured' }
@@ -169,6 +247,8 @@ function assertWritableParent(dir, link) {
 /**
  * `ccmem install claude`: the plugin link -> <current> and the CLI link -> <current>/bin/ccmem. Every check runs before
  * the first write; a link that already names its target is left alone (so `sudo ln` by hand, then this, succeeds).
+ * A `ccmem` marketplace entry whose directory is gone is removed (each file backed up to `<file>.bak.<ms>`, then
+ * replaced atomically); a live one is left alone.
  */
 export function installClaude({ pluginLink = pluginLinkPath(), binLink = binLinkPath(), codeRoot = CODE_ROOT } = {}) {
   // Under test mode only an explicitly redirected plugin link (HOME may be the human's) and never /usr/local/bin.
@@ -197,7 +277,13 @@ export function installClaude({ pluginLink = pluginLinkPath(), binLink = binLink
     }
     assertWritableParent(parent, link);
   }
+  const repairs = planMarketplaceRepair(claudeDirOf(pluginLink));
   const ensured = ensureCurrentLink({ codeRoot });
   for (const link of links) if (link.changed) swapLink(link.path, link.target);
-  return { current: ensured, links: links.map(({ name, path: file, target, changed }) => ({ name, path: file, target, changed })) };
+  const marketplace = repairs.map(({ file, dir, removed, text }) => {
+    const backup = backupFile(file);
+    writeOwnedFile(file, text);
+    return { file, dir, removed, backup };
+  });
+  return { current: ensured, links: links.map(({ name, path: file, target, changed }) => ({ name, path: file, target, changed })), marketplace };
 }

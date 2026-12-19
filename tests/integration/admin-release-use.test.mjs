@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -294,8 +294,36 @@ test('status reports every surface route, the current tree and v1 residue (revie
   assert.equal(report.previous.kind, 'dev');
   const routes = Object.fromEntries(report.surfaces.map(row => [row.name, row.route]));
   // mutation: make routeOfPath report every written path as through-current -> 'plist' reads through-current, red
-  assert.deepEqual(routes, { plugin: 'through-current', bin: 'through-current', plist: 'direct', codex: 'through-current', omp: 'through-current', pi: 'through-current' });
+  assert.deepEqual(routes, { plugin: 'through-current', bin: 'through-current', plist: 'direct', codex: 'through-current', omp: 'through-current', pi: 'through-current', marketplace: 'absent' });
   assert.deepEqual(report.legacy, [path.join(w.store, 'release-state.json')]);
   const text = w.run('status');
   assert.match(text.stdout, /not through current: plist/);
+});
+
+// #686 residue: a Claude Code marketplace named ccmem whose directory is gone keeps naming a dead checkout. Status reads
+// it without writing; the fix is `ccmem install claude` (tests/integration/install-current.test.mjs).
+test('status reports a stale ccmem marketplace read-only and names the fix', () => {
+  const w = world();
+  const home = path.dirname(path.dirname(w.surfaces.plugin));
+  const gone = path.join(w.store, 'moved-away-checkout');
+  const settings = path.join(home, 'settings.json');
+  const known = path.join(home, 'plugins', 'known_marketplaces.json');
+  const settingsText = `${JSON.stringify({ extraKnownMarketplaces: { ccmem: { source: { source: 'directory', path: gone } } } }, null, 2)}\n`;
+  const knownText = `${JSON.stringify({ ccmem: { source: { source: 'directory', path: gone }, installLocation: gone } }, null, 2)}\n`;
+  writeFileSync(settings, settingsText);
+  writeFileSync(known, knownText);
+  const status = w.run('status', '--json');
+  assert.equal(status.status, 0, status.stderr);
+  const row = JSON.parse(status.stdout).surfaces.find(entry => entry.name === 'marketplace');
+  // mutation: drop the existsSync check (stale = has a directory) -> still 'stale' here, but the live-directory case in
+  // install-current goes red; mutation: drop the marketplace row -> row undefined, red
+  assert.equal(row.route, 'stale');
+  assert.equal(row.points, gone);
+  const text = w.run('status');
+  assert.match(text.stdout, /stale marketplace: .*settings\.json names ccmem at .*moved-away-checkout.*ccmem install claude/);
+  assert.doesNotMatch(text.stdout, /not through current/);
+  // Read-only: both files keep their bytes and no backup appears.
+  assert.equal(readFileSync(settings, 'utf8'), settingsText);
+  assert.equal(readFileSync(known, 'utf8'), knownText);
+  assert.deepEqual(readdirSync(home).filter(name => name.includes('.bak.')), []);
 });

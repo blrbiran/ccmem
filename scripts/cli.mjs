@@ -894,6 +894,9 @@ try {
       const result = installClaude(binLink ? { binLink: path.resolve(binLink) } : {});
       process.stdout.write(`ccmem: code route ${result.current.link} -> ${result.current.target}${result.current.created ? ' (created)' : ''}\n`);
       for (const link of result.links) process.stdout.write(`ccmem: ${link.name} ${link.path} -> ${link.target}${link.changed ? '' : ' (unchanged)'}\n`);
+      for (const fix of result.marketplace) {
+        process.stdout.write(`ccmem: removed ${fix.removed.join(', ')} from ${fix.file} (its directory ${fix.dir} is gone); the previous file is backed up at ${fix.backup}\n`);
+      }
       process.stdout.write('Claude Code picks the plugin up in new sessions.\n');
     } catch (error) {
       process.stderr.write(`ccmem: ${error.message}\n`);

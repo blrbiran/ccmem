@@ -490,12 +490,15 @@ export async function cmdAdminReleaseStatus() {
 export function formatReleaseStatus(report) {
   const tree = t => t.kind === 'release' ? `release ${t.id} (${t.root})` : t.kind === 'dev' ? `dev checkout ${t.root}` : 'absent';
   const lines = [`current  ${report.current.link} -> ${tree(report.current)}`, `previous ${report.previous.link} -> ${tree(report.previous)}`, 'surfaces:'];
-  for (const row of report.surfaces) lines.push(`  ${row.name.padEnd(7)} ${row.route.padEnd(16)} ${row.path ?? ''}${row.route === 'direct' ? ` -> ${row.points}` : ''}`);
+  for (const row of report.surfaces) lines.push(`  ${row.name.padEnd(11)} ${row.route.padEnd(16)} ${row.path ?? ''}${row.route === 'direct' || row.route === 'stale' ? ` -> ${row.points}` : ''}`);
   if (report.path_ccmem) lines.push(`ccmem on PATH: ${report.path_ccmem.path} (${report.path_ccmem.route})`);
   const d = report.daemon;
   lines.push(`daemon loaded: ${d.loaded_root ?? 'unknown'}${d.matches_current === true ? ' (matches current)' : d.matches_current === false ? ` (NOT current${d.via_current === false ? '; started without current: run `ccmem admin daemon install`' : ''})` : ''}`);
-  const direct = report.surfaces.filter(row => row.route === 'direct').map(row => row.name);
+  // A live marketplace is the human's choice; only a stale one is ccmem's to fix.
+  const direct = report.surfaces.filter(row => row.route === 'direct' && row.name !== 'marketplace').map(row => row.name);
   if (direct.length) lines.push(`not through current: ${direct.join(', ')} -- re-run their installs (ccmem install claude|codex|omp|pi, ccmem admin daemon install)`);
+  const stale = report.surfaces.find(row => row.name === 'marketplace' && row.route === 'stale');
+  if (stale) lines.push(`stale marketplace: ${stale.file} names ccmem at ${stale.points}, which is gone -- run \`ccmem install claude\` to remove it`);
   if (report.legacy.length) lines.push(`legacy v1 release files (no longer used): ${report.legacy.join(', ')}`);
   return `${lines.join('\n')}\n`;
 }

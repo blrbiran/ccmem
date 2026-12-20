@@ -64,27 +64,26 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-20 第四轮（Orca 会话 `1b20109f`）—— `admin migrate --dry-run`（#754）
+### 1.最新 2026-12-20 第五轮（Orca 会话 `26f94fae`）—— `ccmem install` 一条命令修完安装面（#686）；Rule 6 与水位 hook（Orca #709）
+
+- **人裁（本会话）**：按 agent 建议走；授权改写判据、本地合入、推四仓。
+- `feat(install): \`ccmem install\` with no target moves every installed place onto current in one command (#686)`（＋一笔判据更新）：不带参数的 `ccmem install` 读 `readSurfaces`，对不经过 `current` 的面（direct／dangling／stale marketplace）按 claude → daemon → codex → omp → pi 依次各跑一次对应安装（每次是独立 CLI 调用，检查、备份、输出与单独跑完全一样）；没装的面不动；第一个失败就停，并点名没跑的。面 → 安装只在 `surfaces.mjs` 的 `TARGET_OF` 一张表；`INSTALL_COMMAND`／`remedyOf` 的逐面命令删掉，`release status` 与拒绝切换都只说 `run: ccmem install`（PATH 面的 `--bin-link`、活的 marketplace 仍给专门写法）。旧判据「`install` 不带参数 = 用法错误 64」按新契约改写。变异 3 条全红（`git clone --local` 副本，还原后 diff 0）；全量 **2,009/2,009**（Node 24.22.3）。
+- `chore(agents): Rule 6 thresholds are the person's checkpoint triggers …`：AGENTS.md Rule 6 与 Orca 统一（阈值在人的 `~/.orca/dev/level.json`，到了写检查点、继续干；检查点落在本仓 `.git/orca/checkpoints/`，不进提交）；`.claude/settings.json` 加 Orca 的水位 hook（PATH 上没有 `orca` 就静默）。
+- **开发机**：`ccmem admin release status` 现读 `not through current: plugin, bin -- run: ccmem install`。人跑 `sudo ln -sfn ~/.claude/ccmem/current/bin/ccmem /usr/local/bin/ccmem && ccmem install` 即全部经过 current；Codex `/hooks` 重新批准仍待人。
+- **测试者**：`ccmem install` 一条命令（bin 目录不可写时先按报错跑那一条 `sudo ln`）。
+- 本轮 ccmem worktree 已合入，不带 force 删除，分支已 `-d`。
+
+### 1.上一轮 2026-12-20 第四轮（Orca 会话 `1b20109f`）—— `admin migrate --dry-run`（#754）
 
 - **人裁（本会话）**：按 agent 建议走；授权改写判据、本地合入、推四仓。
 - `feat(admin): migrate --dry-run previews the pending upgrade and writes nothing (#754)`（＋一笔空文件判据）：`ccmem admin migrate --dry-run [--json]` 打印 from、to、待跑的迁移文件、是否先备份（库里有数据才备份），用的就是 `admin migrate` 和 daemon 共用的 `pendingMigrations`（只读连接），什么都不写；其它参数仍 rc 64。`docs/operations.md` 的 Database upgrades 同步。判据：字节、mtime、目录清单不变；空文件 `backup:false`。变异 2 条全红（`git clone --local` 副本，还原后 diff 0）。全量 **2,007/2,007**（Node 24.22.3）。开发机读回 `ccmem: schema 26 is current: nothing to migrate`。
 - **#662 的结论（agent 建议，转测试者）**：ccmem 自己只写 `global.db.bak.<ms>` 一种名字（`db.mjs`、`release.mjs`），统一按 `max_keep` 轮换；测试者机器上那些非数字名的备份是人手工 `cp` 的，ccmem 不为它没创建的文件提供删除命令，`admin db-stats` 已把它们单列出来。建议「决定不改」。
 - **#686 的结论**：bin 目录不可写时 `ccmem install claude` 的报错已经给出完整的 `sudo ln -sfn …` 和 `--bin-link` 写法；剩下的是测试者机器上一次性迁移安装面（`ccmem admin release status` 给命令）。
 
-### 1.上一轮 2026-12-20 第三轮（Orca 会话 `3f05b6b8`）—— 切换不再留下第二份代码；status 给确切命令；迁移备份默认留 2 份；开发机安装面迁到 `current`（4/6）
+### 1.上一轮 2026-12-20 第三轮（Orca 会话 `3f05b6b8`）—— 已压成结论（2026-12-20 第五轮 Orca 会话 `26f94fae`；原文取本次提交的父提交）
 
-- **人裁（本会话）**：按 agent 建议——只保留一种安装模式（全部经过 `<dataRoot>/current`），把直连遗留迁一次；备份默认留 2 份。授权改写判据、本地合入、推四仓。
-- **更正（agent 自己的）**：agent 先说「迁到 current 会破坏开发循环」，错了：首次 install 让 `current → checkout`（dev 模式），`git pull` 照样生效、daemon 照样自重启。
-- **切换检查**（spec `2026-12-20-release-surfaces-and-backup-retention-design.md` rev2，独立复审 2 阻断 5 应修全收；`fix(release): a switch refuses to leave code running outside its target …(#686, #662)`）：
-  - 以前 `release use/rollback` 只看 `current` 在不在。只重跑过 `install claude` 的机器上，`use B` 会让插件跑 B、daemon 和 Codex/omp/pi 还跑 checkout，两份代码写同一个库。
-  - 现在 `switchTo` 先调 `surfacesOutside`：直连面（含 PATH 上第一个 ccmem、目录 marketplace）的**真实路径不在目标树里**就拒绝 `release-surfaces-outside-target`，逐个点名「X 还会跑 Y」并给去重后的命令；所以把各面带回 checkout 的 rollback 是允许的。路径已不存在的面不算（它不加载代码）。daemon 的启动戳 `via_current:false` 且没带 `--restart` 时拒绝 `release-daemon-not-via-current`。
-  - `release status` 的 `not through current` 行按面给出 `run: …`，命令表只在 `surfaces.mjs` 的 `INSTALL_COMMAND` 一处，含 Codex 需重新批准、omp/pi 清单不符先 uninstall 的说明。
-- **备份**：`migration_backup.max_keep` 默认 5 → 2（`config.mjs` 与 `config.default.json`，`db.mjs` 的 `?? 5` 兜底删掉）。规则如实写明：保留的是任何生产者最新的两份 `global.db.bak.<ms>`（迁移、FTS 修复、tasks-prune、trust 修复、自动 schema 修复、`admin store backup`）；迁移后再有两次破坏性操作，迁移前那份就会被轮掉。部署流程不再需要手动 `store backup`（daemon 迁移前自己备份）。
-- **顺带修的旧判据**：`daemon-applies-migrations` C1 在每天 03:00 之后会红（daemon 第一次 tick 跑当日维护，多一份迁移后的备份）；改为只数迁移前那份。`daemon-loop` 的日常维护判据改为默认 2 份。
-- **门**：全量 **2,006/2,006**（Node 24.22.3）；变异 6 条全红（`git clone --local` 副本，还原后 diff 0）。
-- **开发机**：跑了 `install codex/omp/pi` 和 `admin daemon install`（之前把 `~/.codex/hooks.json` 与 plist 备份在会话 scratchpad，installer 自己也留了 `.bak`）；`current → /Users/biran/code/skills/orca/ccmem`，codex/omp/pi/plist 经过 current，daemon `matches current`、schema 26。plugin 与 bin 仍直连：`/usr/local/bin` 不可写，`install claude` 写之前就整体拒绝，要人跑 `sudo ln -sfn ~/.claude/ccmem/current/bin/ccmem /usr/local/bin/ccmem && ccmem install claude`。Codex 要在 `/hooks` 重新批准。现有 5 份迁移备份会在下一次日常维护（12-21 03:00）减到 2 份。
-- **测试者**：拉代码后先 `ccmem admin daemon restart` 一次（上一轮的一次性要求，旧 daemon 不会自己迁移）；想用 `release use` 再按 `ccmem admin release status` 给的命令迁一次安装面。
-- 本轮 ccmem worktree 已合入，不带 force 删除，分支已 `-d`。
+- 只保留一种安装模式（全部经过 `<dataRoot>/current`）；dev 模式下 `current → checkout`，`git pull` 照样生效。`release use/rollback` 先查 `surfacesOutside`，切过去还有面跑别的树就拒绝并给命令；daemon `via_current:false` 无 `--restart` 时拒绝。
+- `migration_backup.max_keep` 默认 2；保留的是任何生产者最新的两份 `global.db.bak.<ms>`。`daemon-applies-migrations` C1 不再依赖墙钟。
 
 ### 1.上一轮 2026-12-20 凌晨第二轮（Orca 会话 `5eb5da52`）—— 已压成结论（2026-12-20 第四轮 Orca 会话 `1b20109f`；原文取本次提交的父提交）
 

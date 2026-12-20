@@ -64,15 +64,27 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-> 2026-12-20 第六轮（Orca 会话 `63ee0d51`）：本仓无改动；下面第五轮仍是最新的 ccmem 状态。Orca 侧只改了自己的命令行／面板部署（`orca release use` 自动重启面板），不影响 ccmem。
+### 1.最新 2026-12-21 第七轮（Orca 会话 `ad3b363e`）—— PATH 上的 `ccmem` 跟随 current，安装不再需要 sudo（#686）
 
-### 1.最新 2026-12-20 第五轮（Orca 会话 `26f94fae`）—— `ccmem install` 一条命令修完安装面（#686）；Rule 6 与水位 hook（Orca #709）
+- **人裁（本会话）**：按 agent 建议走；授权改写判据、本地合入、推四仓。
+- **根因（agent 现核）**：开发机与测试者的 `/usr/local/bin` 都归 root，`install claude` 先检查两个链接再写，bin 写不了就连用户自己目录里的 plugin 链接也不写；`ccmem install` 遇首个失败即停，`claude` 排第一，于是 daemon/codex/omp/pi 也都没跑。一个 root 链接卡住六个面，几天没人跑 `ccmem install`。
+- `feat(install): the PATH ccmem follows current, and one surface no longer blocks the rest (#686)` ＋ `fix(install): name the link a following launcher leaves in place …`（spec `docs/superpowers/specs/2026-12-21-path-launcher-follows-current-design.md` rev2；独立复审 1 阻断 8 应修 5 小，全部采纳，记录在 spec §9；本仓没有单独的 plan 文件，实施顺序在 spec §5/§10）：
+  - `bin/ccmem` 经**符号链接**调用（PATH 链接、npm link、Orca 的 `ORCA_CCMEM_BIN`）时 exec `<dataRoot>/current` 指向的那份（按真实路径 exec，不会二次跟随；current 的 `bin/ccmem` 是软链则不跟，防循环）；**按路径直接调用就跑那一份**（试 worktree 用 `<worktree>/bin/ccmem`）。默认数据根与 `paths.mjs` 的 `defaultDataRoot()` 由测试钉在一起；测试模式下只跟随显式 `CCMEM_DATA_ROOT`；空 HOME／空数据根不跟随；current 无可执行 bin 时 stderr 说一行再跑自己。函数行 `CCMEM_LAUNCHER_FOLLOWS_CURRENT=1` 同时是 status 读的标记。
+  - `release status`：链接末端是会跟随的启动器、且 current 可运行时报 `through-current`（`via its launcher`），并打印启动器路径。
+  - `install claude` 先确保 current，再每个链接各自检查、各自写；写不了的那个报错（带 `sudo ln -sfn` 写法），另一个照写，最后 exit 1。末端是跟随启动器的 bin 链接视为已就绪，不改写。全新机器（PATH 上没有 ccmem）默认链接放 `/usr/local/bin`、`~/.local/bin` 中第一个在 PATH 上且可写的。`ccmem install`（无参数）先确保 current 一次，再跑完所有计划项，最后汇总失败（`failed: … ; the others ran`）。
+  - `release build` 的源：经 PATH 调用时取启动器跟随前所在的树（`CCMEM_INVOKED_ROOT`，cli 启动即从环境里删掉，不遗传给子进程）；源在 releases 目录里则拒绝（`release-build-source-is-a-release`）。否则 `git pull && ccmem admin release build` 会把已装的 release 重打一遍。
+  - 12-18 spec 的「bin 目录不可写 → 什么都不写」与 all-before-any 规则已追加具名更正；AGENTS.md Rule 13 外部写入表与 `docs/agent-setup.md` 同步。
+- **验证**：变异 9 条全红（`git clone --local` 副本，还原后 diff 0 字节）；全量 **2,018/2,018**（Node 24.22.3）。实测启动器多一跳：经 PATH 跟随中位 123 ms 对直接 108 ms（各 10 次，负载 12–16），约 +14 ms。
+- **开发机**：合入后 `ccmem admin release status` 的 bin 立刻是 `through-current … (its launcher follows current)`；无 sudo 跑 `ccmem install`：只写了 plugin 链接，六个面全部经过 current、无 `not through current` 行。**Codex `/hooks` 重新批准仍待人。**
+- **测试者**：拉 ccmem 后直接 `ccmem install`（不需要 sudo；current 不存在时它会先建 current → 检出）→ `ccmem admin release status` 应无 `not through current`；Codex 里 `/hooks` 重新批准。
+- 本轮 ccmem worktree 合入后不带 force 删除，分支 `-d`。
+
+### 1.上一轮 2026-12-20 第五轮（Orca 会话 `26f94fae`）—— `ccmem install` 一条命令修完安装面（#686）；Rule 6 与水位 hook（Orca #709）
 
 - **人裁（本会话）**：按 agent 建议走；授权改写判据、本地合入、推四仓。
 - `feat(install): \`ccmem install\` with no target moves every installed place onto current in one command (#686)`（＋一笔判据更新）：不带参数的 `ccmem install` 读 `readSurfaces`，对不经过 `current` 的面（direct／dangling／stale marketplace）按 claude → daemon → codex → omp → pi 依次各跑一次对应安装（每次是独立 CLI 调用，检查、备份、输出与单独跑完全一样）；没装的面不动；第一个失败就停，并点名没跑的。面 → 安装只在 `surfaces.mjs` 的 `TARGET_OF` 一张表；`INSTALL_COMMAND`／`remedyOf` 的逐面命令删掉，`release status` 与拒绝切换都只说 `run: ccmem install`（PATH 面的 `--bin-link`、活的 marketplace 仍给专门写法）。旧判据「`install` 不带参数 = 用法错误 64」按新契约改写。变异 3 条全红（`git clone --local` 副本，还原后 diff 0）；全量 **2,009/2,009**（Node 24.22.3）。
 - `chore(agents): Rule 6 thresholds are the person's checkpoint triggers …`：AGENTS.md Rule 6 与 Orca 统一（阈值在人的 `~/.orca/dev/level.json`，到了写检查点、继续干；检查点落在本仓 `.git/orca/checkpoints/`，不进提交）；`.claude/settings.json` 加 Orca 的水位 hook（PATH 上没有 `orca` 就静默）。
-- **开发机**：`ccmem admin release status` 现读 `not through current: plugin, bin -- run: ccmem install`。人跑 `sudo ln -sfn ~/.claude/ccmem/current/bin/ccmem /usr/local/bin/ccmem && ccmem install` 即全部经过 current；Codex `/hooks` 重新批准仍待人。
-- **测试者**：`ccmem install` 一条命令（bin 目录不可写时先按报错跑那一条 `sudo ln`）。
+- **开发机／测试者**：当时需要一次 `sudo ln`；已被第七轮（上一节）取代——不再需要 sudo。
 - 本轮 ccmem worktree 已合入，不带 force 删除，分支已 `-d`。
 
 ### 1.上一轮 2026-12-20 第四轮（Orca 会话 `1b20109f`）—— `admin migrate --dry-run`（#754）

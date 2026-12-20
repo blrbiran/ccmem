@@ -139,6 +139,13 @@ test('admin migrate --dry-run previews the pending upgrade and changes nothing (
   const current = JSON.parse(cli('admin', 'migrate', '--dry-run', '--json').stdout);
   assert.deepEqual(current, { from: LATEST_SCHEMA, to: LATEST_SCHEMA, pending: [], backup: false });
   assert.match(cli('admin', 'migrate', '--dry-run').stdout, new RegExp(`schema ${LATEST_SCHEMA} is current: nothing to migrate`));
+  // An empty file is not a store with data: the command would create the schema, not back anything up.
+  // Mutation: drop `populated` from the backup verdict -> backup: true, red.
+  writeFileSync(file, '');
+  const empty = JSON.parse(cli('admin', 'migrate', '--dry-run', '--json').stdout);
+  assert.equal(empty.from, 0);
+  assert.equal(empty.backup, false);
+  assert.equal(readFileSync(file).length, 0, 'the empty file stays empty');
   for (const args of [['--json'], ['--dry-run', '--bogus'], ['--dry-run', '--dry-run']]) {
     const refused = cli('admin', 'migrate', ...args);
     assert.equal(refused.status, 64, `${args.join(' ')} is a usage error`);

@@ -64,7 +64,14 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-### 1.最新 2026-12-20 第三轮（Orca 会话 `3f05b6b8`）—— 切换不再留下第二份代码；status 给确切命令；迁移备份默认留 2 份；开发机安装面迁到 `current`（4/6）
+### 1.最新 2026-12-20 第四轮（Orca 会话 `1b20109f`）—— `admin migrate --dry-run`（#754）
+
+- **人裁（本会话）**：按 agent 建议走；授权改写判据、本地合入、推四仓。
+- `feat(admin): migrate --dry-run previews the pending upgrade and writes nothing (#754)`（＋一笔空文件判据）：`ccmem admin migrate --dry-run [--json]` 打印 from、to、待跑的迁移文件、是否先备份（库里有数据才备份），用的就是 `admin migrate` 和 daemon 共用的 `pendingMigrations`（只读连接），什么都不写；其它参数仍 rc 64。`docs/operations.md` 的 Database upgrades 同步。判据：字节、mtime、目录清单不变；空文件 `backup:false`。变异 2 条全红（`git clone --local` 副本，还原后 diff 0）。全量 **2,007/2,007**（Node 24.22.3）。开发机读回 `ccmem: schema 26 is current: nothing to migrate`。
+- **#662 的结论（agent 建议，转测试者）**：ccmem 自己只写 `global.db.bak.<ms>` 一种名字（`db.mjs`、`release.mjs`），统一按 `max_keep` 轮换；测试者机器上那些非数字名的备份是人手工 `cp` 的，ccmem 不为它没创建的文件提供删除命令，`admin db-stats` 已把它们单列出来。建议「决定不改」。
+- **#686 的结论**：bin 目录不可写时 `ccmem install claude` 的报错已经给出完整的 `sudo ln -sfn …` 和 `--bin-link` 写法；剩下的是测试者机器上一次性迁移安装面（`ccmem admin release status` 给命令）。
+
+### 1.上一轮 2026-12-20 第三轮（Orca 会话 `3f05b6b8`）—— 切换不再留下第二份代码；status 给确切命令；迁移备份默认留 2 份；开发机安装面迁到 `current`（4/6）
 
 - **人裁（本会话）**：按 agent 建议——只保留一种安装模式（全部经过 `<dataRoot>/current`），把直连遗留迁一次；备份默认留 2 份。授权改写判据、本地合入、推四仓。
 - **更正（agent 自己的）**：agent 先说「迁到 current 会破坏开发循环」，错了：首次 install 让 `current → checkout`（dev 模式），`git pull` 照样生效、daemon 照样自重启。
@@ -79,22 +86,11 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 - **测试者**：拉代码后先 `ccmem admin daemon restart` 一次（上一轮的一次性要求，旧 daemon 不会自己迁移）；想用 `release use` 再按 `ccmem admin release status` 给的命令迁一次安装面。
 - 本轮 ccmem worktree 已合入，不带 force 删除，分支已 `-d`。
 
-### 1.上一轮 2026-12-20 凌晨第二轮（Orca 会话 `5eb5da52`）—— daemon 自己应用待迁移，升级不再等人；migration 026 加两个查询索引（#753）；diagnose 统计所有 `*_error`/`*_failed` audit（#635）
+### 1.上一轮 2026-12-20 凌晨第二轮（Orca 会话 `5eb5da52`）—— 已压成结论（2026-12-20 第四轮 Orca 会话 `1b20109f`；原文取本次提交的父提交）
 
-- **人裁（本会话）**：按 agent 建议——推翻 12-19 夜「为 #753 不加 migration」的决定，改为消掉它背后的人工步骤；授权改写判据、本地合入、推四仓。
-- **自动迁移**（spec `docs/superpowers/specs/2026-12-20-daemon-applies-migrations-design.md` rev3，两轮独立复审＋一轮实现复审，记录在 spec 末尾；plan `docs/superpowers/plans/2026-12-20-daemon-applies-migrations.md`）：
-  - 以前：旧 daemon 看到新代码要 migration 就不重启（`migration-pending`），手动起的新 daemon 也拒绝；hook 在这段时间只读或关记忆，直到人跑 `daemon stop && admin migrate`。
-  - 现在：代码变化稳定 120 s（或 current 切换）就重启；新 daemon 在拿锁之前，在一个事务里先备份、再迁移，同一事务写 `audit_log` `schema_migrated {from,to,backup,by}`。迁移本身失败（备份、SQL、COMMIT）写进 `<dataRoot>/daemon-migration.json` 的 `failed`，同一代码不再重试（不会每分钟多一份整库备份）；活着的 daemon 或库忙属于暂时性失败，不记。新代码、`admin daemon restart`/`install`、成功的 `admin migrate` 都会清掉 `failed`。
-  - `assertDaemonStopped` 现在要求心跳新鲜：pid 被复用的陈旧锁行不再挡住每次启动；启动中的 daemon 传 `self`。
-  - `admin daemon start/restart` 能在待迁移的库上打开（部署时发现：补救文字推荐的 restart 本身被迁移闸门拒绝）。`release use --restart` 不再拒绝领先的目标；daemon start/restart 与 release verify 共用一个「迁移中就继续等」的函数（`waitForStartAllowingMigration`，上限 10 分钟）。
-  - 补救文字只在 `db.mjs` 的 `MIGRATION_REMEDY` 一处。
-  - 测试里写死「最新 schema = 25」的断言改为读 migrations 目录；需要「记忆关闭」的夹具停在最新的改写型 migration 之下（`newestRewritingVersion`）。
-- **026**：`idx_tasks_dispatch(status, scheduled_for)`、`idx_feedback_session(session_id, recorded_at)`，`IF NOT EXISTS`，只加不改。#752 的修复闸门只比较表 SQL，所以 026 只让这两个名字不再算「多出」、重建时保留。v0.2 文档里的 `idx_feedback_outcome/unlocked` 不做，`docs/ccmem-design.md` 加了更正。
-- **#635 判据 4**（`fix(diagnose): every audited *_error / *_failed action …`）：`diagnose` 的 `failures_24h` 取代 `summarize_insert_errors_24h`，按动作、kind、错误类统计所有 `_error`/`_failed` 结尾的 audit（`LIKE … ESCAPE`），save gate 的拒绝单独一行。
-- **门**：合并后的分支全量 **2,000/2,000**（Node 24.22.3）。变异：自动迁移 16 条、#635 3 条，都在 `git clone --local` 副本里跑，全部变红，还原后 diff 0。
-- **部署（开发机）**：快进 main 后跑一次 `ccmem admin daemon restart`（这一版仍需要一次，因为旧 daemon 带着 guard，spec §5）。读回：schema 26；audit `{"from":25,"to":26,"backup":".../global.db.bak.1797702257488","by":"daemon"}`；备份 316 MB；两条查询的 `EXPLAIN QUERY PLAN` 分别走 `idx_tasks_dispatch` 和 `idx_feedback_session`；没有 marker。合入到重启之间约 10 分钟，有 2 个 summarize 任务因库待迁移按 `chunk_retry` 跳过，会重试。
-- **测试者**：拉代码后也需要跑一次 `ccmem admin daemon restart`，之后的 migration 都不用人管。
-- 本轮 ccmem 两个 worktree 已合入，不带 force 删除，分支已 `-d`。
+- daemon 自己应用待迁移（spec `2026-12-20-daemon-applies-migrations-design.md` rev3）：代码稳定 120 s 或 current 切换就重启，新 daemon 拿锁前在一个事务里备份＋迁移＋写 `schema_migrated` audit；迁移本身失败记 `<dataRoot>/daemon-migration.json`，同一代码不重试。补救文字只在 `db.mjs` 的 `MIGRATION_REMEDY`。人工 `admin migrate` 只在没有 daemon 时用。
+- 026 两个索引 `idx_tasks_dispatch`、`idx_feedback_session`（只加不改）；`diagnose` 的 `failures_24h` 统计所有 `_error`/`_failed` audit（#635）。
+- 旧 daemon 带着拒绝重启的 guard：从这一版之前升级的机器要跑一次 `ccmem admin daemon restart`。
 
 ### 1.上一轮 2026-12-20 凌晨（Orca 会话 `c7baf892`）—— 已压成结论（2026-12-20 第三轮 Orca 会话 `3f05b6b8`；原文取本次提交的父提交）
 

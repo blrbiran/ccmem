@@ -460,21 +460,21 @@ test('install with no target runs exactly the installs the direct places need, i
   assert.match(again.stdout, /every installed place already loads ccmem through current; nothing to do/);
 });
 
-test('install with no target stops at the first failing install and names what it did not run', () => {
+test('install with no target runs every planned install when one fails, then names the failures', () => {
+  // Spec 2026-12-21 D4: the places are independent; one failing install no longer hides the others.
   const w = world();
   unlinkSync(w.surfaces.bin);
   symlinkSync(path.join(w.checkout, 'bin', 'ccmem'), w.surfaces.bin);
   writeFileSync(w.surfaces.codex, codexHooks(w.checkout));
-  const codexBefore = readFileSync(w.surfaces.codex, 'utf8');
   const binDir = path.dirname(w.surfaces.bin);
   chmodSync(binDir, 0o555);
   try {
     const ran = installAll(w);
-    // mutation: keep going after a failed install -> codex runs and its hooks change, red
     assert.equal(ran.status, 1, ran.stdout);
     assert.match(ran.stderr, /install-link-parent-not-writable/);
-    assert.match(ran.stderr, /install stopped: `ccmem install claude` exited 1; not run: ccmem install codex/);
-    assert.equal(readFileSync(w.surfaces.codex, 'utf8'), codexBefore);
+    // mutation: stop at the first failure -> codex never runs, red
+    assert.match(ran.stdout, /^ccmem install: ccmem install codex$/m);
+    assert.match(ran.stderr, /install: failed: ccmem install claude \(exit 1\); the others ran/);
   } finally {
     chmodSync(binDir, 0o755);
   }

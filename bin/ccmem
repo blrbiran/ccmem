@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
+# ccmem-launcher: follows <dataRoot>/current when reached through a symlink
 set -euo pipefail
 
-SOURCE="${BASH_SOURCE[0]}"
+INVOKED="${BASH_SOURCE[0]}"
+SOURCE="$INVOKED"
 while [ -L "$SOURCE" ]; do
   DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
   TARGET="$(readlink "$SOURCE")"
@@ -13,4 +15,26 @@ while [ -L "$SOURCE" ]; do
 done
 
 DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+
+# #686 (spec 2026-12-21-path-launcher-follows-current-design.md D1): the ccmem reached through a symlink -- the PATH
+# link, an npm link, ORCA_CCMEM_BIN -- is the installed one, whatever tree `<dataRoot>/current` names; a launcher run by
+# its own path runs its own tree. The default data root mirrors defaultDataRoot() in scripts/lib/paths.mjs (a test pins
+# the two together); an empty HOME or CCMEM_DATA_ROOT never follows, and under CCMEM_TEST_MODE only an explicit
+# CCMEM_DATA_ROOT is followed. The follow execs a real, non-symlink path, so it never follows twice. The line below is
+# also the marker `release status` reads (surfaces.mjs LAUNCHER_MARKER).
+CCMEM_LAUNCHER_FOLLOWS_CURRENT=1
+if [ "$CCMEM_LAUNCHER_FOLLOWS_CURRENT" = 1 ] && [ -L "$INVOKED" ]; then
+  if [ "${CCMEM_DATA_ROOT+set}" = set ]; then DATA_ROOT="$CCMEM_DATA_ROOT"
+  elif [ "${CCMEM_TEST_MODE:-}" != 1 ] && [ -n "${HOME:-}" ]; then DATA_ROOT="$HOME/.claude/ccmem"
+  else DATA_ROOT=""; fi
+  if [ -n "$DATA_ROOT" ] && [ -e "$DATA_ROOT/current" ] && CURRENT_ROOT="$(cd -P "$DATA_ROOT/current" 2>/dev/null && pwd)" \
+    && OWN_ROOT="$(cd -P "$DIR/.." && pwd)" && [ "$CURRENT_ROOT" != "$OWN_ROOT" ]; then
+    if [ -x "$CURRENT_ROOT/bin/ccmem" ] && [ ! -L "$CURRENT_ROOT/bin/ccmem" ]; then
+      export CCMEM_INVOKED_ROOT="$OWN_ROOT"
+      exec "$CURRENT_ROOT/bin/ccmem" "$@"
+    fi
+    echo "ccmem: $DATA_ROOT/current names $CURRENT_ROOT, which has no runnable bin/ccmem; running $OWN_ROOT" >&2
+  fi
+fi
+
 exec node --no-warnings --experimental-sqlite "$DIR/../scripts/cli.mjs" "$@"

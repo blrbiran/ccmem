@@ -164,3 +164,10 @@ scripts` finds only `paths.mjs` (and the eval default in the same file).
   The failure-table rows for lock and `.next` are superseded by this disposition.
 - Unverified: whether Claude Code resolves `CLAUDE_PLUGIN_ROOT` to a real path at session start. Status and docs do not
   claim an immediate switch for Claude hooks; a new session is the boundary.
+
+## Correction (2026-12-21, Orca coordinating session; spec 2026-12-21-path-launcher-follows-current-design.md)
+
+The failure-table row "install claude | bin parent not writable | nothing written" and the all-before-any check are
+superseded: `install claude` ensures `current`, then checks and writes each link on its own, reporting a link it cannot
+write and exiting 1 after the rest; a CLI link that ends at a launcher following `current` is left alone. `ccmem
+install` (no target) runs every planned install and names the failures. The rest of this spec stands.

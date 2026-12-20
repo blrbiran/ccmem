@@ -44,6 +44,10 @@ import { resolveProjectKey } from './lib/project-key.mjs';
 
 let db = null;
 let warnedStale = false;
+// #686 (spec 2026-12-21-path-launcher-follows-current-design.md §9 B1): the tree a PATH call reached before the launcher
+// followed `current`; only `release build` reads it (its source). Taken out of the environment so no child inherits it.
+const INVOKED_ROOT = process.env.CCMEM_INVOKED_ROOT || null;
+delete process.env.CCMEM_INVOKED_ROOT;
 const [verb, ...rawArgs] = process.argv.slice(2);
 const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs;
 // Retrieval's provider lookup can open a second, writable SQLite connection.
@@ -923,22 +927,25 @@ function installRoot() {
 try {
   if (verb === 'install' && args.length === 0) {
     // #686: one command for every place that loads ccmem code outside `current`. Each install runs as its own CLI call,
-    // so its checks, backups and messages are exactly those of `ccmem install <target>`; the first failure stops the rest.
+    // so its checks, backups and messages are exactly those of `ccmem install <target>`. `current` is the one shared
+    // precondition, so it is ensured once here and its failure stops everything; the places are independent, so a
+    // failing install no longer hides the others (spec 2026-12-21 D4, S7).
     const { spawnSync } = await import('node:child_process');
     const { fileURLToPath } = await import('node:url');
+    ensureCurrentLink();
     const planned = installTargets(readSurfaces());
     if (planned.length === 0) {
       process.stdout.write('ccmem: every installed place already loads ccmem through current; nothing to do\n');
     }
-    for (const [index, { argv }] of planned.entries()) {
+    const failed = [];
+    for (const { argv } of planned) {
       process.stdout.write(`ccmem install: ccmem ${argv.join(' ')}\n`);
       const run = spawnSync(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), ...argv], { stdio: 'inherit' });
-      if (run.status !== 0) {
-        const rest = planned.slice(index + 1).map((step) => `ccmem ${step.argv.join(' ')}`);
-        process.stderr.write(`ccmem: install stopped: \`ccmem ${argv.join(' ')}\` exited ${run.status ?? run.signal}${rest.length ? `; not run: ${rest.join(', ')}` : ''}\n`);
-        process.exitCode = run.status || 1;
-        break;
-      }
+      if (run.status !== 0) failed.push({ argv, status: run.status ?? run.signal });
+    }
+    if (failed.length) {
+      process.stderr.write(`ccmem install: failed: ${failed.map(({ argv, status }) => `ccmem ${argv.join(' ')} (exit ${status})`).join(', ')}${failed.length < planned.length ? '; the others ran' : ''}\n`);
+      process.exitCode = typeof failed[0].status === 'number' && failed[0].status !== 0 ? failed[0].status : 1;
     }
   } else if (verb === 'install' && args[0] === 'claude') {
     const extra = args.slice(1).filter((arg, i, all) => !(arg === '--bin-link' || all[i - 1] === '--bin-link'));
@@ -950,7 +957,14 @@ try {
     try {
       const result = installClaude(binLink ? { binLink: path.resolve(binLink) } : {});
       process.stdout.write(`ccmem: code route ${result.current.link} -> ${result.current.target}${result.current.created ? ' (created)' : ''}\n`);
-      for (const link of result.links) process.stdout.write(`ccmem: ${link.name} ${link.path} -> ${link.target}${link.changed ? '' : ' (unchanged)'}\n`);
+      for (const link of result.links) {
+        if (link.error) {
+          process.stderr.write(`ccmem: ${link.name} ${link.path}: ${link.error}\n`);
+          process.exitCode = 1;
+        } else {
+          process.stdout.write(`ccmem: ${link.name} ${link.path} -> ${link.target}${link.changed ? '' : ' (unchanged)'}\n`);
+        }
+      }
       for (const fix of result.marketplace) {
         process.stdout.write(`ccmem: removed ${fix.removed.join(', ')} from ${fix.file} (its directory ${fix.dir} is gone); the previous file is backed up at ${fix.backup}\n`);
       }
@@ -1771,7 +1785,7 @@ try {
     process.stdout.write(args.includes('--json') ? `${JSON.stringify(stats, null, 2)}\n` : formatDbStats(stats));
   } else if (verb === 'admin' && args[0] === 'release' && (args[1] === 'build' || args[1] === 'list' || args[1] === 'show')) {
     if (args[1] === 'build') {
-      const result = await cmdAdminReleaseBuild({ label: getOptionValue('--label') ?? null });
+      const result = await cmdAdminReleaseBuild({ ...(INVOKED_ROOT ? { repoRoot: INVOKED_ROOT } : {}), label: getOptionValue('--label') ?? null });
       process.stdout.write(`ccmem: release ${result.id} built at ${result.dir} (${result.files} files)\n`);
       if (result.cleanupWarning) process.stderr.write(`ccmem: ${result.cleanupWarning}\n`);
     } else if (args[1] === 'list') {

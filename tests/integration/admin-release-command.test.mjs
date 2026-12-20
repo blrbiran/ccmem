@@ -89,6 +89,24 @@ test('release build snapshots the runnable tree with a build-info and a manifest
   assert.equal(lstatSync(path.join(built.dir, 'build-info.json')).mode & 0o777, 0o600);
 });
 
+// Spec 2026-12-21-path-launcher-follows-current-design.md §9 B1: a PATH call runs `current`, so `release build` takes
+// its source from the tree the call reached (CCMEM_INVOKED_ROOT), and never re-snapshots a release.
+test('release build refuses a source inside the releases directory, and the CLI builds the invoked tree', async () => {
+  freshRoot('build-source');
+  const source = sourceTree();
+  const first = await cmdAdminReleaseBuild({ repoRoot: source, now: 1_800_000_010_000, label: 'one' });
+  // mutation: drop the releases-directory check -> a second release copied from the first, red
+  await assert.rejects(cmdAdminReleaseBuild({ repoRoot: first.dir, now: 1_800_000_011_000, label: 'two' }), /release-build-source-is-a-release:/);
+  const other = sourceTree();
+  writeFileSync(path.join(other, 'scripts', 'cli.mjs'), '// other cli\n');
+  const run = spawnSync(process.execPath, ['--no-warnings', '--experimental-sqlite', CLI, 'admin', 'release', 'build', '--label', 'invoked'],
+    { env: { ...process.env, CCMEM_INVOKED_ROOT: other }, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(run.status, 0, run.stderr);
+  const built = (await cmdAdminReleaseList()).find((entry) => entry.id.endsWith('-invoked'));
+  // mutation: ignore CCMEM_INVOKED_ROOT in cli.mjs -> the build copies this checkout, red
+  assert.equal(readFileSync(path.join(built.dir ?? path.join(process.env.CCMEM_DATA_ROOT, 'releases', built.id), 'scripts', 'cli.mjs'), 'utf8'), '// other cli\n');
+});
+
 test('release show --verify reports the files that changed since the build', async () => {
   const source = sourceTree();
   const built = await cmdAdminReleaseBuild({ repoRoot: source, now: 1_800_000_001_000 });

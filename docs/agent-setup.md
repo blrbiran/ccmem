@@ -16,8 +16,14 @@ The `PATH` change above applies to the current shell.
 To load the Claude Code plugin from this checkout, run `claude --plugin-dir "$PWD"` while in the `ccmem` directory.
 
 For an installed setup, `ccmem install claude [--bin-link <path>]` links `~/.claude/plugins/ccmem` and the `ccmem` CLI
-(by default the `ccmem` first on `PATH` when it is a symlink, else `/usr/local/bin/ccmem`) to `<data root>/current`.
-If the CLI link's directory is not writable, it prints the `sudo ln -sfn` command to run first.
+(by default the `ccmem` first on `PATH` when it is a symlink; on a machine with none, the first writable of
+`/usr/local/bin` and `~/.local/bin` on `PATH`) to `<data root>/current`.
+
+`bin/ccmem` reached through a symlink (the `PATH` link, an npm link, Orca's `ORCA_CCMEM_BIN`) runs the tree
+`<data root>/current` names, so an existing link to any checkout's `bin/ccmem` -- even a root-owned one -- already
+follows every `release use` and needs no rewrite or `sudo`. Run by its own path (`<worktree>/bin/ccmem`), it runs that
+tree: that is how to try a worktree. Each link is written on its own; one that cannot be written is reported (with the
+`sudo ln -sfn` command) and the command exits 1 after doing the rest.
 
 ## What gets installed
 

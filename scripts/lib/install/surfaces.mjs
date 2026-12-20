@@ -1,4 +1,4 @@
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, readSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { getCurrentLink } from '../paths.mjs';
@@ -48,8 +48,9 @@ export function firstOnPath(env = process.env) {
 
 /**
  * The CLI link `install claude` maintains: CCMEM_BIN_LINK, else the `ccmem` first on PATH when it is a symlink (an
- * npm link under nvm is user-writable and is what the shell actually runs), else /usr/local/bin/ccmem. Under
- * CCMEM_TEST_MODE the PATH is the human's, so only an explicit CCMEM_BIN_LINK is accepted.
+ * npm link under nvm is user-writable and is what the shell actually runs). With no `ccmem` on PATH at all (a fresh
+ * machine), the first of /usr/local/bin and ~/.local/bin that is on PATH and writable, else /usr/local/bin/ccmem (spec
+ * 2026-12-21 D3, M3). Under CCMEM_TEST_MODE the PATH is the human's, so only an explicit CCMEM_BIN_LINK is accepted.
  */
 export function binLinkPath(env = process.env) {
   if (env.CCMEM_BIN_LINK) return env.CCMEM_BIN_LINK;
@@ -60,7 +61,69 @@ export function binLinkPath(env = process.env) {
   } catch {
     // vanished: fall through
   }
+  if (first === null) {
+    const onPath = new Set((env.PATH ?? '').split(path.delimiter));
+    for (const dir of [path.dirname(REAL_BIN_DEFAULT), env.HOME ? path.join(env.HOME, '.local', 'bin') : null]) {
+      if (dir === null || !onPath.has(dir)) continue;
+      try {
+        accessSync(dir, constants.W_OK | constants.X_OK);
+        return path.join(dir, 'ccmem');
+      } catch {
+        // not writable: next
+      }
+    }
+  }
   return REAL_BIN_DEFAULT;
+}
+
+/**
+ * Spec 2026-12-21-path-launcher-follows-current-design.md D1/D2: `bin/ccmem` carries this line, and when reached through
+ * a symlink it execs the tree `<dataRoot>/current` names. A link whose chain ends at such a launcher therefore runs
+ * `current` -- but only when `current` resolves to a runnable, non-symlink `bin/ccmem` (the launcher's own condition) and,
+ * under CCMEM_TEST_MODE, only with an explicit CCMEM_DATA_ROOT.
+ */
+export const LAUNCHER_MARKER = 'CCMEM_LAUNCHER_FOLLOWS_CURRENT=1';
+
+function launcherFollows(file) {
+  let fd;
+  try {
+    fd = openSync(file, 'r');
+    const buffer = Buffer.alloc(4096);
+    const length = readSync(fd, buffer, 0, buffer.length, 0);
+    return buffer.subarray(0, length).toString('utf8').split('\n').includes(LAUNCHER_MARKER);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** Whether `current` is somewhere a following launcher would go (D1's own test). */
+function currentRunnable(current, env = process.env) {
+  if (env.CCMEM_TEST_MODE === '1' && env.CCMEM_DATA_ROOT === undefined) return false;
+  try {
+    const bin = path.join(realpathSync(current), 'bin', 'ccmem');
+    if (lstatSync(bin).isSymbolicLink()) return false;
+    accessSync(bin, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The route of a CLI link (the bin surface, the PATH's first `ccmem`): routeOfLink's, except that a symlink whose chain
+ * ends directly at a following launcher runs `current` and so is `through-current` (via the launcher).
+ */
+export function routeOfCliLink(link, current = getCurrentLink()) {
+  const route = routeOfLink(link, current);
+  if (route.route !== 'direct') return route;
+  try {
+    if (!lstatSync(link).isSymbolicLink()) return route;
+  } catch {
+    return route;
+  }
+  return launcherFollows(route.points) && currentRunnable(current) ? { route: 'through-current', points: route.points, via: 'launcher' } : route;
 }
 
 function insideCurrent(file, current) {
@@ -301,7 +364,7 @@ export function readSurfaces({ current = getCurrentLink() } = {}) {
   }
   const rows = [
     { name: 'plugin', path: pluginLinkPath(), read: routeOfLink },
-    { name: 'bin', path: bin, read: routeOfLink },
+    { name: 'bin', path: bin, read: routeOfCliLink },
     { name: 'plist', path: launchAgentPath(), read: routeOfPlist },
     { name: 'codex', path: path.join(getCodexHome(), 'hooks.json'), read: routeOfCodex },
     { name: 'omp', path: loaderPath(getOmpAgentDir()), read: routeOfLoader },
@@ -312,7 +375,7 @@ export function readSurfaces({ current = getCurrentLink() } = {}) {
     ? { name, path: null, route: 'unconfigured' }
     : { name, path: file, ...read(file, current) });
   const onPath = firstOnPath();
-  return { surfaces, pathCcmem: onPath ? { path: onPath, ...routeOfLink(onPath, current) } : null };
+  return { surfaces, pathCcmem: onPath ? { path: onPath, ...routeOfCliLink(onPath, current) } : null };
 }
 
 function assertWritableParent(dir, link) {
@@ -324,45 +387,53 @@ function assertWritableParent(dir, link) {
 }
 
 /**
- * `ccmem install claude`: the plugin link -> <current> and the CLI link -> <current>/bin/ccmem. Every check runs before
- * the first write; a link that already names its target is left alone (so `sudo ln` by hand, then this, succeeds).
- * A `ccmem` marketplace entry whose directory is gone is removed (each file backed up to `<file>.bak.<ms>`, then
- * replaced atomically); a live one is left alone.
+ * `ccmem install claude`: the plugin link -> <current> and the CLI link -> <current>/bin/ccmem. `current` is ensured
+ * first; then each link is checked and written on its own (spec 2026-12-21 D3, correcting the 12-18 spec's
+ * all-before-any rule): a link that already reaches `current` -- by naming a path inside it, or (the CLI link) by ending
+ * at a launcher that follows it -- is left alone, and a link that cannot be written (its parent not writable, a file in
+ * its place) is reported in `error` without stopping the other. A `ccmem` marketplace entry whose directory is gone is
+ * removed (each file backed up to `<file>.bak.<ms>`, then replaced atomically); a live one is left alone.
  */
 export function installClaude({ pluginLink = pluginLinkPath(), binLink = binLinkPath(), codeRoot = CODE_ROOT } = {}) {
   // Under test mode only an explicitly redirected plugin link (HOME may be the human's) and never /usr/local/bin.
   if (process.env.CCMEM_TEST_MODE === '1' && ((process.env.CCMEM_PLUGIN_LINK === undefined && pluginLink === realPluginDefault()) || binLink === REAL_BIN_DEFAULT)) {
     throw new Error('install-real-path-refused');
   }
+  for (const file of [pluginLink, binLink]) {
+    if (!path.isAbsolute(file) || file.endsWith(path.sep)) throw new Error(`install-link-not-absolute:${JSON.stringify(file)}`);
+  }
+  const ensured = ensureCurrentLink({ codeRoot });
   const current = getCurrentLink();
   const links = [
     { name: 'plugin', path: pluginLink, target: current },
     { name: 'bin', path: binLink, target: path.join(current, 'bin', 'ccmem') }
   ];
   for (const link of links) {
-    if (!path.isAbsolute(link.path) || link.path.endsWith(path.sep)) throw new Error(`install-link-not-absolute:${JSON.stringify(link.path)}`);
-    let entry = null;
     try {
-      entry = lstatSync(link.path);
+      let entry = null;
+      try {
+        entry = lstatSync(link.path);
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw new Error(`install-link-unreadable:${link.path}`);
+      }
+      if (entry && !entry.isSymbolicLink()) throw new Error(`install-link-not-symlink:${link.path}: move it away (a plugin cloned in place?), then re-run`);
+      link.changed = !entry || (readlinkSync(link.path) !== link.target && !(link.name === 'bin' && routeOfCliLink(link.path, current).via === 'launcher'));
+      if (!link.changed) continue;
+      const parent = path.dirname(link.path);
+      if (link.name === 'plugin') {
+        try { mkdirSync(parent, { recursive: true, mode: 0o700 }); } catch { /* reported by the writability check */ }
+      }
+      assertWritableParent(parent, link);
+      swapLink(link.path, link.target);
     } catch (error) {
-      if (error?.code !== 'ENOENT') throw new Error(`install-link-unreadable:${link.path}`);
+      link.changed = false;
+      link.error = error.message;
     }
-    if (entry && !entry.isSymbolicLink()) throw new Error(`install-link-not-symlink:${link.path}: move it away (a plugin cloned in place?), then re-run`);
-    link.changed = !entry || readlinkSync(link.path) !== link.target;
-    if (!link.changed) continue;
-    const parent = path.dirname(link.path);
-    if (link.name === 'plugin') {
-      try { mkdirSync(parent, { recursive: true, mode: 0o700 }); } catch { /* reported by the writability check */ }
-    }
-    assertWritableParent(parent, link);
   }
-  const repairs = planMarketplaceRepair(claudeDirOf(pluginLink));
-  const ensured = ensureCurrentLink({ codeRoot });
-  for (const link of links) if (link.changed) swapLink(link.path, link.target);
-  const marketplace = repairs.map(({ file, dir, removed, text }) => {
+  const marketplace = planMarketplaceRepair(claudeDirOf(pluginLink)).map(({ file, dir, removed, text }) => {
     const backup = backupFile(file);
     writeOwnedFile(file, text);
     return { file, dir, removed, backup };
   });
-  return { current: ensured, links: links.map(({ name, path: file, target, changed }) => ({ name, path: file, target, changed })), marketplace };
+  return { current: ensured, links: links.map(({ name, path: file, target, changed, error }) => ({ name, path: file, target, changed, ...(error ? { error } : {}) })), marketplace };
 }

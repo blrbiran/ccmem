@@ -44,6 +44,14 @@ export function releasesDir() {
   return path.join(getDataRoot(), 'releases');
 }
 
+function realOrSelf(file) {
+  try {
+    return realpathSync(file);
+  } catch {
+    return path.resolve(file);
+  }
+}
+
 function repoRootFromModule() {
   // scripts/lib/admin/release.mjs -> the repository root.
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -121,6 +129,13 @@ function releaseId(now, label) {
 
 export async function cmdAdminReleaseBuild({ repoRoot = repoRootFromModule(), label = null, now = Date.now() } = {}) {
   const id = releaseId(now, label);
+  // Spec 2026-12-21 §9 B1: a release is built from a checkout. A source inside the releases directory (a PATH call
+  // that reached a release without coming from a checkout) would re-snapshot an installed release under a new id.
+  const releasesReal = realOrSelf(releasesDir());
+  const sourceReal = realOrSelf(repoRoot);
+  if (sourceReal === releasesReal || sourceReal.startsWith(`${releasesReal}${path.sep}`)) {
+    throw new Error(`release-build-source-is-a-release:${sourceReal}: build from a checkout (run <checkout>/bin/ccmem admin release build)`);
+  }
   const root = await releaseRoot(true);
   const dir = path.join(root, id);
   const claim = path.join(root, `.claim-${id}`);
@@ -506,8 +521,8 @@ export async function cmdAdminReleaseStatus() {
 export function formatReleaseStatus(report) {
   const tree = t => t.kind === 'release' ? `release ${t.id} (${t.root})` : t.kind === 'dev' ? `dev checkout ${t.root}` : 'absent';
   const lines = [`current  ${report.current.link} -> ${tree(report.current)}`, `previous ${report.previous.link} -> ${tree(report.previous)}`, 'surfaces:'];
-  for (const row of report.surfaces) lines.push(`  ${row.name.padEnd(11)} ${row.route.padEnd(16)} ${row.path ?? ''}${row.route === 'direct' || row.route === 'stale' ? ` -> ${row.points}` : ''}`);
-  if (report.path_ccmem) lines.push(`ccmem on PATH: ${report.path_ccmem.path} (${report.path_ccmem.route})`);
+  for (const row of report.surfaces) lines.push(`  ${row.name.padEnd(11)} ${row.route.padEnd(16)} ${row.path ?? ''}${row.route === 'direct' || row.route === 'stale' ? ` -> ${row.points}` : ''}${row.via === 'launcher' ? ` -> ${row.points} (its launcher follows current)` : ''}`);
+  if (report.path_ccmem) lines.push(`ccmem on PATH: ${report.path_ccmem.path} (${report.path_ccmem.route}${report.path_ccmem.via === 'launcher' ? ', via its launcher' : ''})`);
   const d = report.daemon;
   lines.push(`daemon loaded: ${d.loaded_root ?? 'unknown'}${d.matches_current === true ? ' (matches current)' : d.matches_current === false ? ` (NOT current${d.via_current === false ? '; started without current: run `ccmem admin daemon install`' : ''})` : ''}`);
   // A live marketplace is the human's choice; only a stale one is ccmem's to fix. R3: each direct surface, then the exact

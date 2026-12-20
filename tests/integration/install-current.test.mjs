@@ -111,7 +111,8 @@ test('install claude leaves a ccmem marketplace alone while its directory exists
   assert.deepEqual(readdirSync(claudeDir).filter((name) => name.includes('.bak.')), []);
 });
 
-test('install claude refuses an unwritable bin directory before any write and names the sudo command', { skip: process.getuid?.() === 0 }, () => {
+test('install claude writes the plugin link when the bin directory is unwritable, reports the bin with the sudo command, and exits 1', { skip: process.getuid?.() === 0 }, () => {
+  // Spec 2026-12-21 D3 (correcting the 12-18 spec's "nothing written"): the links are independent.
   const c = fresh();
   const locked = path.join(c.home, 'locked');
   mkdirSync(locked);
@@ -119,11 +120,11 @@ test('install claude refuses an unwritable bin directory before any write and na
   try {
     const result = c.run(['install', 'claude', '--bin-link', path.join(locked, 'ccmem')]);
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /install-link-parent-not-writable/);
+    assert.match(result.stderr, /bin .*locked\/ccmem: install-link-parent-not-writable/);
     assert.match(result.stderr, /sudo ln -sfn .*current\/bin\/ccmem .*locked\/ccmem/);
-    // mutation: ensure current (or write the plugin link) before the checks -> these exist, red
-    assert.equal(existsSync(c.current), false);
-    assert.equal(existsSync(c.env.CCMEM_PLUGIN_LINK), false);
+    // mutation: restore the all-before-any check -> the plugin link and current are absent, red
+    assert.equal(readlinkSync(c.env.CCMEM_PLUGIN_LINK), c.current);
+    assert.equal(readlinkSync(c.current), ROOT);
     // A link already right needs no write: `sudo ln` by hand, then install, succeeds.
     chmodSync(locked, 0o755);
     symlinkSync(path.join(c.current, 'bin', 'ccmem'), path.join(locked, 'ccmem'));
@@ -135,13 +136,33 @@ test('install claude refuses an unwritable bin directory before any write and na
   }
 });
 
-test('install claude refuses a plugin directory that is not a link (a clone in place)', () => {
+test('install claude leaves an unwritable bin link alone when it ends at a launcher that follows current (no sudo)', { skip: process.getuid?.() === 0 }, () => {
+  // Spec 2026-12-21 D1-D3: this checkout's bin/ccmem follows current, so a root-owned link to it needs no rewrite.
+  const c = fresh();
+  mkdirSync(c.dataRoot, { recursive: true });
+  symlinkSync(ROOT, c.current);
+  const locked = path.join(c.home, 'locked');
+  mkdirSync(locked);
+  symlinkSync(path.join(ROOT, 'bin', 'ccmem'), path.join(locked, 'ccmem'));
+  chmodSync(locked, 0o555);
+  try {
+    const result = c.run(['install', 'claude', '--bin-link', path.join(locked, 'ccmem')]);
+    // mutation: drop the launcher check in installClaude -> the bin is "changed", the write fails, exit 1, red
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /bin .*locked\/ccmem -> .* \(unchanged\)/);
+    assert.equal(readlinkSync(path.join(locked, 'ccmem')), path.join(ROOT, 'bin', 'ccmem'));
+  } finally {
+    chmodSync(locked, 0o755);
+  }
+});
+
+test('install claude reports a plugin directory that is not a link (a clone in place) and still writes the bin link', () => {
   const c = fresh();
   mkdirSync(c.env.CCMEM_PLUGIN_LINK, { recursive: true });
   const result = c.run(['install', 'claude']);
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /install-link-not-symlink/);
-  assert.equal(existsSync(c.current), false);
+  assert.match(result.stderr, /plugin .*: install-link-not-symlink/);
+  assert.equal(readlinkSync(c.env.CCMEM_BIN_LINK), path.join(c.current, 'bin', 'ccmem'));
 });
 
 test('installers write <dataRoot>/current even when the CLI itself runs from a tree reached through current (C1)', () => {

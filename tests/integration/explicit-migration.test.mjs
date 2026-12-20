@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -105,6 +105,45 @@ test('ordinary CLI opens leave upgrades to the explicit command and the daemon',
   }
   assert.equal(version(), 19);
   assert.deepEqual(backups(), []);
+});
+
+/**
+ * #754: `admin migrate --dry-run` previews what the command would do -- from, to, the pending files, whether it backs up
+ * -- from the same plan the daemon and the command use (`pendingMigrations`), and changes nothing: the store's bytes and
+ * mtime, its directory listing and its audit rows stay as they were. Mutation: open the store read-write (or run the
+ * migration) in the dry-run branch -> the byte/mtime or listing assertion fails.
+ */
+test('admin migrate --dry-run previews the pending upgrade and changes nothing (#754)', (t) => {
+  const { root, cli, version } = fixture(t);
+  const file = path.join(root, 'global.db');
+  const before = { bytes: readFileSync(file), mtime: statSync(file).mtimeMs, listing: readdirSync(root).sort() };
+  const preview = cli('admin', 'migrate', '--dry-run', '--json');
+  assert.equal(preview.status, 0, preview.stderr);
+  const plan = JSON.parse(preview.stdout);
+  assert.equal(plan.from, 19);
+  assert.equal(plan.to, LATEST_SCHEMA);
+  assert.equal(plan.backup, true);
+  assert.ok(plan.pending.length >= 1);
+  assert.match(plan.pending[0], /^020_/);
+  assert.match(plan.pending.at(-1), new RegExp(`^0*${LATEST_SCHEMA}_`));
+  const text = cli('admin', 'migrate', '--dry-run');
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, new RegExp(`schema 19 → ${LATEST_SCHEMA}: ${plan.pending.length} pending migration`));
+  assert.match(text.stdout, /backs up global\.db first/);
+  assert.equal(version(), 19);
+  assert.ok(readFileSync(file).equals(before.bytes), 'store bytes unchanged');
+  assert.equal(statSync(file).mtimeMs, before.mtime);
+  assert.deepEqual(readdirSync(root).sort(), before.listing, 'no backup, sidecar or marker written');
+
+  assert.equal(cli('admin', 'migrate').status, 0);
+  const current = JSON.parse(cli('admin', 'migrate', '--dry-run', '--json').stdout);
+  assert.deepEqual(current, { from: LATEST_SCHEMA, to: LATEST_SCHEMA, pending: [], backup: false });
+  assert.match(cli('admin', 'migrate', '--dry-run').stdout, new RegExp(`schema ${LATEST_SCHEMA} is current: nothing to migrate`));
+  for (const args of [['--json'], ['--dry-run', '--bogus'], ['--dry-run', '--dry-run']]) {
+    const refused = cli('admin', 'migrate', ...args);
+    assert.equal(refused.status, 64, `${args.join(' ')} is a usage error`);
+    assert.match(refused.stderr, /Usage: ccmem admin migrate \[--dry-run \[--json\]\]/);
+  }
 });
 
 test('admin migrate publishes a pre-upgrade snapshot and is idempotent', (t) => {

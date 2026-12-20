@@ -269,8 +269,10 @@ off for a migration that rewrites data) and save nothing. If the migration fails
 the daemon records it in `<dataRoot>/daemon-migration.json`, does not retry it on
 the same code, and `ccmem admin daemon status` shows the error; new code or
 `ccmem admin daemon restart` retries it. Without a daemon, stop nothing and run
-`ccmem admin migrate` from a terminal: same snapshot, same transaction. Large
-stores can take time to back up. Existing backup retention policy still applies
+`ccmem admin migrate` from a terminal: same snapshot, same transaction.
+`ccmem admin migrate --dry-run [--json]` shows what it would do (current and
+target schema, the pending migration files, whether it backs up first) and
+writes nothing. Large stores can take time to back up. Existing backup retention policy still applies
 during daily maintenance. The same command can
 repair recognized full-text search (FTS) artifacts even when no schema upgrade
 is pending; it is not a repair for legacy table constraints.

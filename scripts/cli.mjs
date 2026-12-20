@@ -15,7 +15,7 @@ import { cmdRetrievalCheck } from './lib/admin/retrieval-check.mjs';
 import { applyLegacySchemaRepair, parseRepairLegacySchemaArgs, previewLegacySchemaRepair } from './lib/admin/repair-legacy-schema.mjs';
 import { candidateLine, lexicalLine, shadowOrLine } from './lib/admin/retrievalReadouts.mjs';
 import { cmdAdminSemantic } from './lib/admin/semantic.mjs';
-import { DB_BUSY_TIMEOUT_MS, getDbPath, getSchemaVersion, latestMigrationVersion, MIGRATION_REMEDY, MigrationRequiredError, openDb } from './lib/db.mjs';
+import { DB_BUSY_TIMEOUT_MS, getDbPath, getSchemaVersion, latestMigrationVersion, MIGRATION_REMEDY, MigrationRequiredError, openDb, pendingMigrations } from './lib/db.mjs';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { cmdAuditShow } from './lib/cmd/audit.mjs';
 import { cmdExport, cmdRunMemoryExport } from './lib/cmd/export.mjs';
@@ -116,7 +116,7 @@ function printHelp() {
     '  mode [active|shadow|off]\n' +
     '  audit show <id>\n' +
     '  admin daemon <status [--json]|start|stop|restart|install|uninstall|rotate-log [--keep-bytes N]>\n' +
-    '  admin migrate           back up and upgrade an existing database\n' +
+    '  admin migrate [--dry-run [--json]]   back up and upgrade an existing database (--dry-run: what it would do, writing nothing)\n' +
     `  ${REPAIR_USAGE.slice('ccmem '.length)}\n` +
     `  ${TASKS_PRUNE_USAGE.slice('ccmem '.length)}   (default: dry-run)\n` +
     '  admin cron <list|run>\n' +
@@ -165,11 +165,37 @@ if (verb === 'eval') {
   process.exit(process.exitCode);
 }
 
+const MIGRATE_USAGE = 'Usage: ccmem admin migrate [--dry-run [--json]]\n';
+
 if (verb === 'admin' && args[0] === 'migrate') {
-  if (args.length !== 1) {
-    const help = args.length === 2 && ['--help', '-h'].includes(args[1]);
-    (help ? process.stdout : process.stderr).write('Usage: ccmem admin migrate\n');
+  const flags = args.slice(1);
+  const help = flags.length === 1 && ['--help', '-h'].includes(flags[0]);
+  const dryRun = flags[0] === '--dry-run' && (flags.length === 1 || (flags.length === 2 && flags[1] === '--json'));
+  if (help || (flags.length > 0 && !dryRun)) {
+    (help ? process.stdout : process.stderr).write(MIGRATE_USAGE);
     process.exit(help ? 0 : 64);
+  }
+  if (dryRun) {
+    // #754: the plan `admin migrate` and the daemon act on (`pendingMigrations`, a read-only connection), printed, and
+    // nothing written: no backup, no marker, no journal-mode change.
+    const plan = pendingMigrations();
+    const dbPath = getDbPath();
+    const preview = plan === null
+      ? { from: null, to: latestMigrationVersion(), pending: [], backup: false }
+      : { from: plan.from, to: plan.to, pending: plan.pending, backup: plan.pending.length > 0 && plan.populated };
+    if (flags[1] === '--json') {
+      process.stdout.write(`${JSON.stringify(preview)}\n`);
+    } else if (plan === null) {
+      process.stdout.write(`ccmem: no database at ${dbPath}; the first ccmem command creates it at schema ${preview.to}\n`);
+    } else if (preview.pending.length === 0) {
+      process.stdout.write(`ccmem: schema ${preview.from} is current: nothing to migrate\n`);
+    } else {
+      const count = preview.pending.length;
+      process.stdout.write(`ccmem: schema ${preview.from} → ${preview.to}: ${count} pending migration${count === 1 ? '' : 's'} (${preview.pending.join(', ')}); `
+        + `${preview.backup ? `backs up ${path.basename(dbPath)} first` : 'no backup (nothing stored yet)'}; nothing was changed\n`);
+      process.stdout.write(`ccmem: ${MIGRATION_REMEDY}\n`);
+    }
+    process.exit(0);
   }
   // Spec 2026-12-20-daemon-applies-migrations §3.7: a daemon that is migrating the store right now is named, not met
   // as SQLITE_BUSY after the busy timeout; a successful run clears a daemon's failed record (§3.3).

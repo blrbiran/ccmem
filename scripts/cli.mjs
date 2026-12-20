@@ -10,7 +10,7 @@ import { cmdRecallReport, formatRecallReport, RECALL_REPORT_USAGE } from './lib/
 import { cmdDbStats, DB_STATS_USAGE, formatDbStats } from './lib/admin/db-stats.mjs';
 import { cmdAdminReleaseBuild, cmdAdminReleaseList, cmdAdminReleaseShow, cmdAdminReleaseStatus, cmdAdminReleaseUse, cmdAdminReleaseRollback, cmdAdminStoreBackup, formatReleaseStatus, RELEASE_USAGE } from './lib/admin/release.mjs';
 import { ensureCurrentLink } from './lib/install/current.mjs';
-import { installClaude } from './lib/install/surfaces.mjs';
+import { installClaude, installTargets, readSurfaces } from './lib/install/surfaces.mjs';
 import { cmdRetrievalCheck } from './lib/admin/retrieval-check.mjs';
 import { applyLegacySchemaRepair, parseRepairLegacySchemaArgs, previewLegacySchemaRepair } from './lib/admin/repair-legacy-schema.mjs';
 import { candidateLine, lexicalLine, shadowOrLine } from './lib/admin/retrievalReadouts.mjs';
@@ -134,6 +134,7 @@ function printHelp() {
     '  stats [--json|--buckets]\n' +
     '  promote <id> [--global]\n' +
     '  resurrect [--quarantined|--alerts|--revalidation|--contradictions|--promote-candidates] [--all]\n' +
+    '  install                 move every installed place that loads ccmem code onto <data root>/current (runs the installs below that are needed)\n' +
     '  install claude [--bin-link <path>]  link the Claude plugin and the ccmem CLI to <data root>/current\n' +
     '  install <codex|omp|pi>  add the ccmem hooks (codex) or extension (omp, pi) to the agent (backs up, shows the diff)\n' +
     '  uninstall <codex|omp|pi> remove exactly what install added\n' +
@@ -557,7 +558,7 @@ if (args.includes('--help') || args.includes('-h')) {
 // Agents the install/uninstall verbs know; each has its own installer module.
 const INSTALL_TARGETS = ['claude', 'codex', 'omp', 'pi'];
 
-if ((verb === 'install' || verb === 'uninstall') && (!INSTALL_TARGETS.includes(args[0]) || (verb === 'uninstall' && args[0] === 'claude'))) {
+if ((verb === 'install' || verb === 'uninstall') && !(verb === 'install' && args.length === 0) && (!INSTALL_TARGETS.includes(args[0]) || (verb === 'uninstall' && args[0] === 'claude'))) {
   printHelp();
   process.exit(64);
 }
@@ -920,7 +921,26 @@ function installRoot() {
 }
 
 try {
-  if (verb === 'install' && args[0] === 'claude') {
+  if (verb === 'install' && args.length === 0) {
+    // #686: one command for every place that loads ccmem code outside `current`. Each install runs as its own CLI call,
+    // so its checks, backups and messages are exactly those of `ccmem install <target>`; the first failure stops the rest.
+    const { spawnSync } = await import('node:child_process');
+    const { fileURLToPath } = await import('node:url');
+    const planned = installTargets(readSurfaces());
+    if (planned.length === 0) {
+      process.stdout.write('ccmem: every installed place already loads ccmem through current; nothing to do\n');
+    }
+    for (const [index, { argv }] of planned.entries()) {
+      process.stdout.write(`ccmem install: ccmem ${argv.join(' ')}\n`);
+      const run = spawnSync(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), ...argv], { stdio: 'inherit' });
+      if (run.status !== 0) {
+        const rest = planned.slice(index + 1).map((step) => `ccmem ${step.argv.join(' ')}`);
+        process.stderr.write(`ccmem: install stopped: \`ccmem ${argv.join(' ')}\` exited ${run.status ?? run.signal}${rest.length ? `; not run: ${rest.join(', ')}` : ''}\n`);
+        process.exitCode = run.status || 1;
+        break;
+      }
+    }
+  } else if (verb === 'install' && args[0] === 'claude') {
     const extra = args.slice(1).filter((arg, i, all) => !(arg === '--bin-link' || all[i - 1] === '--bin-link'));
     const binLink = getOptionValue('--bin-link');
     if (extra.length || (args.includes('--bin-link') && !binLink)) {

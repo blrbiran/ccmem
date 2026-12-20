@@ -212,32 +212,46 @@ function planMarketplaceRepair(claudeDir) {
   return edits;
 }
 
-/**
- * Spec 2026-12-20-release-surfaces-and-backup-retention R1: the one table from a code-loading place to what moves it onto
- * `<dataRoot>/current`. `release status` and the switch refusal both read it.
- */
-export const INSTALL_COMMAND = {
-  plugin: 'ccmem install claude',
-  bin: 'ccmem install claude',
-  plist: 'ccmem admin daemon install',
-  codex: 'ccmem install codex',
-  omp: 'ccmem install omp',
-  pi: 'ccmem install pi'
-};
 const REMEDY_NOTE = {
   codex: 'Codex then asks you to approve the changed hooks in /hooks; until then it skips them',
   omp: 'if it says the file changed since install, run `ccmem uninstall omp` first',
   pi: 'if it says the file changed since install, run `ccmem uninstall pi` first'
 };
 
-/** What moves one code-loading place onto `current`: a command, or (marketplace) the edit a person makes. */
-export function remedyOf(entry) {
+/** What moves one code-loading place onto `current`: `ccmem install`, or the specific command or edit it needs. */
+function remedyOf(entry) {
   if (entry.name === 'path') return `ccmem install claude --bin-link ${entry.path}`;
-  if (entry.name === 'marketplace') return `remove the "ccmem" marketplace that names ${entry.points} from Claude Code's settings`;
-  return INSTALL_COMMAND[entry.name];
+  if (entry.name === 'marketplace' && entry.route !== 'stale') return `remove the "ccmem" marketplace that names ${entry.points} from Claude Code's settings`;
+  return 'ccmem install';
 }
 
-/** The de-duplicated remedies of `entries`, in order, joined for one line, with each one's caveat. */
+/**
+ * #686: `ccmem install` with no target runs, in this order, the installs that move every place that loads ccmem code
+ * but does not route through `current`. A place that is absent, unconfigured, foreign or already through `current` is
+ * left alone (install never adds an agent the person does not use); a stale marketplace is removed by `install claude`.
+ */
+const INSTALL_ORDER = ['claude', 'daemon', 'codex', 'omp', 'pi'];
+const INSTALL_ARGV = { claude: ['install', 'claude'], daemon: ['admin', 'daemon', 'install'], codex: ['install', 'codex'], omp: ['install', 'omp'], pi: ['install', 'pi'] };
+// The one table from a code-loading place to the install that moves it onto `<dataRoot>/current`.
+const TARGET_OF = { plugin: 'claude', bin: 'claude', plist: 'daemon', codex: 'codex', omp: 'omp', pi: 'pi', marketplace: 'claude' };
+const NEEDS_INSTALL = new Set(['direct', 'dangling', 'stale']);
+
+/** The argv lists `ccmem install` runs for `report` (readSurfaces), in order, each once. */
+export function installTargets(report) {
+  const wanted = new Set();
+  for (const row of report.surfaces) {
+    if (!NEEDS_INSTALL.has(row.route)) continue;
+    // A live marketplace naming a directory is the person's edit (remedyOf); only a stale one is install's to remove.
+    if (row.name === 'marketplace' && row.route !== 'stale') continue;
+    wanted.add(TARGET_OF[row.name]);
+  }
+  return INSTALL_ORDER.filter((target) => wanted.has(target)).map((target) => ({ target, argv: INSTALL_ARGV[target] }));
+}
+
+/**
+ * Spec 2026-12-20-release-surfaces-and-backup-retention R1, #686: the de-duplicated remedies of `entries`, in order,
+ * joined for one line, with each one's caveat. `release status` and the switch refusal both read it.
+ */
 export function remedyLine(entries) {
   const commands = [...new Set(entries.map(remedyOf))];
   const notes = [...new Set(entries.map((entry) => REMEDY_NOTE[entry.name]).filter(Boolean))];

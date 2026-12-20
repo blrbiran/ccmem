@@ -515,7 +515,7 @@ export function formatReleaseStatus(report) {
   const direct = report.surfaces.filter(row => row.route === 'direct' && row.name !== 'marketplace');
   if (direct.length) lines.push(`not through current: ${direct.map(row => row.name).join(', ')} -- ${remedyLine(direct)}`);
   const stale = report.surfaces.find(row => row.name === 'marketplace' && row.route === 'stale');
-  if (stale) lines.push(`stale marketplace: ${stale.file} names ccmem at ${stale.points}, which is gone -- run \`ccmem install claude\` to remove it`);
+  if (stale) lines.push(`stale marketplace: ${stale.file} names ccmem at ${stale.points}, which is gone -- run \`ccmem install\` to remove it`);
   if (report.legacy.length) lines.push(`legacy v1 release files (no longer used): ${report.legacy.join(', ')}`);
   return `${lines.join('\n')}\n`;
 }

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -347,7 +347,7 @@ test('status reports a stale ccmem marketplace read-only and names the fix', () 
   assert.equal(row.route, 'stale');
   assert.equal(row.points, gone);
   const text = w.run('status');
-  assert.match(text.stdout, /stale marketplace: .*settings\.json names ccmem at .*moved-away-checkout.*ccmem install claude/);
+  assert.match(text.stdout, /stale marketplace: .*settings\.json names ccmem at .*moved-away-checkout.*run `ccmem install` to remove it/);
   assert.doesNotMatch(text.stdout, /not through current/);
   // Read-only: both files keep their bytes and no backup appears.
   assert.equal(readFileSync(settings, 'utf8'), settingsText);
@@ -368,7 +368,7 @@ test('I1: use refuses while a surface still names the tree it is leaving; nothin
   // mutation: drop assertSwitchFollowed from switchTo -> exit 0 and current moves to B while codex runs the checkout, red
   assert.equal(used.status, 1, used.stdout);
   assert.match(used.stderr, /release-surfaces-outside-target: after this switch codex would still load .*checkout\/scripts\/hook\.mjs/);
-  assert.match(used.stderr, /run: ccmem install codex \(Codex then asks you to approve the changed hooks/);
+  assert.match(used.stderr, /run: ccmem install \(Codex then asks you to approve the changed hooks/);
   assert.equal(real(w.current), real(w.checkout));
   assert.equal(existsSync(w.previous), false);
   assert.deepEqual(w.surfaceBytes(), before);
@@ -424,6 +424,58 @@ test('I7: status names each direct surface and the de-duplicated commands that m
   writeFileSync(w.surfaces.plist, plistText(path.join(w.checkout, 'scripts', 'daemon', 'main.mjs')));
   const text = w.run('status');
   assert.equal(text.status, 0, text.stderr);
-  // mutation: drop the Set in remedyLine -> "ccmem install claude && ccmem install claude && ...", red
-  assert.match(text.stdout, /not through current: plugin, bin, plist -- run: ccmem install claude && ccmem admin daemon install\n/);
+  // mutation: drop the Set in remedyLine -> "ccmem install && ccmem install && ...", red
+  assert.match(text.stdout, /not through current: plugin, bin, plist -- run: ccmem install\n/);
+});
+
+// #686: one command moves every installed place onto current; places that are absent stay absent.
+const installAll = (w, extraEnv = {}) => spawnSync(process.execPath, ['--no-warnings', '--experimental-sqlite', CLI, 'install'],
+  { cwd: w.store, env: { ...w.env, ...extraEnv }, encoding: 'utf8', timeout: 60_000 });
+
+test('install with no target runs exactly the installs the direct places need, in order, then status is clean', () => {
+  const w = world();
+  for (const link of [w.surfaces.plugin, w.surfaces.bin]) unlinkSync(link);
+  symlinkSync(w.checkout, w.surfaces.plugin);
+  symlinkSync(path.join(w.checkout, 'bin', 'ccmem'), w.surfaces.bin);
+  // (codex is left through current: its installer rewrites only hooks it has an install record for, which this world lacks)
+  writeFileSync(w.surfaces.omp, `import { createCcmemExtension } from '${w.checkout}/integrations/omp/ccmem-extension.ts';\n`);
+  unlinkSync(w.surfaces.pi);
+  const plistBefore = readFileSync(w.surfaces.plist, 'utf8');
+  const before = w.run('status');
+  assert.match(before.stdout, /not through current: plugin, bin, omp -- run: ccmem install \(/);
+
+  const ran = installAll(w);
+  assert.equal(ran.status, 0, ran.stderr);
+  // mutation: map every place to its own install (no de-duplication) -> "install claude" twice, red
+  assert.deepEqual(ran.stdout.match(/^ccmem install: .*$/gm), ['ccmem install: ccmem install claude', 'ccmem install: ccmem install omp']);
+  const after = w.run('status');
+  assert.equal(after.status, 0, after.stderr);
+  assert.doesNotMatch(after.stdout, /not through current/);
+  // pi was absent and stays absent; the plist already routed through current and is not rewritten.
+  assert.equal(existsSync(w.surfaces.pi), false);
+  assert.equal(readFileSync(w.surfaces.plist, 'utf8'), plistBefore);
+
+  const again = installAll(w);
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, /every installed place already loads ccmem through current; nothing to do/);
+});
+
+test('install with no target stops at the first failing install and names what it did not run', () => {
+  const w = world();
+  unlinkSync(w.surfaces.bin);
+  symlinkSync(path.join(w.checkout, 'bin', 'ccmem'), w.surfaces.bin);
+  writeFileSync(w.surfaces.codex, codexHooks(w.checkout));
+  const codexBefore = readFileSync(w.surfaces.codex, 'utf8');
+  const binDir = path.dirname(w.surfaces.bin);
+  chmodSync(binDir, 0o555);
+  try {
+    const ran = installAll(w);
+    // mutation: keep going after a failed install -> codex runs and its hooks change, red
+    assert.equal(ran.status, 1, ran.stdout);
+    assert.match(ran.stderr, /install-link-parent-not-writable/);
+    assert.match(ran.stderr, /install stopped: `ccmem install claude` exited 1; not run: ccmem install codex/);
+    assert.equal(readFileSync(w.surfaces.codex, 'utf8'), codexBefore);
+  } finally {
+    chmodSync(binDir, 0o755);
+  }
 });

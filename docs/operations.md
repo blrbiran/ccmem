@@ -240,7 +240,11 @@ notice when the log is over 10 MiB; it never rotates automatically.
 
 Every install (`ccmem install claude|codex|omp|pi`, `ccmem admin daemon install`) writes paths under one link,
 `<data root>/current`. The first install creates it pointing at the checkout it runs from (dev mode: a `git pull`
-changes the running code, as before). To run a fixed snapshot instead:
+changes the running code, as before). `ccmem install` with no target runs, in order, exactly the installs needed to
+move every place that already loads ccmem code but does not go through `current` (`install claude` for the plugin, the
+CLI link and a stale marketplace, `admin daemon install` for the plist, then codex, omp, pi); places that are not
+installed stay that way, and the first failing install stops the rest and names them. `release status` and a refused
+switch print `run: ccmem install` for those places. To run a fixed snapshot instead:
 
 ```bash
 ccmem admin release build --label <name>     # snapshot into <data root>/releases/<id>

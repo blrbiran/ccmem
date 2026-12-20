@@ -417,7 +417,9 @@ export function installClaude({ pluginLink = pluginLinkPath(), binLink = binLink
         if (error?.code !== 'ENOENT') throw new Error(`install-link-unreadable:${link.path}`);
       }
       if (entry && !entry.isSymbolicLink()) throw new Error(`install-link-not-symlink:${link.path}: move it away (a plugin cloned in place?), then re-run`);
-      link.changed = !entry || (readlinkSync(link.path) !== link.target && !(link.name === 'bin' && routeOfCliLink(link.path, current).via === 'launcher'));
+      const follows = entry && link.name === 'bin' && readlinkSync(link.path) !== link.target ? routeOfCliLink(link.path, current) : null;
+      if (follows?.via === 'launcher') link.follows = follows.points;
+      link.changed = !entry || (readlinkSync(link.path) !== link.target && link.follows === undefined);
       if (!link.changed) continue;
       const parent = path.dirname(link.path);
       if (link.name === 'plugin') {
@@ -435,5 +437,5 @@ export function installClaude({ pluginLink = pluginLinkPath(), binLink = binLink
     writeOwnedFile(file, text);
     return { file, dir, removed, backup };
   });
-  return { current: ensured, links: links.map(({ name, path: file, target, changed, error }) => ({ name, path: file, target, changed, ...(error ? { error } : {}) })), marketplace };
+  return { current: ensured, links: links.map(({ name, path: file, target, changed, follows, error }) => ({ name, path: file, target, changed, ...(follows ? { follows } : {}), ...(error ? { error } : {}) })), marketplace };
 }

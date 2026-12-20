@@ -962,7 +962,7 @@ try {
           process.stderr.write(`ccmem: ${link.name} ${link.path}: ${link.error}\n`);
           process.exitCode = 1;
         } else {
-          process.stdout.write(`ccmem: ${link.name} ${link.path} -> ${link.target}${link.changed ? '' : ' (unchanged)'}\n`);
+          process.stdout.write(`ccmem: ${link.name} ${link.path} -> ${link.follows ? `${link.follows} (unchanged; its launcher follows current)` : `${link.target}${link.changed ? '' : ' (unchanged)'}`}\n`);
         }
       }
       for (const fix of result.marketplace) {

@@ -149,7 +149,7 @@ test('install claude leaves an unwritable bin link alone when it ends at a launc
     const result = c.run(['install', 'claude', '--bin-link', path.join(locked, 'ccmem')]);
     // mutation: drop the launcher check in installClaude -> the bin is "changed", the write fails, exit 1, red
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /bin .*locked\/ccmem -> .* \(unchanged\)/);
+    assert.match(result.stdout, /bin .*locked\/ccmem -> .*\/bin\/ccmem \(unchanged; its launcher follows current\)/);
     assert.equal(readlinkSync(path.join(locked, 'ccmem')), path.join(ROOT, 'bin', 'ccmem'));
   } finally {
     chmodSync(locked, 0o755);

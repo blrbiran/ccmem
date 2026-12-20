@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v orca >/dev/null 2>&1 || exit 0; orca dev level --hook claude-code || { rc=$?; echo \"orca level: no reading — hook command failed (exit $rc)\" >&2; exit 2; }",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

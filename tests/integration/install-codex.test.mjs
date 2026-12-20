@@ -434,8 +434,10 @@ test('ccmem install codex prints the diff and the trust instruction; uninstall u
   assert.equal(existsSync(path.join(dirs.codexHome, 'hooks.json')), false);
   assert.equal(readConfigToml(dirs), CONFIG_TOML);
 
+  // #686: no target means "move every installed place onto current"; here none is installed any more.
   const noTarget = run('install');
-  assert.equal(noTarget.status, 64);
+  assert.equal(noTarget.status, 0, noTarget.stderr);
+  assert.match(noTarget.stdout, /nothing to do/);
   const unknownTarget = run('install', 'vim');
   assert.equal(unknownTarget.status, 64);
 });

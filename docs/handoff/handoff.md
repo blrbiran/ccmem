@@ -64,6 +64,8 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
+> **Orca 会话 `e0f05c56`（2026-12-21 第八轮）**：本仓无改动。给测试者的意见：#743 判据 9（`admin migrate --dry-run`）已由 #754 交付，判据 5/6 在 `tests/integration/summarize-cursor.test.mjs` 有夹具，只差 12-26 后的 S1 观察周数据（届时连同 #742 关闭）；#686 测试者直接 `ccmem install`（无需 sudo）后读 `ccmem admin release status`，Codex `/hooks` 重新批准仍待人。
+
 ### 1.最新 2026-12-21 第七轮（Orca 会话 `ad3b363e`）—— PATH 上的 `ccmem` 跟随 current，安装不再需要 sudo（#686）
 
 - **人裁（本会话）**：按 agent 建议走；授权改写判据、本地合入、推四仓。

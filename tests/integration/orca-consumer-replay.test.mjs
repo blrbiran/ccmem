@@ -91,6 +91,9 @@ test('the frozen Orca lane supplies real exports, reuses the default project arm
   assert.deepEqual(result.rows.map((row) => [row.id, row.A.ids, row.B.ids, row.B.reason ?? null]), [
     ['first', [goodWireId], [goodWireId], null], ['second', [goodWireId], [], 'none-selected'],
   ]);
+  const repeated = fixture.run(fixture.worker('success'));
+  assert.equal(repeated.status, 0, repeated.stderr);
+  assert.equal(JSON.parse(repeated.stdout).rowsSha256, result.rowsSha256);
   assert.deepEqual(fixture.inventory(), baseline);
 });
 
@@ -104,7 +107,8 @@ test('a corrupted snapshot, wrong request id or final worker failure cannot publ
     assert.match(failed.stderr, /E_EVAL_ORCA_WORKER/);
     assert.deepEqual(fixture.inventory(), baseline);
   }
-  writeFileSync(path.join(fixture.bundle, 'snapshot.db'), 'not the frozen DB');
+  const altered = new DatabaseSync(path.join(fixture.bundle, 'snapshot.db'));
+  try { altered.exec('PRAGMA user_version=777'); } finally { altered.close(); }
   const damaged = fixture.inventory();
   const failed = fixture.run(fixture.worker('success'));
   assert.equal(failed.status, 1, failed.stderr);

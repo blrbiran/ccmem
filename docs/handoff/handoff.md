@@ -64,9 +64,9 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-> **Orca 会话 `cccf6387`（2026-12-21 第九轮）**：#761 `fix(synthesis): keep weekly verdict writes within a cluster (#761)`。周综合不是已退役的周矛盾审计。严格旧库只允许 `consolidated` 存 `parent_ids`；`rule`／降级输出仍在审计保留来源并用同一来源判断 `origin_agent`。模型、改写与 embedding 在事务外，单簇去重、合成、成功审计和实际受影响的注入缓存同事务提交，失败的簇不留下已合并行，周汇总记录部分失败、不结清失败租约。原 schema 和生产库不改，已提交的历史合并不撤销。精确同租约重放仍欠 bounded cluster manifest/receipt，不宣称断点恢复。设计/计划 `docs/superpowers/{specs/2026-12-21-weekly-synthesis-cluster-commit-design.md,plans/2026-12-21-weekly-synthesis-cluster-commit.md}`。同版本低并发触发入口 126/126；完整串行门 2,022/2,022，之前两次并发门 hook/failover 时序失败，不当绿色；日志 `/private/tmp/ccmem-1221-weekly-serial.N1BX1l`。未运行真实周任务、未主动重启 daemon。#686 剩测试者安装读回及 Codex `/hooks`；#698/#742/#743 等 12-26 后 S1 数据，#743 判据 9 已由 #754 交付。
-
-> **发布状态（同轮）**：以上工作已本地快进 `main`，合后在 `main` 重跑周综合夹具 11/11。出站检查因交接里的内部细节拦下公开推送，`ls-remote` 复核远端仍是本轮开工版本。保留本地历史，未重试。待人确认脱敏发布范围及方案；追加删除文字不能清除既有提交中的内容。
+> **Orca 联动（会话 `1222-feedback`，2026-12-22）**：#696/#697/#700 本轮只修合成配对判据（`scripts/acceptance/memory-consumer-pair.mjs`）：无关 ranked goal 是 `none-selected`，不是不可用；真实 ccmem CLI 在两路导出中都给出一条置顶、精确命中的全局纠正，真实 Orca producer 在两路都只交付项目行。原六例执行，默认／ranked 各自移除作用域限制的变异分别失败，库字节不变；现有 replay 集成测试 15/15，本轮隔离的 `TMPDIR=/tmp npm test`（Node 24.22.3）2,022/2,022、无跳过。完整回放 worker 与 hook 冻结时钟分开留待后续，见 `docs/superpowers/specs/2026-12-22-consumer-faithful-replay-design.md`；未改生产行为、默认排序或已安装服务，也未运行私有评测。开工时重新核对远端 `main` 与本地 `main` 一致，上一轮的未发布状态不再适用；不代表本轮修改已发布。
+>
+> **#761 周综合仍待真验**（2026-12-21，会话 `cccf6387`）：`fix(synthesis): keep weekly verdict writes within a cluster (#761)`。周综合不是已退役的周矛盾审计。严格旧库只让 `consolidated` 存 `parent_ids`；`rule`／降级输出在审计保留来源并据此判断 `origin_agent`。模型、改写和 embedding 在事务外；单簇去重、写入、成功审计和受影响的注入缓存同事务提交，失败的簇不留下半写，周汇总记部分失败且不结清失败租约。原 schema、生产库和已提交历史不改；精确同租约重放仍缺有界簇清单／回执。低并发触发入口 126/126、串行全门 2,022/2,022、合后周综合夹具 11/11；前两次并发门的 hook／failover 时序失败不计通过。未运行真实周任务、未主动重启 daemon；先读回下一次真实周任务。#686 仍待测试者安装读回和 Codex `/hooks`；#698/#742/#743 等 12-26 后 S1，#743 判据 9 已由 #754 交付。
 
 ### 1.最新 2026-12-21 第七轮（Orca 会话 `ad3b363e`）—— PATH 上的 `ccmem` 跟随 current，安装不再需要 sudo（#686）
 

@@ -1,5 +1,5 @@
 // Low-level synchronous write. Callers own normalization and the transaction.
-export function writeMemoryRow(db, row) {
+export function writeMemoryRow(db, row, originParents = row.parent_ids) {
   let result;
   try {
     result = db.prepare(`INSERT INTO memories (
@@ -16,9 +16,9 @@ export function writeMemoryRow(db, row) {
         -- any parent without one, leave it NULL. One rule, here, for every parentIds caller (synthesis, resurrect).
         SELECT CASE WHEN count(*) > 0 AND count(origin_agent) = count(*) AND count(DISTINCT origin_agent) = 1
           THEN max(origin_agent) END
-        FROM memories WHERE id IN (SELECT value FROM json_each($parent_ids))
+        FROM memories WHERE id IN (SELECT value FROM json_each($origin_parents))
       )), $session_id, $transcript_path, $created_at, $updated_at
-    )`).run(row);
+    )`).run({ ...row, origin_parents: originParents });
   } catch (error) {
     error.ccmemInsertFailure = true;
     throw error;

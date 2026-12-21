@@ -54,7 +54,7 @@ async function buildEmbedding(content, cfg) {
   }
 }
 
-function prepareMemory({
+export function prepareMemory({
   cwd,
   content,
   scope = 'project',
@@ -210,8 +210,8 @@ function checkReplacementTarget(db, id, replacement) {
   }
 }
 
-function writePreparedMemory(db, { row, quarantineAudit }, replaces = null) {
-  const id = writeMemoryRow(db, row);
+export function writePreparedMemory(db, { row, quarantineAudit }, replaces = null, { refreshCache = true, originParents = row.parent_ids } = {}) {
+  const id = writeMemoryRow(db, row, originParents);
   let affectedScope = row;
   if (replaces !== null) {
     try {
@@ -224,7 +224,7 @@ function writePreparedMemory(db, { row, quarantineAudit }, replaces = null) {
     }
   }
   // A valid replacement affects at most the old project plus the global cache, which is always rebuilt.
-  rebuildInjectionCache(db, affectedScope.scope === 'global' ? null : affectedScope.project_key);
+  if (refreshCache) rebuildInjectionCache(db, affectedScope.scope === 'global' ? null : affectedScope.project_key);
   if (quarantineAudit) writeAudit(db, 'security_quarantine_in', id, quarantineAudit);
   return {
     id,

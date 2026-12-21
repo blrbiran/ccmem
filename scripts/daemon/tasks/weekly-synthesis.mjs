@@ -1,11 +1,14 @@
+import { isDeepStrictEqual } from 'node:util';
 import { callClaudeP } from '../claude-p.mjs';
 import { weeklyLeaseKey } from '../loop.mjs';
 import { loadConfig } from '../../lib/config.mjs';
 import { writeAudit } from '../../lib/audit.mjs';
-import { insertMemory } from '../../lib/cmd/save.mjs';
+import { prepareMemory, writePreparedMemory } from '../../lib/cmd/save.mjs';
+import { runInTransaction } from '../../lib/db.mjs';
 import { blobToVec, cosineSimilarity, vecToBlob } from '../../lib/embedding/cosine.mjs';
 import { getProvider } from '../../lib/embedding/provider.mjs';
-import { rebuildInjectionCache } from '../../lib/injection-cache.mjs';
+import { rebuildInjectionScope } from '../../lib/injection-cache.mjs';
+import { injectableWhere } from '../../lib/injectable.mjs';
 import { notRetrievalOnlySql } from '../../lib/retrieval-only.mjs';
 import { parseRawLlmOutput } from '../../lib/llm-parse.mjs';
 import { buildStaleCheckPrompt, STALE_CHECK_SCHEMA } from '../../lib/llm-prompts/stale-check.mjs';
@@ -101,8 +104,10 @@ function normalizeSourceIds(value) {
 
 function parseSynthesisVerdict(raw) {
   const parsed = parseRawLlmOutput(raw);
-  if (!parsed || typeof parsed !== 'object') {
-    return { merged_duplicates: [], synthesized: [] };
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+    || !['merged_duplicates', 'synthesized'].some((key) => Array.isArray(parsed[key]))
+    || ['merged_duplicates', 'synthesized'].some((key) => Object.hasOwn(parsed, key) && !Array.isArray(parsed[key]))) {
+    throw new Error('invalid weekly synthesis verdict');
   }
 
   const mergedDuplicates = Array.isArray(parsed.merged_duplicates)
@@ -234,91 +239,121 @@ export function clusterBatchV2(batch, config) {
   return finalClusters;
 }
 
-async function applyMergedDuplicates(db, cluster, mergedDuplicates, fitToLimit, maxChars) {
-  let mergedCount = 0;
+const sourceIdsOf = (ids, clusterIds) => [...new Set(ids.filter((id) => clusterIds.has(id)))];
 
+async function prepareMergedDuplicates(db, scope, cluster, mergedDuplicates, clusterIds, fitToLimit, maxChars) {
+  const prepared = [], claimed = new Set();
+  const shown = new Map(cluster.map((row) => [row.id, row]));
   for (const merged of mergedDuplicates) {
-    const clusterIds = new Set(cluster.map((memory) => memory.id));
-    const sources = [...new Set(merged.source_ids.filter((id) => clusterIds.has(id)))];
-    if (sources.length < 2 || !merged.content) {
-      continue;
-    }
-
+    const sources = sourceIdsOf(merged.source_ids, clusterIds);
+    if (sources.length < 2 || sources.some((id) => claimed.has(id))) continue;
     const content = await fitToLimit(merged.content, maxChars, sources, 'merged_duplicate');
-    if (content == null) {
-      continue;
-    }
-
-    const keepId = sources[0];
-    db.exec('BEGIN IMMEDIATE');
+    if (content == null) continue;
+    const source = shown.get(sources[0]);
     try {
-      const placeholders = sources.map(() => '?').join(', ');
-      const rows = db.prepare(
-        `SELECT * FROM memories WHERE id IN (${placeholders}) ORDER BY id`
-      ).all(...sources);
-      const byId = new Map(rows.map((row) => [Number(row.id), row]));
-      const sourceRows = sources.map((id) => byId.get(id));
-      if (sourceRows.some((row) => !row || row.status !== 'active' || !['active', 'probation'].includes(row.decay_status))) {
-        db.exec('ROLLBACK');
+      // A merge replaces live rows in their own scope. A text needing quarantine or demotion cannot do that.
+      const memory = prepareMemory({ cwd: process.cwd(), content, type: source.type, scope: scope === 'global' ? 'global' : 'project',
+        projectKey: scope === 'global' ? null : scope, source: 'cron_consolidated', embedSync: false });
+      if (memory.row.type !== source.type || memory.row.decay_status === 'quarantine' || JSON.parse(memory.row.tags).includes('dangerous_command')) {
+        writeAudit(db, 'synthesis_quality_reject', null, { reason: 'merge_write_gate', source_ids: sources });
         continue;
       }
-
-      const keep = byId.get(keepId);
-      const now = Date.now();
-      const version = Math.max(...sourceRows.map((row) => Number(row.version ?? 1))) + 1;
-      const roots = sourceRows.map((row) => {
-        const id = Number(row.root_id ?? row.id);
-        const root = id === Number(row.id)
-          ? row
-          : db.prepare('SELECT created_at FROM memories WHERE id = ?').get(id);
-        return { id, createdAt: Number(root?.created_at ?? row.created_at) };
-      }).sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
-      const versionRow = {
-        ...keep,
-        content,
-        status: 'active',
-        last_touched_at: now,
-        created_at: now,
-        updated_at: now,
-        version,
-        root_id: roots[0].id,
-        parent_id: keepId,
-        superseded_by: null
-      };
-      const columns = db.prepare('PRAGMA table_info(memories)').all().map((column) => column.name).filter((name) => name !== 'id');
-      const insert = db.prepare(
-        `INSERT INTO memories (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`
-      );
-      const insertedId = Number(insert.run(...columns.map((name) => versionRow[name] ?? null)).lastInsertRowid);
-
-      const supersede = db.prepare(
-        `UPDATE memories
-         SET status = 'superseded', superseded_by = ?, updated_at = ?
-         WHERE id = ? AND status = 'active'`
-      );
-      for (const sourceId of sources) {
-        if (Number(supersede.run(insertedId, now, sourceId).changes) !== 1) {
-          throw new Error(`weekly synthesis source changed during merge: ${sourceId}`);
-        }
-      }
-
-      writeAudit(db, 'synthesis_dedup_merged', insertedId, {
-        source_ids: sources,
-        superseded_ids: sources,
-        parent_id: keepId,
-        root_id: roots[0].id,
-        version,
-        merged_content_excerpt: content.slice(0, 80)
-      });
-      db.exec('COMMIT');
-      mergedCount += 1;
     } catch (error) {
-      try { db.exec('ROLLBACK'); } catch {}
-      throw error;
+      if (error.exitCode !== 64) throw error;
+      writeAudit(db, 'synthesis_quality_reject', null, { reason: 'merge_write_gate', source_ids: sources });
+      continue;
+    }
+    prepared.push({ sources, content });
+    for (const id of sources) claimed.add(id);
+  }
+  return prepared;
+}
+
+function writeMergedDuplicate(db, { sources, content }, byId, columns, insert) {
+  const keepId = sources[0], sourceRows = sources.map((id) => byId.get(id));
+  const keep = byId.get(keepId);
+  const now = Date.now();
+  const version = Math.max(...sourceRows.map((row) => Number(row.version ?? 1))) + 1;
+  const roots = sourceRows.map((row) => {
+    const id = Number(row.root_id ?? row.id);
+    const root = id === Number(row.id)
+      ? row
+      : db.prepare('SELECT created_at FROM memories WHERE id = ?').get(id);
+    return { id, createdAt: Number(root?.created_at ?? row.created_at) };
+  }).sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
+  const versionRow = {
+    ...keep,
+    content,
+    status: 'active',
+    last_touched_at: now,
+    created_at: now,
+    updated_at: now,
+    version,
+    root_id: roots[0].id,
+    parent_id: keepId,
+    superseded_by: null
+  };
+  const insertedId = Number(insert.run(...columns.map((name) => versionRow[name] ?? null)).lastInsertRowid);
+
+  const supersede = db.prepare(
+    `UPDATE memories
+     SET status = 'superseded', superseded_by = ?, updated_at = ?
+     WHERE id = ? AND status = 'active'`
+  );
+  for (const sourceId of sources) {
+    if (Number(supersede.run(insertedId, now, sourceId).changes) !== 1) {
+      throw new Error(`weekly synthesis source changed during merge: ${sourceId}`);
     }
   }
 
-  return mergedCount;
+  writeAudit(db, 'synthesis_dedup_merged', insertedId, {
+    source_ids: sources,
+    superseded_ids: sources,
+    parent_id: keepId,
+    root_id: roots[0].id,
+    version,
+    merged_content_excerpt: content.slice(0, 80)
+  });
+  return insertedId;
+}
+
+// A verdict is about the rows that were shown, not the next compatible selection.
+function sourceRowsForCommit(db, scope, cluster) {
+  const ids = cluster.map((m) => m.id);
+  const scopeSql = scope === 'global' ? "scope = 'global'" : "scope = 'project' AND project_key = ?";
+  const rows = db.prepare(`SELECT * FROM memories WHERE id IN (${ids.map(() => '?').join(', ')})
+    AND ${scopeSql} AND status = 'active' AND decay_status IN ('active', 'probation')
+    ${scope === 'global' ? '' : `AND ${notRetrievalOnlySql()}`}`).all(...ids, ...(scope === 'global' ? [] : [scope]));
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  if (cluster.some((entry) => {
+    const now = byId.get(entry.id);
+    return !now || Object.keys(entry).some((key) => !isDeepStrictEqual(entry[key], now[key]));
+  })) throw new Error('weekly synthesis source changed during preparation');
+  return byId;
+}
+
+function commitCluster(db, scope, cluster, merges, outputs) {
+  return runInTransaction(db, () => {
+    const byId = sourceRowsForCommit(db, scope, cluster);
+    const changedScopes = new Set();
+    if (merges.length > 0) {
+      const columns = db.prepare('PRAGMA table_info(memories)').all().map((column) => column.name).filter((name) => name !== 'id');
+      const insert = db.prepare(`INSERT INTO memories (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`);
+      for (const merge of merges) writeMergedDuplicate(db, merge, byId, columns, insert);
+      changedScopes.add(scope === 'global' ? null : scope);
+    }
+    const written = outputs.map(({ memory, sourceIds }) => {
+      const originParents = JSON.stringify(sourceIds);
+      const result = writePreparedMemory(db, memory, null, { refreshCache: false, originParents });
+      writeAudit(db, 'synthesis_output_written', result.id, { source_ids: sourceIds });
+      if (db.prepare(`SELECT id FROM memories WHERE id = ? ${injectableWhere()}`).get(result.id)) {
+        changedScopes.add(result.scope === 'global' ? null : result.project_key);
+      }
+      return { id: result.id, content: memory.row.content, consolidation_depth: memory.row.consolidation_depth, embedding: memory.row.embedding };
+    });
+    for (const target of changedScopes) rebuildInjectionScope(db, target);
+    return written;
+  });
 }
 
 async function maybeEmbedSynthesis(provider, cfg, content) {
@@ -333,9 +368,9 @@ async function maybeEmbedSynthesis(provider, cfg, content) {
   };
 }
 
-async function applySynthesized(db, scope, cluster, synthesized, existing, provider, cfg, fitToLimit) {
+async function prepareSynthesized(db, scope, cluster, clusterIds, synthesized, existing, provider, cfg, fitToLimit) {
+  const outputs = [], compared = [...existing];
   let proposed = 0;
-  let accepted = 0;
   let rejected = 0;
   let firstOutputType = null;
   const duplicateThreshold = Number(cfg.consolidation?.quality?.cosine_dup_threshold ?? 0.9);
@@ -364,13 +399,13 @@ async function applySynthesized(db, scope, cluster, synthesized, existing, provi
       continue;
     }
 
-    const sourceIds = normalizeSourceIds(item.source_ids).filter((id) => cluster.some((memory) => memory.id === id));
+    const sourceIds = sourceIdsOf(item.source_ids, clusterIds);
     let embedded = { vec: null, blob: null };
 
     if (provider && item.content) {
       try {
         embedded = await maybeEmbedSynthesis(provider, cfg, item.content);
-        for (const existingMemory of existing) {
+        for (const existingMemory of compared) {
           if (!existingMemory.embedding || !embedded.vec) {
             continue;
           }
@@ -401,7 +436,7 @@ async function applySynthesized(db, scope, cluster, synthesized, existing, provi
     }
 
     const newDepth = Math.max(...cluster.map((memory) => Number(memory.consolidation_depth ?? 0)), 0) + 1;
-    const inserted = await insertMemory(db, {
+    const memory = prepareMemory({
       cwd: process.cwd(),
       content: item.content,
       scope: scope === 'global' ? 'global' : 'project',
@@ -412,22 +447,18 @@ async function applySynthesized(db, scope, cluster, synthesized, existing, provi
       embeddingBlob: embedded.blob,
       parentIds: sourceIds,
       consolidationDepth: newDepth,
-      lastTouchedAt: Date.now(),
       temporalType: item.temporal_type ?? null,
       // #568: the model's day count dates a time-bound row only; for any other type it means nothing.
       ...(item.temporal_type === 'time-bound' && item.expires_in_days != null ? { expiresInDays: item.expires_in_days } : {})
     });
 
-    existing.unshift({
-      id: inserted.id,
-      content: item.content,
-      consolidation_depth: newDepth,
-      embedding: embedded.blob
-    });
-    accepted += 1;
+    // Origin consensus still uses sourceIds, even when this effective type cannot store parent_ids.
+    if (memory.row.type !== 'consolidated') memory.row.parent_ids = null;
+    outputs.push({ memory, sourceIds });
+    compared.unshift({ embedding: memory.row.embedding });
   }
 
-  return { proposed, accepted, rejected, firstOutputType };
+  return { proposed, outputs, rejected, firstOutputType };
 }
 
 async function runScopeSynthesis(db, scope, payload, cfg, provider) {
@@ -441,7 +472,7 @@ async function runScopeSynthesis(db, scope, payload, cfg, provider) {
       dedupMerged: 0,
       staleFlagged: 0,
       firstOutputType: null,
-      hadClusterWork: false
+      hadClusterWork: false, failures: []
     };
   }
 
@@ -455,6 +486,7 @@ async function runScopeSynthesis(db, scope, payload, cfg, provider) {
   let staleFlagged = 0;
   let firstOutputType = null;
   let mockConsumed = false;
+  const failures = [];
   let hadClusterWork = false;
 
   // Over-long LLM output is rewritten to the limit or rejected with its full
@@ -498,26 +530,34 @@ async function runScopeSynthesis(db, scope, payload, cfg, provider) {
           taskType: 'weekly_synthesis',
           jsonSchema: SYNTHESIS_V2_SCHEMA
         });
-      }
+      } else continue;
       llmCalls += 1;
     } catch (error) {
+      failures.push({ error, ids: cluster.map((row) => row.id) });
       writeAudit(db, 'weekly_synthesis_cluster_failed', null, {
-        cluster_size: cluster.length,
+        scope, cluster_size: cluster.length,
         error: String(error?.message ?? error).slice(0, 200)
       });
       continue;
     }
 
-    const verdict = parseSynthesisVerdict(raw);
-    dedupMerged += await applyMergedDuplicates(
-      db, cluster, verdict.merged_duplicates, fitToLimit, Number(cfg.save?.max_chars_per_memory ?? 500)
-    );
-    const applied = await applySynthesized(db, scope, cluster, verdict.synthesized, existing, provider, cfg, fitToLimit);
-    synthProposed += applied.proposed;
-    synthAccepted += applied.accepted;
-    synthRejected += applied.rejected;
-    if (!firstOutputType && applied.firstOutputType) {
-      firstOutputType = applied.firstOutputType;
+    try {
+      const verdict = parseSynthesisVerdict(raw);
+      const clusterIds = new Set(cluster.map((row) => row.id));
+      const merges = await prepareMergedDuplicates(db, scope, cluster, verdict.merged_duplicates, clusterIds, fitToLimit, Number(cfg.save?.max_chars_per_memory ?? 500));
+      const prepared = await prepareSynthesized(db, scope, cluster, clusterIds, verdict.synthesized, existing, provider, cfg, fitToLimit);
+      synthProposed += prepared.proposed;
+      synthRejected += prepared.rejected;
+      if (!firstOutputType) firstOutputType = prepared.firstOutputType;
+      if (merges.length > 0 || prepared.outputs.length > 0) {
+        const written = commitCluster(db, scope, cluster, merges, prepared.outputs);
+        existing.unshift(...written.reverse());
+        dedupMerged += merges.length;
+        synthAccepted += written.length;
+      }
+    } catch (error) {
+      failures.push({ error, ids: cluster.map((row) => row.id) });
+      writeAudit(db, 'weekly_synthesis_cluster_failed', null, { scope, error: String(error?.message ?? error).slice(0, 200) });
     }
   }
 
@@ -530,25 +570,25 @@ async function runScopeSynthesis(db, scope, payload, cfg, provider) {
       });
       llmCalls += 1;
       const verdict = parseStaleVerdict(raw);
-      for (const candidate of verdict.stale_candidates) {
-        if (!batch.some((memory) => memory.id === candidate.id)) {
-          continue;
+      const failedIds = new Set(failures.flatMap(({ ids }) => ids));
+      const eligible = new Map(batch.filter((memory) => !failedIds.has(memory.id)).map((memory) => [memory.id, memory]));
+      staleFlagged = runInTransaction(db, () => {
+        const update = db.prepare(`UPDATE memories SET decay_status = 'candidate_expire', updated_at = ?
+          WHERE id = ? AND status = 'active' AND decay_status = 'active' AND content = ? AND last_touched_at = ?
+          AND ${scope === 'global' ? "scope = 'global'" : `scope = 'project' AND project_key = ? AND ${notRetrievalOnlySql()}`}`);
+        let count = 0;
+        for (const candidate of verdict.stale_candidates) {
+          const source = eligible.get(candidate.id);
+          if (source) count += Number(update.run(Date.now(), source.id, source.content, source.last_touched_at, ...(scope === 'global' ? [] : [scope])).changes);
         }
-        const result = db.prepare(
-          `UPDATE memories
-           SET decay_status = 'candidate_expire', updated_at = ?
-           WHERE id = ? AND decay_status = 'active'`
-        ).run(Date.now(), candidate.id);
-        if (result.changes > 0) {
-          staleFlagged += 1;
-        }
-      }
-    } catch {
-      // ignore stale-check failure
+        if (count) rebuildInjectionScope(db, scope === 'global' ? null : scope);
+        return count;
+      });
+    } catch (error) {
+      writeAudit(db, 'weekly_synthesis_stale_check_failed', null, { scope, error: String(error?.message ?? error).slice(0, 200) });
     }
   }
 
-  rebuildInjectionCache(db, scope === 'global' ? null : scope);
   return {
     llmCalls,
     synthProposed,
@@ -557,7 +597,7 @@ async function runScopeSynthesis(db, scope, payload, cfg, provider) {
     dedupMerged,
     staleFlagged,
     firstOutputType,
-    hadClusterWork
+    hadClusterWork, failures
   };
 }
 
@@ -587,6 +627,7 @@ export async function runWeeklySynthesis(db, task) {
   let firstOutputType = null;
   let hadClusterWork = false;
 
+  const failures = [];
   for (const scope of ['global', ...projectScopes(db)]) {
     const result = await runScopeSynthesis(db, scope, payload, cfg, provider?.isLoaded?.() ? provider : null);
     llmCalls += result.llmCalls;
@@ -596,6 +637,7 @@ export async function runWeeklySynthesis(db, task) {
     dedupMerged += result.dedupMerged;
     staleFlagged += result.staleFlagged;
     hadClusterWork = hadClusterWork || result.hadClusterWork;
+    failures.push(...result.failures);
     if (!firstOutputType && result.firstOutputType) {
       firstOutputType = result.firstOutputType;
     }
@@ -626,7 +668,9 @@ export async function runWeeklySynthesis(db, task) {
     synth_accepted: synthAccepted,
     synth_rejected: synthRejected,
     dedup_merged: dedupMerged,
-    stale_flagged: staleFlagged
+    stale_flagged: staleFlagged,
+    ...(failures.length === 0 ? {} : { failed_clusters: failures.length })
   });
+  if (failures.length > 0) throw failures[0].error;
   markLeaseComplete(db, 'weekly_synthesis', leaseKey);
 }

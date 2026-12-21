@@ -74,6 +74,74 @@ const rejectAudits = (db) => db.prepare(
 ).all().map((r) => JSON.parse(r.details));
 const tooLong = (marker) => [JSON.stringify({ content: text(marker, 600) }), JSON.stringify({ content: text(marker, 600) })];
 
+test('weekly synthesis keeps source evidence without storing parents on a rule (#761)', async () => {
+  const db = openDb();
+  try {
+    const sourceIds = seedSources(db);
+    db.prepare("UPDATE memories SET origin_agent='claude-code' WHERE id IN (?, ?)").run(...sourceIds);
+    // Reproduce the legacy table's CHECK without changing the shared shipped-schema fixture.
+    db.exec(`CREATE TEMP TRIGGER enforce_legacy_parents BEFORE INSERT ON memories
+      WHEN (NEW.type = 'consolidated') <> (NEW.parent_ids IS NOT NULL)
+      BEGIN SELECT RAISE(ABORT, 'legacy parent_ids check'); END`);
+    await runWith(db, { synthesized: [
+      { content: 'Always retain verification output intact.', output_type: 'rule', source_ids: sourceIds },
+      { content: 'Verification output contains the final exit status.', output_type: 'consolidated', source_ids: sourceIds },
+    ] });
+    const written = db.prepare("SELECT id, type, parent_ids, origin_agent FROM memories WHERE source='cron_consolidated' ORDER BY id").all();
+    assert.equal(written.length, 2);
+    // Mutation: persist sourceIds for either type and the old database refuses the rule.
+    assert.deepEqual(written.map(({ type, parent_ids, origin_agent }) => [type, parent_ids, origin_agent]), [
+      ['rule', null, 'claude-code'], ['consolidated', JSON.stringify(sourceIds), 'claude-code'],
+    ]);
+    const audit = db.prepare("SELECT details FROM audit_log WHERE action='synthesis_output_written' AND affected_ids=?").get(JSON.stringify([written[0].id]));
+    assert.deepEqual(JSON.parse(audit.details).source_ids, sourceIds);
+  } finally { db.close(); }
+});
+
+test('a malformed shown-cluster verdict is not a successful empty week (#761)', async () => {
+  const db = openDb();
+  try {
+    seedSources(db);
+    await assert.rejects(runWeeklySynthesis(db, {
+      id: null, scheduled_for: Date.now(), payload: JSON.stringify({ lease_key: 'bad-json', llm_output: 'not a synthesis verdict' }),
+    }), /invalid weekly synthesis verdict/);
+    const result = db.prepare("SELECT details FROM audit_log WHERE action='weekly_synthesis_run' ORDER BY id DESC LIMIT 1").get();
+    assert.equal(JSON.parse(result.details).failed_clusters, 1);
+  } finally { db.close(); }
+});
+
+test('a proposed merge rejected by the ordinary memory gate leaves both sources intact (#761)', async () => {
+  const db = openDb();
+  try {
+    const [keep, other] = seedSources(db);
+    // The zero-width character closes the ordinary memory gate; this text is never executed.
+    await runWith(db, { merged_duplicates: [{ content: 'unexpected\u200Brow content', source_ids: [keep, other] }] });
+    assert.deepEqual([row(db, keep).status, row(db, other).status], ['active', 'active']);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM memories').get().n, 2);
+  } finally { db.close(); }
+});
+
+test('a failed synthesis write rolls back the merge of the same cluster (#761)', async () => {
+  const db = openDb();
+  try {
+    const [keep, other] = seedSources(db);
+    const before = db.prepare("SELECT member_ids FROM injection_cache WHERE scope=?").get(`project:${PROJECT}`)?.member_ids;
+    db.exec(`CREATE TEMP TRIGGER reject_one_synthesized BEFORE INSERT ON memories
+      WHEN NEW.source='cron_consolidated' BEGIN SELECT RAISE(ABORT, 'blocked test insert'); END`);
+    await assert.rejects(runWith(db, {
+      merged_duplicates: [{ content: 'Keep all verification results.', source_ids: [keep, other] }],
+      synthesized: [{ content: 'Record the verification exit code.', output_type: 'consolidated', source_ids: [keep, other] }],
+    }), /blocked test insert/);
+    // Mutation: let the merge commit separately before the INSERT; both original rows become superseded.
+    assert.deepEqual([row(db, keep).status, row(db, other).status], ['active', 'active']);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM memories').get().n, 2);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM audit_log WHERE action='synthesis_dedup_merged' AND json_extract(details,'$.parent_id')=?").get(keep).n, 0);
+    assert.equal(db.prepare("SELECT member_ids FROM injection_cache WHERE scope=?").get(`project:${PROJECT}`)?.member_ids, before);
+    const result = db.prepare("SELECT details FROM audit_log WHERE action='weekly_synthesis_run' ORDER BY id DESC LIMIT 1").get();
+    assert.equal(JSON.parse(result.details).failed_clusters, 1);
+  } finally { db.close(); }
+});
+
 test('merged duplicate: over-long and not rewritable is rejected whole, nothing superseded', async () => {
   const db = openDb();
   try {

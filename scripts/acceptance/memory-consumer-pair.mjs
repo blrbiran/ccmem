@@ -76,7 +76,7 @@ try {
   assert.equal(restored.bundle.sha256,sha(restored.bundle.text));
   assert.equal(JSON.stringify(oldBundle),frozen);
   assert.equal(JSON.stringify(newBundle),frozenCorrected);
-  assert.deepEqual(await pack(true,dataRoot,'Inspect UNRELATED_SORT_945'),{bundle:null});
+  assert.deepEqual(await pack(true,dataRoot,'Inspect UNRELATED_SORT_945'),{bundle:null,none:'none-selected'});
   assert.deepEqual(readFileSync(replica.database),revertedSnapshot);
 
   const fixtureRoot = join(root,'fixture'); mkdirSync(fixtureRoot,{mode:0o700});
@@ -147,7 +147,29 @@ try {
     correctEmpty:report.filter(row => !row.expectedUnavailable && row.gold.length === 0 && !row[arm].unavailable && row[arm].ids.length === 0).length,
     unavailable:report.filter(row => row[arm].unavailable).length
   }]));
-  console.log(JSON.stringify({node:process.version, frozenProducerBytes:true, currentRevisionAfterCorrection:true, distinctRevisionAfterRevert:true, readStoreUnchanged:true, stats, report},null,2));
+  // Both exports can see a pinned, exact-matching global correction. The Orca producer, not the test or the export,
+  // must exclude it from the run bundle without dropping the matching project row.
+  const scopeSeed = new DatabaseSync(fixtureDb);
+  try {
+    scopeSeed.prepare(`INSERT INTO memories(id,scope,project_key,type,content,source,status,pinned,tags,created_at,updated_at,last_touched_at)
+      VALUES (8,'global',NULL,'rule',?,'user_explicit','active',1,?,1,1,1)`)
+      .run('Global correction for SHELF_ORDER_821.',JSON.stringify(['retrieval_only','orca-correction']));
+  } finally { scopeSeed.close(); }
+  const scopeSnapshot = readFileSync(fixtureDb);
+  const orcaProjectScope = {};
+  for (const [arm,ranked,expected] of [['default',false,[1,3,7]],['ranked',true,[1]]]) {
+    const query = cases[0].prompt;
+    const {stdout} = child(binary,['export','--json','--current-for-run',...(ranked ? ['--query-stdin'] : [])],{
+      env:configured(ranked,fixtureRoot), ...(ranked ? {input:query} : {})});
+    const exportIds = JSON.parse(stdout).memories.map(({id}) => id);
+    assert(exportIds.includes(1) && exportIds.includes(8),`${arm} export must contain both scope controls`);
+    if (ranked) assert(exportIds.length <= 6,'ranked export must stay within its row cap');
+    const out = await pack(ranked,fixtureRoot,query);
+    assert.deepEqual(out.bundle?.ids,expected,`${arm} Orca bundle must retain project rows and exclude global memory`);
+    orcaProjectScope[arm] = {exportIds,bundleIds:out.bundle.ids};
+  }
+  assert.deepEqual(readFileSync(fixtureDb),scopeSnapshot);
+  console.log(JSON.stringify({node:process.version, frozenProducerBytes:true, currentRevisionAfterCorrection:true, distinctRevisionAfterRevert:true, readStoreUnchanged:true, stats, orcaProjectScope, report},null,2));
 } finally {
   try { replica.close(); } finally { rmSync(root,{recursive:true,force:true}); }
 }

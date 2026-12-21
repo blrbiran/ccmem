@@ -64,7 +64,7 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-> **Orca 会话 `e0f05c56`（2026-12-21 第八轮）**：本仓无改动。给测试者的意见：#743 判据 9（`admin migrate --dry-run`）已由 #754 交付，判据 5/6 在 `tests/integration/summarize-cursor.test.mjs` 有夹具，只差 12-26 后的 S1 观察周数据（届时连同 #742 关闭）；#686 测试者直接 `ccmem install`（无需 sudo）后读 `ccmem admin release status`，Codex `/hooks` 重新批准仍待人。
+> **Orca 会话 `cccf6387`（2026-12-21 第九轮）**：#761 `fix(synthesis): keep weekly verdict writes within a cluster (#761)`。周综合不是已退役的周矛盾审计。严格旧库只允许 `consolidated` 存 `parent_ids`；`rule`／降级输出仍在审计保留来源并用同一来源判断 `origin_agent`。模型、改写与 embedding 在事务外，单簇去重、合成、成功审计和实际受影响的注入缓存同事务提交，失败的簇不留下已合并行，周汇总记录部分失败、不结清失败租约。原 schema 和生产库不改，已提交的历史合并不撤销。精确同租约重放仍欠 bounded cluster manifest/receipt，不宣称断点恢复。设计/计划 `docs/superpowers/{specs/2026-12-21-weekly-synthesis-cluster-commit-design.md,plans/2026-12-21-weekly-synthesis-cluster-commit.md}`。同版本低并发触发入口 126/126；完整串行门 2,022/2,022，之前两次并发门 hook/failover 时序失败，不当绿色；日志 `/private/tmp/ccmem-1221-weekly-serial.N1BX1l`。未运行真实周任务、未主动重启 daemon。#686 剩测试者安装读回及 Codex `/hooks`；#698/#742/#743 等 12-26 后 S1 数据，#743 判据 9 已由 #754 交付。
 
 ### 1.最新 2026-12-21 第七轮（Orca 会话 `ad3b363e`）—— PATH 上的 `ccmem` 跟随 current，安装不再需要 sudo（#686）
 

@@ -64,7 +64,7 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-> **Orca 联动（会话 `1222-feedback`，2026-12-22）**：#696/#697/#700 本轮只修合成配对判据（`scripts/acceptance/memory-consumer-pair.mjs`）：无关 ranked goal 是 `none-selected`，不是不可用；真实 ccmem CLI 在两路导出中都给出一条置顶、精确命中的全局纠正，真实 Orca producer 在两路都只交付项目行。原六例执行，默认／ranked 各自移除作用域限制的变异分别失败，库字节不变；现有 replay 集成测试 15/15，本轮隔离的 `TMPDIR=/tmp npm test`（Node 24.22.3）2,022/2,022、无跳过。完整回放 worker 与 hook 冻结时钟分开留待后续，见 `docs/superpowers/specs/2026-12-22-consumer-faithful-replay-design.md`；未改生产行为、默认排序或已安装服务，也未运行私有评测。开工时重新核对远端 `main` 与本地 `main` 一致，上一轮的未发布状态不再适用；不代表本轮修改已发布。
+> **Orca 联动（2026-12-22 反馈续轮）**：#697 新增显式合成离线入口 `scripts/analysis/eval-corpus/orca-consumer.mjs`，用冻结并验过的 SQLite 输入走真实两路导出，再交给显式指定的 Orca evaluator；每轮一个子进程，同项目普通臂复用。冷 FTS 探测、空结果、导出故障、坏帧／末尾失败分开，旧 replay/labels/report 不变。实际制品配对覆盖两臂保留项目命中且剔除全局项。隔离默认并发门 2,026 过／2 红（`llm-failover` A10、`v015-timeout-cost-visibility` 的部分输出）；串行完整测试集 2,028/2,028、无跳过。见 `2026-12-22-consumer-faithful-replay-design.md` 文末裁定。未改 hook、默认排序、已安装服务或真实库；未跑私有语料或付费。Hook 冻结时钟、实质质量基线和排序切换仍未交付。
 >
 > **#761 周综合仍待真验**（2026-12-21，会话 `cccf6387`）：`fix(synthesis): keep weekly verdict writes within a cluster (#761)`。周综合不是已退役的周矛盾审计。严格旧库只让 `consolidated` 存 `parent_ids`；`rule`／降级输出在审计保留来源并据此判断 `origin_agent`。模型、改写和 embedding 在事务外；单簇去重、写入、成功审计和受影响的注入缓存同事务提交，失败的簇不留下半写，周汇总记部分失败且不结清失败租约。原 schema、生产库和已提交历史不改；精确同租约重放仍缺有界簇清单／回执。低并发触发入口 126/126、串行全门 2,022/2,022、合后周综合夹具 11/11；前两次并发门的 hook／failover 时序失败不计通过。未运行真实周任务、未主动重启 daemon；先读回下一次真实周任务。#686 仍待测试者安装读回和 Codex `/hooks`；#698/#742/#743 等 12-26 后 S1，#743 判据 9 已由 #754 交付。
 

@@ -15,6 +15,12 @@ export async function readTaskQuery(input) {
   } catch { return null; }
 }
 
+export function encodeTaskMemoryExport(response) {
+  if (response === null) return null;
+  const wire = JSON.stringify(response);
+  return Buffer.byteLength(wire) > 512 * 1024 ? null : `${wire}\n`;
+}
+
 export function cmdTaskMemoryExport(db,{ projectKey, query, asOf = Date.now() }) {
   if (Buffer.byteLength(projectKey) > 512) return null;
   const memories = selectTaskRecall(db,query,projectKey,{forRun:true,asOf});
@@ -25,12 +31,28 @@ const EXPORT_ROWS = `SELECT id, scope, project_key, type, content, pinned, sourc
                             trust_score, tags, created_at, updated_at
                      FROM memories`;
 
+function runMemoryRows(db) {
+  return db.prepare(`${EXPORT_ROWS} WHERE ${currentVisibleMemoryWhere()} ORDER BY id ASC`);
+}
+
+const runHeader = (projectKey, asOf) => ({ version: 'orca-run-memory-v1', project_key: projectKey, exported_at: asOf });
+
 /** The bounded delivery is selected by Orca; this view proves eligibility at one read instant. */
 export function cmdRunMemoryExport(db, { projectKey, asOf = Date.now() }) {
-  const memories = db.prepare(`${EXPORT_ROWS}
-    WHERE ${currentVisibleMemoryWhere()}
-    ORDER BY id ASC`).all(projectKey, asOf, asOf);
-  return { version: 'orca-run-memory-v1', project_key: projectKey, exported_at: asOf, memories };
+  return { ...runHeader(projectKey, asOf), memories: runMemoryRows(db).all(projectKey, asOf, asOf) };
+}
+
+/** Exact default export, bounded by the receiving process's stdout ceiling. Null means transport overflow. */
+export function boundedRunMemoryExport(db, { projectKey, asOf, maxBytes }) {
+  const parts = [`${JSON.stringify(runHeader(projectKey, asOf)).slice(0, -1)},"memories":[`];
+  let bytes = Buffer.byteLength(parts[0]) + 3; // final ]} and LF
+  for (const row of runMemoryRows(db).iterate(projectKey, asOf, asOf)) {
+    const encoded = `${parts.length === 1 ? '' : ','}${JSON.stringify(row)}`;
+    bytes += Buffer.byteLength(encoded);
+    if (bytes > maxBytes) return null;
+    parts.push(encoded);
+  }
+  return bytes > maxBytes ? null : parts.join('') + ']}\n';
 }
 
 export function cmdExport(db, { scope = null, projectKey = null } = {}) {

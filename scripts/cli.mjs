@@ -1289,7 +1289,7 @@ try {
       process.stdout.write(`ccmem: ${result.pinned ? 'pinned' : 'unpinned'} memory #m${result.id}\n`);
     }
   } else if (verb === 'export' && args.includes('--query-stdin')) {
-    const { cmdTaskMemoryExport, readTaskQuery } = await import('./lib/cmd/export.mjs');
+    const { cmdTaskMemoryExport, encodeTaskMemoryExport, readTaskQuery } = await import('./lib/cmd/export.mjs');
     const query = args.length === 3 && args.includes('--json') && args.includes('--current-for-run')
       ? await readTaskQuery(process.stdin) : null;
     if (query === null) {
@@ -1305,10 +1305,9 @@ try {
           response = cmdTaskMemoryExport(reader,{projectKey,query});
           reader.exec('COMMIT');
         } finally { reader.close(); }
-        if (response === null) throw new Error('unavailable');
-        const wire = JSON.stringify(response);
-        if (Buffer.byteLength(wire) > 512 * 1024) throw new Error('unavailable');
-        process.stdout.write(`${wire}\n`);
+        const wire = encodeTaskMemoryExport(response);
+        if (wire === null) throw new Error('unavailable');
+        process.stdout.write(wire);
       } catch {
         process.stderr.write('ccmem: ccmem-task-memory-unavailable\n');
         process.exitCode = 1;

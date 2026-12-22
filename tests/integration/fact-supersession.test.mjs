@@ -184,6 +184,6 @@ test('#16 export and list leave a superseded row out, so an export -> import rou
   supersedeMemory(db, { oldId: a, newId: b, by: 'user' });
   // mutation: remove the `status = 'active'` filter from export / from list -> A is exported / listed
   assert.deepEqual(cmdExport(db).memories.map((row) => Number(row.id)), [b]);
-  assert.deepEqual((await cmdList(db, { cwd: ROOT })).map((row) => Number(row.id)), [b]);
+  assert.deepEqual((await cmdList(db, { cwd: ROOT, scope: 'all' })).map((row) => Number(row.id)), [b]);
   db.close();
 });

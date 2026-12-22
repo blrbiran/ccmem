@@ -1156,25 +1156,28 @@ try {
       }
     }
   } else if (verb === 'list') {
-    const { values, positionals } = parseIntent('list', args, {
+    const { values: listOpts, positionals } = parseIntent('list', args, {
       limit: { type: 'string' }, days: { type: 'string' }, offset: { type: 'string' }, scope: { type: 'string' },
       score: { type: 'boolean' }, json: { type: 'boolean' }, quarantined: { type: 'boolean' }, 'never-injected': { type: 'boolean' }
     }, Infinity);
     const query = positionals.join(' ') || null;
-    const { score: showScore, quarantined, 'never-injected': neverInjected } = values;
-    const limit = values.limit === undefined ? 20 : parseInteger(values.limit, '--limit');
-    const offset = values.offset === undefined ? 0 : parseInteger(values.offset, '--offset');
-    const days = values.days === undefined ? 30 : parseInteger(values.days, '--days', 1);
-    const scope = parseScope(values.scope, 'project');
-
-    if (values.json) {
+    const { score: showScore, quarantined, 'never-injected': neverInjected } = listOpts;
+    const limit = listOpts.limit === undefined ? 20 : parseInteger(listOpts.limit, '--limit');
+    const offset = listOpts.offset === undefined ? 0 : parseInteger(listOpts.offset, '--offset');
+    const days = listOpts.days === undefined ? 30 : parseInteger(listOpts.days, '--days', 1);
+    const scope = parseScope(listOpts.scope, 'project');
+    if (quarantined || neverInjected) {
+      if (listOpts.scope !== undefined) throw new CliUsageError('--quarantined and --never-injected do not accept --scope');
+      if (listOpts.offset !== undefined) throw new CliUsageError('--quarantined and --never-injected do not accept --offset');
+    } else if (query && scope !== 'project') {
+      throw new CliUsageError('a list query supports only --scope project');
+    }
+    if (listOpts.json) {
       if (quarantined || neverInjected) throw new CliUsageError('--json cannot be combined with --quarantined or --never-injected');
-      if (query && scope !== 'project') throw new CliUsageError('a list query supports only --scope project');
       const payload = await cmdListJson(getDb(), { cwd: process.cwd(), limit, offset, query, scope });
       process.stdout.write(`${JSON.stringify(payload)}\n`);
     } else {
-      const rows = await cmdList(getDb(), { cwd: process.cwd(), limit, quarantined, neverInjected, days, query });
-
+      const rows = await cmdList(getDb(), { cwd: process.cwd(), limit, offset, scope, quarantined, neverInjected, days, query });
       if (!rows.length) {
         process.stdout.write(
           quarantined

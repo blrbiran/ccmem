@@ -9,6 +9,16 @@ const READ_COLUMNS = `id, scope, project_key, type, content, pinned, source,
 
 /** Same visibility as `export`: archived, quarantined and deleted rows are not readable. */
 const VISIBLE = `status = 'active' AND decay_status IN ('active', 'probation')`;
+function listVisibility(scope, projectKey) {
+  if (scope === 'global') return { where: `${VISIBLE} AND scope = 'global'`, params: [] };
+  if (scope === 'project') return { where: `${VISIBLE} AND (scope = 'global' OR project_key = ?)`, params: [projectKey] };
+  return { where: VISIBLE, params: [] };
+}
+
+function listPage(db, columns, { where, params }, limit, offset) {
+  return db.prepare(`SELECT ${columns} FROM memories WHERE ${where}
+     ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ? OFFSET ?`).all(...params, limit, offset);
+}
 
 function readPayload({ query, scope, projectKey, total, rows }) {
   return {
@@ -42,6 +52,15 @@ function hydrateScoreRows(db, rows) {
   });
 }
 
+async function searchPage(db, { query, projectKey, limit, offset }) {
+  const end = offset + limit;
+  const result = await retrieveMemories(db, query, projectKey, loadConfig(), { limit: end, order: 'fused' });
+  return {
+    rows: hydrateScoreRows(db, result.rows).slice(offset, end),
+    total: result.total ?? result.rows.length
+  };
+}
+
 /**
  * Issue #418: the read query the Orca panel uses instead of two full exports. One JSON object, one
  * process. `scope` selects visibility: `project` (default) is the retrieval scope — global rows plus
@@ -60,34 +79,17 @@ export async function cmdListJson(db, {
   const projectKey = resolveProjectKey(cwd);
 
   if (query) {
-    const result = await retrieveMemories(db, query, projectKey, loadConfig(), {
-      limit: offset + limit,
-      order: 'fused'
-    });
-    const page = hydrateScoreRows(db, result.rows).slice(offset, offset + limit);
-    return readPayload({ query, scope, projectKey, total: result.total ?? result.rows.length, rows: page });
+    const page = await searchPage(db, { query, projectKey, limit, offset });
+    return readPayload({ query, scope, projectKey, ...page });
   }
 
-  const where = [
-    VISIBLE,
-    scope === 'global' ? `scope = 'global'` : null,
-    scope === 'project' ? `(scope = 'global' OR project_key = ?)` : null
-  ].filter(Boolean).join(' AND ');
-  const params = scope === 'project' ? [projectKey] : [];
-
-  const total = db.prepare(`SELECT COUNT(*) AS n FROM memories WHERE ${where}`).get(...params).n;
-  const rows = db.prepare(
-    `SELECT ${READ_COLUMNS}
-     FROM memories
-     WHERE ${where}
-     ORDER BY pinned DESC, updated_at DESC, id DESC
-     LIMIT ? OFFSET ?`
-  ).all(...params, limit, offset).map((row) => ({ ...row, score: null }));
-
+  const visibility = listVisibility(scope, projectKey);
+  const total = db.prepare(`SELECT COUNT(*) AS n FROM memories WHERE ${visibility.where}`).get(...visibility.params).n;
+  const rows = listPage(db, READ_COLUMNS, visibility, limit, offset).map((row) => ({ ...row, score: null }));
   return readPayload({ query: null, scope, projectKey, total, rows });
 }
 
-export async function cmdList(db, { limit = 20, quarantined = false, neverInjected = false, days = 30, query = null, cwd = process.cwd() } = {}) {
+export async function cmdList(db, { limit = 20, offset = 0, scope = 'project', quarantined = false, neverInjected = false, days = 30, query = null, cwd = process.cwd() } = {}) {
   try {
     maybeRunTier15(db);
   } catch {}
@@ -115,18 +117,8 @@ export async function cmdList(db, { limit = 20, quarantined = false, neverInject
     return listNeverInjected(db, { days, limit });
   }
 
-  if (query) {
-    const projectKey = resolveProjectKey(cwd);
-    const result = await retrieveMemories(db, query, projectKey, loadConfig());
-    return result.rows.slice(0, limit);
-  }
-
-  return db.prepare(
-    `SELECT id, scope, project_key, type, content, pinned, decay_status, origin_agent
-     FROM memories
-     WHERE decay_status != 'quarantine'
-       AND status = 'active'
-     ORDER BY pinned DESC, last_touched_at DESC
-     LIMIT ?`
-  ).all(limit);
+  const projectKey = resolveProjectKey(cwd);
+  if (query) return (await searchPage(db, { query, projectKey, limit, offset })).rows;
+  return listPage(db, 'id, scope, project_key, type, content, pinned, decay_status, origin_agent',
+    listVisibility(scope, projectKey), limit, offset);
 }

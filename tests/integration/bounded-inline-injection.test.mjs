@@ -87,13 +87,18 @@ test('switch on: session start inlines the capped stable section, never the cach
   // mutation: ignore the switch -> the read instruction comes back, red
   assert.match(additionalContext, /^## ccmem context\n=== ccmem: stable context ===/);
   assert.match(additionalContext, /PINNED-MARKER/);
-  assert.doesNotMatch(additionalContext, /\.ccmem\/context-/);
+  // Ruling (human, 2026-12-23 session 36606d77): #701 review disposition requires one file cue even when
+  // both stable and retrieved sections are inline; the former no-cue assertion encoded the gap.
+  const file = readFileSync(getContextFilePath(CWD, SESSION_ID), 'utf8');
+  const fileName = path.basename(getContextFilePath(CWD, SESSION_ID));
+  const cue = `Read \`.ccmem/${fileName}\` for current-prompt memories; it can change after each prompt. If the file is missing or empty, proceed normally.`;
+  assert.equal(additionalContext.split(cue).length - 1, 1);
+  const stableInline = additionalContext.replace(`\n\n${cue}`, '');
   // mutation: inline the injection_cache rendered_text (the legacy path) -> 2 MB, red
   assert.doesNotMatch(additionalContext, /HUGE-CACHE/);
-  assert.ok(bytes(additionalContext) <= bytes('## ccmem context\n') + STABLE_SECTION_MAX_BYTES, `${bytes(additionalContext)} B`);
+  assert.ok(bytes(stableInline) <= bytes('## ccmem context\n') + STABLE_SECTION_MAX_BYTES, `${bytes(stableInline)} B`);
   // The same text the file carries: one builder decides what is injected.
-  const file = readFileSync(getContextFilePath(CWD, SESSION_ID), 'utf8');
-  assert.ok(file.includes(additionalContext.slice('## ccmem context\n'.length)), 'inline text is the file\'s stable section');
+  assert.ok(file.includes(stableInline.slice('## ccmem context\n'.length)), 'inline text is the file\'s stable section');
 });
 
 test('switch on: prompt submit inlines only the retrieved rows, within the retrieved cap', async () => {

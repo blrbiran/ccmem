@@ -51,7 +51,8 @@ let warnedStale = false;
 const INVOKED_ROOT = process.env.CCMEM_INVOKED_ROOT || null;
 delete process.env.CCMEM_INVOKED_ROOT;
 const [verb, ...rawArgs] = process.argv.slice(2);
-const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs;
+// `admin -- <command>` is the legacy separator; for other commands `--` belongs to the user's positionals.
+const args = verb === 'admin' && rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs;
 // Retrieval's provider lookup can open a second, writable SQLite connection.
 const fileDiagnose = args.some((arg) => /^--(?:feedback|cost)(?:=|$)/.test(arg));
 const separateMigrationReadout = ['--retrieval', '--feedback', '--cost'].find((flag) => args.includes(flag));
@@ -1931,7 +1932,7 @@ try {
     if (values.feedback && values.cost) throw new CliUsageError('diagnose --feedback and --cost must be run separately');
     const days = values.days === undefined ? 7 : parseInteger(values.days, '--days', 1);
     const report = values.feedback ? cmdDiagnoseFeedback : cmdDiagnoseCost;
-    report(getExistingReadDb(), { days, json: values.json });
+    report(null, { days, json: values.json });
   } else if (verb === 'admin' && args[0] === 'diagnose') {
     const migrations = args.includes('--migrations');
     if (migrations) {

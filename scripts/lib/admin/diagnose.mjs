@@ -1057,8 +1057,9 @@ export function readMetricsLines(days) {
     let raw;
     try {
       raw = readFileSync(file, 'utf8');
-    } catch {
-      continue;   // missing generation is normal
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue; // missing generation is normal
+      throw error;
     }
     for (const line of raw.split('\n')) {
       if (!line) continue;
@@ -1571,8 +1572,9 @@ function readDecisionProbeRows(decisionCfg) {
   let raw;
   try {
     raw = readFileSync(decisionDataFile(decisionCfg), 'utf8');
-  } catch {
-    return []; // file not created yet is normal (no probes recorded)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return []; // file not created yet is normal (no probes recorded)
+    throw error;
   }
 
   const out = [];
@@ -1666,8 +1668,8 @@ export function cmdDiagnoseFeedback(db, { days = 7, json = false } = {}) {
   let probeSizeBytes = 0;
   try {
     probeSizeBytes = statSync(probeFile(cfg?.embedding?.latency_probe)).size;
-  } catch {
-    probeSizeBytes = 0;
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
   }
   const rows = decisionEnabled
     ? readDecisionProbeRows(decisionCfg)

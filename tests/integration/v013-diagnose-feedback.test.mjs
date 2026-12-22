@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -254,4 +254,45 @@ test('feedback JSON distinguishes no data from measured cohorts without opening 
     }
   }
   assert.equal(existsSync(path.join(dir, 'global.db')), false);
+});
+
+
+test('feedback JSON does not open SQLite and propagates non-ENOENT file errors', (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ccmem-feedback-io-'));
+  const cli = fileURLToPath(new URL('../../scripts/cli.mjs', import.meta.url));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = { ...process.env, CCMEM_TEST_MODE: '1', CCMEM_DATA_ROOT: dir };
+  delete env.CCMEM_CONFIG_PATH;
+  const report = (args = [], extraEnv = env) => spawnSync(process.execPath, ['--no-warnings', cli, 'admin', 'diagnose', '--feedback', ...args], {
+    cwd: dir, env: extraEnv, encoding: 'utf8', timeout: 20_000
+  });
+
+  mkdirSync(path.join(dir, 'global.db'));
+  const unreadableStore = report(['--json']);
+  assert.equal(unreadableStore.status, 0, unreadableStore.stderr);
+  assert.equal(JSON.parse(unreadableStore.stdout).status, 'no_data');
+  assert.equal(unreadableStore.stderr, '');
+  rmSync(path.join(dir, 'global.db'), { recursive: true });
+
+  mkdirSync(path.join(dir, 'l25-probe.jsonl'));
+  const badProbe = report(['--json']);
+  assert.equal(badProbe.status, 1, badProbe.stderr);
+  assert.equal(JSON.parse(badProbe.stdout).status, 'failed');
+  assert.match(JSON.parse(badProbe.stdout).error, /EISDIR/);
+  assert.equal(badProbe.stderr, '');
+  rmSync(path.join(dir, 'l25-probe.jsonl'), { recursive: true });
+
+  writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ metrics: { decision_data: { enabled: false } } }));
+  mkdirSync(path.join(dir, 'metrics.jsonl'));
+  const badMetrics = report(['--json']);
+  assert.equal(badMetrics.status, 1, badMetrics.stderr);
+  assert.equal(JSON.parse(badMetrics.stdout).status, 'failed');
+  assert.match(JSON.parse(badMetrics.stdout).error, /EISDIR/);
+
+  const fileRoot = path.join(dir, 'not-a-directory');
+  writeFileSync(fileRoot, 'x');
+  const badRoot = report(['--json'], { ...env, CCMEM_DATA_ROOT: fileRoot });
+  assert.equal(badRoot.status, 1, badRoot.stderr);
+  assert.equal(JSON.parse(badRoot.stdout).status, 'failed');
+  assert.match(JSON.parse(badRoot.stdout).error, /ENOTDIR/);
 });

@@ -64,10 +64,12 @@ for (const [kind, copy] of [['additive', additive], ['non-additive', rewriting]]
         const before = dbBytes(root);
         const out = spawnSync(process.execPath, ['--no-warnings', copy.cli, ...args], { cwd: project, encoding: 'utf8', env, timeout: 30_000 });
         const label = `\`ccmem ${args.join(' ')}\``;
+        const fileOnly = args[0] === 'admin' && args[1] === 'diagnose' && args.some((arg) => ['--feedback', '--cost'].includes(arg));
         // mutation: open the CLI's view read-write -> tier-1.5 is still skipped, but closing the connection checkpoints
         // the WAL frames into global.db: red (wal-frames)
         if (out.status !== 0) failures.push(`${label} exited ${out.status}: ${out.stderr}`);
-        else if (!/read-only view/.test(out.stderr)) failures.push(`${label} printed no read-only banner: ${out.stderr}`);
+        else if (fileOnly && /read-only view/.test(out.stderr)) failures.push(`${label} opened a store for a file-only report: ${out.stderr}`);
+        else if (!fileOnly && !/read-only view/.test(out.stderr)) failures.push(`${label} printed no read-only banner: ${out.stderr}`);
         try {
           assertDbUnchanged(before, dbBytes(root), label);
         } catch (error) {

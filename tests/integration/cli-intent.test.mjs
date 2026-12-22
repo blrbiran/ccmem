@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -97,4 +97,28 @@ test('invalid CLI arguments leave an existing store and release directory untouc
       db.close();
     }
   }
+});
+
+
+test('user-supplied -- preserves dash-leading positionals and current-for-run still works', (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ccmem-dash-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const root = path.join(dir, 'store');
+  const saved = run(root, ['save', '--', '-lead note']);
+  assert.equal(saved.status, 0, saved.stderr);
+  assert.match(saved.stdout, /^ccmem: saved memory #\d+ /);
+  const exported = JSON.parse(run(root, ['export', '--json']).stdout);
+  assert.ok(exported.memories.some((row) => row.content === '-lead note'));
+  const listed = run(root, ['list', '--', '-lead note']);
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.doesNotMatch(listed.stderr, /Unknown option/);
+  writeFileSync(path.join(dir, '-file.json'), JSON.stringify({
+    version: '0.7', exported_at: 1, memories: [{ scope: 'global', type: 'fact', content: 'dash import row' }]
+  }));
+  const imported = run(root, ['import', '--', '-file.json']);
+  assert.equal(imported.status, 0, imported.stderr);
+  assert.match(imported.stdout, /imported 1/);
+  const runExport = run(root, ['export', '--json', '--current-for-run']);
+  assert.equal(runExport.status, 0, runExport.stderr);
+  assert.equal(JSON.parse(runExport.stdout).version, 'orca-run-memory-v1');
 });

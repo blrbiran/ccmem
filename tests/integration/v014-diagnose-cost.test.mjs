@@ -167,6 +167,19 @@ test('cost JSON reports usage and read failures without touching a store', (t) =
   assert.equal(existsSync(path.join(root, 'global.db')), false);
 });
 
+test('cost JSON does not open SQLite on an unreadable existing store', (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ccmem-cost-store-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(path.join(dir, 'global.db'));
+  const out = spawnSync(NODE, ['--no-warnings', CLI, 'admin', 'diagnose', '--cost', '--json'], {
+    cwd: dir, env: { ...env, CCMEM_DATA_ROOT: dir }, encoding: 'utf8', timeout: 20_000
+  });
+  assert.equal(out.status, 0, out.stderr);
+  assert.equal(JSON.parse(out.stdout).status, 'no_data');
+  assert.equal(JSON.parse(out.stdout).reason, 'missing_file');
+  assert.equal(out.stderr, '');
+});
+
 test.after(() => {
   rmSync(dataRoot, { recursive: true, force: true });
   rmSync(diagnoseCwd, { recursive: true, force: true });

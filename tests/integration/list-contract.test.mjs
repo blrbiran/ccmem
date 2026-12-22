@@ -16,6 +16,7 @@ delete process.env.CCMEM_CONFIG_PATH;
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { insertMemory } = await import('../../scripts/lib/cmd/save.mjs');
+const { cmdList } = await import('../../scripts/lib/cmd/list.mjs');
 const { resolveProjectKey } = await import('../../scripts/lib/project-key.mjs');
 
 test.before(async () => {
@@ -107,4 +108,16 @@ test('legacy export without scope returns all rows, and Orca fallback scopes rem
   const global = JSON.parse(cli('export', '--json', '--scope', 'global')).memories;
   assert.deepEqual(project.map(({ id, scope, project_key }) => [id, scope, project_key]), [[2, 'project', projectKey]]);
   assert.deepEqual(global.map(({ id, scope, project_key }) => [id, scope, project_key]), [[1, 'global', null]]);
+});
+
+
+test('cmdList rejects an incompatible query scope before Tier 1.5 maintenance', async () => {
+  const db = openDb();
+  try {
+    db.exec('DELETE FROM task_runs');
+    await assert.rejects(() => cmdList(db, { cwd: dataRoot, query: 'scope', scope: 'global' }), /--scope project/);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM task_runs WHERE type = 'tier1_5_maintenance'").get().n, 0);
+  } finally {
+    db.close();
+  }
 });

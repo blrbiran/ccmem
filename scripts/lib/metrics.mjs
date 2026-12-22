@@ -88,8 +88,9 @@ export function recordDecisionMetric(event, decisionCfg) {
 export function decisionDataSizeBytes(decisionCfg) {
   try {
     return statSync(decisionDataFile(decisionCfg)).size;
-  } catch {
-    return 0;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return 0;
+    throw error;
   }
 }
 

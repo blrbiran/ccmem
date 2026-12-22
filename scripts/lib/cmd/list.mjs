@@ -91,6 +91,7 @@ export async function cmdListJson(db, {
 }
 
 export async function cmdList(db, { limit = 20, offset = 0, scope = 'project', quarantined = false, neverInjected = false, days = 30, query = null, cwd = process.cwd() } = {}) {
+  if (query && scope !== 'project') throw new RangeError('a list query supports only --scope project');
   try {
     maybeRunTier15(db);
   } catch {}
@@ -119,7 +120,6 @@ export async function cmdList(db, { limit = 20, offset = 0, scope = 'project', q
   }
 
   const projectKey = resolveProjectKey(cwd);
-  if (query && scope !== 'project') throw new RangeError('a list query supports only --scope project');
   if (query) return (await searchPage(db, { query, projectKey, limit, offset })).rows;
   return listPage(db, 'id, scope, project_key, type, content, pinned, decay_status, origin_agent',
     listVisibility(scope, projectKey), limit, offset);

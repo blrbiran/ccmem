@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -20,14 +21,15 @@ const {
   OBSERVATION_GAP_SQL,
   DEFERRED_SQL,
   SKIP_SQL,
-  TASK_FAILURE_SQL
+  TASK_FAILURE_SQL,
+  taskClassificationSql
 } = await import('../../scripts/lib/task-failure-classification.mjs');
 const { LEGACY_SKIP_SUFFIX } = await import('../../scripts/lib/task-runs.mjs');
 
 const legacy = (reason) => `skipped: ${reason}${LEGACY_SKIP_SUFFIX}`;
 
 const CASES = [
-  { label: 'marker-only reclaim', row: { status: 'failed', error_excerpt: RECLAIMED_MARKER, reclaimed_ms: null }, outcome: TASK_OUTCOME.RECLAIMED, failure: false },
+  { label: 'marker-only reclaim', row: { status: 'failed', error_excerpt: RECLAIMED_MARKER }, outcome: TASK_OUTCOME.RECLAIMED, failure: false },
   { label: 'zero reclaim timestamp', row: { status: 'failed', error_excerpt: 'provider exit 1', reclaimed_ms: 0 }, outcome: TASK_OUTCOME.RECLAIMED, failure: false },
   { label: 'reclaim marker beats chunk text', row: { status: 'skipped', error_excerpt: 'skipped: chunk_retry: exit 1', reclaimed_ms: 1 }, outcome: TASK_OUTCOME.RECLAIMED, failure: false },
   { label: 'real failure', row: { status: 'failed', error_excerpt: 'provider exit 1', reclaimed_ms: null }, outcome: TASK_OUTCOME.FAILURE, failure: true },
@@ -84,4 +86,39 @@ test('the SQL predicates agree with the pure classifier on the shipped task sche
   assert.deepEqual(labelsWhere(OBSERVATION_GAP_SQL), expected(({ outcome }) => outcome === TASK_OUTCOME.OBSERVATION_GAP));
   assert.deepEqual(labelsWhere(DEFERRED_SQL), expected(({ outcome }) => outcome === TASK_OUTCOME.DEFERRED));
   assert.deepEqual(labelsWhere(SKIP_SQL), expected(({ outcome }) => outcome === TASK_OUTCOME.SKIP));
+});
+
+test('taskClassificationSql falls back to marker-only predicates when reclaimed_ms is absent', () => {
+  const old = new DatabaseSync(':memory:');
+  try {
+    old.exec(`CREATE TABLE tasks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, payload TEXT, scheduled_for INTEGER NOT NULL,
+      enqueued_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER, status TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0, error_excerpt TEXT, duration_ms INTEGER NOT NULL DEFAULT 0
+    )`);
+    const classification = taskClassificationSql(old);
+    assert.equal(classification.hasReclaimedMs, false);
+    assert.equal(classification.RECLAIMED_SQL.includes('reclaimed_ms'), false);
+    const insert = old.prepare(
+      `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt)
+       VALUES ('summarize_pending', ?, 0, 0, 0, 0, ?, ?)`
+    );
+    for (const { label, row } of CASES) {
+      insert.run(JSON.stringify({ label }), row.status, row.error_excerpt);
+    }
+    const labelsWhere = (sql) => old.prepare(
+      `SELECT json_extract(payload, '$.label') AS label FROM tasks WHERE ${sql} ORDER BY id`
+    ).all().map((row) => row.label);
+    const failureLabels = CASES
+      .filter(({ label, failure }) => failure || label === 'zero reclaim timestamp' || label === 'reclaim marker beats chunk text')
+      .map(({ label }) => label);
+    const retryLabels = CASES
+      .filter(({ label, outcome }) => outcome === TASK_OUTCOME.CHUNK_RETRY || label === 'reclaim marker beats chunk text')
+      .map(({ label }) => label);
+    assert.deepEqual(labelsWhere(classification.TASK_FAILURE_SQL), failureLabels);
+    assert.deepEqual(labelsWhere(classification.CHUNK_RETRY_SQL), retryLabels);
+    assert.deepEqual(labelsWhere(classification.RECLAIMED_SQL), ['marker-only reclaim']);
+  } finally {
+    old.close();
+  }
 });

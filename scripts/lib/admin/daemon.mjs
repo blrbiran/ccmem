@@ -9,13 +9,7 @@ import { clearMigrationMarker, liveRunningMigration, readMigrationMarker, waitFo
 import { daemonLockCredential, isLockRowAlive, readDaemonLock, releaseObservedDaemonLock } from '../../daemon/lock.mjs';
 import { ConfigError, DEFAULT_CONFIG, loadConfig } from '../config.mjs';
 import { daemonCostFile } from '../metrics.mjs';
-import {
-  CHUNK_RETRY_SQL,
-  OBSERVATION_GAP_SQL,
-  RECLAIMED_SQL,
-  SKIP_SQL,
-  TASK_FAILURE_SQL
-} from '../task-failure-classification.mjs';
+import { taskClassificationSql } from '../task-failure-classification.mjs';
 import { QUEUE_OVERDUE_MS } from './cron.mjs';
 import { lastWakeAt } from '../../daemon/wake.mjs';
 import { DB_BUSY_TIMEOUT_MS, getDataRoot, latestMigrationVersion } from '../db.mjs';
@@ -1764,6 +1758,7 @@ const EXTRACTION_SCAN_ROWS = 200000;
 // One classification owns extraction outcomes: reclaimed rows are interruptions, chunk retries/gaps remain
 // failures with their own counts, generic skips are separate, and deferred work is waiting for more text.
 export function describeExtractionHealth(db, now = Date.now(), scanRows = EXTRACTION_SCAN_ROWS) {
+  const sql = taskClassificationSql(db);
   const since = now - 24 * 60 * 60 * 1000;
   const floor = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS n FROM tasks').get().n) - scanRows;
   const lastSuccess = db.prepare(
@@ -1773,17 +1768,17 @@ export function describeExtractionHealth(db, now = Date.now(), scanRows = EXTRAC
   ).get(floor);
   const counts = db.prepare(
     `SELECT
-       COALESCE(SUM(CASE WHEN ${TASK_FAILURE_SQL} THEN 1 ELSE 0 END), 0) AS failed,
-       COALESCE(SUM(CASE WHEN ${SKIP_SQL} THEN 1 ELSE 0 END), 0) AS skipped,
-       COALESCE(SUM(CASE WHEN ${RECLAIMED_SQL} THEN 1 ELSE 0 END), 0) AS reclaimed,
-       COALESCE(SUM(CASE WHEN ${CHUNK_RETRY_SQL} THEN 1 ELSE 0 END), 0) AS chunk_retry,
-       COALESCE(SUM(CASE WHEN ${OBSERVATION_GAP_SQL} THEN 1 ELSE 0 END), 0) AS observation_gap
+       COALESCE(SUM(CASE WHEN ${sql.TASK_FAILURE_SQL} THEN 1 ELSE 0 END), 0) AS failed,
+       COALESCE(SUM(CASE WHEN ${sql.SKIP_SQL} THEN 1 ELSE 0 END), 0) AS skipped,
+       COALESCE(SUM(CASE WHEN ${sql.RECLAIMED_SQL} THEN 1 ELSE 0 END), 0) AS reclaimed,
+       COALESCE(SUM(CASE WHEN ${sql.CHUNK_RETRY_SQL} THEN 1 ELSE 0 END), 0) AS chunk_retry,
+       COALESCE(SUM(CASE WHEN ${sql.OBSERVATION_GAP_SQL} THEN 1 ELSE 0 END), 0) AS observation_gap
      FROM tasks
      WHERE id > ? AND type = 'summarize_pending' AND finished_at >= ?`
   ).get(floor, since);
   const lastFailed = db.prepare(
     `SELECT error_excerpt FROM tasks
-     WHERE id > ? AND type = 'summarize_pending' AND ${TASK_FAILURE_SQL}
+     WHERE id > ? AND type = 'summarize_pending' AND ${sql.TASK_FAILURE_SQL}
      ORDER BY id DESC LIMIT 1`
   ).get(floor);
   // The audit also covers bad payloads that older builds recorded as successes.

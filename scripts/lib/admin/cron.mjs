@@ -2,7 +2,7 @@ import { ensureSummarizeQueued } from '../../daemon/tasks/summarize-queue.mjs';
 import { isDaemonAlive } from '../../daemon/lock.mjs';
 import { dayKey, weeklyLeaseKey } from '../../daemon/loop.mjs';
 import { loadConfig } from '../config.mjs';
-import { TASK_OUTCOME, classifyTaskRow, isTaskFailureOutcome, RECLAIMED_SQL, TASK_FAILURE_SQL } from '../task-failure-classification.mjs';
+import { TASK_OUTCOME, classifyTaskRow, isTaskFailureOutcome, taskClassificationSql } from '../task-failure-classification.mjs';
 import { RAN_BY, tryClaimLease } from '../task-runs.mjs';
 import { touchWakeFile } from '../../daemon/wake.mjs';
 
@@ -45,14 +45,15 @@ function normalizeTaskStatus(status) {
  * answers, the task rows do: one row per tracked type, the newest by start then id,
  * shaped like a lease row so callers read one shape.
  */
-function loadLatestTaskRows(db, leaseKeysByType = new Map()) {
+function loadLatestTaskRows(db, classification, leaseKeysByType = new Map()) {
   // Only a row that started is a run: a queued task is the queued count's business,
   // not a last result (the shape `last=none` still means "nothing has run yet").
+  const reclaimedColumn = classification.hasReclaimedMs ? ', reclaimed_ms' : '';
   const leaseKeyColumn = leaseKeysByType.size > 0
     ? `, CASE WHEN json_valid(payload) THEN json_extract(payload, '$.lease_key') END AS lease_key`
     : '';
   const rows = db.prepare(
-    `SELECT id, type, started_at, finished_at, status, duration_ms, error_excerpt, reclaimed_ms${leaseKeyColumn}
+    `SELECT id, type, started_at, finished_at, status, duration_ms, error_excerpt${reclaimedColumn}${leaseKeyColumn}
      FROM tasks
      WHERE started_at IS NOT NULL
      ORDER BY type ASC, started_at DESC, id DESC`
@@ -169,7 +170,7 @@ function loadQueuedStats(db) {
   }]));
 }
 
-function loadLatestRuns(db) {
+function loadLatestRuns(db, classification) {
   const latestRunRows = db.prepare(
     `SELECT id, type, date_key, started_at, completed_at, status, ran_by, duration_ms
      FROM task_runs
@@ -197,7 +198,7 @@ function loadLatestRuns(db) {
     if (row.status === 'failed') failedLeaseKeys.set(type, row.date_key);
   }
   // Tester #447: a type that never takes a lease still ran; its task rows answer.
-  const taskRows = loadLatestTaskRows(db, failedLeaseKeys);
+  const taskRows = loadLatestTaskRows(db, classification, failedLeaseKeys);
   for (const [type, outcome] of taskRows.leaseOutcomes) {
     if (latestByType.has(type)) latestByType.get(type).outcome = outcome;
   }
@@ -216,7 +217,8 @@ function publicRun(row) {
 
 function listCronState(db) {
   const queuedByType = loadQueuedStats(db);
-  const latestByType = loadLatestRuns(db);
+  const classification = taskClassificationSql(db);
+  const latestByType = loadLatestRuns(db, classification);
 
   return {
     daemon_alive: isDaemonAlive(db),
@@ -233,15 +235,15 @@ function listCronState(db) {
 // issue of their own, with the newest error.
 const FAILED_WINDOW_MS = 24 * 60 * 60 * 1000;
 
-function loadRecentTaskOutcomes(db, now) {
+function loadRecentTaskOutcomes(db, now, classification) {
   const rows = db.prepare(
     `SELECT type,
-            COALESCE(SUM(CASE WHEN ${TASK_FAILURE_SQL} THEN 1 ELSE 0 END), 0) AS failed,
-            MAX(CASE WHEN ${TASK_FAILURE_SQL} THEN finished_at END) AS last_failed_at,
-            COALESCE(SUM(CASE WHEN ${RECLAIMED_SQL} THEN 1 ELSE 0 END), 0) AS reclaimed,
-            MAX(CASE WHEN ${RECLAIMED_SQL} THEN finished_at END) AS last_reclaimed_at
+            COALESCE(SUM(CASE WHEN ${classification.TASK_FAILURE_SQL} THEN 1 ELSE 0 END), 0) AS failed,
+            MAX(CASE WHEN ${classification.TASK_FAILURE_SQL} THEN finished_at END) AS last_failed_at,
+            COALESCE(SUM(CASE WHEN ${classification.RECLAIMED_SQL} THEN 1 ELSE 0 END), 0) AS reclaimed,
+            MAX(CASE WHEN ${classification.RECLAIMED_SQL} THEN finished_at END) AS last_reclaimed_at
      FROM tasks
-     WHERE finished_at >= ? AND (${TASK_FAILURE_SQL} OR ${RECLAIMED_SQL})
+     WHERE finished_at >= ? AND (${classification.TASK_FAILURE_SQL} OR ${classification.RECLAIMED_SQL})
      GROUP BY type`
   ).all(now - FAILED_WINDOW_MS);
   const byType = new Map();
@@ -251,7 +253,7 @@ function loadRecentTaskOutcomes(db, now) {
     if (failed > 0) {
       const last = db.prepare(
         `SELECT error_excerpt FROM tasks
-         WHERE type = ? AND ${TASK_FAILURE_SQL} AND finished_at = ?
+         WHERE type = ? AND ${classification.TASK_FAILURE_SQL} AND finished_at = ?
          ORDER BY id DESC LIMIT 1`
       ).get(row.type, row.last_failed_at);
       lastError = last?.error_excerpt ?? null;
@@ -279,9 +281,10 @@ function latestIssueKind(latest) {
 function listCronIssues(db) {
   const daemonAlive = isDaemonAlive(db);
   const queuedByType = loadQueuedStats(db);
-  const latestByType = loadLatestRuns(db);
+  const classification = taskClassificationSql(db);
+  const latestByType = loadLatestRuns(db, classification);
   const now = Date.now();
-  const recentOutcomes = loadRecentTaskOutcomes(db, now);
+  const recentOutcomes = loadRecentTaskOutcomes(db, now, classification);
   const issues = [];
 
   for (const type of TRACKED_TYPES) {

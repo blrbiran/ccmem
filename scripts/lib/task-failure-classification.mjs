@@ -71,20 +71,47 @@ const nativeSkippedStartsWith = (text) => `(status = 'skipped' AND ${blobStartsW
 const legacyReasonStartsWith = (prefix) => `(status = 'failed' AND ${LEGACY_SKIP_SQL}
   AND substr(CAST(error_excerpt AS BLOB), ${bytes(SKIP_PREFIX) + 1}, ${bytes(prefix)}) = CAST(${sqlText(prefix)} AS BLOB))`;
 
-export const RECLAIMED_SQL = `(reclaimed_ms IS NOT NULL OR COALESCE(error_excerpt = ${RECLAIMED_MARKER_SQL}, 0))`;
-
 const CHUNK_RETRY_RAW_SQL = `(${nativeSkippedStartsWith('chunk_retry')} OR ${legacyReasonStartsWith('chunk_retry')})`;
 const OBSERVATION_GAP_RAW_SQL = `(${nativeSkippedStartsWith('chunk_failed')} OR ${legacyReasonStartsWith('chunk_failed')})`;
 const DEFERRED_RAW_SQL = `(${nativeSkippedStartsWith('deferred')} OR ${legacyReasonStartsWith('deferred')})`;
 
-export const CHUNK_RETRY_SQL = `(NOT ${RECLAIMED_SQL} AND ${CHUNK_RETRY_RAW_SQL})`;
-export const OBSERVATION_GAP_SQL = `(NOT ${RECLAIMED_SQL} AND ${OBSERVATION_GAP_RAW_SQL})`;
-export const DEFERRED_SQL = `(NOT ${RECLAIMED_SQL} AND ${DEFERRED_RAW_SQL})`;
-
-export const SKIP_SQL = `(NOT ${RECLAIMED_SQL}
+function buildTaskClassificationSql(hasReclaimedMs) {
+  const reclaimed = hasReclaimedMs
+    ? `(reclaimed_ms IS NOT NULL OR COALESCE(error_excerpt = ${RECLAIMED_MARKER_SQL}, 0))`
+    : `COALESCE(error_excerpt = ${RECLAIMED_MARKER_SQL}, 0)`;
+  const chunkRetry = `(NOT ${reclaimed} AND ${CHUNK_RETRY_RAW_SQL})`;
+  const observationGap = `(NOT ${reclaimed} AND ${OBSERVATION_GAP_RAW_SQL})`;
+  const deferred = `(NOT ${reclaimed} AND ${DEFERRED_RAW_SQL})`;
+  const skip = `(NOT ${reclaimed}
   AND ((status = 'skipped' AND NOT ${CHUNK_RETRY_RAW_SQL} AND NOT ${OBSERVATION_GAP_RAW_SQL} AND NOT ${DEFERRED_RAW_SQL})
     OR (status = 'failed' AND ${LEGACY_SKIP_SQL}
       AND NOT ${CHUNK_RETRY_RAW_SQL} AND NOT ${OBSERVATION_GAP_RAW_SQL} AND NOT ${DEFERRED_RAW_SQL})))`;
-
-export const TASK_FAILURE_SQL = `(NOT ${RECLAIMED_SQL}
+  const failure = `(NOT ${reclaimed}
   AND ((status = 'failed' AND NOT ${LEGACY_SKIP_SQL}) OR ${CHUNK_RETRY_RAW_SQL} OR ${OBSERVATION_GAP_RAW_SQL}))`;
+  return {
+    hasReclaimedMs,
+    RECLAIMED_SQL: reclaimed,
+    CHUNK_RETRY_SQL: chunkRetry,
+    OBSERVATION_GAP_SQL: observationGap,
+    DEFERRED_SQL: deferred,
+    SKIP_SQL: skip,
+    TASK_FAILURE_SQL: failure
+  };
+}
+
+const CURRENT_TASK_SQL = buildTaskClassificationSql(true);
+const MARKER_ONLY_TASK_SQL = buildTaskClassificationSql(false);
+
+export const RECLAIMED_SQL = CURRENT_TASK_SQL.RECLAIMED_SQL;
+export const CHUNK_RETRY_SQL = CURRENT_TASK_SQL.CHUNK_RETRY_SQL;
+export const OBSERVATION_GAP_SQL = CURRENT_TASK_SQL.OBSERVATION_GAP_SQL;
+export const DEFERRED_SQL = CURRENT_TASK_SQL.DEFERRED_SQL;
+export const SKIP_SQL = CURRENT_TASK_SQL.SKIP_SQL;
+export const TASK_FAILURE_SQL = CURRENT_TASK_SQL.TASK_FAILURE_SQL;
+
+// Read the column once per reader call; never cache across calls because a migration can add it.
+export function taskClassificationSql(db) {
+  const hasReclaimedMs = db.prepare('PRAGMA table_info(tasks)').all()
+    .some((column) => column.name === 'reclaimed_ms');
+  return hasReclaimedMs ? CURRENT_TASK_SQL : MARKER_ONLY_TASK_SQL;
+}

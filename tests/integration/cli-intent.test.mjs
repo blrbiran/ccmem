@@ -26,6 +26,15 @@ function assertRefused(root, argv, name) {
 }
 
 const cases = [
+  [['save', ''], /content/],
+  [['save', '   '], /content/],
+  [['save', 'body', '--expires'], /--expires/],
+  [['save', 'body', '--unknown'], /--unknown/],
+  [['save', 'body', '--replaces'], /--replaces/],
+  [['save', 'body', '--replaces', '0'], /--replaces/],
+  [['import'], /import/],
+  [['import', 'a', 'b'], /import/],
+  [['import', '--unknown'], /--unknown/],
   [['export', '--json', '--scope'], /--scope/],
   [['export', '--scope', '--json'], /--scope/],
   [['export', '--scope', 'everywhere'], /--scope/],
@@ -38,6 +47,12 @@ const cases = [
   [['list', '--scope', 'everywhere'], /--scope/],
   [['list', '--unknown'], /--unknown/],
   [['list', '--never-injected', '--days', '0'], /--days/],
+  [['list', '--quarantined', '--scope', 'project'], /--scope/],
+  [['list', '--quarantined', '--offset', '0'], /--offset/],
+  [['list', '--never-injected', '--scope', 'all'], /--scope/],
+  [['list', '--never-injected', '--offset', '1'], /--offset/],
+  [['list', 'query', '--scope', 'global'], /--scope/],
+  [['list', 'query', '--json', '--scope', 'all'], /--scope/],
   [['mode', 'inactive'], /mode.*inactive/],
   [['mode', 'shadow', 'surplus'], /mode.*surplus/],
   [['audit', 'show'], /audit show.*id/i],

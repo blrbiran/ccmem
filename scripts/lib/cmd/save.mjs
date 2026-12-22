@@ -1,4 +1,5 @@
-import { writeMemoryRow } from '../memory-row.mjs';
+import { assertMemoryContent, writeMemoryRow } from '../memory-row.mjs';
+export { assertMemoryContent };
 import { writeAudit } from '../audit.mjs';
 import { loadConfig } from '../config.mjs';
 import { runInTransaction } from '../db.mjs';
@@ -83,6 +84,7 @@ export function prepareMemory({
   // `save` does not, and NULL is the honest answer rather than a guess).
   provenance = null
 }) {
+  assertMemoryContent(content);
   const cfg = loadConfig();
   const maxChars = Number(cfg.save?.max_chars_per_memory ?? 500);
   if (typeof content === 'string' && Number.isFinite(maxChars) && content.length > maxChars) {
@@ -200,11 +202,10 @@ function refuseReplacement(id, reason) {
   throw Object.assign(new Error(`ccmem: refused save (--replaces m${id}: ${reason})`), { exitCode: 64, code: 'CCMEM_REPLACES_REFUSED' });
 }
 
-function checkReplacementTarget(db, id, replacement) {
-  const old = db.prepare('SELECT scope, project_key, status FROM memories WHERE id = ?').get(id);
-  if (!old || old.status !== 'active') {
-    refuseReplacement(id, old ? `status is ${old.status}` : 'no such memory');
-  }
+export function checkReplacementTarget(db, id, replacement) {
+  const old = db?.prepare('SELECT scope, project_key, status FROM memories WHERE id = ?').get(id);
+  if (!old) refuseReplacement(id, 'no such memory');
+  if (old.status !== 'active') refuseReplacement(id, `status is ${old.status}`);
   if (!scopeAllows(old, replacement)) {
     refuseReplacement(id, `a ${replacement.scope} memory here may not replace a ${old.scope} memory${old.project_key ? ` of ${old.project_key}` : ''}`);
   }
@@ -269,20 +270,23 @@ function nearDuplicateOf(db, content, saved) {
  * superseded_by = the new id, the columns weekly synthesis already uses for the same relation (migration 022).
  */
 export async function cmdSave(db, { cwd, content, scope = 'project', type = null, expiresAt = null, replaces = null }) {
+  assertMemoryContent(content);
+  const options = { cwd, content, scope, type, expiresAt };
+  let projectKey = options.projectKey ?? null;
+  if (replaces !== null) {
+    // Check the target against read-only state before maintenance; the transaction checks it again.
+    const preflight = prepareMemory({ ...options, embedSync: false }).row;
+    checkReplacementTarget(db, replaces, preflight);
+    projectKey = preflight.project_key;
+  }
   try {
     maybeRunTier15(db);
   } catch {}
-
-  const options = { cwd, content, scope, type, expiresAt };
   if (replaces === null) {
     const saved = await insertMemory(db, options);
     return { ...saved, near_duplicate: nearDuplicateOf(db, content, saved), replaced_id: null };
   }
 
-  // Refuse obvious invalid targets before doing any embedding work. This is not the write guard.
-  const requestedScope = scope === 'global' ? 'global' : 'project';
-  const projectKey = requestedScope === 'global' ? null : resolveProjectKey(cwd);
-  checkReplacementTarget(db, replaces, { scope: requestedScope, project_key: projectKey });
   const prepared = await prepareMemory({ ...options, projectKey });
   // The existing Tier 1.5 prelude is independent. The replacement transaction is synchronous and owns only this write.
   const saved = runInTransaction(db, () => {

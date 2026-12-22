@@ -170,7 +170,7 @@ test('importing the same export twice adds nothing the second time; near-duplica
     assert.equal(JSON.parse(skips.find((row) => Number(row.mem_id) === globalId).details).scope, 'global');
 
     const variants = path.join(dataRoot, 'variants.json');
-    writeFileSync(variants, JSON.stringify({ memories: [
+    writeFileSync(variants, JSON.stringify({ version: '0.7', memories: [
       // Same text up to case and whitespace: a duplicate.
       { scope: 'global', type: 'fact', content: '  exported GLOBAL   memory about caching ' },
       // Same words plus one: a near-duplicate, imported.

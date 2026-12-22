@@ -1,5 +1,12 @@
+export function assertMemoryContent(content) {
+  if (typeof content !== 'string' || !content.trim()) {
+    throw Object.assign(new Error('content must be a non-empty string'), { exitCode: 64 });
+  }
+}
+
 // Low-level synchronous write. Callers own normalization and the transaction.
 export function writeMemoryRow(db, row, originParents = row.parent_ids) {
+  assertMemoryContent(row.content);
   let result;
   try {
     result = db.prepare(`INSERT INTO memories (

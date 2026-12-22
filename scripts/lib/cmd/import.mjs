@@ -28,6 +28,48 @@ function parseTags(tags) {
   return [];
 }
 
+export class ImportDocumentError extends Error {
+  constructor(message) {
+    super(message);
+    this.exitCode = 64;
+  }
+}
+
+function validImportRow(row) {
+  return row !== null && typeof row === 'object' && !Array.isArray(row)
+    && ['global', 'project'].includes(row.scope)
+    && typeof row.type === 'string' && row.type.trim().length > 0
+    && typeof row.content === 'string' && row.content.trim().length > 0
+    && (row.project_key == null || typeof row.project_key === 'string')
+    && (row.tags == null || typeof row.tags === 'string' || (Array.isArray(row.tags) && row.tags.every((tag) => typeof tag === 'string')));
+}
+
+/** The shipped 0.6 exporter omitted later bookkeeping columns; rows still carry its five import fields. */
+function adaptV06Rows(rows) {
+  return rows.map((row) => ({ ...row, project_key: row.project_key ?? null, tags: row.tags ?? '[]' }));
+}
+
+/** Read and validate the whole document before any target database exists. */
+export function readImportDocument(filePath) {
+  let data;
+  try {
+    data = JSON.parse(readFileSync(filePath, 'utf8'));
+  } catch (error) {
+    throw new ImportDocumentError(`import cannot read ${JSON.stringify(filePath)} (${error.code ?? 'invalid JSON'})`);
+  }
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+    throw new ImportDocumentError('import document must be a JSON object');
+  }
+  if (!['0.6', '0.7'].includes(data.version)) {
+    throw new ImportDocumentError(`import supports export version 0.6 or 0.7; got ${JSON.stringify(data.version ?? null)}`);
+  }
+  if (!Array.isArray(data.memories)) throw new ImportDocumentError('import export memories must be an array');
+  const rows = data.version === '0.6' ? adaptV06Rows(data.memories) : data.memories;
+  const invalid = rows.findIndex((row) => !validImportRow(row));
+  if (invalid !== -1) throw new ImportDocumentError(`import: invalid memory at memories[${invalid}]`);
+  return rows;
+}
+
 /** #567: what "the same memory" means for import: same scope, same text up to case, Unicode form and whitespace. */
 function normalizeContent(text) {
   return String(text ?? '').normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -40,7 +82,13 @@ function normalizeContent(text) {
  * only counted. A row insertMemory refuses (too long, a tier-1 rejection) is counted as failed, not as a duplicate.
  */
 export async function cmdImport(db, { cwd, filePath }) {
-  const data = JSON.parse(readFileSync(filePath, 'utf8'));
+  return importRows(db, cwd, readImportDocument(filePath));
+}
+
+export async function importRows(db, cwd, memories) {
+  if (memories.length === 0) {
+    return { imported: 0, skipped: 0, duplicates: 0, near_duplicates: 0, failed: 0, pending_embeddings: 0 };
+  }
   const cfg = loadConfig();
   const dedupOn = cfg?.dedup?.enabled !== false;
   const known = new Map();
@@ -64,28 +112,26 @@ export async function cmdImport(db, { cwd, filePath }) {
   let nearDuplicates = 0;
   let failed = 0;
 
-  for (const [row, memory] of (data.memories ?? []).entries()) {
+  for (const [row, memory] of memories.entries()) {
     try {
-      const scope = memory.scope === 'global' ? 'global' : 'project';
+      const { scope } = memory;
       const projectKey = scope === 'global' ? null : (memory.project_key ?? resolveProjectKey(cwd));
       const normalized = normalizeContent(memory.content);
       if (knownFor(scope, projectKey).has(normalized)) {
-        duplicates += 1;
         // #567 remainder: the skip is recorded against the memory it duplicates, not only counted in the output.
         writeAudit(db, 'import_skip_duplicate', knownFor(scope, projectKey).get(normalized), {
           scope, project_key: projectKey, row
         });
+        duplicates += 1;
         continue;
       }
-      if (dedupOn && findNearDuplicate(db, { content: memory.content, scope, projectKey }, cfg)) {
-        nearDuplicates += 1;
-      }
+      const nearDuplicate = dedupOn && findNearDuplicate(db, { content: memory.content, scope, projectKey }, cfg);
       const inserted = await insertMemory(db, {
         cwd,
         content: memory.content,
         type: memory.type,
         scope: memory.scope,
-        projectKey: memory.project_key ?? null,
+        projectKey,
         pinned: Number(memory.pinned) ? 1 : 0,
         tags: parseTags(memory.tags),
         source: 'external',
@@ -93,6 +139,7 @@ export async function cmdImport(db, { cwd, filePath }) {
       });
       knownFor(inserted.scope, inserted.project_key).set(normalized, Number(inserted.id));
       imported += 1;
+      if (nearDuplicate) nearDuplicates += 1;
     } catch {
       failed += 1;
     }

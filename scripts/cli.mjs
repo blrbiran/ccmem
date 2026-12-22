@@ -16,11 +16,11 @@ import { applyLegacySchemaRepair, parseRepairLegacySchemaArgs, previewLegacySche
 import { candidateLine, lexicalLine, shadowOrLine } from './lib/admin/retrievalReadouts.mjs';
 import { cmdAdminSemantic } from './lib/admin/semantic.mjs';
 import { DB_BUSY_TIMEOUT_MS, getDbPath, getSchemaVersion, latestMigrationVersion, MIGRATION_REMEDY, MigrationRequiredError, openDb, pendingMigrations } from './lib/db.mjs';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { cmdAuditShow } from './lib/cmd/audit.mjs';
 import { cmdExport, cmdRunMemoryExport } from './lib/cmd/export.mjs';
 import { cmdForget } from './lib/cmd/forget.mjs';
-import { cmdImport } from './lib/cmd/import.mjs';
+import { importRows, ImportDocumentError, readImportDocument } from './lib/cmd/import.mjs';
 import { cmdList, cmdListJson } from './lib/cmd/list.mjs';
 import { cmdMode } from './lib/cmd/mode.mjs';
 import { cmdOrcaCorrectionUpsert, cmdOrcaCorrectionWithdraw, OrcaCorrectionInputError, parseOrcaCorrectionInput } from './lib/cmd/orca-correction.mjs';
@@ -29,7 +29,7 @@ import { cmdPin } from './lib/cmd/pin.mjs';
 import { cmdPromote } from './lib/cmd/promote.mjs';
 import { cmdResurrect, RESURRECT_MODES, resurrectModeRequired } from './lib/cmd/resurrect.mjs';
 import { cmdRevert } from './lib/cmd/revert.mjs';
-import { cmdSave } from './lib/cmd/save.mjs';
+import { assertMemoryContent, checkReplacementTarget, cmdSave, prepareMemory } from './lib/cmd/save.mjs';
 import { cmdShow } from './lib/cmd/show.mjs';
 import { cmdStats } from './lib/cmd/stats.mjs';
 import { getCodexHome, installCodex, uninstallCodex } from './lib/install/codex.mjs';
@@ -524,16 +524,6 @@ if (['show', 'forget', 'pin', 'promote', 'revert'].includes(verb)) {
     process.stderr.write(`ccmem: invalid memory id '${rawId}' (expected 123 or m123)\n`);
     process.exit(64);
   }
-}
-
-if (verb === 'save' && args.filter((arg) => !arg.startsWith('--')).length === 0) {
-  printHelp();
-  process.exit(0);
-}
-
-if (verb === 'import' && args.filter((arg) => !arg.startsWith('--')).length === 0) {
-  printHelp();
-  process.exit(0);
 }
 
 // Tester #615: `ccmem install pi --help` installed the extension, and `admin daemon stop --help` ran the stop -- only
@@ -1118,28 +1108,44 @@ try {
       }
     }
   } else if (verb === 'save') {
-    // #568: --expires takes a value, so the content must skip it (positionalArgs), or "+7d fix this" would be the memory.
-    const content = positionalArgs(['--expires', '--replaces']).join(' ');
-    const scope = args.includes('--global') ? 'global' : 'project';
-    const expiresRaw = getOptionValue('--expires');
-    const expiresAt = expiresRaw === null ? null : parseExpiry(expiresRaw, Date.now());
-    // #567: --replaces <id> retires that memory in favour of this one (superseded_by = the new id).
-    const replacesRaw = args.includes('--replaces') ? getOptionValue('--replaces') : null;
-    const replaces = replacesRaw === null ? null : parseMemoryId(replacesRaw);
-    let result = null;
-    if (expiresRaw !== null && expiresAt === null) {
-      process.stderr.write(`ccmem: --expires could not read ${JSON.stringify(expiresRaw)}; give an ISO 8601 date or +<n>[dhm]\n`);
-      process.exitCode = 64;
-    } else if (args.includes('--replaces') && replaces === null) {
-      process.stderr.write(`ccmem: --replaces wants a memory id (123 or m123), got ${JSON.stringify(replacesRaw)}\n`);
-      process.exitCode = 64;
-    } else {
-      try {
-        result = await cmdSave(getDb(), { cwd: process.cwd(), content, scope, replaces, ...(expiresAt === null ? {} : { expiresAt }) });
-      } catch (error) {
-        if (error?.code !== 'CCMEM_REPLACES_REFUSED') throw error;
+    const { values, positionals } = parseIntent('save', args, {
+      global: { type: 'boolean' }, expires: { type: 'string' }, replaces: { type: 'string' }
+    }, Infinity);
+    const content = positionals.join(' ');
+    const scope = values.global ? 'global' : 'project';
+    const expiresAt = values.expires === undefined ? null : parseExpiry(values.expires, Date.now());
+    const replaces = values.replaces === undefined ? null : parseMemoryId(values.replaces);
+    if (values.expires !== undefined && expiresAt === null) {
+      throw new CliUsageError(`--expires could not read ${JSON.stringify(values.expires)}; give an ISO 8601 date or +<n>[dhm]`);
+    }
+    if (values.replaces !== undefined && !(replaces > 0)) {
+      throw new CliUsageError(`--replaces wants a positive memory id (123 or m123), got ${JSON.stringify(values.replaces)}`);
+    }
+    const options = { cwd: process.cwd(), content, scope, expiresAt, replaces };
+    let result;
+    try {
+      assertMemoryContent(content);
+      if (replaces !== null) {
+        // The effective scope is known after Tier 3. Probe the target without opening a writer or starting maintenance.
+        const { row } = prepareMemory({ ...options, embedSync: false });
+        const dbPath = getDbPath();
+        const reader = existsSync(dbPath) ? new DatabaseSync(dbPath, { readOnly: true }) : null;
+        try {
+          reader?.exec(`PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS};`);
+          checkReplacementTarget(reader, replaces, row);
+        } finally {
+          reader?.close();
+        }
+      }
+      result = await cmdSave(getDb(), options);
+    } catch (error) {
+      if (error?.code === 'CCMEM_REPLACES_REFUSED') {
         process.stderr.write(`${error.message}\n`);
         process.exitCode = 64;
+      } else if (error?.exitCode === 64) {
+        throw new CliUsageError(`save: ${error.message.replace(/^ccmem: /, '')}`);
+      } else {
+        throw error;
       }
     }
     if (result) {
@@ -1326,8 +1332,10 @@ try {
     });
     process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
   } else if (verb === 'import') {
-    const filePath = args.find((arg) => !arg.startsWith('--'));
-    const result = await cmdImport(getDb(), { cwd: process.cwd(), filePath });
+    const { positionals: [filePath] } = parseIntent('import', args, {}, 1);
+    if (!filePath) throw new CliUsageError('import needs one file path');
+    const memories = readImportDocument(filePath);
+    const result = await importRows(memories.length ? getDb() : null, process.cwd(), memories);
     process.stdout.write(
       `ccmem: imported ${result.imported}, skipped ${result.skipped} (${result.duplicates} already present, ${result.failed} failed); ${result.near_duplicates} imported as near-duplicates\n`
     );
@@ -2495,7 +2503,7 @@ try {
     }
   }
 } catch (error) {
-  if (error instanceof CliUsageError) {
+  if (error instanceof CliUsageError || error instanceof ImportDocumentError) {
     process.stderr.write(`ccmem: ${error.message}\n`);
     if (verb === 'admin' && args[0] === 'release') process.stderr.write(`usage: ${RELEASE_USAGE}\n`);
     process.exitCode = 64;

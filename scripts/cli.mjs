@@ -39,6 +39,7 @@ import { sharedLoaderConflict, sharedLoaderMessage } from './lib/install/shared-
 import { resolveHookNodePath } from './lib/install/node-path.mjs';
 import { ConfigError, loadConfig } from './lib/config.mjs';
 import { parseMemoryId } from './lib/memory-id.mjs';
+import { assertMode } from './lib/mode.mjs';
 import { CliUsageError, parseInteger, parseIntent, parseScope } from './lib/cli-intent.mjs';
 import { getCurrentLink, getDataRoot } from './lib/paths.mjs';
 import { resolveProjectKey } from './lib/project-key.mjs';
@@ -86,7 +87,7 @@ function getDb() {
  * and is handled before this function, so it is never in this list.
  */
 function isReadOnlyVerb(currentVerb, currentArgs) {
-  if (['stats', 'export', 'list', 'show', 'audit'].includes(currentVerb)) return true;
+  if (['stats', 'export', 'list', 'show'].includes(currentVerb)) return true;
   // `--embedding-circuit open|close` writes config_kv: on an older store it takes the blocking path like any write.
   if (currentVerb === 'admin' && currentArgs[0] === 'diagnose' && circuitVerbFromArgv(currentArgs) !== 'status') return false;
   if (currentVerb === 'admin' && ['diagnose', 'recall-report'].includes(currentArgs[0])) return true;
@@ -119,7 +120,7 @@ function printHelp() {
     '  orca-correction <upsert|withdraw>   (JSON on stdin; cwd = the target repository)\n' +
     '  orca-outcome <upsert|list>   (upsert: JSON on stdin, cwd = the target repository; list [--project KEY] [--since DATE] [--json])\n' +
     '  mode [active|shadow|off]\n' +
-    '  audit show <id>\n' +
+    '  audit show <id> [--json]\n' +
     '  admin daemon <status [--json]|start|stop|restart|install|uninstall|rotate-log [--keep-bytes N]>\n' +
     '  admin migrate [--dry-run [--json]]   back up and upgrade an existing database (--dry-run: what it would do, writing nothing)\n' +
     `  ${REPAIR_USAGE.slice('ccmem '.length)}\n` +
@@ -600,6 +601,32 @@ if (verb === 'admin' && args[0] === 'diagnose') {
 if (!['save', 'list', 'show', 'forget', 'pin', 'revert', 'export', 'import', 'orca-correction', 'orca-outcome', 'mode', 'audit', 'admin', 'stats', 'promote', 'resurrect', 'install', 'uninstall'].includes(verb)) {
   printHelp();
   process.exit(64);
+}
+
+function openExistingReader() {
+  const dbPath = getDbPath();
+  if (!existsSync(dbPath)) return null;
+  const reader = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    reader.exec(`PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS};`);
+    return reader;
+  } catch (error) {
+    reader.close();
+    throw error;
+  }
+}
+
+function getExistingReadDb() {
+  db = openExistingReader();
+  if (db) {
+    const version = getSchemaVersion(db);
+    const target = latestMigrationVersion();
+    if (version > 0 && version < target) {
+      db.pendingMigration = { version, target };
+      warnStaleSchema(process.stderr);
+    }
+  }
+  return db;
 }
 
 const closeDb = () => db?.close();
@@ -1128,10 +1155,8 @@ try {
       if (replaces !== null) {
         // The effective scope is known after Tier 3. Probe the target without opening a writer or starting maintenance.
         const { row } = prepareMemory({ ...options, embedSync: false });
-        const dbPath = getDbPath();
-        const reader = existsSync(dbPath) ? new DatabaseSync(dbPath, { readOnly: true }) : null;
+        const reader = openExistingReader();
         try {
-          reader?.exec(`PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS};`);
           checkReplacementTarget(reader, replaces, row);
         } finally {
           reader?.close();
@@ -1404,17 +1429,22 @@ try {
     }
   } else if (verb === 'mode') {
     const { positionals: [mode] } = parseIntent('mode', args, {}, 1);
-    if (mode !== undefined && !['active', 'shadow', 'off'].includes(mode)) {
-      throw new CliUsageError(`mode requires active, shadow, or off; got ${JSON.stringify(mode)}`);
+    if (mode !== undefined) {
+      try { assertMode(mode); } catch (error) { throw new CliUsageError(error.message); }
     }
-    const result = await cmdMode(getDb(), { mode });
+    const result = await cmdMode(mode === undefined ? getExistingReadDb() : getDb(), { mode });
     process.stdout.write(`ccmem: mode=${result.mode}\n`);
   } else if (verb === 'audit') {
     if (args[0] !== 'show') throw new CliUsageError('audit requires show <id> [--json]');
     const { positionals: [rawId] } = parseIntent('audit show', args.slice(1), { json: { type: 'boolean' } }, 1);
     const id = parseInteger(rawId, 'audit show id', 1);
-    const row = await cmdAuditShow(getDb(), { id });
-    process.stdout.write(`${JSON.stringify(row)}\n`);
+    const row = await cmdAuditShow(getExistingReadDb(), { id });
+    if (row === null) {
+      process.stderr.write(`ccmem: audit row ${id} not found\n`);
+      process.exitCode = 2;
+    } else {
+      process.stdout.write(`${JSON.stringify(row)}\n`);
+    }
   } else if (verb === 'admin' && args[0] === 'daemon' && args[1]) {
     const daemonVerb = args[1];
     const result = await cmdAdminDaemon(getDb(), {

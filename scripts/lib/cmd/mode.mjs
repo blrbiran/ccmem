@@ -1,7 +1,7 @@
 import { getMode, setMode } from '../mode.mjs';
 
 export async function cmdMode(db, { mode = null } = {}) {
-  if (!mode) {
+  if (mode === null) {
     return { mode: getMode(db) };
   }
 

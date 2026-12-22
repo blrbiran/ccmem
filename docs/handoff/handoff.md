@@ -64,7 +64,7 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-> **Orca 联动（2026-12-22，会话 `49039e43`；保留 `c943e3f0` 的证据）**：Orca #765/#763 已快进本地 `main`（主题行 `fix(control): distinguish recovery obligations and unfinished judges (#765 #763)`），合后在独立副本重跑受影响门 exit 0，45 个延后文件补 704 过／5 跳；未推送、未改本仓产品或真库。本轮读源码和隔离合成库，#776 非法 scope 会扩大普通导出范围，#774 写操作容忍未知参数、#779/#780 空行和文档版本校验仍未修。实现子会话被 sibling 工作区隔离拒绝，接手从本仓独立工作树开工：先确定命令意图再打开库或写盘，保留明确省略时的旧导出兼容、有效 `0.6`/`0.7` 及 Orca 两条专用读路径；空内容规则共用，不绑定默认排序。#697 `scripts/analysis/eval-corpus/orca-consumer.mjs` 仍是已交付的显式合成两臂真实导出入口，见 `2026-12-22-consumer-faithful-replay-design.md`；旧 replay/labels/report 不变。Hook 后续草案的边界是先做一份未删运行时边界记录的冻结 SQLite、同一观测时间及生产选择和渲染共用的离线口径；旧臂保留原有整秒语义，strict 走毫秒，分别报告未命中、不可用和投递。先用禁 embedding 的合成夹具验证，不以真实私有语料或改默认排序开工。#701 用隔离合成库实测真实 `scripts/hook.mjs`：只开 stable inline 时 SessionStart 有 stable 文本无读取动态文件指令，随后 PromptSubmit 返回无 inline 文本、文件中有匹配记忆；这是宿主输出缺 cue 的证据，未证宿主随后是否读了文件。`file_based:false` 已正确屏蔽内联开关。接手可先单独修 #701：只内联 stable 时仍在 SessionStart 提供一次动态文件读取提示，不把改动绑到排序或整套回放；用实际 Hook 的宿主消息和动态文件做合成验收。#697/#696 的冻结 Hook 回放和真实质量基线仍未实现。未改 hook/生产服务，未运行付费模型或私有质量评测。Orca 的 Board 数据读取优化仍是旁仓候选，不改变本仓调用或默认。
+> **Orca 联动（2026-12-23，保留 `c943e3f0` 的证据；Orca 会话 `36606d77`）**：ccmem CLI 意图边界（#774/#776/#778/#779/#780/#770/#775）、#701 stable-only 动态文件 cue、#767 任务失败分类已合入本仓本地 `main`。集中在 `scripts/lib/cli-intent.mjs`、各命令先校验再开库/写盘、#701 SessionStart 在 stable-only 时补一次读取提示、#767 以共享分类/SQL 谓词区分 reclaimed/recovered 与真实失败并兼容 pre-021 旧库；未改真实 hook/daemon/真库。#697 显式合成回放、Hook 默认排序、真实质量基线、correction 写回未动。合后最终 `npm test`：2,125 测／2,123 过／2 跳（既有）、0 失败；与 Orca/SyncSkill 的联动变更见 Orca handoff §3.最新。
 >
 > **#761 周综合仍待真验**（2026-12-21，会话 `cccf6387`）：`fix(synthesis): keep weekly verdict writes within a cluster (#761)`。周综合不是已退役的周矛盾审计。严格旧库只让 `consolidated` 存 `parent_ids`；`rule`／降级输出在审计保留来源并据此判断 `origin_agent`。模型、改写和 embedding 在事务外；单簇去重、写入、成功审计和受影响的注入缓存同事务提交，失败的簇不留下半写，周汇总记部分失败且不结清失败租约。原 schema、生产库和已提交历史不改；精确同租约重放仍缺有界簇清单／回执。低并发触发入口 126/126、串行全门 2,022/2,022、合后周综合夹具 11/11；前两次并发门的 hook／failover 时序失败不计通过。未运行真实周任务、未主动重启 daemon；先读回下一次真实周任务。#686 仍待测试者安装读回和 Codex `/hooks`；#698/#742/#743 等 12-26 后 S1，#743 判据 9 已由 #754 交付。
 
@@ -566,7 +566,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-22，Orca 会话 `49039e43`：#765/#763 已快进 Orca 本地 `main`，独立副本合后受影响门 exit 0、45 个延后文件 704 过／5 跳，未推送。本仓产品未改，命令范围、版本与写入前校验的接手顺序见本仓 §1 上方滚动说明；`work.memory`、correction 写回、Hook 默认排序均未动。
+- 2026-12-23，Orca 会话 `36606d77`：ccmem CLI 边界、#701 stable-only 动态文件 cue 与 #767 任务分类已本地合入 main 并过全量门（2,125 测／2,123 过／2 跳）；本轮收尾按授权推送四仓（以 `ls-remote` 为准），未改真实 hook/daemon/真库；剩项见本仓 §1 与 Orca handoff §3.最新。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

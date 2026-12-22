@@ -202,6 +202,15 @@ function refuseReplacement(id, reason) {
   throw Object.assign(new Error(`ccmem: refused save (--replaces m${id}: ${reason})`), { exitCode: 64, code: 'CCMEM_REPLACES_REFUSED' });
 }
 
+export function assertReplacementInjectable(id, row, now = Date.now()) {
+  let tags = [];
+  try { const parsed = JSON.parse(row.tags ?? '[]'); if (Array.isArray(parsed)) tags = parsed; } catch {}
+  if (row.status !== 'active' || !['active', 'probation'].includes(row.decay_status)
+    || (row.expires_at != null && row.expires_at <= now) || tags.includes('retrieval_only')) {
+    refuseReplacement(id, 'replacement is not an injectable memory');
+  }
+}
+
 export function checkReplacementTarget(db, id, replacement) {
   const old = db?.prepare('SELECT scope, project_key, status FROM memories WHERE id = ?').get(id);
   if (!old) refuseReplacement(id, 'no such memory');
@@ -277,6 +286,7 @@ export async function cmdSave(db, { cwd, content, scope = 'project', type = null
     // Check the target against read-only state before maintenance; the transaction checks it again.
     const preflight = prepareMemory({ ...options, embedSync: false }).row;
     checkReplacementTarget(db, replaces, preflight);
+    assertReplacementInjectable(replaces, preflight);
     projectKey = preflight.project_key;
   }
   try {

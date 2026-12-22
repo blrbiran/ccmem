@@ -77,6 +77,7 @@ export async function cmdListJson(db, {
   // Read-only: unlike `list`, this path must not run tier15's opportunistic maintenance
   // (it writes leases, audits and pruned rows) — the Orca panel is not a ccmem writer.
   const projectKey = resolveProjectKey(cwd);
+  if (query && scope !== 'project') throw new RangeError('a list query supports only --scope project');
 
   if (query) {
     const page = await searchPage(db, { query, projectKey, limit, offset });
@@ -118,6 +119,7 @@ export async function cmdList(db, { limit = 20, offset = 0, scope = 'project', q
   }
 
   const projectKey = resolveProjectKey(cwd);
+  if (query && scope !== 'project') throw new RangeError('a list query supports only --scope project');
   if (query) return (await searchPage(db, { query, projectKey, limit, offset })).rows;
   return listPage(db, 'id, scope, project_key, type, content, pinned, decay_status, origin_agent',
     listVisibility(scope, projectKey), limit, offset);

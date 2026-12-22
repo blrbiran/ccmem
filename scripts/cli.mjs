@@ -29,7 +29,7 @@ import { cmdPin } from './lib/cmd/pin.mjs';
 import { cmdPromote } from './lib/cmd/promote.mjs';
 import { cmdResurrect, RESURRECT_MODES, resurrectModeRequired } from './lib/cmd/resurrect.mjs';
 import { cmdRevert } from './lib/cmd/revert.mjs';
-import { assertMemoryContent, checkReplacementTarget, cmdSave, prepareMemory } from './lib/cmd/save.mjs';
+import { assertMemoryContent, assertReplacementInjectable, checkReplacementTarget, cmdSave, prepareMemory } from './lib/cmd/save.mjs';
 import { cmdShow } from './lib/cmd/show.mjs';
 import { cmdStats } from './lib/cmd/stats.mjs';
 import { getCodexHome, installCodex, uninstallCodex } from './lib/install/codex.mjs';
@@ -1159,6 +1159,7 @@ try {
         const reader = openExistingReader();
         try {
           checkReplacementTarget(reader, replaces, row);
+          assertReplacementInjectable(replaces, row);
         } finally {
           reader?.close();
         }

@@ -114,7 +114,7 @@ function showMemory(db, id) {
 }
 
 function listMemories(db) {
-  return cmdList(db, { limit: 20 });
+  return cmdList(db, { limit: 20, scope: 'all' });
 }
 
 test('pin, show, forget update records and cache', async () => {

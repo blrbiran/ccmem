@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -211,4 +213,45 @@ test('diagnose --feedback (decision_data.enabled=false): falls back to readMetri
   // "2 total" instead of "1 total" — that's the proof this reads the right
   // file AND applies the day window, unlike the decision-stream path.
   assert.match(out, /samples:\s*1 total \(1 turn-aligned, 0 random-control, 0 stale-injection, 0 unclassified\)/);
+});
+
+
+test('feedback JSON distinguishes no data from measured cohorts without opening SQLite', (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ccmem-feedback-json-'));
+  const root = path.join(dir, 'store');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cli = fileURLToPath(new URL('../../scripts/cli.mjs', import.meta.url));
+  const env = { ...process.env, CCMEM_DATA_ROOT: root };
+  delete env.CCMEM_CONFIG_PATH;
+  const report = (...args) => spawnSync(process.execPath, ['--no-warnings', cli, 'admin', 'diagnose', '--feedback', '--json', ...args], {
+    cwd: dir, env, encoding: 'utf8', timeout: 20_000
+  });
+  const empty = report();
+  assert.equal(empty.status, 0, empty.stderr);
+  assert.equal(JSON.parse(empty.stdout).status, 'no_data');
+  assert.equal(existsSync(root), false);
+  const invalid = report('--days', '0');
+  assert.equal(invalid.status, 64, invalid.stderr);
+  assert.match(JSON.parse(invalid.stdout).error, /--days/);
+  assert.equal(existsSync(root), false);
+
+  const dataEnv = { ...env, CCMEM_DATA_ROOT: dir };
+  writeFileSync(path.join(dir, 'l25-probe.jsonl'), `${probeRow({ l25_cov: 0, l25_lcp: 0 })}\n`);
+  for (const [args, output] of [[['--json'], 'json'], [[], 'text']]) {
+    const out = spawnSync(process.execPath, ['--no-warnings', cli, 'admin', 'diagnose', '--feedback', ...args], {
+      cwd: dir, env: dataEnv, encoding: 'utf8', timeout: 20_000
+    });
+    assert.equal(out.status, 0, out.stderr);
+    if (output === 'json') {
+      const got = JSON.parse(out.stdout);
+      assert.equal(got.status, 'available');
+      assert.equal(got.total, 1);
+      assert.equal(got.cohorts.aligned.non_cjk.samples, 1);
+      assert.equal(got.cohorts.aligned.non_cjk.l25_cov.max, 0);
+    } else {
+      assert.match(out.stdout, /samples: 1 total \(1 turn-aligned/);
+      assert.match(out.stdout, /l25_cov: p50=0\.000/);
+    }
+  }
+  assert.equal(existsSync(path.join(dir, 'global.db')), false);
 });

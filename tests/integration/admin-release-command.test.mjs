@@ -464,10 +464,38 @@ test('the CLI wires admin release and admin store backup', () => {
   writeFileSync(path.join(cliRoot, 'releases', row.id, 'scripts', 'unlisted.mjs'), '// extra\n');
   const rejected = run('release', 'show', row.id, '--verify', '--json');
   assert.equal(rejected.status, 1, rejected.stderr);
-  assert.deepEqual(JSON.parse(rejected.stdout).mismatched, ['scripts/unlisted.mjs']);
+  assert.equal(rejected.stderr, '');
+  assert.equal(rejected.stdout, `${JSON.stringify({ ...JSON.parse(run('release', 'show', row.id, '--json').stdout), mismatched: ['scripts/unlisted.mjs'] }, null, 2)}\n`);
   const unknown = run('release', 'bogus');
   assert.equal(unknown.status, 64);
   const backup = run('store', 'backup');
   assert.equal(backup.status, 0, backup.stderr);
   assert.match(backup.stdout, /store backup .*\.bak\.\d+ /);
+});
+
+test('release JSON reads emit JSON errors on invalid arguments and failed loads', (t) => {
+  const root = path.join(freshRoot('json-errors'), 'missing');
+  const run = (...args) => spawnSync(process.execPath, ['--no-warnings', CLI, 'admin', 'release', ...args], {
+    cwd: path.dirname(root), env: { ...process.env, CCMEM_DATA_ROOT: root }, encoding: 'utf8', timeout: 20_000
+  });
+  for (const [args, status, pattern] of [
+    [['show', '--json', '--verify'], 64, /release show.*id/],
+    [['list', '--json', '--verify'], 64, /--verify/],
+    [['status', '--json', 'surplus'], 64, /surplus/],
+    [['show', 'absent-release', '--json'], 1, /release-build-info-invalid:absent-release/]
+  ]) {
+    const out = run(...args);
+    assert.ifError(out.error);
+    assert.equal(out.status, status, out.stderr);
+    const payload = JSON.parse(out.stdout);
+    assert.equal(payload.status, status === 64 ? 'invalid_arguments' : 'failed');
+    assert.match(payload.error, pattern);
+    assert.equal(fs.existsSync(root), false);
+  }
+  mkdirSync(root, { mode: 0o700 });
+  symlinkSync('missing-target', path.join(root, 'releases'));
+  const failedList = run('list', '--json');
+  assert.equal(failedList.status, 1, failedList.stderr);
+  assert.match(JSON.parse(failedList.stdout).error, /release-root-unsafe/);
+  assert.equal(readlinkSync(path.join(root, 'releases')), 'missing-target');
 });

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -124,6 +124,47 @@ test('diagnose --cost: json-path timeouts count as unmeasured and as failed, not
   assert.match(out, /failed_calls: 3/);
   assert.match(out, /tokens: input=not measured output=not measured/);
   assert.match(out, /total_cost_usd: not measured/);
+});
+
+test('cost JSON distinguishes measured zero from each no-data reason', () => {
+  seed([row({ ts: Date.now() - 2 * 86_400_000, total_cost_usd: 0, input_tokens: 0, output_tokens: 0 })]);
+  const empty = JSON.parse(runCost(['--json', '--days', '1']));
+  assert.equal(empty.status, 'no_data');
+  assert.equal(empty.reason, 'outside_window');
+  assert.equal(empty.window_days, 1);
+  assert.equal(Object.hasOwn(empty, 'calls'), false);
+  const available = JSON.parse(runCost(['--json']));
+  assert.equal(available.status, 'available');
+  assert.equal(available.calls, 1);
+  assert.equal(available.total_cost_usd, 0);
+  assert.match(runCost(), /total_cost_usd: \$0\.0000/);
+  writeFileSync(daemonCostFile(), 'bad json\n');
+  const unreadable = JSON.parse(runCost(['--json']));
+  assert.equal(unreadable.status, 'no_data');
+  assert.equal(unreadable.reason, 'no_parseable_rows');
+  assert.equal(unreadable.unparseable_lines, 1);
+  rmSync(daemonCostFile());
+  assert.equal(JSON.parse(runCost(['--json'])).reason, 'missing_file');
+});
+
+test('cost JSON reports usage and read failures without touching a store', (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ccmem-cost-json-'));
+  const root = path.join(dir, 'store');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const run = (...args) => spawnSync(NODE, ['--no-warnings', CLI, 'admin', 'diagnose', '--cost', '--json', ...args], {
+    cwd: dir, env: { ...env, CCMEM_DATA_ROOT: root }, encoding: 'utf8', timeout: 20_000
+  });
+  for (const [args, name] of [[['--days'], /--days/], [['--unknown'], /--unknown/]]) {
+    const out = run(...args);
+    assert.equal(out.status, 64, out.stderr);
+    assert.match(JSON.parse(out.stdout).error, name);
+    assert.equal(existsSync(root), false);
+  }
+  mkdirSync(path.join(root, 'daemon-cost.jsonl'), { recursive: true, mode: 0o700 });
+  const failed = run();
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.match(JSON.parse(failed.stdout).error, /EISDIR/);
+  assert.equal(existsSync(path.join(root, 'global.db')), false);
 });
 
 test.after(() => {

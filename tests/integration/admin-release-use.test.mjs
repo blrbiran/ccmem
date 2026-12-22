@@ -479,3 +479,27 @@ test('install with no target runs every planned install when one fails, then nam
     chmodSync(binDir, 0o755);
   }
 });
+
+
+test('invalid release use and rollback arguments leave both links and launchctl untouched', async () => {
+  const w = world();
+  const a = await w.build('A');
+  const b = await w.build('B');
+  const selected = w.run('use', a.id);
+  assert.equal(selected.status, 0, selected.stderr);
+  const links = [readlinkSync(w.current), readlinkSync(w.previous)];
+  for (const [args, name] of [
+    [['use', b.id, '--unknown'], /--unknown/],
+    [['use', b.id, '--json'], /--json/],
+    [['use', b.id, 'surplus'], /surplus/],
+    [['rollback', 'surplus'], /surplus/],
+    [['rollback', '--restart', '--json'], /--json/]
+  ]) {
+    const out = w.run(...args);
+    assert.equal(out.status, 64, out.stderr);
+    assert.match(out.stderr, name);
+    assert.equal(out.stdout, '');
+    assert.deepEqual([readlinkSync(w.current), readlinkSync(w.previous)], links);
+    assert.deepEqual(launchctlLines(w), []);
+  }
+});

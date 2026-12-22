@@ -1604,36 +1604,165 @@ function probeCohort(row) {
   return 'unclassified';
 }
 
-function formatFeedbackCohort(label, rows, { warnOnZeroLegacy = true } = {}) {
-  if (!rows.length) {
-    return [`    ${label} (n=0)`];
-  }
+function feedbackQuantiles(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  return {
+    p50: quantile(sorted, 0.5),
+    p75: quantile(sorted, 0.75),
+    p90: quantile(sorted, 0.90),
+    p95: quantile(sorted, 0.95),
+    max: quantile(sorted, 1)
+  };
+}
 
-  const lines = [`    ${label} (n=${rows.length})`];
+function feedbackCohortStats(rows) {
+  const legacy = rows.filter((r) => r.l25_legacy_hit === true).length;
+  const idLiteral = rows.filter((r) => r.l25_id_literal === true).length;
+  const cov = rows.map((r) => Number(r.l25_cov) || 0);
+  const lcp = rows.map((r) => Number(r.l25_lcp) || 0);
+  return {
+    samples: rows.length,
+    l25_cov: feedbackQuantiles(cov),
+    l25_lcp: feedbackQuantiles(lcp),
+    legacy_hits: legacy,
+    id_literal: idLiteral
+  };
+}
+
+function formatFeedbackCohortStats(label, stats, { warnOnZeroLegacy = true } = {}) {
+  if (!stats.samples) return [`    ${label} (n=0)`];
+  const lines = [`    ${label} (n=${stats.samples})`];
   for (const field of ['l25_cov', 'l25_lcp']) {
-    const vals = rows.map((r) => Number(r[field]) || 0).sort((a, b) => a - b);
+    const q = stats[field];
     lines.push(
-      `      ${field}: p50=${quantile(vals, 0.5).toFixed(3)} p75=${quantile(vals, 0.75).toFixed(3)} ` +
-      `p90=${quantile(vals, 0.90).toFixed(3)} p95=${quantile(vals, 0.95).toFixed(3)} ` +
-      `max=${quantile(vals, 1).toFixed(3)}`
+      `      ${field}: p50=${q.p50.toFixed(3)} p75=${q.p75.toFixed(3)} ` +
+      `p90=${q.p90.toFixed(3)} p95=${q.p95.toFixed(3)} max=${q.max.toFixed(3)}`
     );
   }
-
-  const legacy = rows.filter((r) => r.l25_legacy_hit === true).length;
-  const idLit = rows.filter((r) => r.l25_id_literal === true).length;
-  lines.push(`      legacy hits: ${legacy}/${rows.length}`);
-  lines.push(`      id literal: ${idLit}/${rows.length}`);
-
-  // A control cohort SHOULD have no legacy hits — that is what makes it a
-  // floor. Warning there would train the reader to ignore the warning.
-  if (legacy === 0 && warnOnZeroLegacy) {
+  lines.push(`      legacy hits: ${stats.legacy_hits}/${stats.samples}`);
+  lines.push(`      id literal: ${stats.id_literal}/${stats.samples}`);
+  if (stats.legacy_hits === 0 && warnOnZeroLegacy) {
     lines.push('      WARNING: no legacy hits recorded in this cohort — either the v0.12');
     lines.push('               matcher genuinely never fired here, or the probe is dropping');
     lines.push('               signal turns. Seed a memory that appears verbatim in a reply');
     lines.push('               before trusting this distribution.');
   }
-
   return lines;
+}
+
+function feedbackCohort(rows) {
+  return {
+    total: rows.length,
+    non_cjk: feedbackCohortStats(rows.filter((r) => r.has_cjk !== true)),
+    cjk: feedbackCohortStats(rows.filter((r) => r.has_cjk === true))
+  };
+}
+
+export function cmdDiagnoseFeedback(db, { days = 7, json = false } = {}) {
+  const cfg = loadConfig();
+  const decisionCfg = cfg.metrics?.decision_data;
+  const decisionEnabled = decisionCfg?.enabled !== false;
+  const sizeBytes = decisionDataSizeBytes(decisionCfg);
+  let probeSizeBytes = 0;
+  try {
+    probeSizeBytes = statSync(probeFile(cfg?.embedding?.latency_probe)).size;
+  } catch {
+    probeSizeBytes = 0;
+  }
+  const rows = decisionEnabled
+    ? readDecisionProbeRows(decisionCfg)
+    : readMetricsLines(days).filter((r) => r.l25_probe === true);
+  const base = {
+    version: 1,
+    kind: 'feedback',
+    days: Number(days),
+    source: decisionEnabled ? 'decision_stream' : 'metrics_fallback',
+    decision_data_enabled: decisionEnabled,
+    file: decisionEnabled ? 'l25-probe.jsonl' : 'metrics.jsonl',
+    bytes: sizeBytes,
+    probe_bytes: probeSizeBytes
+  };
+  let result;
+  if (!rows.length) {
+    result = {
+      ...base, status: 'no_data', available: false, no_data: true,
+      reason: decisionEnabled ? 'no_probe_samples' : 'no_probe_samples_in_window'
+    };
+  } else {
+    const aligned = [];
+    const random = [];
+    const stale = [];
+    const unclassified = [];
+    const bucket = { aligned, random, stale, unclassified };
+    for (const row of rows) bucket[probeCohort(row)].push(row);
+    result = {
+      ...base, status: 'available', available: true, no_data: false, reason: null,
+      total: rows.length,
+      samples: rows.length,
+      cohorts: {
+        aligned: feedbackCohort(aligned),
+        random: feedbackCohort(random),
+        stale: feedbackCohort(stale),
+        unclassified: feedbackCohort(unclassified)
+      },
+      warnings: random.length ? [] : ['no_random_control']
+    };
+  }
+  const output = json ? `${JSON.stringify(result)}\n` : formatDiagnoseFeedback(result);
+  process.stdout.write(output);
+  return result;
+}
+
+export function formatDiagnoseFeedback(result) {
+  if (result.status === 'no_data') {
+    return (
+      (result.source === 'decision_stream'
+        ? `no L2.5 probe samples in the decision stream (l25-probe.jsonl, ${result.bytes} bytes)\n`
+        : `no L2.5 probe samples in the last ${result.days} days (metrics.jsonl fallback — decision_data disabled)\n`) +
+      `embed latency probe — embed-latency-probe.jsonl (${result.probe_bytes} bytes on disk)\n`
+    );
+  }
+  const { aligned, random, stale, unclassified } = result.cohorts;
+  const lines = [];
+  lines.push(
+    result.source === 'decision_stream'
+      ? `L2.5 probe — decision stream l25-probe.jsonl (${result.bytes} bytes on disk, unbounded — all recorded samples, no day window)`
+      : `L2.5 probe — metrics.jsonl fallback, last ${result.days} days (decision_data.enabled=false; decision file on disk: ${result.bytes} bytes, not used for this report)`
+  );
+  lines.push(`embed latency probe — embed-latency-probe.jsonl (${result.probe_bytes} bytes on disk)`);
+  lines.push(
+    `  samples: ${result.total} total (${aligned.total} turn-aligned, ` +
+    `${random.total} random-control, ${stale.total} stale-injection, ${unclassified.total} unclassified)`
+  );
+  const section = (heading, cohort, opts) => {
+    lines.push('');
+    lines.push(heading);
+    lines.push(...formatFeedbackCohortStats('non-CJK', cohort.non_cjk, opts));
+    lines.push(...formatFeedbackCohortStats('CJK', cohort.cjk, opts));
+  };
+  section('  Turn-aligned (main distribution — memory was retrieved for this turn)', aligned);
+  section(
+    '  Random control (never injected this session, sampled at random against the same reply — THE noise floor)',
+    random,
+    { warnOnZeroLegacy: false }
+  );
+  section(
+    '  Stale injection (injected for an earlier turn this session — still in the model context via additionalContext, so NOT a noise floor)',
+    stale,
+    { warnOnZeroLegacy: false }
+  );
+  if (unclassified.total) {
+    lines.push('');
+    lines.push(`  Unclassified: ${unclassified.total} row(s) carry neither a known control label nor a boolean turn_aligned`);
+    lines.push('                — reported, never silently folded into a cohort they may not belong to.');
+  }
+  if (!random.total) {
+    lines.push('');
+    lines.push('  WARNING: no random-control rows. Without a noise floor the main distribution');
+    lines.push('           cannot be shown to clear anything, which is the question v0.13 exists');
+    lines.push('           to answer. Check feedback.l25_probe.control_sample_size (default 3).');
+  }
+  return `${lines.join('\n')}\n`;
 }
 
 /**
@@ -1757,86 +1886,6 @@ export function summarizeDaemonCost(rows, nowMs, windowDays = 7) {
   };
 }
 
-export function cmdDiagnoseFeedback(db, { days = 7 } = {}) {
-  const cfg = loadConfig();
-  const decisionCfg = cfg.metrics?.decision_data;
-  const decisionEnabled = decisionCfg?.enabled !== false;
-  const sizeBytes = decisionDataSizeBytes(decisionCfg);
-  let probeSizeBytes = 0;
-  try {
-    probeSizeBytes = statSync(probeFile(cfg?.embedding?.latency_probe)).size;
-  } catch {
-    probeSizeBytes = 0;
-  }
-
-  const rows = decisionEnabled
-    ? readDecisionProbeRows(decisionCfg)
-    : readMetricsLines(days).filter((r) => r.l25_probe === true);
-
-  if (!rows.length) {
-    process.stdout.write(
-      decisionEnabled
-        ? `no L2.5 probe samples in the decision stream (l25-probe.jsonl, ${sizeBytes} bytes)\n`
-        : `no L2.5 probe samples in the last ${days} days (metrics.jsonl fallback — decision_data disabled)\n`
-    );
-    process.stdout.write(`embed latency probe — embed-latency-probe.jsonl (${probeSizeBytes} bytes on disk)\n`);
-    return;
-  }
-
-  const aligned = [];
-  const random = [];
-  const stale = [];
-  const unclassified = [];
-  const bucket = { aligned, random, stale, unclassified };
-  for (const row of rows) bucket[probeCohort(row)].push(row);
-
-  const lines = [];
-  lines.push(
-    decisionEnabled
-      ? `L2.5 probe — decision stream l25-probe.jsonl (${sizeBytes} bytes on disk, unbounded — all recorded samples, no day window)`
-      : `L2.5 probe — metrics.jsonl fallback, last ${days} days (decision_data.enabled=false; decision file on disk: ${sizeBytes} bytes, not used for this report)`
-  );
-  lines.push(`embed latency probe — embed-latency-probe.jsonl (${probeSizeBytes} bytes on disk)`);
-  lines.push(
-    `  samples: ${rows.length} total (${aligned.length} turn-aligned, ` +
-    `${random.length} random-control, ${stale.length} stale-injection, ${unclassified.length} unclassified)`
-  );
-
-  const section = (heading, cohortRows, opts) => {
-    lines.push('');
-    lines.push(heading);
-    lines.push(...formatFeedbackCohort('non-CJK', cohortRows.filter((r) => r.has_cjk !== true), opts));
-    lines.push(...formatFeedbackCohort('CJK', cohortRows.filter((r) => r.has_cjk === true), opts));
-  };
-
-  section('  Turn-aligned (main distribution — memory was retrieved for this turn)', aligned);
-  section(
-    '  Random control (never injected this session, sampled at random against the same reply — THE noise floor)',
-    random,
-    { warnOnZeroLegacy: false }
-  );
-  section(
-    '  Stale injection (injected for an earlier turn this session — still in the model context via additionalContext, so NOT a noise floor)',
-    stale,
-    { warnOnZeroLegacy: false }
-  );
-
-  if (unclassified.length) {
-    lines.push('');
-    lines.push(`  Unclassified: ${unclassified.length} row(s) carry neither a known control label nor a boolean turn_aligned`);
-    lines.push('                — reported, never silently folded into a cohort they may not belong to.');
-  }
-
-  if (!random.length) {
-    lines.push('');
-    lines.push('  WARNING: no random-control rows. Without a noise floor the main distribution');
-    lines.push('           cannot be shown to clear anything, which is the question v0.13 exists');
-    lines.push('           to answer. Check feedback.l25_probe.control_sample_size (default 3).');
-  }
-
-  process.stdout.write(`${lines.join('\n')}\n`);
-}
-
 /**
  * v0.14 W4 read side: what the daemon spent in the trailing window.
  *
@@ -1853,16 +1902,16 @@ export function cmdDiagnoseFeedback(db, { days = 7 } = {}) {
  * spend". Lines that fail to JSON.parse are counted and reported, not
  * silently dropped.
  */
-export function cmdDiagnoseCost(db, { days = 7 } = {}) {
+export function cmdDiagnoseCost(db, { days = 7, json = false } = {}) {
   const file = daemonCostFile();
+  const base = { version: 1, kind: 'cost', days: Number(days), file };
   let raw;
   try {
     raw = readFileSync(file, 'utf8');
-  } catch {
-    process.stdout.write(`no daemon-cost data yet (${file} not found)\n`);
-    return;
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+    return finishCost({ ...base, status: 'no_data', available: false, no_data: true, reason: 'missing_file' }, json);
   }
-
   const rows = [];
   let unparseable = 0;
   for (const line of raw.split('\n')) {
@@ -1873,43 +1922,45 @@ export function cmdDiagnoseCost(db, { days = 7 } = {}) {
       unparseable += 1;
     }
   }
-  const unparseableNote = unparseable ? ` (${unparseable} unparseable line(s) skipped)` : '';
-
   if (!rows.length) {
-    process.stdout.write(`no daemon-cost data yet (${file} has no parseable rows${unparseableNote})\n`);
-    return;
+    return finishCost({
+      ...base, status: 'no_data', available: false, no_data: true, reason: 'no_parseable_rows',
+      unparseable_lines: unparseable, rows_on_disk: 0
+    }, json);
   }
-
   const summary = summarizeDaemonCost(rows, Date.now(), days);
-
   if (summary.calls === 0) {
-    process.stdout.write(
-      `no daemon calls in the trailing ${summary.window_days}d (${rows.length} row(s) on disk, all outside the window)${unparseableNote}\n`
-    );
-    return;
+    return finishCost({
+      ...base, status: 'no_data', available: false, no_data: true, reason: 'outside_window',
+      unparseable_lines: unparseable, rows_on_disk: rows.length, window_days: summary.window_days
+    }, json);
   }
+  return finishCost({
+    ...base, status: 'available', available: true, no_data: false,
+    unparseable_lines: unparseable, rows_on_disk: rows.length, ...summary
+  }, json);
+}
 
+function finishCost(result, json) {
+  process.stdout.write(json ? `${JSON.stringify(result)}\n` : formatDiagnoseCost(result));
+  return result;
+}
+
+export function formatDiagnoseCost(result) {
+  if (result.status === 'no_data') {
+    const note = result.unparseable_lines ? ` (${result.unparseable_lines} unparseable line(s) skipped)` : '';
+    if (result.reason === 'missing_file') return `no daemon-cost data yet (${result.file} not found)\n`;
+    if (result.reason === 'no_parseable_rows') return `no daemon-cost data yet (${result.file} has no parseable rows${note})\n`;
+    return `no daemon calls in the trailing ${result.window_days}d (${result.rows_on_disk} row(s) on disk, all outside the window)${note}\n`;
+  }
+  const unparseableNote = result.unparseable_lines ? ` (${result.unparseable_lines} unparseable line(s) skipped)` : '';
   const lines = [];
-  lines.push(`Daemon cost — trailing ${summary.window_days}d${unparseableNote}`);
-  lines.push(`  calls: ${summary.calls} (${summary.unmeasured_calls} unmeasured)`);
-  lines.push(`  failed_calls: ${summary.failed_calls} (timed out or non-zero exit)`);
-  lines.push(
-    `  by task: ${Object.entries(summary.calls_by_task).map(([task, n]) => `${task}=${n}`).join(', ')}`
-  );
-  lines.push(
-    `  wall_clock_ms: p50=${summary.wall_clock_ms.p50 ?? 'n/a'} p95=${summary.wall_clock_ms.p95 ?? 'n/a'} max=${summary.wall_clock_ms.max ?? 'n/a'}`
-  );
-  // Each of the three usage fields is independently nullable (extractUsage
-  // nulls them one at a time), so each gets its own null check rather than
-  // gating all three off input_tokens — a JSON envelope with usage but no
-  // total_cost_usd, or cost but no usage, must print its measured value(s)
-  // and "not measured" for the rest, never crash and never discard a number.
-  lines.push(
-    `  tokens: input=${summary.input_tokens ?? 'not measured'} output=${summary.output_tokens ?? 'not measured'}`
-  );
-  lines.push(
-    `  total_cost_usd: ${summary.total_cost_usd == null ? 'not measured' : `$${summary.total_cost_usd.toFixed(4)}`}`
-  );
-
-  process.stdout.write(`${lines.join('\n')}\n`);
+  lines.push(`Daemon cost — trailing ${result.window_days}d${unparseableNote}`);
+  lines.push(`  calls: ${result.calls} (${result.unmeasured_calls} unmeasured)`);
+  lines.push(`  failed_calls: ${result.failed_calls} (timed out or non-zero exit)`);
+  lines.push(`  by task: ${Object.entries(result.calls_by_task).map(([task, n]) => `${task}=${n}`).join(', ')}`);
+  lines.push(`  wall_clock_ms: p50=${result.wall_clock_ms.p50 ?? 'n/a'} p95=${result.wall_clock_ms.p95 ?? 'n/a'} max=${result.wall_clock_ms.max ?? 'n/a'}`);
+  lines.push(`  tokens: input=${result.input_tokens ?? 'not measured'} output=${result.output_tokens ?? 'not measured'}`);
+  lines.push(`  total_cost_usd: ${result.total_cost_usd == null ? 'not measured' : `$${result.total_cost_usd.toFixed(4)}`}`);
+  return `${lines.join('\n')}\n`;
 }

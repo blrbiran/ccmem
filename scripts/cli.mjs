@@ -53,6 +53,7 @@ delete process.env.CCMEM_INVOKED_ROOT;
 const [verb, ...rawArgs] = process.argv.slice(2);
 const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs;
 // Retrieval's provider lookup can open a second, writable SQLite connection.
+const fileDiagnose = args.some((arg) => /^--(?:feedback|cost)(?:=|$)/.test(arg));
 const separateMigrationReadout = ['--retrieval', '--feedback', '--cost'].find((flag) => args.includes(flag));
 const REPAIR_USAGE = 'ccmem admin repair-legacy-schema --table <memory_feedback|tasks> [--table <other>] [--dry-run | --apply --confirm <plan-id>] [--json]';
 
@@ -112,7 +113,7 @@ function printHelp() {
     '  forget <id>             archive a memory: never retrieved or injected again; audited\n' +
     '  revert <id>             undo a current weekly synthesis merge and restore its source memories\n' +
     '  pin <id> [--remove]     pin a memory so decay never takes it\n' +
-    '  export --json [--scope global|project]\n' +
+    '  export --json [--scope all|global|project]\n' +
     '  export --json --current-for-run   current project and global memories as of one read\n' +
     '  eval replay --bundle <synthetic-json> --json   isolated, offline lexical replay\n' +
     '  eval build|replay|judge|report --name <bundle> ...   private corpus (scripts/analysis/eval-corpus.mjs)\n' +
@@ -1922,14 +1923,14 @@ try {
     process.stderr.write('ccmem: run `ccmem admin diagnose --migrations` and '
       + '`ccmem admin diagnose ' + separateMigrationReadout + '` separately\n');
     process.exitCode = 64;
-  } else if (verb === 'admin' && args[0] === 'diagnose' && (args.includes('--feedback') || args.includes('--cost'))) {
+  } else if (verb === 'admin' && args[0] === 'diagnose' && fileDiagnose) {
     const { values } = parseIntent('diagnose', args.slice(1), {
       feedback: { type: 'boolean' }, cost: { type: 'boolean' }, json: { type: 'boolean' }, days: { type: 'string' }
     });
     if (values.feedback && values.cost) throw new CliUsageError('diagnose --feedback and --cost must be run separately');
     const days = values.days === undefined ? 7 : parseInteger(values.days, '--days', 1);
     const report = values.feedback ? cmdDiagnoseFeedback : cmdDiagnoseCost;
-    report(getDb(), { days });
+    report(getExistingReadDb(), { days, json: values.json });
   } else if (verb === 'admin' && args[0] === 'diagnose') {
     const migrations = args.includes('--migrations');
     if (migrations) {
@@ -2533,22 +2534,23 @@ try {
     }
   }
 } catch (error) {
-  if (error instanceof CliUsageError || error instanceof ImportDocumentError) {
-    process.stderr.write(`ccmem: ${error.message}\n`);
-    if (verb === 'admin' && args[0] === 'release') process.stderr.write(`usage: ${RELEASE_USAGE}\n`);
-    process.exitCode = 64;
+  const message = error?.message ?? String(error);
+  const usage = error instanceof CliUsageError || error instanceof ImportDocumentError;
+  const release = verb === 'admin' && args[0] === 'release';
+  const diagnose = verb === 'admin' && args[0] === 'diagnose' && fileDiagnose;
+  const json = ((release && ['list', 'show', 'status'].includes(args[1])) || diagnose)
+    && args.includes('--json');
+  if (json) {
+    process.stdout.write(`${JSON.stringify({ status: usage ? 'invalid_arguments' : 'failed', error: message })}\n`);
   } else {
-    // #525: an unexpected error printed a bare Node stack trace. Say what failed and where to look; the stack only on
-    // request (CCMEM_DEBUG=1).
-    const message = error?.message ?? String(error);
     process.stderr.write(`ccmem: ${message}\n`);
-    // A config error names the file and the fault, and diagnose reads the same config, so it would only repeat it.
-    if (!(error instanceof ConfigError)) {
+    if (usage && release) process.stderr.write(`usage: ${RELEASE_USAGE}\n`);
+    if (!usage && !(error instanceof ConfigError)) {
       process.stderr.write('ccmem: run `ccmem admin diagnose` to check the database, the daemon and the installs (CCMEM_DEBUG=1 shows the stack)\n');
     }
-    if (process.env.CCMEM_DEBUG === '1' && error?.stack) process.stderr.write(`${error.stack}\n`);
-    process.exitCode = 1;
+    if (!usage && process.env.CCMEM_DEBUG === '1' && error?.stack) process.stderr.write(`${error.stack}\n`);
   }
+  process.exitCode = usage ? 64 : 1;
 } finally {
   closeDb();
 }

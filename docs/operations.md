@@ -25,11 +25,18 @@ how to say the new memory supersedes it.
 ### List memories
 
 ```bash
-ccmem list
-ccmem list "deploy" --score --limit 10
+ccmem list                              # global plus current project (default scope)
+ccmem list --scope all                  # every project
+ccmem list "deploy" --score --limit 10  # queries support project scope only
+ccmem list --offset 20 --limit 10       # ordinary list pagination in text and JSON
+ccmem list --json --scope global
 ccmem list --quarantined
 ccmem show 12
 ```
+
+`list` and `list --json` share the same default visibility and explicit `--scope project|global|all`. `--quarantined`
+and `--never-injected` remain cross-project diagnostics; they reject explicit `--scope` or `--offset`. Invalid
+numbers, missing option values, unknown options and incompatible query scopes exit 64 before the store is opened.
 
 ### Change mode
 
@@ -51,6 +58,12 @@ ccmem admin diagnose
 
 `admin diagnose` reports daemon liveness and database health. If the daemon is unavailable, inspect `ccmem admin daemon status` and `ccmem admin diagnose`; diagnose reports detected launchd or startup problems. The daemon stderr log is `daemon.err.log` under the data root (`$CCMEM_DATA_ROOT`, default `~/.claude/ccmem/`). If a restart is appropriate, run `ccmem admin daemon restart`. `diagnose --migrations` shows schema history and exits nonzero for unhealthy FTS triggers. Run `ccmem admin diagnose --migrations` and `ccmem admin diagnose --retrieval` separately: the read-only migration check cannot be combined with retrieval diagnostics. For known legacy triggers or missing canonical triggers, stop the daemon and run `ccmem admin migrate`; it backs up the database and repairs those cases transactionally. An unrecognized trigger using a canonical name needs separate investigation.
 
+`ccmem admin diagnose --feedback --json` and `ccmem admin diagnose --cost --json` return one JSON object computed from
+the same result as their text reports. Populated results have `status: "available"` (`available: true`); missing files or
+windows report `status: "no_data"` (`available: false`, `no_data: true`) with a `reason` instead of a table of zeros.
+Invalid `--days` values and unknown options exit 64 before touching files or a store; errors under `--json` are emitted
+as a JSON error object on stdout without prose.
+
 ### Promote or review memories
 
 ```bash
@@ -68,15 +81,22 @@ ccmem revert 42                 # undo a current weekly synthesis merge
 ### Export, import and audit
 
 ```bash
-ccmem export --json --scope global > memories.json
+ccmem export --json --scope global > memories.json   # --scope all|global|project; omitted means all
 ccmem import memories.json          # skips rows already present (same scope, same text up to case/whitespace); counts near-duplicates
-ccmem audit show 42                 # one audit row
+ccmem audit show 42                 # one positive safe-integer audit row
+ccmem audit show 42 --json          # same JSON row
 ccmem admin alias old-key new-key   # move every memory between project keys; type ALIAS to confirm
 ccmem list "retrieval" --json       # the rows export writes, with a fused score, for a program
 ccmem show 42 --json
 ```
 
 See [JSON output and Orca integration](integration.md) for the machine-readable row format.
+
+`export --scope` requires `all`, `global` or `project`; an invalid or missing value exits 64 before opening the store.
+`import` validates a `0.6` or `0.7` export and its row shapes before opening the target store; structural errors exit 64
+with no writes, an empty `memories` array is a successful no-op, and row-level save rejections are counted while valid
+rows are retained. Empty content (after Unicode trimming) is refused for saves and shared writes. `audit show` accepts one
+positive safe-integer ID (optional `--json`); an unknown ID exits nonzero with a named message.
 
 `ccmem export --json --current-for-run` reads current-project and global memories from an existing store at one read instant. It excludes expired memories even before background cleanup runs, and uses the distinct `orca-run-memory-v1` response. It never creates or migrates a store, but SQLite itself may maintain WAL coordination files. Keep ordinary `export --json --scope …` for the legacy export/import format.
 
@@ -247,11 +267,19 @@ installed stay that way, and the first failing install stops the rest and names 
 switch print `run: ccmem install` for those places. To run a fixed snapshot instead:
 
 ```bash
-ccmem admin release build --label <name>     # snapshot into <data root>/releases/<id>
-ccmem admin release use <id> [--restart]     # move current to it; previous keeps the old target
-ccmem admin release rollback [--restart]     # swap current and previous (a second rollback returns)
+ccmem admin release build [--label <name>]   # text-only; snapshot into <data root>/releases/<id>
+ccmem admin release list [--json]
+ccmem admin release show <id> [--verify] [--json]
+ccmem admin release use <id> [--restart]     # text-only; move current to it; previous keeps the old target
+ccmem admin release rollback [--restart]     # text-only; swap current and previous (a second rollback returns)
 ccmem admin release status [--json]          # current/previous, how each install routes, what the daemon loaded
 ```
+
+Each release verb parses its exact arguments before building or switching anything; unknown flags, missing values,
+extra positionals and `--json` on `build`/`use`/`rollback` exit 64 with no release directory or link change. `list`,
+`show` and `status` keep JSON success output and return JSON error objects on stdout for invalid input or load failures.
+`show <id> --verify --json` with file mismatches prints its normal verification report on stdout and exits 1; only an
+input or load failure uses the error object.
 
 A switch renames one link; no install file changes. New hook and CLI processes use the new tree at once; long-running
 agent sessions keep their loaded extension until they restart. Without `--restart` the daemon notices the switch and

@@ -1485,6 +1485,7 @@ const INSTANT = 60 * 60 * 1000;
 function insertCronTask(db, {
   now,
   type = 'summarize_pending',
+  payload = '{}',
   startedAt = now,
   finishedAt = startedAt,
   status = 'failed',
@@ -1494,8 +1495,8 @@ function insertCronTask(db, {
 }) {
   return db.prepare(
     `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, error_excerpt, reclaimed_ms)
-     VALUES (?, '{}', ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(type, startedAt, startedAt, startedAt, finishedAt, status, attempts, error, reclaimedMs);
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(type, payload, startedAt, startedAt, startedAt, finishedAt, status, attempts, error, reclaimedMs);
 }
 
 test('cron issues name a reclaimed latest task instead of failed and preserve recent real failures', async () => {
@@ -1596,6 +1597,126 @@ test('cron recent failures share the task classification for chunk retry, gap, d
   } finally {
     db.close();
   }
+});
+
+test('cron lease-backed reclamation derives its classification from the matching lease task row', async () => {
+  const db = openDb();
+  const now = Date.now();
+  resetCronTables(db);
+  const leaseKey = '2026-W52';
+  db.prepare(
+    `INSERT INTO task_runs (type, date_key, started_at, completed_at, status, ran_by)
+     VALUES ('weekly_synthesis', ?, ?, ?, 'failed', 'daemon')`
+  ).run(leaseKey, now - 2 * INSTANT, now - INSTANT);
+  insertCronTask(db, {
+    now,
+    type: 'weekly_synthesis',
+    payload: JSON.stringify({ lease_key: leaseKey }),
+    startedAt: now - 2 * INSTANT,
+    finishedAt: now - INSTANT,
+    status: 'failed',
+    error: 'daemon exited while this task was running'
+  });
+  // A newer task for another lease must not answer for the failed lease.
+  insertCronTask(db, {
+    now,
+    type: 'weekly_synthesis',
+    payload: JSON.stringify({ lease_key: '2026-W51' }),
+    startedAt: now - 30 * 60 * 1000,
+    finishedAt: now - 20 * 60 * 1000,
+    status: 'success'
+  });
+
+  try {
+    const result = await cmdAdminCron(db, { verb: 'list', issues: true });
+    const issues = result.issues.filter((issue) => issue.type === 'weekly_synthesis');
+    assert.ok(issues.some((issue) => issue.kind === 'reclaimed' && issue.date_key === leaseKey));
+    assert.equal(issues.find((issue) => issue.kind === 'reclaimed_24h')?.reclaimed, 1);
+    assert.deepEqual(issues.filter((issue) => issue.kind === 'failed' || issue.kind === 'failed_24h'), []);
+  } finally {
+    db.close();
+  }
+});
+
+test('cron lease-backed real failure still reports failed', async () => {
+  const db = openDb();
+  const now = Date.now();
+  resetCronTables(db);
+  const leaseKey = '2026-W52';
+  db.prepare(
+    `INSERT INTO task_runs (type, date_key, started_at, completed_at, status, ran_by)
+     VALUES ('weekly_synthesis', ?, ?, ?, 'failed', 'daemon')`
+  ).run(leaseKey, now - 2 * INSTANT, now - INSTANT);
+  insertCronTask(db, {
+    now,
+    type: 'weekly_synthesis',
+    payload: JSON.stringify({ lease_key: leaseKey }),
+    startedAt: now - 2 * INSTANT,
+    finishedAt: now - INSTANT,
+    status: 'failed',
+    attempts: 3,
+    error: 'provider exit 9'
+  });
+
+  try {
+    const result = await cmdAdminCron(db, { verb: 'list', issues: true });
+    const issues = result.issues.filter((issue) => issue.type === 'weekly_synthesis');
+    assert.ok(issues.some((issue) => issue.kind === 'failed' && issue.date_key === leaseKey));
+    assert.equal(issues.find((issue) => issue.kind === 'failed_24h')?.last_error, 'provider exit 9');
+    assert.deepEqual(issues.filter((issue) => issue.kind === 'reclaimed' || issue.kind === 'reclaimed_24h'), []);
+  } finally {
+    db.close();
+  }
+});
+
+test('cron latest issues use shared outcomes for native and legacy chunk forms', async () => {
+  const db = openDb();
+  const now = Date.now();
+  const legacy = (reason) => `skipped: ${reason} (this tasks.status CHECK cannot store 'skipped')`;
+  const failureScenarios = [
+    ['native retry', 'skipped', 'skipped: chunk_retry: exit 9'],
+    ['legacy retry', 'failed', legacy('chunk_retry: exit 9')],
+    ['native gap', 'skipped', 'skipped: chunk_failed: exhausted'],
+    ['legacy gap', 'failed', legacy('chunk_failed: exhausted')]
+  ];
+  const nonFailureScenarios = [
+    ['native deferred', 'skipped', 'skipped: deferred:short_chunk'],
+    ['legacy deferred', 'failed', legacy('deferred:short_chunk')],
+    ['native skip', 'skipped', 'skipped: no-transcript'],
+    ['legacy skip', 'failed', legacy('no-transcript')]
+  ];
+  try {
+    for (const [label, status, error] of failureScenarios) {
+      resetCronTables(db);
+      insertCronTask(db, { now, status, error });
+      const result = await cmdAdminCron(db, { verb: 'list', issues: true });
+      const issues = result.issues.filter((issue) => issue.type === 'summarize_pending');
+      assert.ok(issues.some((issue) => issue.kind === 'failed'), `${label}: latest failure issue`);
+      assert.equal(issues.find((issue) => issue.kind === 'failed_24h')?.failed, 1, `${label}: recent failure`);
+    }
+    for (const [label, status, error] of nonFailureScenarios) {
+      resetCronTables(db);
+      insertCronTask(db, { now, status, error });
+      const result = await cmdAdminCron(db, { verb: 'list', issues: true });
+      const issues = result.issues.filter((issue) => issue.type === 'summarize_pending');
+      assert.deepEqual(issues.filter((issue) => issue.kind === 'failed' || issue.kind === 'failed_24h'), [], label);
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test('cli admin cron list --issues reports a native skipped chunk retry latest task as failed', () => {
+  const db = openDb();
+  const now = Date.now();
+  resetCronTables(db);
+  insertCronTask(db, { now, status: 'skipped', error: 'skipped: chunk_failed: exhausted' });
+  db.close();
+
+  const output = execFileSync(NODE, [CLI, 'admin', '--', 'cron', 'list', '--issues'], { cwd: REPO_ROOT, env, encoding: 'utf8' });
+  assert.match(output, /^failed summarize_pending last=\d{4}-\d{2}-\d{2} by=daemon$/m);
+  assert.match(output, /^failed_24h summarize_pending count=1 last=\S+ error=skipped: chunk_failed: exhausted$/m);
+  assert.doesNotMatch(output, /^reclaimed/m);
 });
 
 test('cli admin cron list --issues prints reclaim issues under their own names', () => {

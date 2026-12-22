@@ -60,8 +60,9 @@ export function isTaskFailureRow(row) {
   return isTaskFailureOutcome(classifyTaskRow(row));
 }
 
-// BLOB slices keep prefix tests case-sensitive and include embedded NULs; the type guard keeps NULL out.
+// BLOB slices keep prefix tests case-sensitive and include embedded NULs; the type/length guards keep NULL and empty out.
 const blobStartsWith = (expression, value) => `(typeof(${expression}) = 'text'
+  AND length(CAST(${expression} AS BLOB)) >= ${bytes(value)}
   AND substr(CAST(${expression} AS BLOB), 1, ${bytes(value)}) = CAST(${sqlText(value)} AS BLOB))`;
 
 const nativeSkippedStartsWith = (text) => `(status = 'skipped' AND ${blobStartsWith('error_excerpt', `${SKIP_PREFIX}${text}`)})`;

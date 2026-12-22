@@ -34,7 +34,14 @@ const CASES = [
   { label: 'legacy skip near-match', row: { status: 'failed', error_excerpt: legacy('no-transcript').replace('CHECK', 'check'), reclaimed_ms: null }, outcome: TASK_OUTCOME.FAILURE, failure: true },
   { label: 'legacy skip empty reason', row: { status: 'failed', error_excerpt: legacy(''), reclaimed_ms: null }, outcome: TASK_OUTCOME.FAILURE, failure: true },
   { label: 'native ordinary skip', row: { status: 'skipped', error_excerpt: 'skipped: no-transcript' }, outcome: TASK_OUTCOME.SKIP, failure: false },
+  { label: 'native skipped empty excerpt', row: { status: 'skipped', error_excerpt: '' }, outcome: TASK_OUTCOME.SKIP, failure: false },
+  { label: 'native skipped null excerpt', row: { status: 'skipped', error_excerpt: null }, outcome: TASK_OUTCOME.SKIP, failure: false },
+  { label: 'native skipped missing prefix space', row: { status: 'skipped', error_excerpt: 'skipped:' }, outcome: TASK_OUTCOME.SKIP, failure: false },
+  { label: 'native skipped empty reason', row: { status: 'skipped', error_excerpt: 'skipped: ' }, outcome: TASK_OUTCOME.SKIP, failure: false },
+  { label: 'native uppercase chunk reason stays skip', row: { status: 'skipped', error_excerpt: 'skipped: CHUNK_RETRY: exit' }, outcome: TASK_OUTCOME.SKIP, failure: false },
   { label: 'legacy ordinary skip', row: { status: 'failed', error_excerpt: legacy('no-transcript') }, outcome: TASK_OUTCOME.SKIP, failure: false },
+  { label: 'failed empty excerpt', row: { status: 'failed', error_excerpt: '' }, outcome: TASK_OUTCOME.FAILURE, failure: true },
+  { label: 'failed unprefixed chunk reason', row: { status: 'failed', error_excerpt: 'skipped: chunk_retry: exit 9' }, outcome: TASK_OUTCOME.FAILURE, failure: true },
   { label: 'native chunk retry', row: { status: 'skipped', error_excerpt: 'skipped: chunk_retry: exit 1' }, outcome: TASK_OUTCOME.CHUNK_RETRY, failure: true },
   { label: 'legacy chunk retry', row: { status: 'failed', error_excerpt: legacy('chunk_retry: exit 1') }, outcome: TASK_OUTCOME.CHUNK_RETRY, failure: true },
   { label: 'native observation gap', row: { status: 'skipped', error_excerpt: 'skipped: chunk_failed: exhausted' }, outcome: TASK_OUTCOME.OBSERVATION_GAP, failure: true },
@@ -45,7 +52,9 @@ const CASES = [
   { label: 'completed', row: { status: 'completed', error_excerpt: null }, outcome: TASK_OUTCOME.SUCCESS, failure: false },
   { label: 'queued', row: { status: 'queued', error_excerpt: null }, outcome: TASK_OUTCOME.OTHER, failure: false },
   { label: 'running', row: { status: 'running', error_excerpt: null }, outcome: TASK_OUTCOME.OTHER, failure: false },
-  { label: 'superseded', row: { status: 'superseded', error_excerpt: null }, outcome: TASK_OUTCOME.OTHER, failure: false }
+  { label: 'superseded', row: { status: 'superseded', error_excerpt: null }, outcome: TASK_OUTCOME.OTHER, failure: false },
+  { label: 'unknown status', row: { status: 'weird', error_excerpt: null }, outcome: TASK_OUTCOME.OTHER, failure: false },
+  { label: 'empty status', row: { status: '', error_excerpt: null }, outcome: TASK_OUTCOME.OTHER, failure: false }
 ];
 
 test('the pure classifier uses DB fields and gives native and legacy forms the same class', () => {

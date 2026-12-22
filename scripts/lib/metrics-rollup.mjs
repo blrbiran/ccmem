@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getDataRoot } from './db.mjs';
-import { LEGACY_SKIP_SQL } from './task-runs.mjs';
+import { DEFERRED_SQL, RECLAIMED_SQL, SKIP_SQL, TASK_FAILURE_SQL } from './task-failure-classification.mjs';
 import { loadConfig } from './config.mjs';
 import { countNeverInjected, parseInjectionScores } from './recent-injections.mjs';
 import { writeAudit } from './audit.mjs';
@@ -86,15 +86,18 @@ function aggregateHookLatencies(startMs, endMs) {
 
 // This rollup uses settled generative task rows as a proxy for calls. Embedding,
 // probes, and heuristic maintenance have their own metrics and audit actions.
-const LLM_TASK = `type IN ('summarize_pending', 'weekly_synthesis', 'monthly_meta_synthesis',
-  'security_audit', 'contradiction_audit') AND status NOT IN ('skipped', 'superseded')
-  AND NOT (status = 'failed' AND ${LEGACY_SKIP_SQL})`;
+// Skips and deferred work are not calls; reused/reclaimed rows remain attempts, and
+// chunk retries/gaps are real failed attempts under the shared classification.
+const LLM_CALL_TASK = `type IN ('summarize_pending', 'weekly_synthesis', 'monthly_meta_synthesis',
+  'security_audit', 'contradiction_audit')
+  AND status NOT IN ('queued', 'running', 'superseded')
+  AND NOT ${SKIP_SQL} AND NOT ${DEFERRED_SQL}`;
 
 function detectLLMDeadLetters(db, startMs, endMs) {
   const rows = db.prepare(
     `SELECT type, COUNT(*) AS n
      FROM tasks
-     WHERE ${LLM_TASK} AND status = 'failed'
+     WHERE ${LLM_CALL_TASK} AND ${TASK_FAILURE_SQL}
        AND attempts >= 3
        AND finished_at >= ?
        AND finished_at < ?
@@ -158,13 +161,12 @@ export function writeMetricsDailyRollup(db) {
   const retrievalStats = aggregateRetrievalPaths(dayStartMs, dayEndMs);
   const llm = db.prepare(
     `SELECT COUNT(*) AS calls,
-            COUNT(*) FILTER (WHERE status = 'failed') AS failures,
+            COUNT(*) FILTER (WHERE ${TASK_FAILURE_SQL}) AS failures,
             COALESCE(SUM(CASE
-              WHEN reclaimed_ms IS NULL AND error_excerpt IS NOT 'daemon exited while this task was running'
-              THEN finished_at - started_at
+              WHEN NOT ${RECLAIMED_SQL} THEN finished_at - started_at
             END), 0) AS duration
      FROM tasks
-     WHERE ${LLM_TASK} AND finished_at >= ? AND finished_at < ?`
+     WHERE ${LLM_CALL_TASK} AND finished_at >= ? AND finished_at < ?`
   ).get(dayStartMs, dayEndMs);
   const llmDeadLetters = detectLLMDeadLetters(db, dayStartMs, dayEndMs);
 

@@ -1549,6 +1549,14 @@ try {
       process.stdout.write(
         `ccmem: memory extraction last_success=${lastSuccess} skipped_24h=${extraction.skipped_24h} failed_24h=${extraction.failed_24h} timeouts_24h=${extraction.timeouts_24h ?? 'unavailable'} last_error=${extraction.last_error ?? 'none'}\n`
       );
+      const recoveryCounts = [
+        ['reclaimed_24h', extraction.reclaimed_24h],
+        ['chunk_retry_24h', extraction.chunk_retry_24h],
+        ['observation_gap_24h', extraction.observation_gap_24h]
+      ].filter(([, count]) => count > 0);
+      if (recoveryCounts.length) {
+        process.stdout.write(`ccmem: memory extraction recovery ${recoveryCounts.map(([name, count]) => `${name}=${count}`).join(' ')}\n`);
+      }
       {
         const at = extraction.newest_memory_at;
         let newest = 'never';
@@ -1739,10 +1747,14 @@ try {
         for (const issue of result.issues) {
           if (issue.kind === 'failed') {
             process.stdout.write(`failed ${issue.type} last=${issue.date_key} by=${issue.ran_by}\n`);
+          } else if (issue.kind === 'reclaimed') {
+            process.stdout.write(`reclaimed ${issue.type} last=${issue.date_key} by=${issue.ran_by}\n`);
           } else if (issue.kind === 'zombie') {
             process.stdout.write(`zombie ${issue.type} last=${issue.date_key} age_ms=${issue.age_ms}\n`);
           } else if (issue.kind === 'failed_24h') {
             process.stdout.write(`failed_24h ${issue.type} count=${issue.failed} last=${new Date(issue.last_at).toISOString()} error=${String(issue.last_error ?? 'unknown').replace(/\s+/g, ' ').slice(0, 160)}\n`);
+          } else if (issue.kind === 'reclaimed_24h') {
+            process.stdout.write(`reclaimed_24h ${issue.type} count=${issue.reclaimed} last=${new Date(issue.last_at).toISOString()}\n`);
           } else if (issue.kind === 'overdue') {
             process.stdout.write(`overdue ${issue.type} queued=${issue.queued} oldest_ms=${issue.oldest_age_ms}\n`);
           }

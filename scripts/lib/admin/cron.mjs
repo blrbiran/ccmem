@@ -2,7 +2,8 @@ import { ensureSummarizeQueued } from '../../daemon/tasks/summarize-queue.mjs';
 import { isDaemonAlive } from '../../daemon/lock.mjs';
 import { dayKey, weeklyLeaseKey } from '../../daemon/loop.mjs';
 import { loadConfig } from '../config.mjs';
-import { LEGACY_SKIP_SQL, RAN_BY, tryClaimLease } from '../task-runs.mjs';
+import { TASK_OUTCOME, classifyTaskRow, isTaskFailureOutcome, RECLAIMED_SQL, TASK_FAILURE_SQL } from '../task-failure-classification.mjs';
+import { RAN_BY, tryClaimLease } from '../task-runs.mjs';
 import { touchWakeFile } from '../../daemon/wake.mjs';
 
 const TRACKED_TYPES = [
@@ -48,7 +49,7 @@ function loadLatestTaskRows(db) {
   // Only a row that started is a run: a queued task is the queued count's business,
   // not a last result (the shape `last=none` still means "nothing has run yet").
   const rows = db.prepare(
-    `SELECT id, type, started_at, finished_at, status, duration_ms
+    `SELECT id, type, started_at, finished_at, status, duration_ms, error_excerpt, reclaimed_ms
      FROM tasks
      WHERE started_at IS NOT NULL
      ORDER BY type ASC, started_at DESC, id DESC`
@@ -63,7 +64,8 @@ function loadLatestTaskRows(db) {
       completed_at: row.finished_at,
       status: normalizeTaskStatus(row.status),
       ran_by: RAN_BY.DAEMON,
-      duration_ms: row.duration_ms
+      duration_ms: row.duration_ms,
+      outcome: classifyTaskRow(row)
     });
   }
   return latestByType;
@@ -186,6 +188,12 @@ function loadLatestRuns(db) {
   return latestByType;
 }
 
+function publicRun(row) {
+  if (!row) return null;
+  const { outcome, ...rest } = row;
+  return rest;
+}
+
 function listCronState(db) {
   const queuedByType = loadQueuedStats(db);
   const latestByType = loadLatestRuns(db);
@@ -195,7 +203,7 @@ function listCronState(db) {
     items: TRACKED_TYPES.map((type) => ({
       type,
       queued: queuedByType.get(type)?.queued ?? 0,
-      last_run: latestByType.get(type) ?? null
+      last_run: publicRun(latestByType.get(type))
     }))
   };
 }
@@ -209,17 +217,32 @@ function loadRecentFailures(db, now) {
   const rows = db.prepare(
     `SELECT type, count(*) AS failed, max(finished_at) AS last_at
      FROM tasks
-     WHERE status = 'failed' AND NOT ${LEGACY_SKIP_SQL} AND finished_at >= ?
+     WHERE ${TASK_FAILURE_SQL} AND finished_at >= ?
      GROUP BY type`
   ).all(now - FAILED_WINDOW_MS);
   const byType = new Map();
   for (const row of rows) {
     const last = db.prepare(
-      `SELECT error_excerpt FROM tasks WHERE type = ? AND status = 'failed' AND NOT ${LEGACY_SKIP_SQL} AND finished_at = ? ORDER BY id DESC LIMIT 1`
+      `SELECT error_excerpt FROM tasks
+       WHERE type = ? AND ${TASK_FAILURE_SQL} AND finished_at = ?
+       ORDER BY id DESC LIMIT 1`
     ).get(row.type, row.last_at);
     byType.set(row.type, { failed: Number(row.failed), last_at: Number(row.last_at), last_error: last?.error_excerpt ?? null });
   }
   return byType;
+}
+
+function loadRecentReclaims(db, now) {
+  const rows = db.prepare(
+    `SELECT type, count(*) AS reclaimed, max(finished_at) AS last_at
+     FROM tasks
+     WHERE ${RECLAIMED_SQL} AND finished_at >= ?
+     GROUP BY type`
+  ).all(now - FAILED_WINDOW_MS);
+  return new Map(rows.map((row) => [row.type, {
+    reclaimed: Number(row.reclaimed),
+    last_at: Number(row.last_at)
+  }]));
 }
 
 function listCronIssues(db) {
@@ -228,6 +251,7 @@ function listCronIssues(db) {
   const latestByType = loadLatestRuns(db);
   const now = Date.now();
   const recentFailures = loadRecentFailures(db, now);
+  const recentReclaims = loadRecentReclaims(db, now);
   const issues = [];
 
   for (const type of TRACKED_TYPES) {
@@ -235,12 +259,21 @@ function listCronIssues(db) {
     const latest = latestByType.get(type) ?? null;
 
     if (latest?.status === 'failed') {
-      issues.push({
-        type,
-        kind: 'failed',
-        date_key: latest.date_key,
-        ran_by: latest.ran_by
-      });
+      if (latest.outcome === TASK_OUTCOME.RECLAIMED) {
+        issues.push({
+          type,
+          kind: 'reclaimed',
+          date_key: latest.date_key,
+          ran_by: latest.ran_by
+        });
+      } else if (latest.outcome === undefined || isTaskFailureOutcome(latest.outcome)) {
+        issues.push({
+          type,
+          kind: 'failed',
+          date_key: latest.date_key,
+          ran_by: latest.ran_by
+        });
+      }
     }
 
     if (latest?.status === 'running' && (!daemonAlive || now - latest.started_at >= RUNNING_ZOMBIE_MS)) {
@@ -255,6 +288,11 @@ function listCronIssues(db) {
     const recent = recentFailures.get(type);
     if (recent && recent.failed > 0) {
       issues.push({ type, kind: 'failed_24h', failed: recent.failed, last_at: recent.last_at, last_error: recent.last_error });
+    }
+
+    const reclaimed = recentReclaims.get(type);
+    if (reclaimed && reclaimed.reclaimed > 0) {
+      issues.push({ type, kind: 'reclaimed_24h', reclaimed: reclaimed.reclaimed, last_at: reclaimed.last_at });
     }
 
     if (queued.queued > 0 && queued.oldest_scheduled_for !== null && now - queued.oldest_scheduled_for >= QUEUE_OVERDUE_MS) {

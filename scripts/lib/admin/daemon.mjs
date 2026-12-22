@@ -9,7 +9,13 @@ import { clearMigrationMarker, liveRunningMigration, readMigrationMarker, waitFo
 import { daemonLockCredential, isLockRowAlive, readDaemonLock, releaseObservedDaemonLock } from '../../daemon/lock.mjs';
 import { ConfigError, DEFAULT_CONFIG, loadConfig } from '../config.mjs';
 import { daemonCostFile } from '../metrics.mjs';
-import { LEGACY_SKIP_SQL } from '../task-runs.mjs';
+import {
+  CHUNK_RETRY_SQL,
+  OBSERVATION_GAP_SQL,
+  RECLAIMED_SQL,
+  SKIP_SQL,
+  TASK_FAILURE_SQL
+} from '../task-failure-classification.mjs';
 import { QUEUE_OVERDUE_MS } from './cron.mjs';
 import { lastWakeAt } from '../../daemon/wake.mjs';
 import { DB_BUSY_TIMEOUT_MS, getDataRoot, latestMigrationVersion } from '../db.mjs';
@@ -1755,13 +1761,8 @@ function countExtractionTimeouts(since, now) {
 // same answers); when the table is larger than that, `scanned_rows` says how far the answer reaches.
 const EXTRACTION_SCAN_ROWS = 200000;
 
-// Transcript cursor R5.2b: a chunk's own failure settles 'skipped: chunk_retry: <error>' (or chunk_failed at the limit)
-// because the task re-queues itself; it is still a failure, so the health read counts it as one. A short chunk waiting
-// for more text ('skipped: deferred:...') is neither a failure nor a skip (R3.2).
-const CHUNK_FAILURE_SQL = `(status = 'skipped' AND (coalesce(error_excerpt, '') LIKE 'skipped: chunk\\_retry%' ESCAPE '\\'
-  OR coalesce(error_excerpt, '') LIKE 'skipped: chunk\\_failed%' ESCAPE '\\'))`;
-const DEFERRED_SQL = `(coalesce(error_excerpt, '') LIKE 'skipped: deferred:%')`;
-
+// One classification owns extraction outcomes: reclaimed rows are interruptions, chunk retries/gaps remain
+// failures with their own counts, generic skips are separate, and deferred work is waiting for more text.
 export function describeExtractionHealth(db, now = Date.now(), scanRows = EXTRACTION_SCAN_ROWS) {
   const since = now - 24 * 60 * 60 * 1000;
   const floor = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS n FROM tasks').get().n) - scanRows;
@@ -1770,24 +1771,21 @@ export function describeExtractionHealth(db, now = Date.now(), scanRows = EXTRAC
      WHERE id > ? AND type = 'summarize_pending' AND status IN ('success', 'completed')
      ORDER BY id DESC LIMIT 1`
   ).get(floor);
-  const failed24h = db.prepare(
-    `SELECT COUNT(*) AS n FROM tasks
-     WHERE id > ? AND type = 'summarize_pending' AND finished_at >= ?
-       AND ((status = 'failed' AND NOT ${LEGACY_SKIP_SQL}) OR ${CHUNK_FAILURE_SQL})`
+  const counts = db.prepare(
+    `SELECT
+       COALESCE(SUM(CASE WHEN ${TASK_FAILURE_SQL} THEN 1 ELSE 0 END), 0) AS failed,
+       COALESCE(SUM(CASE WHEN ${SKIP_SQL} THEN 1 ELSE 0 END), 0) AS skipped,
+       COALESCE(SUM(CASE WHEN ${RECLAIMED_SQL} THEN 1 ELSE 0 END), 0) AS reclaimed,
+       COALESCE(SUM(CASE WHEN ${CHUNK_RETRY_SQL} THEN 1 ELSE 0 END), 0) AS chunk_retry,
+       COALESCE(SUM(CASE WHEN ${OBSERVATION_GAP_SQL} THEN 1 ELSE 0 END), 0) AS observation_gap
+     FROM tasks
+     WHERE id > ? AND type = 'summarize_pending' AND finished_at >= ?`
   ).get(floor, since);
   const lastFailed = db.prepare(
     `SELECT error_excerpt FROM tasks
-     WHERE id > ? AND type = 'summarize_pending'
-       AND ((status = 'failed' AND NOT ${LEGACY_SKIP_SQL}) OR ${CHUNK_FAILURE_SQL})
+     WHERE id > ? AND type = 'summarize_pending' AND ${TASK_FAILURE_SQL}
      ORDER BY id DESC LIMIT 1`
   ).get(floor);
-  // A skip means nothing was extracted, whether stored explicitly or as a legacy surrogate.
-  const skipped24h = db.prepare(
-    `SELECT COUNT(*) AS n FROM tasks
-     WHERE id > ? AND type = 'summarize_pending' AND finished_at >= ?
-       AND ((status = 'skipped' AND NOT ${CHUNK_FAILURE_SQL} AND NOT ${DEFERRED_SQL})
-         OR (status = 'failed' AND ${LEGACY_SKIP_SQL}))`
-  ).get(floor, since);
   // The audit also covers bad payloads that older builds recorded as successes.
   const badPayload24h = db.prepare(
     `SELECT COUNT(*) AS n FROM audit_log
@@ -1804,9 +1802,12 @@ export function describeExtractionHealth(db, now = Date.now(), scanRows = EXTRAC
   return {
     last_success_at: lastSuccess?.at ?? null,
     newest_memory_at: newest?.at == null ? null : Number(newest.at),
-    failed_24h: Number(failed24h?.n ?? 0),
+    failed_24h: Number(counts?.failed ?? 0),
     timeouts_24h: countExtractionTimeouts(since, now),
-    skipped_24h: Number(skipped24h?.n ?? 0),
+    skipped_24h: Number(counts?.skipped ?? 0),
+    reclaimed_24h: Number(counts?.reclaimed ?? 0),
+    chunk_retry_24h: Number(counts?.chunk_retry ?? 0),
+    observation_gap_24h: Number(counts?.observation_gap ?? 0),
     bad_payload_24h: Number(badPayload24h?.n ?? 0),
     stop_swept_24h: Number(stopSwept24h?.n ?? 0),
     last_error: lastFailed ? String(lastFailed.error_excerpt ?? '').replace(/\s+/g, ' ').trim().slice(0, 120) : null,

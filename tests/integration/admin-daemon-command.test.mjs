@@ -806,6 +806,29 @@ test('cli admin daemon status shows when memory extraction last succeeded and re
   );
 });
 
+test('cli admin daemon status shows reclaimed, retry and gap counts separately from failures', () => {
+  const now = Date.now();
+  const hour = 60 * 60 * 1000;
+  const db = openDb();
+  resetAdminTables(db);
+  seedAliveDaemon(db, now);
+  const insert = db.prepare(
+    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt, reclaimed_ms)
+     VALUES ('summarize_pending', '{}', ?, ?, ?, ?, ?, ?, ?)`
+  );
+  const row = (at, status, error, reclaimedMs = null) => insert.run(at, at, at, at, status, error, reclaimedMs);
+  row(now - 4 * hour, 'failed', 'provider exit 2');
+  row(now - 3 * hour, 'skipped', 'skipped: chunk_retry: exit 9');
+  row(now - 2 * hour, 'skipped', 'skipped: chunk_failed: exhausted');
+  row(now - hour, 'failed', 'daemon exited while this task was running');
+  db.close();
+
+  const output = execFileSync(NODE, [CLI, 'admin', '--', 'daemon', 'status'], { cwd: REPO_ROOT, env, encoding: 'utf8' });
+
+  assert.match(output, /^ccmem: memory extraction .* skipped_24h=0 failed_24h=3 timeouts_24h=0 last_error=skipped: chunk_failed: exhausted$/m);
+  assert.match(output, /^ccmem: memory extraction recovery reclaimed_24h=1 chunk_retry_24h=1 observation_gap_24h=1$/m);
+});
+
 test('cli admin daemon status says never when memory extraction has never succeeded', () => {
   const now = Date.now();
   const db = openDb();
@@ -947,12 +970,16 @@ test('extraction health reads only the newest tasks and names the window when no
     // Ruling (human, 2026-12-01 session 94b2f66d: necessary criteria may be rewritten): the #496 follow-up adds the
     // newest extracted memory's time; this fixture holds none, so it is null, asserted rather than dropped.
     // Transcript cursor Rev6 adds the lost-Stop sweep count; this fixture swept nothing, so it is 0.
+    // #767 adds the resumable-outcome counts beside failures; this fixture has no reclaim, retry or gap rows.
     assert.deepEqual(describeExtractionHealth(db, now, 2), {
       last_success_at: null,
       newest_memory_at: null,
       failed_24h: 1,
       timeouts_24h: 0,
       skipped_24h: 0,
+      reclaimed_24h: 0,
+      chunk_retry_24h: 0,
+      observation_gap_24h: 0,
       bad_payload_24h: 0,
       stop_swept_24h: 0,
       last_error: 'exit 1',

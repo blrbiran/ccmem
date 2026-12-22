@@ -1480,6 +1480,139 @@ test('daily maintenance on day one enqueues monthly_meta_synthesis when threshol
   }
 });
 
+const INSTANT = 60 * 60 * 1000;
+
+function insertCronTask(db, {
+  now,
+  type = 'summarize_pending',
+  startedAt = now,
+  finishedAt = startedAt,
+  status = 'failed',
+  attempts = 1,
+  error = null,
+  reclaimedMs = null
+}) {
+  return db.prepare(
+    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, error_excerpt, reclaimed_ms)
+     VALUES (?, '{}', ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(type, startedAt, startedAt, startedAt, finishedAt, status, attempts, error, reclaimedMs);
+}
+
+test('cron issues name a reclaimed latest task instead of failed and preserve recent real failures', async () => {
+  const db = openDb();
+  const now = Date.now();
+  resetCronTables(db);
+  const realAt = now - 2 * INSTANT;
+  const reclaimedAt = now - INSTANT;
+  insertCronTask(db, { now, startedAt: realAt, status: 'failed', attempts: 3, error: 'provider exit 2' });
+  insertCronTask(db, { now, startedAt: reclaimedAt, status: 'failed', attempts: 3, error: 'daemon exited while this task was running' });
+
+  try {
+    const result = await cmdAdminCron(db, { verb: 'list', issues: true });
+    const issues = result.issues.filter((issue) => issue.type === 'summarize_pending');
+    assert.deepEqual(issues.filter((issue) => issue.kind === 'failed'), []);
+    const reclaimed = issues.find((issue) => issue.kind === 'reclaimed');
+    assert.equal(reclaimed.date_key, dayKey(new Date(reclaimedAt)));
+    assert.equal(reclaimed.ran_by, 'daemon');
+    assert.deepEqual(issues.find((issue) => issue.kind === 'failed_24h'), {
+      type: 'summarize_pending',
+      kind: 'failed_24h',
+      failed: 1,
+      last_at: realAt,
+      last_error: 'provider exit 2'
+    });
+    assert.deepEqual(issues.find((issue) => issue.kind === 'reclaimed_24h'), {
+      type: 'summarize_pending',
+      kind: 'reclaimed_24h',
+      reclaimed: 1,
+      last_at: reclaimedAt
+    });
+  } finally {
+    db.close();
+  }
+});
+
+test('cron issues treat reclaimed_ms=0 as a reclaim marker, not a failure', async () => {
+  const db = openDb();
+  const now = Date.now();
+  resetCronTables(db);
+  insertCronTask(db, { now, startedAt: now - INSTANT, status: 'failed', error: 'interrupted', reclaimedMs: 0 });
+
+  try {
+    const result = await cmdAdminCron(db, { verb: 'list', issues: true });
+    const issues = result.issues.filter((issue) => issue.type === 'summarize_pending');
+    assert.deepEqual(issues.filter((issue) => issue.kind === 'failed' || issue.kind === 'failed_24h'), []);
+    assert.equal(issues.find((issue) => issue.kind === 'reclaimed')?.ran_by, 'daemon');
+    assert.equal(issues.find((issue) => issue.kind === 'reclaimed_24h')?.reclaimed, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test('cron issues report a newer real failure after an older reclaim', async () => {
+  const db = openDb();
+  const now = Date.now();
+  resetCronTables(db);
+  const reclaimedAt = now - 2 * INSTANT;
+  const realAt = now - INSTANT;
+  insertCronTask(db, { now, startedAt: reclaimedAt, status: 'failed', error: 'daemon exited while this task was running' });
+  insertCronTask(db, { now, startedAt: realAt, status: 'failed', attempts: 3, error: 'later provider failure' });
+
+  try {
+    const result = await cmdAdminCron(db, { verb: 'list', issues: true });
+    const issues = result.issues.filter((issue) => issue.type === 'summarize_pending');
+    assert.equal(issues.find((issue) => issue.kind === 'failed')?.date_key, dayKey(new Date(realAt)));
+    assert.equal(issues.find((issue) => issue.kind === 'failed_24h')?.last_error, 'later provider failure');
+    assert.equal(issues.find((issue) => issue.kind === 'reclaimed_24h')?.reclaimed, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test('cron recent failures share the task classification for chunk retry, gap, deferred, skip and retry success', async () => {
+  const db = openDb();
+  const now = Date.now();
+  resetCronTables(db);
+  const legacy = (reason) => `skipped: ${reason} (this tasks.status CHECK cannot store 'skipped')`;
+  const nearMatch = legacy('near-match').replace('CHECK', 'check');
+  insertCronTask(db, { now, startedAt: now - 6 * INSTANT, status: 'skipped', error: 'skipped: chunk_retry: exit 9' });
+  insertCronTask(db, { now, startedAt: now - 5.5 * INSTANT, status: 'failed', error: legacy('chunk_retry: legacy exit 9') });
+  insertCronTask(db, { now, startedAt: now - 5 * INSTANT, status: 'skipped', error: 'skipped: chunk_failed: exhausted' });
+  insertCronTask(db, { now, startedAt: now - 4.5 * INSTANT, status: 'failed', attempts: 3, error: legacy('chunk_failed: legacy gap') });
+  insertCronTask(db, { now, startedAt: now - 4 * INSTANT, status: 'skipped', error: 'skipped: deferred:short_chunk' });
+  insertCronTask(db, { now, startedAt: now - 3.5 * INSTANT, status: 'failed', error: legacy('deferred:short_chunk') });
+  insertCronTask(db, { now, startedAt: now - 3 * INSTANT, status: 'failed', error: legacy('no-transcript') });
+  insertCronTask(db, { now, startedAt: now - 2 * INSTANT, status: 'failed', error: nearMatch });
+  insertCronTask(db, { now, startedAt: now - INSTANT, status: 'success' });
+
+  try {
+    const result = await cmdAdminCron(db, { verb: 'list', issues: true });
+    const issues = result.issues.filter((issue) => issue.type === 'summarize_pending');
+    assert.deepEqual(issues.filter((issue) => issue.kind === 'failed'), []);
+    const failed = issues.find((issue) => issue.kind === 'failed_24h');
+    assert.equal(failed.failed, 5);
+    assert.equal(failed.last_error, nearMatch);
+    assert.equal(failed.last_at, now - 2 * INSTANT);
+  } finally {
+    db.close();
+  }
+});
+
+test('cli admin cron list --issues prints reclaim issues under their own names', () => {
+  const db = openDb();
+  const now = Date.now();
+  resetCronTables(db);
+  insertCronTask(db, { now, startedAt: now - 2 * INSTANT, status: 'failed', attempts: 3, error: 'provider exit 2' });
+  insertCronTask(db, { now, startedAt: now - INSTANT, status: 'failed', attempts: 3, error: 'daemon exited while this task was running' });
+  db.close();
+
+  const output = execFileSync(NODE, [CLI, 'admin', '--', 'cron', 'list', '--issues'], { cwd: REPO_ROOT, env, encoding: 'utf8' });
+  assert.match(output, /^reclaimed summarize_pending last=\d{4}-\d{2}-\d{2} by=daemon$/m);
+  assert.match(output, /^reclaimed_24h summarize_pending count=1 last=\S+$/m);
+  assert.match(output, /^failed_24h summarize_pending count=1 last=\S+ error=provider exit 2$/m);
+  assert.doesNotMatch(output, /^failed summarize_pending/m);
+});
+
 test.after(() => rmSync(dataRoot, { recursive: true, force: true }));
 
 test('#496 criterion 6: failed tasks of the last 24 h are an issue even when a later run succeeded', () => {

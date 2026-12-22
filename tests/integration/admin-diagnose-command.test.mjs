@@ -664,6 +664,102 @@ test('a historical reclaimed task contributes no wall time to the LLM rollup (#5
   }
 });
 
+test('daily LLM rollup uses the shared task classification for failures, calls, duration and dead letters', () => {
+  const db = openDb();
+  try {
+    resetDiagnoseTables(db);
+    const now = new Date();
+    const dayEnd = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const dayStart = dayEnd - 86400000;
+    const insert = db.prepare(
+      `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, duration_ms, error_excerpt, reclaimed_ms)
+       VALUES (?, '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    let offset = 1000;
+    const add = ({ type = 'summarize_pending', status, attempts = 1, error = null, reclaimedMs = null, duration = 500 }) => {
+      const start = dayStart + offset;
+      offset += 10000;
+      insert.run(type, start, start, start, start + duration, status, attempts, duration, error, reclaimedMs);
+    };
+    const legacy = (reason) => `skipped: ${reason} (this tasks.status CHECK cannot store 'skipped')`;
+
+    add({ status: 'success', duration: 2000 });
+    add({ status: 'failed', attempts: 3, error: 'provider exit 2', duration: 3000 });
+    add({ status: 'failed', attempts: 3, error: 'daemon exited while this task was running', duration: 4000 });
+    add({ status: 'failed', attempts: 3, error: 'interrupted later', reclaimedMs: 0, duration: 1000 });
+    add({ status: 'skipped', error: 'skipped: chunk_retry: exit 9' });
+    add({ status: 'failed', attempts: 3, error: legacy('chunk_retry: legacy exit 9') });
+    add({ status: 'skipped', attempts: 3, error: 'skipped: chunk_failed: exhausted' });
+    add({ status: 'failed', attempts: 3, error: legacy('chunk_failed: legacy gap') });
+    add({ status: 'skipped', attempts: 3, error: 'skipped: deferred:short_chunk' });
+    add({ status: 'failed', attempts: 3, error: legacy('deferred:short_chunk') });
+    add({ status: 'skipped', attempts: 3, error: 'skipped: no-transcript' });
+    add({ status: 'failed', attempts: 3, error: legacy('no-transcript') });
+    add({ status: 'failed', attempts: 3, error: legacy('near-match').replace('CHECK', 'check') });
+    add({ type: 'vec_backfill', status: 'failed', attempts: 3, error: 'unrelated task type', duration: 900 });
+
+    writeMetricsDailyRollup(db);
+    const row = db.prepare(
+      `SELECT llm_calls, llm_total_duration_ms, llm_failures, llm_dead_letters
+       FROM metrics_daily_rollup
+       ORDER BY written_at DESC
+       LIMIT 1`
+    ).get();
+    assert.deepEqual({ ...row }, {
+      llm_calls: 9,
+      llm_total_duration_ms: 7500,
+      llm_failures: 6,
+      llm_dead_letters: 5
+    });
+  } finally {
+    db.close();
+  }
+});
+
+test('daily rollup leaves prior day aggregates and source task rows untouched', () => {
+  const db = openDb();
+  try {
+    resetDiagnoseTables(db);
+    const now = new Date();
+    const dayEnd = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const dayStart = dayEnd - 86400000;
+    const priorDay = new Date(dayStart - 86400000).toISOString().slice(0, 10);
+    db.prepare(
+      `INSERT INTO metrics_daily_rollup (day_key, llm_calls, llm_failures, llm_dead_letters, written_at)
+       VALUES (?, 77, 66, 55, ?)`
+    ).run(priorDay, dayStart - 1000);
+    const insert = db.prepare(
+      `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, duration_ms, error_excerpt, reclaimed_ms)
+       VALUES ('summarize_pending', '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    insert.run(dayStart + 1000, dayStart + 1000, dayStart + 1000, dayStart + 2000, 'success', 1, 1000, null, null);
+    insert.run(dayStart + 3000, dayStart + 3000, dayStart + 3000, dayStart + 5000, 'failed', 3, 2000, 'provider exit 2', null);
+    insert.run(dayStart + 6000, dayStart + 6000, dayStart + 6000, dayStart + 9000, 'failed', 3, 3000, 'daemon exited while this task was running', null);
+    const taskSql = `SELECT id, type, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, duration_ms, error_excerpt, reclaimed_ms
+                     FROM tasks ORDER BY id`;
+    const tasksBefore = db.prepare(taskSql).all();
+    const priorBefore = db.prepare(`SELECT * FROM metrics_daily_rollup WHERE day_key = ?`).get(priorDay);
+
+    writeMetricsDailyRollup(db);
+
+    assert.deepEqual(db.prepare(taskSql).all(), tasksBefore);
+    assert.deepEqual(db.prepare(`SELECT * FROM metrics_daily_rollup WHERE day_key = ?`).get(priorDay), priorBefore);
+    const current = db.prepare(
+      `SELECT llm_calls, llm_total_duration_ms, llm_failures, llm_dead_letters
+       FROM metrics_daily_rollup
+       WHERE day_key = ?`
+    ).get(new Date(dayStart).toISOString().slice(0, 10));
+    assert.deepEqual({ ...current }, {
+      llm_calls: 3,
+      llm_total_duration_ms: 3000,
+      llm_failures: 1,
+      llm_dead_letters: 1
+    });
+  } finally {
+    db.close();
+  }
+});
+
 test('admin tasks-prune previews by default and only applies the two explicit cutoffs (#507)', () => {
   const db = openDb();
   const now = Date.now();

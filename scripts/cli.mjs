@@ -8,7 +8,7 @@ import { cmdAdminDiagnose, cmdDiagnoseCost, cmdDiagnoseFeedback } from './lib/ad
 import { cmdAdminLlm, formatLlmStatus } from './lib/admin/llm.mjs';
 import { cmdRecallReport, formatRecallReport, RECALL_REPORT_USAGE } from './lib/admin/recall-report.mjs';
 import { cmdDbStats, DB_STATS_USAGE, formatDbStats } from './lib/admin/db-stats.mjs';
-import { cmdAdminReleaseBuild, cmdAdminReleaseList, cmdAdminReleaseShow, cmdAdminReleaseStatus, cmdAdminReleaseUse, cmdAdminReleaseRollback, cmdAdminStoreBackup, formatReleaseStatus, RELEASE_USAGE } from './lib/admin/release.mjs';
+import { cmdAdminReleaseBuild, cmdAdminReleaseList, cmdAdminReleaseShow, cmdAdminReleaseStatus, cmdAdminReleaseUse, cmdAdminReleaseRollback, cmdAdminStoreBackup, formatReleaseStatus, isCanonicalReleaseId, RELEASE_USAGE } from './lib/admin/release.mjs';
 import { ensureCurrentLink } from './lib/install/current.mjs';
 import { installClaude, installTargets, readSurfaces } from './lib/install/surfaces.mjs';
 import { cmdRetrievalCheck } from './lib/admin/retrieval-check.mjs';
@@ -39,6 +39,7 @@ import { sharedLoaderConflict, sharedLoaderMessage } from './lib/install/shared-
 import { resolveHookNodePath } from './lib/install/node-path.mjs';
 import { ConfigError, loadConfig } from './lib/config.mjs';
 import { parseMemoryId } from './lib/memory-id.mjs';
+import { CliUsageError, parseInteger, parseIntent, parseScope } from './lib/cli-intent.mjs';
 import { getCurrentLink, getDataRoot } from './lib/paths.mjs';
 import { resolveProjectKey } from './lib/project-key.mjs';
 
@@ -465,20 +466,9 @@ if (verb === 'admin' && args[0] === 'daemon' && DAEMON_VERBS.includes(args[1]) &
   }
 }
 
-// #644 S11-2: admin release <build|list|show|use|rollback> and admin store backup. An unknown subverb is an input error,
-// not a crash. #686: read-only `status` (routes of every installed surface).
-const RELEASE_VERBS = ['build', 'list', 'show', 'use', 'rollback', 'status'];
 if (verb === 'admin' && args[0] === 'release' && (args[1] == null || args[1] === '--help' || args[1] === '-h')) {
   process.stdout.write(`usage: ${RELEASE_USAGE}\n`);
   process.exit(0);
-}
-if (verb === 'admin' && args[0] === 'release' && !RELEASE_VERBS.includes(args[1])) {
-  process.stderr.write(`ccmem: unknown admin release verb: ${args[1]}\nusage: ${RELEASE_USAGE}\n`);
-  process.exit(64);
-}
-if (verb === 'admin' && args[0] === 'release' && (args[1] === 'show' || args[1] === 'use') && args[2] == null) {
-  process.stderr.write(`ccmem: admin release ${args[1]} needs an id\nusage: ${RELEASE_USAGE}\n`);
-  process.exit(64);
 }
 if (verb === 'admin' && args[0] === 'store' && args[1] !== 'backup') {
   process.stderr.write(`ccmem: unknown admin store verb: ${args[1] ?? '(none)'}\nusage: ccmem admin store backup\n`);
@@ -509,11 +499,6 @@ if (verb === 'admin' && args[0] === 'alias' && (args[1] == null || args[2] == nu
 }
 
 if (verb === 'admin' && args[0] === 'diagnose' && args[1] === '--') {
-  printHelp();
-  process.exit(0);
-}
-
-if (verb === 'audit' && args[0] === 'show' && args[1] == null) {
   printHelp();
   process.exit(0);
 }
@@ -628,6 +613,24 @@ if (!['save', 'list', 'show', 'forget', 'pin', 'revert', 'export', 'import', 'or
 }
 
 const closeDb = () => db?.close();
+
+const RELEASE_OPTIONS = {
+  build: { label: { type: 'string' } },
+  list: { json: { type: 'boolean' } },
+  show: { json: { type: 'boolean' }, verify: { type: 'boolean' } },
+  status: { json: { type: 'boolean' } },
+  use: { restart: { type: 'boolean' } },
+  rollback: { restart: { type: 'boolean' } }
+};
+
+function parseReleaseIntent(sub, argv) {
+  if (!Object.hasOwn(RELEASE_OPTIONS, sub)) throw new CliUsageError(`unknown admin release verb: ${sub}`);
+  const needsId = sub === 'show' || sub === 'use';
+  const { values, positionals: [id] } = parseIntent(`release ${sub}`, argv, RELEASE_OPTIONS[sub], needsId ? 1 : 0);
+  if (needsId && !isCanonicalReleaseId(id)) throw new CliUsageError(`release ${sub} requires a valid release id`);
+  if (values.label !== undefined && !values.label.trim()) throw new CliUsageError('release build --label requires a non-empty value');
+  return { ...values, id };
+}
 
 function getOptionValue(flag) {
   const idx = args.indexOf(flag);
@@ -1153,48 +1156,34 @@ try {
       }
     }
   } else if (verb === 'list') {
-    const query = positionalArgs(['--limit', '--days', '--offset', '--scope']).join(' ') || null;
-    const showScore = args.includes('--score');
-    const neverInjected = args.includes('--never-injected');
+    const { values, positionals } = parseIntent('list', args, {
+      limit: { type: 'string' }, days: { type: 'string' }, offset: { type: 'string' }, scope: { type: 'string' },
+      score: { type: 'boolean' }, json: { type: 'boolean' }, quarantined: { type: 'boolean' }, 'never-injected': { type: 'boolean' }
+    }, Infinity);
+    const query = positionals.join(' ') || null;
+    const { score: showScore, quarantined, 'never-injected': neverInjected } = values;
+    const limit = values.limit === undefined ? 20 : parseInteger(values.limit, '--limit');
+    const offset = values.offset === undefined ? 0 : parseInteger(values.offset, '--offset');
+    const days = values.days === undefined ? 30 : parseInteger(values.days, '--days', 1);
+    const scope = parseScope(values.scope, 'project');
 
-    if (args.includes('--json')) {
-      if (args.includes('--quarantined') || neverInjected) {
-        process.stderr.write('ccmem: --json cannot be combined with --quarantined or --never-injected\n');
-        process.exitCode = 64;
-      } else {
-        const limit = Number(getOptionValue('--limit') ?? 20);
-        const offset = Number(getOptionValue('--offset') ?? 0);
-        const scope = getOptionValue('--scope') ?? 'project';
-        if (!Number.isInteger(limit) || limit < 0
-          || !Number.isInteger(offset) || offset < 0
-          || !['project', 'global', 'all'].includes(scope)
-          || (query && scope !== 'project')) {
-          process.stderr.write('ccmem: --json wants --limit/--offset as non-negative integers and, without a query, --scope project|global|all\n');
-          process.exitCode = 64;
-        } else {
-          const payload = await cmdListJson(getDb(), { cwd: process.cwd(), limit, offset, query, scope });
-          process.stdout.write(`${JSON.stringify(payload)}\n`);
-        }
-      }
+    if (values.json) {
+      if (quarantined || neverInjected) throw new CliUsageError('--json cannot be combined with --quarantined or --never-injected');
+      if (query && scope !== 'project') throw new CliUsageError('a list query supports only --scope project');
+      const payload = await cmdListJson(getDb(), { cwd: process.cwd(), limit, offset, query, scope });
+      process.stdout.write(`${JSON.stringify(payload)}\n`);
     } else {
-      const rows = await cmdList(getDb(), {
-        cwd: process.cwd(),
-        limit: Number(getOptionValue('--limit') ?? 20),
-        quarantined: args.includes('--quarantined'),
-        neverInjected,
-        days: Number(getOptionValue('--days') ?? 30),
-        query: neverInjected ? null : query
-      });
+      const rows = await cmdList(getDb(), { cwd: process.cwd(), limit, quarantined, neverInjected, days, query });
 
       if (!rows.length) {
         process.stdout.write(
-          args.includes('--quarantined')
+          quarantined
             ? 'ccmem: no quarantined memories\n'
             : neverInjected
               ? 'ccmem: no never-injected memories\n'
               : 'ccmem: no memories\n'
         );
-      } else if (args.includes('--quarantined')) {
+      } else if (quarantined) {
         for (const row of rows) {
           process.stdout.write(
             `[m${row.id}] ${row.type} | ${row.scope} | ${row.source} trust=${Number(row.trust_score ?? 0).toFixed(2)} quarantined=${formatAgeDays(row.quarantined_at)} reason=${row.reason ?? 'unknown'}\n`
@@ -1326,7 +1315,8 @@ try {
       } finally { reader.close(); }
     }
   } else if (verb === 'export') {
-    const scope = getOptionValue('--scope');
+    const { values } = parseIntent('export', args, { json: { type: 'boolean' }, scope: { type: 'string' } });
+    const scope = parseScope(values.scope, null);
     const payload = cmdExport(getDb(), {
       scope,
       projectKey: scope === 'project' ? resolveProjectKey(process.cwd()) : null
@@ -1402,10 +1392,17 @@ try {
       process.exitCode = error instanceof OrcaOutcomeInputError || error.exitCode === 64 ? 64 : 1;
     }
   } else if (verb === 'mode') {
-    const result = await cmdMode(getDb(), { mode: args[0] ?? null });
+    const { positionals: [mode] } = parseIntent('mode', args, {}, 1);
+    if (mode !== undefined && !['active', 'shadow', 'off'].includes(mode)) {
+      throw new CliUsageError(`mode requires active, shadow, or off; got ${JSON.stringify(mode)}`);
+    }
+    const result = await cmdMode(getDb(), { mode });
     process.stdout.write(`ccmem: mode=${result.mode}\n`);
-  } else if (verb === 'audit' && args[0] === 'show' && args[1]) {
-    const row = await cmdAuditShow(getDb(), { id: Number(args[1]) });
+  } else if (verb === 'audit') {
+    if (args[0] !== 'show') throw new CliUsageError('audit requires show <id> [--json]');
+    const { positionals: [rawId] } = parseIntent('audit show', args.slice(1), { json: { type: 'boolean' } }, 1);
+    const id = parseInteger(rawId, 'audit show id', 1);
+    const row = await cmdAuditShow(getDb(), { id });
     process.stdout.write(`${JSON.stringify(row)}\n`);
   } else if (verb === 'admin' && args[0] === 'daemon' && args[1]) {
     const daemonVerb = args[1];
@@ -1782,37 +1779,38 @@ try {
     }
     const stats = cmdDbStats();
     process.stdout.write(args.includes('--json') ? `${JSON.stringify(stats, null, 2)}\n` : formatDbStats(stats));
-  } else if (verb === 'admin' && args[0] === 'release' && (args[1] === 'build' || args[1] === 'list' || args[1] === 'show')) {
-    if (args[1] === 'build') {
-      const result = await cmdAdminReleaseBuild({ ...(INVOKED_ROOT ? { repoRoot: INVOKED_ROOT } : {}), label: getOptionValue('--label') ?? null });
+  } else if (verb === 'admin' && args[0] === 'release') {
+    const sub = args[1];
+    const { id, label, json, verify, restart } = parseReleaseIntent(sub, args.slice(2));
+    if (sub === 'build') {
+      const result = await cmdAdminReleaseBuild({ ...(INVOKED_ROOT ? { repoRoot: INVOKED_ROOT } : {}), label });
       process.stdout.write(`ccmem: release ${result.id} built at ${result.dir} (${result.files} files)\n`);
       if (result.cleanupWarning) process.stderr.write(`ccmem: ${result.cleanupWarning}\n`);
-    } else if (args[1] === 'list') {
+    } else if (sub === 'list') {
       const rows = await cmdAdminReleaseList();
-      if (args.includes('--json')) process.stdout.write(`${JSON.stringify(rows, null, 2)}\n`);
+      if (json) process.stdout.write(`${JSON.stringify(rows, null, 2)}\n`);
       else if (rows.length === 0) process.stdout.write('ccmem: no releases; run `ccmem admin release build`\n');
       else for (const row of rows) process.stdout.write(`ccmem: ${row.id}  ${row.builtAt ?? '?'}  ${row.commit ?? '?'}  ${row.files} files\n`);
-    } else {
-      const result = await cmdAdminReleaseShow(args[2], { verify: args.includes('--verify') });
-      if (args.includes('--json')) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else if (sub === 'show') {
+      const result = await cmdAdminReleaseShow(id, { verify });
+      if (json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       else {
         process.stdout.write(`ccmem: release ${result.id} at ${result.dir} (${result.files} files, built ${result.builtAt}, commit ${result.commit})\n`);
         if (result.mismatched !== undefined) process.stdout.write(result.mismatched.length === 0 ? 'ccmem: manifest verified\n' : `ccmem: MISMATCHED ${result.mismatched.join(', ')}\n`);
       }
-      if (result.mismatched !== undefined && result.mismatched.length !== 0) process.exitCode = 1;
+      if (result.mismatched?.length) process.exitCode = 1;
+    } else if (sub === 'status') {
+      const report = await cmdAdminReleaseStatus();
+      process.stdout.write(json ? `${JSON.stringify(report, null, 2)}\n` : formatReleaseStatus(report));
+    } else {
+      const result = sub === 'use' ? await cmdAdminReleaseUse(id, { restart }) : await cmdAdminReleaseRollback({ restart });
+      if (result.alreadySelected) process.stdout.write(`ccmem: release ${result.id} is already current; rollback edge unchanged\n`);
+      else if (sub === 'use') process.stdout.write(`ccmem: ${result.current} -> release ${result.id} (rollback returns to ${result.previous})\n`);
+      else process.stdout.write(`ccmem: ${getCurrentLink()} -> ${result.restored} (rollback again returns to ${result.previous})\n`);
+      if (result.restarted) process.stdout.write(`ccmem: daemon pid ${result.pid} loaded it${result.migrationPending ? ` after applying ${result.migrationPending} migration(s)` : ''}\n`);
+      else if (result.migrationPending) process.stdout.write(`ccmem: this code needs ${result.migrationPending} migration(s); ${MIGRATION_REMEDY}\n`);
+      else process.stdout.write('ccmem: new hook and CLI processes use it now; the daemon restarts onto it by itself (or pass --restart to wait for it)\n');
     }
-  } else if (verb === 'admin' && args[0] === 'release' && args[1] === 'status') {
-    const report = await cmdAdminReleaseStatus();
-    process.stdout.write(args.includes('--json') ? `${JSON.stringify(report, null, 2)}\n` : formatReleaseStatus(report));
-  } else if (verb === 'admin' && args[0] === 'release' && (args[1] === 'use' || args[1] === 'rollback')) {
-    const restart = args.includes('--restart');
-    const result = args[1] === 'use' ? await cmdAdminReleaseUse(args[2], { restart }) : await cmdAdminReleaseRollback({ restart });
-    if (result.alreadySelected) process.stdout.write(`ccmem: release ${result.id} is already current; rollback edge unchanged\n`);
-    else if (args[1] === 'use') process.stdout.write(`ccmem: ${result.current} -> release ${result.id} (rollback returns to ${result.previous})\n`);
-    else process.stdout.write(`ccmem: ${getCurrentLink()} -> ${result.restored} (rollback again returns to ${result.previous})\n`);
-    if (result.restarted) process.stdout.write(`ccmem: daemon pid ${result.pid} loaded it${result.migrationPending ? ` after applying ${result.migrationPending} migration(s)` : ''}\n`);
-    else if (result.migrationPending) process.stdout.write(`ccmem: this code needs ${result.migrationPending} migration(s); ${MIGRATION_REMEDY}\n`);
-    else process.stdout.write('ccmem: new hook and CLI processes use it now; the daemon restarts onto it by itself (or pass --restart to wait for it)\n');
   } else if (verb === 'admin' && args[0] === 'store' && args[1] === 'backup') {
     const result = await cmdAdminStoreBackup(getDb(), { dbPath: getDbPath() });
     process.stdout.write(`ccmem: store backup ${result.path} (${result.bytes} bytes)\n`);
@@ -1883,14 +1881,14 @@ try {
     process.stderr.write('ccmem: run `ccmem admin diagnose --migrations` and '
       + '`ccmem admin diagnose ' + separateMigrationReadout + '` separately\n');
     process.exitCode = 64;
-  } else if (verb === 'admin' && args[0] === 'diagnose' && args.includes('--feedback')) {
-    cmdDiagnoseFeedback(getDb(), {
-      days: Number(getOptionValue('--days') ?? 7)
+  } else if (verb === 'admin' && args[0] === 'diagnose' && (args.includes('--feedback') || args.includes('--cost'))) {
+    const { values } = parseIntent('diagnose', args.slice(1), {
+      feedback: { type: 'boolean' }, cost: { type: 'boolean' }, json: { type: 'boolean' }, days: { type: 'string' }
     });
-  } else if (verb === 'admin' && args[0] === 'diagnose' && args.includes('--cost')) {
-    cmdDiagnoseCost(getDb(), {
-      days: Number(getOptionValue('--days') ?? 7)
-    });
+    if (values.feedback && values.cost) throw new CliUsageError('diagnose --feedback and --cost must be run separately');
+    const days = values.days === undefined ? 7 : parseInteger(values.days, '--days', 1);
+    const report = values.feedback ? cmdDiagnoseFeedback : cmdDiagnoseCost;
+    report(getDb(), { days });
   } else if (verb === 'admin' && args[0] === 'diagnose') {
     const migrations = args.includes('--migrations');
     if (migrations) {
@@ -2494,16 +2492,22 @@ try {
     }
   }
 } catch (error) {
-  // #525: an unexpected error printed a bare Node stack trace. Say what failed and where to look; the stack only on
-  // request (CCMEM_DEBUG=1).
-  const message = error?.message ?? String(error);
-  process.stderr.write(`ccmem: ${message}\n`);
-  // A config error names the file and the fault, and diagnose reads the same config, so it would only repeat it.
-  if (!(error instanceof ConfigError)) {
-    process.stderr.write('ccmem: run `ccmem admin diagnose` to check the database, the daemon and the installs (CCMEM_DEBUG=1 shows the stack)\n');
+  if (error instanceof CliUsageError) {
+    process.stderr.write(`ccmem: ${error.message}\n`);
+    if (verb === 'admin' && args[0] === 'release') process.stderr.write(`usage: ${RELEASE_USAGE}\n`);
+    process.exitCode = 64;
+  } else {
+    // #525: an unexpected error printed a bare Node stack trace. Say what failed and where to look; the stack only on
+    // request (CCMEM_DEBUG=1).
+    const message = error?.message ?? String(error);
+    process.stderr.write(`ccmem: ${message}\n`);
+    // A config error names the file and the fault, and diagnose reads the same config, so it would only repeat it.
+    if (!(error instanceof ConfigError)) {
+      process.stderr.write('ccmem: run `ccmem admin diagnose` to check the database, the daemon and the installs (CCMEM_DEBUG=1 shows the stack)\n');
+    }
+    if (process.env.CCMEM_DEBUG === '1' && error?.stack) process.stderr.write(`${error.stack}\n`);
+    process.exitCode = 1;
   }
-  if (process.env.CCMEM_DEBUG === '1' && error?.stack) process.stderr.write(`${error.stack}\n`);
-  process.exitCode = 1;
 } finally {
   closeDb();
 }

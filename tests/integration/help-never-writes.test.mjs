@@ -50,7 +50,7 @@ function snapshot(dir) {
 test.after(() => rmSync(home, { recursive: true, force: true }));
 
 // The data root exists first (a real user has one), so "nothing written" is measured against a real store.
-assert.equal(cli('mode', 'on').status, 0);
+assert.equal(cli('mode', 'active').status, 0);
 
 const CASES = [
   ['install', 'pi', '--help'],

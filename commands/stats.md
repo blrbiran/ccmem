@@ -5,4 +5,4 @@ disable-model-invocation: true
 argument-hint: "[--json] [--buckets]"
 ---
 
-ccmem stats -- $ARGUMENTS
+ccmem stats $ARGUMENTS

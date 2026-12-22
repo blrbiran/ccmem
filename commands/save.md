@@ -5,4 +5,4 @@ disable-model-invocation: true
 argument-hint: "<content> [--global] [--expires <date|+Nd>] [--replaces <id>]"
 ---
 
-ccmem save -- $ARGUMENTS
+ccmem save $ARGUMENTS

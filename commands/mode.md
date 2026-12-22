@@ -5,4 +5,4 @@ disable-model-invocation: true
 argument-hint: "[active|shadow|off]"
 ---
 
-ccmem mode -- $ARGUMENTS
+ccmem mode $ARGUMENTS

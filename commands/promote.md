@@ -5,4 +5,4 @@ disable-model-invocation: true
 argument-hint: "<id> [--global]"
 ---
 
-ccmem promote -- $ARGUMENTS
+ccmem promote $ARGUMENTS

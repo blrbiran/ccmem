@@ -5,4 +5,4 @@ disable-model-invocation: true
 argument-hint: "show <id> [--json]"
 ---
 
-ccmem audit -- $ARGUMENTS
+ccmem audit $ARGUMENTS

@@ -5,4 +5,4 @@ disable-model-invocation: true
 argument-hint: "<id> [--remove]"
 ---
 
-ccmem pin -- $ARGUMENTS
+ccmem pin $ARGUMENTS

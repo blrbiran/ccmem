@@ -5,4 +5,4 @@ disable-model-invocation: true
 argument-hint: "<id>"
 ---
 
-ccmem forget -- $ARGUMENTS
+ccmem forget $ARGUMENTS

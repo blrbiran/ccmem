@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 // #453: file-based injection makes the model spend a tool round trip `cat`-ing .ccmem/context-*.md
 // every session (tester: 5.93x tokens on an irrelevant prompt). injection.inline_bounded puts the
@@ -153,6 +155,42 @@ test('inline_stable alone inlines the stable section at session start and keeps 
   assert.equal(prompt.additionalContext, '');
   assert.equal(prompt._metricFields.additional_context_empty, true);
   assert.match(readFileSync(getContextFilePath(CWD, SESSION_ID), 'utf8'), /zebrafish research notes/);
+});
+
+test('the real stable-only hooks name the dynamic file once and deliver the next prompt\'s match there (#701)', () => {
+  seed();
+  writeFileSync(CONFIG_PATH, JSON.stringify({ injection: { inline_stable: true }, embedding: { enabled: false }, hook_service: { enabled: false } }));
+  const hook = fileURLToPath(new URL('../../scripts/hook.mjs', import.meta.url));
+  const session_id = 'inline-cue-session';
+  const run = (mode, body = {}) => {
+    const result = spawnSync(process.execPath, ['--no-warnings', hook, mode], {
+      cwd: CWD, encoding: 'utf8', timeout: 15_000, input: JSON.stringify({ cwd: CWD, session_id, ...body }),
+      env: { ...process.env, CCMEM_TEST_MODE: '1', CCMEM_DATA_ROOT: process.env.CCMEM_DATA_ROOT, CCMEM_CONFIG_PATH: CONFIG_PATH }
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout).hookSpecificOutput?.additionalContext ?? '';
+  };
+  const start = run('session-start');
+  assert.match(start, /=== ccmem: stable context ===/);
+  assert.match(start, /PINNED-MARKER/);
+  const fileName = path.basename(getContextFilePath(CWD, session_id));
+  assert.equal(start.split(`.ccmem/${fileName}`).length - 1, 1, 'removing the file cue leaves dynamic memories undiscoverable');
+  assert.match(start, /Read .* for current-prompt memories/);
+  assert.ok(start.length <= INLINE_MAX_CHARS);
+  assert.equal(run('prompt-submit', { prompt: PROMPT }), '');
+  assert.match(readFileSync(getContextFilePath(CWD, session_id), 'utf8'), /zebrafish research notes/);
+});
+
+test('stable-only with no stable rows still names the dynamic file, but disabling file delivery removes the cue', async () => {
+  const db = openDb();
+  db.exec('DELETE FROM memories; DELETE FROM injection_cache;');
+  db.close();
+  writeConfig({ inline_stable: true });
+  const { additionalContext } = await quiet(() => handleSessionStart({ cwd: CWD, session_id: 'inline-empty-stable' }));
+  assert.equal(additionalContext.split(`.ccmem/${path.basename(getContextFilePath(CWD, 'inline-empty-stable'))}`).length - 1, 1);
+  assert.doesNotMatch(additionalContext, /=== ccmem: stable context ===/);
+  writeConfig({ inline_stable: true, file_based: false });
+  assert.doesNotMatch((await sessionStart()).additionalContext, /\.ccmem\/context-/);
 });
 
 test('inline_retrieved alone inlines each prompt\'s retrieved rows and keeps the read instruction at session start', async () => {

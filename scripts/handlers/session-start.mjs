@@ -102,7 +102,7 @@ export async function handleSessionStart(hookData) {
     
 // #453: the capped stable section goes into additionalContext instead of a read instruction.
     // Off by default; see docs/superpowers/specs/2026-11-25-bounded-inline-injection-design.md.
-    const inlineBounded = inlineSwitches(config).stable;
+    const { stable: inlineBounded, retrieved: inlineRetrieved } = inlineSwitches(config);
     const scopeClause = disableScopeIsolation ? '' : "WHERE scope = 'global' OR scope = ?";
     const scopeParams = disableScopeIsolation ? [] : [`project:${projectKey}`];
     // File-based (default): the stable rules go into the context file, ranked
@@ -195,7 +195,10 @@ export async function handleSessionStart(hookData) {
       : stableContext;
     const frozenFields = frozen ? { _systemMessage: frozenNotice(db.pendingMigration), _metricFields: frozenMetricFields(db) } : {};
     if (inlineBounded) {
-      return { additionalContext: boundedInlineContext([notice, inlineStable], additionalContext), ...frozenFields };
+      // #701: only the stable section is inline; PromptSubmit still delivers its matches through the file.
+      const cue = inlineRetrieved ? ''
+        : `Read \`.ccmem/${contextFileName(hookData.session_id)}\` for current-prompt memories; it can change after each prompt. If the file is missing or empty, proceed normally.`;
+      return { additionalContext: boundedInlineContext([notice, inlineStable, cue], additionalContext), ...frozenFields };
     }
     return { additionalContext, ...frozenFields };
   } catch (error) {

@@ -297,6 +297,7 @@ test('criterion 8: a 50-character preference waits for more text, then is extrac
   const lastHook = Number(db.prepare('SELECT updated_at FROM session_context WHERE session_id = ?').get(sessionId).updated_at);
   const task = await runQueued(sessionId, { callModel: model.callModel, now: () => lastHook + 1000 });
   assert.equal(task.error_excerpt, 'skipped: deferred:short_chunk');
+  assert.equal(task.outcome, 'deferred');
   assert.equal(queued(sessionId).scheduled_for, lastHook + 600_000);
   assert.equal(model.prompts.length, 0);
   await runQueued(sessionId, { callModel: model.callModel, now: () => lastHook + 600_001 });

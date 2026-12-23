@@ -121,6 +121,8 @@ test('an UPDATE that reaches anything the file did not add is not additive (R9)'
     'UPDATE tasks SET outcome = `(`, status = 1',
     "UPDATE tasks SET (outcome, status) = ('x', 'failed')",
     "UPDATE tasks SET outcome = ')(', status = 'failed'",
+    // mutation: read strings as SQL -> the open parenthesis hides the second assignment, red
+    "UPDATE tasks SET outcome = '(', status = 'failed'",
     // a column another file adds, and the same name on another table
     'UPDATE tasks SET reclaimed_ms = 0',
     "UPDATE memories SET outcome = 'x'",

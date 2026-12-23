@@ -424,7 +424,9 @@ test('migration 21 relabels old reclaimed age without changing ordinary task dur
 test('migration 22 adds reversible synthesis lineage without rewriting existing memories', (t) => {
   const { root, cli, version, open } = fixture(t);
   const before = open();
+  // A real v21 store: the shared fixture is at 19, before 021 added reclaimed_ms.
   before.exec(`BEGIN IMMEDIATE;
+    ALTER TABLE tasks ADD COLUMN reclaimed_ms INTEGER;
     ALTER TABLE memory_feedback DROP COLUMN agent;
     ALTER TABLE recent_injections DROP COLUMN agent;
     ALTER TABLE memories DROP COLUMN expire_reason;

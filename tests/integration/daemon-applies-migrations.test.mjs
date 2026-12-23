@@ -27,12 +27,13 @@ function fixture(t) {
   const cli = (...args) => spawnSync(process.execPath, ['--no-warnings', path.join(scripts, 'cli.mjs'), ...args], { encoding: 'utf8', env, timeout: 20_000 });
   assert.equal(cli('stats').status, 0, 'initialize an isolated store');
   const dbPath = path.join(root, 'global.db');
-  // One version back: 026 undone, a sentinel row that must survive.
+  // Back to 25: 026 and 027 undone, a sentinel row that must survive.
   const db = new DatabaseSync(dbPath);
   db.exec(`
     DROP INDEX idx_tasks_dispatch;
     DROP INDEX idx_feedback_session;
-    DELETE FROM schema_migrations WHERE to_version = 26;
+    ALTER TABLE tasks DROP COLUMN outcome;
+    DELETE FROM schema_migrations WHERE to_version > 25;
     UPDATE schema_meta SET version = 25;
     CREATE TABLE migration_sentinel (value TEXT);
     INSERT INTO migration_sentinel VALUES ('preserve me');
@@ -70,12 +71,12 @@ function fixture(t) {
   return { root, dbPath, env, cli, read, version, backups, marker, markerPath, runOnce, runUntilLocked };
 }
 
-test('C1: a daemon starting on code one migration ahead applies it, backs up first and records it', async (t) => {
+test('C1: a daemon starting on code ahead of its store applies the migrations, backs up first and records it', async (t) => {
   const f = fixture(t);
   assert.equal(f.version(), 25);
   // mutation: keep the MigrationRequiredError exit in main.mjs -> the daemon exits 1 at schema 25, red
   const { stderr } = await f.runUntilLocked();
-  assert.equal(f.version(), 26, stderr);
+  assert.equal(f.version(), 27, stderr);
   assert.equal(f.read((ro) => ro.prepare('SELECT value FROM migration_sentinel').get().value), 'preserve me');
   // Exactly one pre-migration image. Not "one backup": the daemon's first tick after it holds the lock runs daily
   // maintenance once the day's maintenance time has passed (03:00 by default), and that backup is of the migrated store
@@ -84,8 +85,8 @@ test('C1: a daemon starting on code one migration ahead applies it, backs up fir
   assert.equal(backups.length, 1, stderr);
   const audit = f.read((ro) => ro.prepare("SELECT details FROM audit_log WHERE action = 'schema_migrated'").all()).map((row) => JSON.parse(row.details));
   // mutation: write the audit row outside the migration transaction or drop it -> missing, red
-  assert.deepEqual(audit, [{ from: 25, to: 26, backup: path.join(f.root, backups[0]), by: 'daemon' }]);
-  assert.match(stderr, /ccmem: schema migrated 25 → 26 \(backup /);
+  assert.deepEqual(audit, [{ from: 25, to: 27, backup: path.join(f.root, backups[0]), by: 'daemon' }]);
+  assert.match(stderr, /ccmem: schema migrated 25 → 27 \(backup /);
   assert.equal(f.marker(), null, 'a successful migration leaves no marker');
 });
 
@@ -100,7 +101,7 @@ test('C3: a migration that fails inside its transaction is recorded and not retr
   assert.equal(f.version(), 25, 'rolled back');
   const marker = f.marker();
   assert.equal(marker?.state, 'failed', first.stderr);
-  assert.deepEqual([marker.from, marker.to], [25, 26]);
+  assert.deepEqual([marker.from, marker.to], [25, 27]);
   assert.match(marker.error, /already a table named idx_tasks_dispatch/);
   const afterFirst = f.backups();
   assert.equal(afterFirst.length, 1);
@@ -112,7 +113,7 @@ test('C3: a migration that fails inside its transaction is recorded and not retr
   assert.equal(second.status, 1);
   // mutation: ignore the failed marker at start -> a second store-sized backup, red
   assert.deepEqual(f.backups(), afterFirst, second.stderr);
-  assert.match(second.stderr, /migration 25 → 26 failed earlier.*already a table named idx_tasks_dispatch/);
+  assert.match(second.stderr, /migration 25 → 27 failed earlier.*already a table named idx_tasks_dispatch/);
   // Other code (a fix pulled) retries.
   writeFileSync(f.markerPath, JSON.stringify({ ...f.marker(), code: { root: '/elsewhere', mtime_ms: 1, size: 1, files: 1 } }));
   const third = f.runOnce();
@@ -145,7 +146,7 @@ test('C5: a stale lock row (old heartbeat) does not hold the migration back, eve
   db.close();
   // mutation: drop the heartbeat clause from assertDaemonStopped -> "stop the running daemon", schema stays 25, red
   const { stderr } = await f.runUntilLocked();
-  assert.equal(f.version(), 26, stderr);
+  assert.equal(f.version(), 27, stderr);
 });
 
 test('C8: after 026 the dispatch and per-session feedback reads use their indexes', (t) => {
@@ -180,7 +181,7 @@ test('a stop during the migration lets it finish, then the daemon exits without 
   clearTimeout(timer);
   // mutation: remove the setImmediate before dropping the early handler -> the signal is lost, the daemon runs on, red
   assert.deepEqual({ code, signal }, { code: 0, signal: null }, stderr);
-  assert.equal(f.version(), 26, 'the migration finished');
+  assert.equal(f.version(), 27, 'the migration finished');
   assert.equal(f.read((ro) => ro.prepare('SELECT COUNT(*) AS n FROM daemon_lock').get().n), 0, 'no lock taken');
 });
 
@@ -204,7 +205,7 @@ test('C5: a fresh lock row holding the starting process pid is not another daemo
   assert.match(run().stdout, /^refused: stop the running daemon/);
   // mutation: drop the self clause in assertDaemonStopped -> refused again, red
   assert.equal(run('--self').stdout, 'migrated');
-  assert.equal(f.version(), 26);
+  assert.equal(f.version(), 27);
 });
 
 // Deployment finding (2026-12-20, development machine): the remedy names `ccmem admin daemon restart`, but the CLI
@@ -221,7 +222,7 @@ test('admin daemon start and restart are not refused by the pending migration th
     assert.doesNotMatch(`${start.stdout}${start.stderr}`, /schema migration required/);
     assert.equal(start.status, 0, start.stdout + start.stderr);
     // The daemon it started applied the migration before it reported alive.
-    assert.equal(f.version(), 26);
+    assert.equal(f.version(), 27);
     const restart = f.cli('admin', 'daemon', 'restart');
     assert.equal(restart.status, 0, restart.stdout + restart.stderr);
     pid = holder();

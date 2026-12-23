@@ -130,7 +130,7 @@ test('a view named tasks is not a table and contributes no column observations',
   db.exec("DROP TABLE main.tasks; CREATE VIEW tasks AS SELECT 1 AS id, 'private' AS unexpected");
   assert.deepEqual(describeMigrationSchemas(db, undefined, { differences: true }).tasks_schema.difference, {
     tableMissing: true, definitionDiffers: true,
-    missingColumns: ['id', 'type', 'payload', 'scheduled_for', 'enqueued_at', 'started_at', 'finished_at', 'status', 'attempts', 'error_excerpt', 'duration_ms', 'reclaimed_ms'],
+    missingColumns: ['id', 'type', 'payload', 'scheduled_for', 'enqueued_at', 'started_at', 'finished_at', 'status', 'attempts', 'error_excerpt', 'duration_ms', 'reclaimed_ms', 'outcome'],
     extraColumnCount: 0, changedColumns: []
   });
 });

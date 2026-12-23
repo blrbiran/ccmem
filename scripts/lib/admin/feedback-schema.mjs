@@ -65,8 +65,10 @@ const DESIGN_DOC_FEEDBACK_WITH_AGENT = `CREATE TABLE memory_feedback (
                      'unhelpful', 'unhelpful_partial', 'unhelpful_unattributed'))
 )`;
 
-// Observation #661: the shipped 001/010/021 column layout with the archived status CHECK appended, exactly as the
+// Observation #661: the shipped 001/010/021/027 column layout with the archived status CHECK appended, exactly as the
 // coordinator's ledger cites it. The design document's nullable `attempts DEFAULT 0` is deliberately not an entry.
+// SQLite adds a column before the table constraints, so 027 leaves `outcome` ahead of the CHECK; a store at that version
+// without the column is damaged, not legacy.
 const SHIPPED_TASKS_WITH_STATUS_CHECK = `CREATE TABLE tasks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   type TEXT NOT NULL,
@@ -80,6 +82,7 @@ const SHIPPED_TASKS_WITH_STATUS_CHECK = `CREATE TABLE tasks (
   error_excerpt TEXT,
   duration_ms INTEGER NOT NULL DEFAULT 0,
   reclaimed_ms INTEGER,
+  outcome TEXT,
   CHECK (status IN ('queued', 'running', 'success', 'failed', 'superseded'))
 )`;
 

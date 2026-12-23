@@ -794,7 +794,8 @@ export class MigrationRequiredError extends Error {
 }
 
 // Spec 2026-12-03-read-on-pending-migration-design.md §2.1: a pending migration a hook may read through. Only shapes that
-// add tables, columns and indexes and rewrite no existing value; anything this list does not recognise is not additive.
+// add tables, columns and indexes and rewrite no existing value; anything this list (and fillsAddedColumns) does not
+// recognise is not additive.
 const ADDITIVE_STATEMENTS = [
   /^create table (if not exists )?[\w."]+ ?\(/,
   /^create (unique )?index (if not exists )?[\w."]+ on [\w."]+ ?\(/,
@@ -847,12 +848,34 @@ function splitSqlStatements(sqlText) {
   return statements.map((text) => text.replace(/\s+/g, ' ').trim()).filter(Boolean);
 }
 
-/** Spec §2.1: whether a migration file only adds (tables, indexes, columns, its own bookkeeping). `.cjs` is never additive. */
+// Spec 2026-12-23-cli-command-table-and-task-outcome-design.md R9: an UPDATE whose SET list names only columns the same
+// file adds (`added`: `<table>.<column>`). No query of the old schema names them. Fails closed: subqueries, UPDATE ... FROM,
+// RETURNING, conflict clauses, quoted targets and quoting this scan does not follow are all refused.
+function fillsAddedColumns(statement, added) {
+  const update = /^update (\w+) set (.+)$/.exec(statement.replace(/'(?:''|[^'])*'/g, "''"));
+  if (!update || /["`[\]]|\b(select|from|returning|insert|delete|replace)\b/.test(update[2])) return false;
+  const assignments = [''];
+  let depth = 0;
+  for (const ch of update[2]) {
+    if (ch === '(') depth += 1;
+    if (ch === ')') depth -= 1;
+    if (ch === ',' && depth === 0) assignments.push('');
+    else assignments[assignments.length - 1] += ch;
+  }
+  return assignments.every((text) => added.has(`${update[1]}.${/^ ?(\w+) ?=/.exec(text)?.[1]}`));
+}
+
+/**
+ * Spec §2.1: whether a migration file only adds (tables, indexes, columns and their values, its own bookkeeping). `.cjs`
+ * is never additive.
+ */
 export function isAdditiveMigration(fileName, sqlText) {
   if (!fileName.endsWith('.sql')) return false;
-  const statements = splitSqlStatements(sqlText);
-  if (statements === null) return false;
-  return statements.every((statement) => ADDITIVE_STATEMENTS.some((shape) => shape.test(statement.toLowerCase())));
+  const statements = splitSqlStatements(sqlText)?.map((statement) => statement.toLowerCase());
+  if (!statements) return false;
+  const added = new Set(statements.map((statement) => /^alter table (\w+) add column (\w+)/.exec(statement))
+    .filter(Boolean).map(([, table, column]) => `${table}.${column}`));
+  return statements.every((statement) => ADDITIVE_STATEMENTS.some((shape) => shape.test(statement)) || fillsAddedColumns(statement, added));
 }
 
 // The verdict for a pending set, read once per process: a hook opens the database several times (spec §7).

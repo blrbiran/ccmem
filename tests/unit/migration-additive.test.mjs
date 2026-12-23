@@ -21,7 +21,7 @@ const MIGRATIONS = fileURLToPath(new URL('../../scripts/migrations/', import.met
 // 001-014: computed once and read (2026-12-03). They can never decide anything: a store below 15 always has 015 (.cjs)
 // pending, and versions 7-11 run through JS handlers in db.mjs rather than their .sql text. Pinned only so the table is
 // complete. 001: INSERT INTO schema_meta; 002: UPDATE memories; 007: UPDATE audit_log; 009: INSERT INTO
-// contradiction_alerts + DROP; 010: UPDATE tasks / task_runs.
+// contradiction_alerts + DROP. 010 became true with R9 below: its UPDATEs fill only the duration_ms columns it adds.
 const EXPECTED = {
   '001_initial.sql': false,
   '002_v02.sql': false,
@@ -32,7 +32,7 @@ const EXPECTED = {
   '007_v06.sql': false,
   '008_v07.sql': true,
   '009_v08.sql': false,
-  '010_v08_backlog.sql': false,
+  '010_v08_backlog.sql': true,
   '011_v09.sql': true,
   '012_v010.sql': true,
   '013_v011.sql': true,
@@ -48,7 +48,8 @@ const EXPECTED = {
   '023_explicit_expiry_and_attribution.sql': true,
   '024_pi_agent_attribution.sql': false, // copy, DROP, RENAME, triggers
   '025_transcript_cursor.sql': false, // UPDATE (legacy cursor, queued-row conversion), DROP INDEX
-  '026_query_indexes.sql': true
+  '026_query_indexes.sql': true,
+  '027_task_outcome.sql': true // UPDATE of the one column the file adds (spec 2026-12-23, R9)
 };
 
 test('every shipped migration is classified, and the classification is the pinned one (spec §6 T1)', () => {
@@ -95,4 +96,42 @@ test('a `--` inside a string literal does not hide the statement after it (spec 
 test('an unterminated quote or block comment fails closed (spec §6 T1)', () => {
   assert.equal(isAdditiveMigration('025_x.sql', "ALTER TABLE memories ADD COLUMN a TEXT DEFAULT 'oops;\n"), false);
   assert.equal(isAdditiveMigration('025_x.sql', 'ALTER TABLE memories ADD COLUMN a TEXT; /* never closed\n'), false);
+});
+
+// Spec 2026-12-23-cli-command-table-and-task-outcome-design.md R9: a file may fill the columns it adds itself. No query
+// of the old schema names them, so hooks read the same rows before and after.
+const OUTCOME = 'ALTER TABLE tasks ADD COLUMN outcome TEXT;';
+
+test('an UPDATE that sets only columns the same file adds is additive (R9)', () => {
+  for (const update of [
+    "UPDATE tasks SET outcome = 'success' WHERE outcome IS NULL",
+    "update Tasks\n SET Outcome = CASE WHEN status = 'failed' THEN coalesce(error_excerpt, 'a, content = (') ELSE 'skip' END",
+    "ALTER TABLE tasks ADD COLUMN note TEXT;\nUPDATE tasks SET outcome = 'x', note = min(attempts, 3) WHERE id IN (1, 2)"
+  ]) assert.equal(isAdditiveMigration('027_x.sql', `${OUTCOME}\n${update};\n${BOOKKEEPING}`), true, update);
+});
+
+test('an UPDATE that reaches anything the file did not add is not additive (R9)', () => {
+  for (const update of [
+    // an older column: alone, after an added one, and hidden behind quotes, brackets or a row value
+    "UPDATE tasks SET status = 'failed'",
+    "UPDATE tasks SET outcome = 'x', status = 'failed'",
+    "UPDATE tasks SET status = 'failed', outcome = 'x'",
+    `UPDATE tasks SET outcome = 'x', "status" = 'failed'`,
+    'UPDATE tasks SET outcome = [(], status = 1',
+    'UPDATE tasks SET outcome = `(`, status = 1',
+    "UPDATE tasks SET (outcome, status) = ('x', 'failed')",
+    "UPDATE tasks SET outcome = ')(', status = 'failed'",
+    // a column another file adds, and the same name on another table
+    'UPDATE tasks SET reclaimed_ms = 0',
+    "UPDATE memories SET outcome = 'x'",
+    // forms that can remove rows, or read another statement's work
+    "UPDATE OR REPLACE tasks SET outcome = 'x'",
+    "UPDATE tasks SET outcome = (DELETE FROM memories RETURNING id)",
+    'UPDATE tasks SET outcome = (SELECT content FROM memories LIMIT 1)',
+    "UPDATE tasks SET outcome = m.content FROM memories AS m",
+    // a second statement after it, also behind a string that holds a comment marker
+    "UPDATE tasks SET outcome = 'x'; DELETE FROM memories",
+    "UPDATE tasks SET outcome = '--'; UPDATE memories SET content = ''"
+  ]) assert.equal(isAdditiveMigration('027_x.sql', `${OUTCOME}\n${update};\n${BOOKKEEPING}`), false, update);
+  assert.equal(isAdditiveMigration('027_x.sql', `UPDATE tasks SET outcome = 'x';\n${BOOKKEEPING}`), false, 'the file does not add the column');
 });

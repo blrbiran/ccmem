@@ -46,6 +46,7 @@ const LEGACY_TASKS = `CREATE TABLE tasks (
   error_excerpt TEXT,
   duration_ms INTEGER NOT NULL DEFAULT 0,
   reclaimed_ms INTEGER,
+  outcome TEXT,
   CHECK (status IN ('queued', 'running', 'success', 'failed', 'superseded'))
 )`;
 const TASK_INDEX = 'uniq_tasks_summarize_session_queued';
@@ -421,7 +422,7 @@ const EXCERPT = 'fixture-private-excerpt é\0尾';
 const TARGET_ROWS = {
   tasks: `SELECT id, type, typeof(payload) AS payload_type, hex(payload) AS payload_bytes,
     scheduled_for, enqueued_at, started_at, finished_at, status, attempts,
-    typeof(error_excerpt) AS excerpt_type, hex(error_excerpt) AS excerpt_bytes, duration_ms, reclaimed_ms FROM tasks ORDER BY id`,
+    typeof(error_excerpt) AS excerpt_type, hex(error_excerpt) AS excerpt_bytes, duration_ms, reclaimed_ms, outcome FROM tasks ORDER BY id`,
   memory_feedback: `SELECT id, session_id, injection_source, injected_ids, outcome, outcome_locked,
     typeof(evidence) AS evidence_type, hex(evidence) AS evidence_bytes, recorded_at, agent FROM memory_feedback ORDER BY id`
 };

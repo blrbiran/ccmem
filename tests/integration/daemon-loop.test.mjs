@@ -648,7 +648,7 @@ test('dispatchTask registers generated child session ids in blacklist for summar
 });
 
 
-test('dispatchTask leaves a non-zero bridge exit to the loop's retry and keeps the error', async () => {
+test('dispatchTask leaves a non-zero bridge exit to the loop retry and keeps the error', async () => {
   const db = openDb();
   resetRuntimeTables(db);
   const now = Date.now();

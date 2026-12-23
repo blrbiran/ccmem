@@ -8,6 +8,7 @@
  *   build     --name <b>                    cases + query vectors + missing row vectors (local provider), no judge
  *   replay    --name <b> [--jobs 4]         every arm, each in its own process and scratch copy
  *   selfcheck --name <b>                    were delivered rows visible; does `full` find what production injected
+ *   field     --name <b>                    what the deployment itself recorded: flow, use by age, cost, latency
  *   judge     --name <b> --max-cost-usd <n> [--model sonnet] [--limit <cases>] [--out judge.jsonl]
  *   report    --name <b> [--judge judge.jsonl] [--compare other.jsonl]    aggregates only: no text, ids or project names
  */
@@ -21,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { defaultDataRoot, getEvalDir } from '../lib/paths.mjs';
 import { dedupe, readCandidates, shuffled } from './eval-corpus/cases.mjs';
 import { ensurePrivateDir, resolveCaseProject, stripSecrets, writePrivate } from './eval-corpus/snapshot.mjs';
+import { fieldReport } from './history-eval/field.mjs';
 import { judgeSets, readJudgments, RUBRIC_SHA256 } from './history-eval/judge.mjs';
 import { ARMS, readFacts, replayArm } from './history-eval/replay.mjs';
 import { clusterBootstrap, holm, MARGIN, scoreList, STAGE_ARMS, verdict } from './history-eval/score.mjs';
@@ -31,7 +33,7 @@ const opt = (name, fallback) => (argv.includes(`--${name}`) ? argv[argv.indexOf(
 const DAY = 86_400_000;
 const SEEDS = [20261202, 20261203];
 const name = opt('name');
-if (!name || !/^[A-Za-z0-9._-]+$/.test(name)) throw new Error('usage: history-eval.mjs <freeze|build|replay|selfcheck|judge|report> --name <bundle>');
+if (!name || !/^[A-Za-z0-9._-]+$/.test(name)) throw new Error('usage: history-eval.mjs <freeze|build|replay|selfcheck|field|judge|report> --name <bundle>');
 const dir = path.join(getEvalDir(), name);
 const file = (entry) => path.join(dir, entry);
 const readJsonl = (entry) => readFileSync(file(entry), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
@@ -50,6 +52,7 @@ function freeze() {
     try { store.exec(`VACUUM INTO '${file('source.db').replaceAll("'", "''")}'`); } finally { process.umask(umask); store.close(); }
     writePrivate(file('frozen_at_ms.txt'), `${Date.now()}\n`);
   }
+  for (const entry of ['daemon-cost.jsonl', 'metrics.jsonl', 'metrics.jsonl.1']) if (!existsSync(file(entry)) && existsSync(path.join(root, entry))) writePrivate(file(entry), readFileSync(path.join(root, entry), 'utf8'));
   if (!existsSync(file('config.json'))) writePrivate(file('config.json'), `${JSON.stringify(stripSecrets(JSON.parse(readFileSync(path.join(root, 'config.json'), 'utf8'))), null, 2)}\n`);
   if (!readdirSync(dir).some((entry) => /^candidates.*\.jsonl$/.test(entry))) writePrivate(file('candidates.jsonl'), jsonl(readCandidates(path.join(homedir(), '.claude', 'projects')).candidates));
   out({ files: readdirSync(dir).sort() });
@@ -175,6 +178,16 @@ function selfcheck() {
   }
 }
 
+function field() {
+  const manifest = readJson('manifest.json');
+  const db = new DatabaseSync(file('source.db'), { readOnly: true });
+  try {
+    out(fieldReport({ db, facts: readFacts(db, manifest), frozenAt: manifest.frozenAt, costRows: readJsonl('daemon-cost.jsonl'), metricRows: ['metrics.jsonl.1', 'metrics.jsonl'].flatMap(readJsonl) }));
+  } finally {
+    db.close();
+  }
+}
+
 const sampled = () => shuffled(readJsonl('cases.jsonl').sort((a, b) => a.id.localeCompare(b.id)), SEEDS[0]).slice(0, Number(opt('limit', Infinity)));
 
 async function judge() {
@@ -265,6 +278,6 @@ function report() {
   });
 }
 
-const commands = { freeze, build, arm, replay, selfcheck, judge, report };
+const commands = { freeze, build, arm, replay, selfcheck, field, judge, report };
 if (!commands[command]) throw new Error(`unknown command ${command}`);
 await commands[command]();

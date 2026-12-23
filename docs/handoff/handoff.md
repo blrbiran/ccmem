@@ -66,9 +66,19 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > **Orca 联动**：只走 CLI。Orca 用到的调用是 `list/show --json`、`export --json --current-for-run [--query-stdin]`、`orca-outcome upsert`、`orca-correction upsert|withdraw`，并用 `--help` 里有没有 `orca-outcome` 判断能不能回写。#697 显式合成回放、Hook 默认排序、真实质量基线、correction 写回未动。
 >
-> **#761 周综合仍待真验**（2026-12-21，会话 `cccf6387`）：`fix(synthesis): keep weekly verdict writes within a cluster (#761)`。周综合不是已退役的周矛盾审计。严格旧库只让 `consolidated` 存 `parent_ids`；`rule`／降级输出在审计保留来源并据此判断 `origin_agent`。模型、改写和 embedding 在事务外；单簇去重、写入、成功审计和受影响的注入缓存同事务提交，失败的簇不留下半写，周汇总记部分失败且不结清失败租约。原 schema、生产库和已提交历史不改；精确同租约重放仍缺有界簇清单／回执。低并发触发入口 126/126、串行全门 2,022/2,022、合后周综合夹具 11/11；前两次并发门的 hook／failover 时序失败不计通过。未运行真实周任务、未主动重启 daemon；先读回下一次真实周任务。#686 仍待测试者安装读回和 Codex `/hooks`；#698/#742/#743 等 12-26 后 S1，#743 判据 9 已由 #754 交付。
+> **#761 周综合仍待真验**（2026-12-21，会话 `cccf6387`）：`fix(synthesis): keep weekly verdict writes within a cluster (#761)`。周综合不是已退役的周矛盾审计。严格旧库只让 `consolidated` 存 `parent_ids`；`rule`／降级输出在审计保留来源并据此判断 `origin_agent`。模型、改写和 embedding 在事务外；单簇去重、写入、成功审计和受影响的注入缓存同事务提交，失败的簇不留下半写，周汇总记部分失败且不结清失败租约。原 schema、生产库和已提交历史不改；精确同租约重放仍缺有界簇清单／回执。低并发触发入口 126/126、串行全门 2,022/2,022、合后周综合夹具 11/11；前两次并发门的 hook／failover 时序失败不计通过。未运行真实周任务、未主动重启 daemon；先读回下一次真实周任务。#686 仍待测试者安装读回和 Codex `/hooks`；#742/#743 等 12-26、#698 等 12-31（见 §1.最新），#743 判据 9 已由 #754 交付。
 
-### 1.最新 2026-12-24（Orca 会话 `9204b9d7`）—— 记忆直接进对话、每条只送一次、只有一个分数；过期判定可撤销
+### 1.最新 2026-12-24 第二轮（Orca 会话 `0bf4bcd6`）—— 只有人的话触发召回；`list` 是一次查询；同一会话里后说的替换先说的；攒批没过付费对照，没上线
+
+- **召回**（主题行 `fix(recall): only a person's words recall…`）：任务通知、其它会话或插件转来的消息、斜杠命令包装不再触发召回，也不占账本的一行；`metrics.jsonl` 记 `recall_skipped: not_a_person`（真实流量里已见到）。规则只有一处：`scripts/lib/transcripts/conversation.mjs` 的 `personWords`，抽取与召回共用。
+- **`ccmem list`**：文本与 `--json` 是同一次查询的两种写法，末行 `ccmem: 1-20 of N`；`list`／`show` 不再顺手写库。
+- **会话内替换**（主题行 `feat(converge): in one session the later statement replaces the earlier one`）：`converge.mode` 默认由 `shadow` 改为 `apply`。模型指出某条纠正了本会话先前抽取的一条时，同一事务写新退旧；以前这种新条目多半被去重当成重复丢掉（五天 744 条合格替换里丢了 641 条）。只动本会话自动抽取、未置顶、内容没变、寿命不长于新条目的行；规则仍是规则。查：`ccmem audit list --action memory_replaced`（`by: converge`）；撤：`ccmem revert <旧 id>`（旧条恢复，新条留着，要手动 `forget`）；停：`config.json` 设 `converge.mode: "shadow"`。跨会话自动替换没做。
+- **攒批没上线**：spec `2026-12-24-batched-extraction-design.md` §10。一小时攒一批的调用少一半以上，但一次只写差不多同样多的条目：没有对应内容的占 18–25%，两次照旧抽取之间的噪声是 7–13%。代码留在分支 `work/2026-12-24-batch-extraction`（工作树已删）；分支末笔是看过结果后才加的提示词，条数多七成，**只算线索，不算验收**。重开要换新的会话片段、事先定好方案、另批预算。
+- **付费**：工具报数 10.82 美元，超出自定的 10 美元上限 0.82（后几臂开跑前没核余额）。私有产物在 `~/.claude/ccmem-eval/2026-12-24-batch-replay/`，内含真实对话，不得进仓库。
+- **观察周**：`shadow` 五天的基线存在 `~/.claude/ccmem-eval/2026-12-24-s1-baseline/`。替换从 2026-12-24 起生效，#698 改为 **12-31 以后**读；#742／#743 的抽取节奏没变，仍按 12-26。看三个数：替换条数、被撤回的替换、同会话近似条目是否变少。
+- 上线前备份 `global.db.bak.1798052028`（quick_check ok）。没有迁移。
+
+### 1.上一轮 2026-12-24（Orca 会话 `9204b9d7`）—— 记忆直接进对话、每条只送一次、只有一个分数；过期判定可撤销
 
 - **投递**（#701 #796；spec `docs/superpowers/specs/2026-12-24-session-scoped-recall-design.md`，主题行 `feat(recall): deliver each memory once…`）：不再写 `.ccmem/context-*.md`，也不再请模型去读。开局送稳定规则；每条 prompt 送它该得的记忆；压缩之后重送稳定规则加最近送过的几条。`recent_injections` 就是账本：`prompt_idx` 0 的 `window_start` 行开一个窗口，之后每条 prompt 一行（没送也写 `[]`），最近 20 条 prompt 内送过的不再送。`injection.*` 开关全部删除。
 - **排序**（#795 #798）：一个分数＝余弦＋0.24×词面份额−0.014×ln(1+天数)。下限与「同一事实」阈值按 embedding 签名放在 `retrieval.calibration`，换模型要重新标定，没有记录的模型不设下限。没有 embedding 时按词面份额排、不设下限。FTS/Jaccard 融合、LIKE 回退、AND/OR、shadow OR、exact-cue、replacement 及其开关都删了；FTS5 只剩写入去重与 `export --current-for-run` 在用。**本文更早各节关于这些开关的说法一律作废。**
@@ -566,7 +576,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-24，Orca 会话 `9204b9d7`：`list --json` 的 `score` 由四项变成 `fused/semantic/lexical`；Orca 先行改为只读 `fused`，**面板要先换到含这一改动的制品，再更新 ccmem**。`export`、`orca-outcome`、`orca-correction` 与 schema 没动。其余看 Orca handoff §3.最新／§八首条。
+- 2026-12-24，Orca 会话 `0bf4bcd6`：对外接口与 schema 没动，Orca 零产品改动。`list --json` 的 `score` 是 `fused/semantic/lexical`，Orca 只读 `fused`。其余看 Orca handoff §3.最新／§八首条。
 
 ---
 

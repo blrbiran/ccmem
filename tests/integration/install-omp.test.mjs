@@ -102,7 +102,7 @@ test('the written loader imports the real extension and default-exports a factor
   const events = [];
   loaded.default({ on: (event) => events.push(event), sendMessage: () => {} });
   // agent_start and context: a run another extension's message starts (a cafe order) gets prompt-submit (#579).
-  assert.deepEqual(events.sort(), ['agent_start', 'before_agent_start', 'context', 'session_start', 'session_stop', 'session_switch']);
+  assert.deepEqual(events.sort(), ['agent_start', 'before_agent_start', 'context', 'session_clear', 'session_compact', 'session_start', 'session_stop', 'session_switch']);
 });
 
 test('install backs up a different ccmem.ts, replaces it, and keeps its mode', () => {

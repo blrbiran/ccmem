@@ -75,10 +75,10 @@ test('tokensOf follows magpie: ~4 ASCII chars a token, one a non-ASCII rune', ()
 });
 
 test('ccmem markers: injected text is attributed, source code quoting a marker is not', () => {
-  const injected = `<system-reminder>\nUserPromptSubmit hook additional context: ${CCMEM_MARKERS[1]}\n\n[m1] fact | project x\n</system-reminder>`;
+  const injected = `<system-reminder>\nUserPromptSubmit hook additional context: ${CCMEM_MARKERS[0]}\n\n[m1] fact | project x\n</system-reminder>`;
   // As a hook block: the marker starts its own line.
-  const hookText = `<system-reminder>\n${CCMEM_MARKERS[1]}\n\n[m1] fact | project x\n</system-reminder>\nplease fix the bug`;
-  assert.equal(ccmemSegment(hookText), `${CCMEM_MARKERS[1]}\n\n[m1] fact | project x\n`, 'stops at </system-reminder>');
+  const hookText = `<system-reminder>\n${CCMEM_MARKERS[0]}\n\n[m1] fact | project x\n</system-reminder>\nplease fix the bug`;
+  assert.equal(ccmemSegment(hookText), `${CCMEM_MARKERS[0]}\n\n[m1] fact | project x\n`, 'stops at </system-reminder>');
   assert.equal(ccmemSegment(injected), '', 'mid-line mention is not ccmem output');
   assert.equal(ccmemSegment("  const lines = ['=== ccmem: stable context ===', ''];"), '', 'quoted in code');
   // A Read tool result of the context file: line-numbered, marker after the number.
@@ -122,7 +122,7 @@ test('prefixDiff: an appended turn with a moved breakpoint keeps the whole prefi
 });
 
 test('prefixDiff: a retrieval block rewritten into an earlier turn breaks the prefix there, and says it is ccmem', () => {
-  const block = (n) => `<system-reminder>\n${CCMEM_MARKERS[1]}\n\n[m${n}] fact\n</system-reminder>\nturn 1`;
+  const block = (n) => `<system-reminder>\n${CCMEM_MARKERS[0]}\n\n[m${n}] fact\n</system-reminder>\nturn 1`;
   const a = unitsOf('anthropic', { tools: TOOLS, system: SYSTEM, messages: [msg(block(1)), msg('turn 2')] });
   const b = unitsOf('anthropic', { tools: TOOLS, system: SYSTEM, messages: [msg(block(2)), msg('turn 2'), msg('turn 3')] });
   const d = prefixDiff(a, b);

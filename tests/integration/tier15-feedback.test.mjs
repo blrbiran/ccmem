@@ -190,9 +190,12 @@ test('a verbatim reference records helpful_implicit and leaves the memory untouc
   const content = 'verbatim reference path memory';
   const ids = [seedFeedbackMemory(db, content)];
   const fb = seedUnknownFeedback(db, 's-ref-570', ids);
+  // The matched memory was delivered two prompts ago; a later delivery's row must not take the credit.
+  const later = seedUnknownFeedback(db, 's-ref-570', [seedFeedbackMemory(db, 'delivered later, not quoted')]);
+  db.prepare(`INSERT INTO recent_injections (session_id, prompt_idx, inject_source, mem_ids, created_at) VALUES ('s-ref-570', 0, 'window_start', '[]', ?)`).run(Date.now());
   db.prepare(
     `INSERT INTO recent_injections (session_id, prompt_idx, inject_source, mem_ids, created_at)
-     VALUES ('s-ref-570', 0, 'user_prompt_submit', ?, ?)`
+     VALUES ('s-ref-570', 1, 'user_prompt_submit', ?, ?), ('s-ref-570', 2, 'user_prompt_submit', '[]', 0)`
   ).run(JSON.stringify(ids), Date.now());
   const before = memoryRows(db, ids);
 
@@ -201,6 +204,7 @@ test('a verbatim reference records helpful_implicit and leaves the memory untouc
   ]);
 
   assert.deepEqual(feedbackRow(db, fb), { outcome: 'helpful_implicit', evidence: 'assistant_reference' });
+  assert.deepEqual(feedbackRow(db, later), { outcome: 'unknown', evidence: null });
   assert.deepEqual(memoryRows(db, ids), before, 'a verbatim match must not move trust, counters or last_touched_at');
   db.close();
 });
@@ -241,7 +245,7 @@ test('runSessionStartMiniPrelude prunes stale recent injections and old task lea
   ).get();
 
   assert.equal(stale.n, 0);
-  assert.equal(kept.n, 20);
+  assert.equal(kept.n, 22, 'a long session keeps its whole window; age alone prunes');
   assert.equal(oldestKept.min_prompt_idx, 1);
   assert.equal(oldTasks.n, 0);
   assert.equal(lease.ran_by, 'opportunistic');

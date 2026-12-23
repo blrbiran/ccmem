@@ -161,11 +161,11 @@ function codexRollout(sessionId, cwd) {
     { timestamp: at(0), type: 'session_meta', payload: { id: sessionId, timestamp: at(0), cwd, originator: 'codex_cli_rs', cli_version: '0.160.0' } },
     item(1, msg('developer', 'input_text', '<permissions instructions>sandbox policy</permissions instructions>')),
     item(2, msg('user', 'input_text', `<environment_context>\n  <cwd>${cwd}</cwd>\n</environment_context>`)),
-    item(3, msg('developer', 'input_text', '## ccmem context\nRead `.ccmem/context-x.md` at session start and after context compaction.')),
+    item(3, msg('developer', 'input_text', '=== ccmem: stable context ===\n- e2e seed rule')),
     { timestamp: at(4), type: 'turn_context', payload: { cwd, approval_policy: 'on-request', model: 'gpt-6-luna' } },
     item(5, msg('user', 'input_text', 'Please switch the build to pnpm.')),
-    item(6, { type: 'function_call', name: 'shell', arguments: '{"command":["cat",".ccmem/context-x.md"]}', call_id: 'c1' }),
-    item(7, { type: 'function_call_output', call_id: 'c1', output: '=== ccmem: stable context ===\n- e2e seed rule' }),
+    item(6, { type: 'function_call', name: 'shell', arguments: '{"command":["cat","package.json"]}', call_id: 'c1' }),
+    item(7, { type: 'function_call_output', call_id: 'c1', output: '{}' }),
     item(8, msg('assistant', 'output_text', 'Switched the build to pnpm and regenerated the lockfile.')),
     item(9, msg('user', 'input_text', 'Thanks. Always use pnpm in this repository.')),
     item(10, msg('assistant', 'output_text', 'Noted: pnpm from now on.'))
@@ -209,8 +209,6 @@ async function main() {
   const dataRoot = process.env.CCMEM_DATA_ROOT;
   const cwd = realpathSync(process.env.CCMEM_E2E_CWD);
   const { openDb } = await import('../lib/db.mjs');
-  const { contextFileName } = await import('../lib/context-file.mjs');
-  const { getContextFilePath } = await import('../lib/context-file.mjs');
 
   const head = spawnSync('git', ['-C', REPO, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
   note(`commit ${head}; node ${process.version} at ${process.execPath}`);
@@ -281,22 +279,16 @@ async function main() {
   const start = runCodexHook('SessionStart', { source: 'startup' });
   check(noHookFailure(start), 'codex SessionStart hook succeeds', hookStatus(start));
   const startOut = JSON.parse(start.stdout || '{}').hookSpecificOutput ?? {};
-  const instruction = startOut.additionalContext ?? '';
-  const contextName = contextFileName(codexSession);
+  const startText = startOut.additionalContext ?? '';
   check(startOut.hookEventName === 'SessionStart', 'SessionStart output names its event');
-  check(instruction.includes(`.ccmem/${contextName}`), 'the instruction names this session\'s context file', contextName);
-  check(Buffer.byteLength(instruction, 'utf8') <= 1024, 'the instruction is at most 1024 bytes', `${Buffer.byteLength(instruction, 'utf8')} bytes`);
-  check(instruction.includes('after context compaction') && !/claude|\/compact/i.test(instruction), 'the instruction uses Codex wording, not Claude\'s');
-  check(!instruction.includes('e2e seed rule'), 'no memory text goes into the conversation at session start');
-  const contextFile = getContextFilePath(cwd, codexSession);
-  check(existsSync(contextFile) && readFileSync(contextFile, 'utf8').includes('e2e seed rule'), 'session start writes the context file with the stable rules', contextFile);
+  check(startText.includes('e2e seed rule'), 'session start puts the stable rules in the conversation');
+  check(Buffer.byteLength(startText, 'utf8') <= 8192, 'its text stays below the host limit', `${Buffer.byteLength(startText, 'utf8')} bytes`);
+  check(!existsSync(path.join(cwd, '.ccmem')), 'no context file is written');
 
   const prompt = runCodexHook('UserPromptSubmit', { turn_id: 'turn-1', prompt: 'Switch the build to pnpm' });
   check(noHookFailure(prompt), 'codex UserPromptSubmit hook succeeds', hookStatus(prompt));
   const promptOut = JSON.parse(prompt.stdout || '{}').hookSpecificOutput ?? {};
-  check(promptOut.hookEventName === 'UserPromptSubmit' && promptOut.additionalContext === '', 'prompt-submit injects nothing into the conversation');
-  const promptContext = existsSync(contextFile) ? readFileSync(contextFile, 'utf8') : '';
-  check(promptContext.includes('e2e seed rule') && promptContext.includes('pnpm'), 'the context file holds the stable rule and the retrieved pnpm fact');
+  check(promptOut.hookEventName === 'UserPromptSubmit' && promptOut.additionalContext.includes('pnpm') && !promptOut.additionalContext.includes('e2e seed rule'), 'prompt-submit adds the retrieved pnpm fact, and not the stable rule again');
 
   const stop = runCodexHook('Stop', { turn_id: 'turn-1', stop_hook_active: false, last_assistant_message: 'Noted: pnpm from now on.' });
   check(noHookFailure(stop) && stop.stdout === '{}', 'codex Stop hook succeeds and prints {}', hookStatus(stop));
@@ -332,7 +324,6 @@ async function main() {
   writeFileSync(fileA, ompSession(ompA, cwd));
   writeFileSync(fileB, ompSession(ompB, cwd));
   const ompBefore = snapshot(agentDir);
-  check(!existsSync(getContextFilePath(cwd, ompA)), 'no context file exists yet for the OMP session');
 
   const ompInstall = runCli(['install', 'omp'], cwd);
   check(ompInstall.status === 0, 'ccmem install omp exits 0', hookStatus(ompInstall));
@@ -398,16 +389,13 @@ process.stdout.write(JSON.stringify(out));
   check(JSON.stringify(out.registered) === JSON.stringify(['agent_start', 'before_agent_start', 'context', 'session_start', 'session_stop', 'session_switch']), 'the extension registers exactly its six events', JSON.stringify(out.registered));
   const first = out.messages?.[0];
   check(out.afterStart === 1 && first?.message?.customType === 'ccmem' && first?.message?.display === false && first?.options?.deliverAs === 'nextTurn', 'session_start sends one hidden next-turn message');
-  check(first?.message?.content?.includes(`.ccmem/${contextFileName(ompA)}`) && first.message.content.includes('after compaction') && !/claude|\/compact/i.test(first.message.content), 'it is the OMP read instruction for this session');
-  check(Buffer.byteLength(first?.message?.content ?? '', 'utf8') <= 1024, 'the OMP instruction is at most 1024 bytes', `${Buffer.byteLength(first?.message?.content ?? '', 'utf8')} bytes`);
+  check(first?.message?.content?.includes('e2e seed rule'), 'it carries the stable rules');
   check(out.afterRepeat === 1, 'a repeated session_start for the same session sends nothing more');
   const returned = [...(out.returns?.before_agent_start ?? []), ...(out.returns?.session_stop ?? [])];
   check(returned.length === 2 && returned.every((value) => value === 'undefined'), 'before_agent_start and session_stop return undefined (the system prompt is never touched)');
-  check(out.afterSwitch === 2 && out.messages?.[1]?.message?.content?.includes(`.ccmem/${contextFileName(ompB)}`), 'session_switch instructs the new session once');
+  check(out.afterSwitch === 2 && out.messages?.[1]?.message?.content?.includes('e2e seed rule'), 'session_switch gives the new session its rules once');
   check(out.afterSkipped === 2, 'subagent and print-mode events send nothing');
 
-  const ompContext = getContextFilePath(cwd, ompA);
-  check(existsSync(ompContext) && readFileSync(ompContext, 'utf8').includes('e2e seed rule'), 'before_agent_start rewrote the OMP session\'s context file', ompContext);
   const ompCtx = query('SELECT session_id, agent, message_count FROM session_context WHERE session_id IN (?, ?) ORDER BY session_id', ompA, ompB);
   check(ompCtx.length === 2 && ompCtx.every((row) => row.agent === 'omp'), 'session_context.agent is omp for both sessions', JSON.stringify(ompCtx));
   check(ompCtx.find((row) => row.session_id === ompA)?.message_count === 4, 'the OMP session file is counted through the OMP parser: 4 messages');

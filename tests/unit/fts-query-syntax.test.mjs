@@ -13,19 +13,9 @@ process.env.CCMEM_DATA_ROOT = mkdtempSync(path.join(tmpdir(), 'ccmem-fts-syntax-
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { cmdSave } = await import('../../scripts/lib/cmd/save.mjs');
 const { cmdList } = await import('../../scripts/lib/cmd/list.mjs');
-const { retrieveMemories, sanitizeFtsQuery, ftsTokens } = await import('../../scripts/lib/retrieval.mjs');
+const { retrieveMemories, ftsTokens } = await import('../../scripts/lib/retrieval.mjs');
 
 const LEXICAL_ONLY = { embedding: { enabled: false }, inject: { max_per_prompt: 6 } };
-
-test('sanitizeFtsQuery compiles operator characters into quoted literals', () => {
-  assert.equal(sanitizeFtsQuery('C++'), '"c++"');
-  assert.equal(sanitizeFtsQuery('foo -bar'), '"foo" "-bar"');
-  assert.equal(sanitizeFtsQuery('a:b c^d'), '"a:b" "c^d"');
-  assert.equal(sanitizeFtsQuery('say "hi"'), '"say" "hi"');
-  // Nothing safe survives: the query is empty, not invalid.
-  assert.equal(sanitizeFtsQuery('"'), '');
-  assert.equal(sanitizeFtsQuery('++ --'), '');
-});
 
 test('ftsTokens drops the quoting so substring callers keep whole tokens', () => {
   assert.deepEqual(ftsTokens('C++ and foo -bar'), ['c++', 'and', 'foo', '-bar']);

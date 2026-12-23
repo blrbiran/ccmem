@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { buildStableSection, PROJECT_STABLE_SHARE_BYTES, STABLE_SECTION_MAX_BYTES } from '../../scripts/lib/context-file.mjs';
+import { buildStableSection, PROJECT_STABLE_SHARE_BYTES, STABLE_SECTION_MAX_BYTES } from '../../scripts/lib/stable-section.mjs';
 import { renderStableContext } from '../../scripts/lib/render.mjs';
 
 /**

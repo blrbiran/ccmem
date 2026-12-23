@@ -143,8 +143,6 @@ positive safe-integer ID (optional `--json`); an unknown ID exits nonzero with a
 
 Run `ccmem eval replay --bundle fixture.json --json` to replay a checked-in synthetic `ccmem-lexical-fixture-v1` file, e.g. from `ccmem-evals`. The command uses an in-memory SQLite projection at the fixture's `asOf`, requires SQLite FTS5 and ignores local provider configuration or inherited FTS overrides. Each case reports returned, missing and unexpected IDs. Exit `0` means the declared assertions held, `1` that at least one failed, and `2` that the command or fixture was invalid. This is a lexical regression check, not a context-delivery, provider-cache or end-task benchmark.
 
-`retrieval.intent.enabled` (default `false`) lets an actionable final line with one structured error identifier in a long prompt try an exact FTS5 probe first. The ordinary retrieval path runs on a miss or when FTS5 is unavailable. The hook does not read prior transcripts or send newly inspected tail text to embedding; explicit continuation is exercised only in synthetic replay.
-
 ## Semantic search
 
 Retrieval is lexical by default. Turning embeddings on adds a semantic score to the ranking. For OpenAI embeddings
@@ -246,7 +244,7 @@ writes); `--json` prints the whole result.
 | The database keeps growing | `ccmem admin db-stats` (read-only); `ccmem admin tasks-prune --failed-days 30 --success-days 90` | which table holds the bytes, the WAL size, and the `audit_log top actions` line: an action with millions of rows that `retention.audit.actions` does not list; the prune preview's counts (add `--apply`). The daemon prunes both nightly, a bounded amount per run |
 | Old backups are piling up | `ccmem admin db-stats` (read-only) | the `backups:` line shows adjacent backup counts and logical bytes, separately from the live database and WAL. See [Backup inventory](#backup-inventory). |
 | Injected memories look useless | `ccmem admin recall-report` | the top injected ids and their share of slots, never-injected count, and the headline: injected memories the extraction judged never used (or "too little extraction data"), next to never-referenced-verbatim (a lower bound) |
-| Retrieval quality is in doubt | `ccmem admin diagnose --retrieval` | lexical share and candidate ratio; the `shadow OR` line: how often FTS "or" mode would add candidates or change the top-k, and what its df scan costs (off by default: set `retrieval.fts.shadow_or: true` to measure it on every prompt while mode is "and", ids and timings only; it costs the prompt hook p50 132 ms. The 2026-12-02 offline evaluation kept "and"). Under "and" the lexical line reporting that the FTS term rarely or never contributes is expected, not a fault |
+| Retrieval quality is in doubt | `ccmem admin diagnose --retrieval`; `ccmem list '<the prompt>' --score` | whether the embedding and its circuit are up, the minimum in use (`none`: this embedding model has no `retrieval.calibration` entry) and the candidate count; then the score each memory gets for that prompt and its parts: `semantic` (cosine) and `lexical` (the share of the prompt's words it holds) |
 
 ### Backup inventory
 
@@ -444,7 +442,7 @@ ccmem admin llm approve        # in a terminal; a script must add --yes
 ccmem admin llm reject
 ```
 
-- When a backend reaches its usage limit, ccmem proposes a switch and shows a notice in the context file and at
+- When a backend reaches its usage limit, ccmem proposes a switch and tells it at
   session start. A quota-driven switch requires `ccmem admin llm approve`. The daemon returns to its preferred backend
   after the reset time. A short HTTP 429 response is handled as a rate limit.
 - If the preferred backend repeatedly fails for reasons other than quota, the daemon can temporarily switch to an

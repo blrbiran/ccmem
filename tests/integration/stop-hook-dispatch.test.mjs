@@ -120,6 +120,7 @@ async function seedStopMemoryFeedback({ sessionId, content, inject = false }) {
     ).run(sessionId, JSON.stringify([id]), now);
 
     if (inject) {
+      db.prepare(`INSERT INTO recent_injections (session_id, prompt_idx, inject_source, mem_ids, created_at) VALUES (?, 0, 'window_start', '[]', ?)`).run(sessionId, now);
       db.prepare(
         `INSERT INTO recent_injections (session_id, prompt_idx, inject_source, mem_ids, created_at)
          VALUES (?, 1, 'user_prompt_submit', ?, ?)`

@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
-import { getContextFilePath } from '../../scripts/lib/context-file.mjs';
 import { SEED_WORD, assertDbUnchanged, dbBytes, frozenStore, isolatedEnv, latestShippedVersion, metricsLines, runHook, scriptsCopy } from '../helpers/frozen-store.mjs';
 
 /**
@@ -25,10 +24,7 @@ const PENDING = `${LATEST}->${LATEST + 1}`;
 const SESSION = '7f1c2a90-4b1e-4c8e-9d1a-0c5e2f3a4b5c';
 const RETRIEVABLE = 'quokkaflux';
 
-function readContext(project) {
-  const file = getContextFilePath(project, SESSION);
-  return existsSync(file) ? readFileSync(file, 'utf8') : '';
-}
+const sentText = (out) => JSON.parse(out.stdout).hookSpecificOutput.additionalContext;
 
 /** A memory only retrieval finds (not in the injection cache), and an earlier prompt's unscored feedback row. */
 function seedPromptHistory(db, { now }) {
@@ -52,14 +48,13 @@ for (const journal of ['delete', 'wal-frames']) {
     const out = runHook(copy, root, 'session-start', { session_id: SESSION, cwd: project });
     assert.equal(out.status, 0, out.stderr);
     // mutation: un-skip upsertSessionContext -> the read-only connection throws, memory goes off, red here and below
-    assert.match(readContext(project), new RegExp(SEED_WORD), 'the seeded memory reaches the context file');
-    // mutation: pass `db` to writeContextFile (recordWriteHistory) -- its error is caught internally, so stderr is the witness
+    assert.match(sentText(out), new RegExp(SEED_WORD), 'the seeded memory is sent');
+    // mutation: open a window while frozen -> read-only error, red
     assert.doesNotMatch(out.stderr, /readonly|read-only view failed/, 'no write was attempted');
     const payload = JSON.parse(out.stdout);
     // mutation: drop the frozen notice -> red
     assert.match(payload.systemMessage ?? '', /memory is read-only for this session/);
     assert.match(payload.systemMessage ?? '', /the ccmem daemon applies it when it moves onto the new code \(`ccmem admin daemon restart` does it now/);
-    assert.match(payload.hookSpecificOutput.additionalContext, /ccmem context/, 'the read instruction is given as on a migrated store');
     assertDbUnchanged(before, dbBytes(root), `(${journal})`);
     const line = metricsLines(root).find((entry) => entry.hook === 'session_start');
     assert.equal(line?.schema_pending, PENDING);
@@ -70,11 +65,12 @@ for (const journal of ['delete', 'wal-frames']) {
     const copy = scriptsCopy(t);
     const { root, project } = frozenStore(t, { journal, seed: seedPromptHistory });
     const before = dbBytes(root);
-    const out = runHook(copy, root, 'prompt-submit', { session_id: SESSION, cwd: project, prompt: `wrong, how do ${RETRIEVABLE} builds run` });
+    const out = runHook(copy, root, 'prompt-submit', { session_id: SESSION, cwd: project, prompt: `${RETRIEVABLE} builds run` });
     assert.equal(out.status, 0, out.stderr);
-    // mutation: un-skip the memory_feedback insert -> read-only error, memory off, red
-    assert.match(readContext(project), new RegExp(RETRIEVABLE), 'the retrieved memory reaches the context file');
-    assert.doesNotMatch(out.stderr, /readonly|read-only view failed/);
+    // The last prompt was given this row and a frozen store cannot record a delivery, so it is sent again, not hidden.
+    // mutation: record while frozen -> "delivery not recorded" on stderr, red
+    assert.match(sentText(out), new RegExp(RETRIEVABLE));
+    assert.doesNotMatch(out.stderr, /readonly|read-only view failed|not recorded/);
     assertDbUnchanged(before, dbBytes(root), `(${journal})`);
     const line = metricsLines(root).find((entry) => entry.hook === 'prompt_submit');
     assert.equal(line?.error, null);
@@ -126,38 +122,29 @@ test('SessionStart whose code reads a column the pending migration adds: memory 
   assertDbUnchanged(before, dbBytes(root));
 });
 
-test('UserPromptSubmit whose code reads a pending column: the previous context file is not passed off as this answer (spec §6 T7, R-S1)', (t) => {
+test('UserPromptSubmit whose code reads a pending column: nothing is sent, and the metric line says why (spec §6 T7)', (t) => {
   const copy = scriptsCopy(t, { patch: READS_PENDING_COLUMN });
   const { root, project } = frozenStore(t);
-  const file = getContextFilePath(project, SESSION);
-  mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, 'an earlier prompt\'s context\n');
   const out = runHook(copy, root, 'prompt-submit', { session_id: SESSION, cwd: project, prompt: `how do ${SEED_WORD} deploys go` });
   assert.equal(out.status, 0, out.stderr);
-  assert.equal(JSON.parse(out.stdout).hookSpecificOutput.additionalContext, '');
+  assert.equal(sentText(out), '');
   const line = metricsLines(root).find((entry) => entry.hook === 'prompt_submit');
-  // mutation: leave the context-block catch logging while frozen -> the hook "succeeds" with error null, red
+  // mutation: rethrow the raw error -> "no such column" without the migration, red
   assert.match(line?.error ?? '', /schema migration required/);
 });
 
-test('review replacement: a failed notice read on a frozen store withdraws the old context', t => {
+test('a failed notice read on a frozen store turns the start off instead of sending half an answer', (t) => {
   const copy = scriptsCopy(t);
-  const {root,project} = frozenStore(t);
-  const db = new DatabaseSync(path.join(root,'global.db'));
+  const { root, project } = frozenStore(t);
+  const db = new DatabaseSync(path.join(root, 'global.db'));
   db.exec('DROP TABLE llm_switch_proposals');
   db.close();
-  writeFileSync(path.join(root,'config.json'),JSON.stringify({embedding:{enabled:false},retrieval:{applicable:{enabled:true,mode:'replace'}}}));
-  const file=getContextFilePath(project,SESSION);
-  mkdirSync(path.dirname(file),{recursive:true});
-  writeFileSync(file,'prior private fixture context\n');
-  const before=dbBytes(root);
-  const out=runHook(copy,root,'prompt-submit',{session_id:SESSION,cwd:project,prompt:`Inspect ${SEED_WORD} deploys`});
-  assert.equal(out.status,0,out.stderr);
-  assert.equal(JSON.parse(out.stdout).hookSpecificOutput.additionalContext,'');
-  const metric=metricsLines(root).find(entry=>entry.hook==='prompt_submit');
-  assert.match(metric?.error ?? '',/schema migration required/);
-  assert.equal(readFileSync(file,'utf8').trim(),'<!-- ccmem: no relevant memories -->');
-  assertDbUnchanged(before,dbBytes(root));
+  const before = dbBytes(root);
+  const out = runHook(copy, root, 'session-start', { session_id: SESSION, cwd: project });
+  assert.equal(out.status, 0, out.stderr);
+  assert.equal(sentText(out), '');
+  assert.match(metricsLines(root).find((entry) => entry.hook === 'session_start')?.error ?? '', /schema migration required/);
+  assertDbUnchanged(before, dbBytes(root));
 });
 
 test('a non-SQLite error while frozen is not blamed on the migration (spec §6 T7, R-N4)', (t) => {

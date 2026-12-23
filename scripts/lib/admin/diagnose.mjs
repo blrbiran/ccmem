@@ -12,7 +12,7 @@ import { currentEmbeddingSig } from '../embedding/signature.mjs';
 import { codexHookTrust, getCodexHome } from '../install/codex.mjs';
 import { readManifest } from '../install/manifest.mjs';
 import { installedNodePaths } from '../install/node-path.mjs';
-import { stableSectionFit } from '../context-file.mjs';
+import { stableSectionFit } from '../stable-section.mjs';
 import { getOmpAgentDir } from '../install/omp.mjs';
 import { getPiAgentDir } from '../install/pi.mjs';
 import { getDataRoot } from '../paths.mjs';
@@ -23,7 +23,7 @@ import { getMode } from '../mode.mjs';
 import { maybeRunTier15 } from '../tier15.mjs';
 import { deriveTrust } from '../trust.mjs';
 import { countExtractionTimeouts, describeInstalledPlistHealth } from './daemon.mjs';
-import { summarizeCandidates, summarizeLexical, summarizeShadowOr } from './retrievalReadouts.mjs';
+import { summarizeCandidates } from './retrievalReadouts.mjs';
 
 const SESSION_LIMIT = 10;
 const RECENT_INJECTION_LIMIT = 3;
@@ -80,25 +80,16 @@ function getRetrievalDiagnostics(db, cfg = loadConfig(), { days = 14 } = {}) {
        AND status = 'active'
        AND decay_status IN ('active', 'probation')`
   ).get(sig)?.n ?? 0);
-  // #583 / #584: what the fused score actually did, so neither the "40% lexical
-  // weight" nor the candidate-set denominator has to be inferred from raw rows.
-  const injectionRows = collectInjectionRows(db, days);
-  const lexicalSummary = summarizeLexical(injectionRows);
-  const candidateRows = readMetricsLines(days).filter((row) => row.hook === 'prompt_submit');
-  const candidateSummary = summarizeCandidates(candidateRows);
-  const weight = Number(cfg.retrieval?.weights?.fts ?? 0.4);
   return {
     embedding_enabled: resolveEmbeddingEnabled(cfg, db),
     embedding_provider: resolveEmbeddingProvider(cfg, db),
     circuit: Number.isFinite(circuitOpenUntil) && circuitOpenUntil > Date.now() ? 'OPEN' : 'CLOSED',
     circuit_open_until: Number.isFinite(circuitOpenUntil) ? circuitOpenUntil : null,
     stale_vectors: staleVectors,
-    // A zero is a finding here, not an omission: with no scored row the counts
-    // stay 0 and lexicalLine says the weight cannot be measured.
-    lexical: { ...lexicalSummary, weight, fts_mode: cfg.retrieval?.fts?.mode ?? 'and' },
-    candidate_ratio: candidateSummary,
-    // #583: what OR mode would have changed, measured alongside the live "and" retrieval.
-    shadow_or: summarizeShadowOr(candidateRows),
+    embedding_sig: sig,
+    min_score: cfg?.retrieval?.calibration?.[sig]?.min_score ?? null,
+    min_lexical_share: cfg?.retrieval?.min_lexical_share ?? 0,
+    candidate_ratio: summarizeCandidates(readMetricsLines(days).filter((row) => row.hook === 'prompt_submit')),
     metrics
   };
 }
@@ -243,96 +234,6 @@ function loadSessionDiagnostics(db) {
         created_at: row.created_at
       }))
   }));
-}
-
-function getContextHistoryDiagnostics(db, { days = 7, sessionId = null, hash = null } = {}) {
-  if (hash) {
-    const snapshot = db.prepare(
-      `SELECT content_hash, content, first_seen_at, hit_count
-       FROM context_snapshots
-       WHERE content_hash = ?`
-    ).get(String(hash));
-    return {
-      mode: 'hash',
-      hash: String(hash),
-      snapshot: snapshot
-        ? {
-            content_hash: snapshot.content_hash,
-            content: snapshot.content,
-            first_seen_at: snapshot.first_seen_at,
-            hit_count: Number(snapshot.hit_count ?? 0)
-          }
-        : null
-    };
-  }
-
-  if (sessionId) {
-    const writes = db.prepare(
-      `SELECT prompt_idx, content_hash, bytes, written, written_at
-       FROM context_write_log
-       WHERE session_id = ?
-       ORDER BY prompt_idx ASC, id ASC`
-    ).all(String(sessionId)).map((row) => ({
-      prompt_idx: Number(row.prompt_idx ?? 0),
-      content_hash: row.content_hash,
-      bytes: Number(row.bytes ?? 0),
-      written: Number(row.written ?? 0) === 1,
-      written_at: row.written_at
-    }));
-
-    return {
-      mode: 'session',
-      session_id: String(sessionId),
-      total: writes.length,
-      writes
-    };
-  }
-
-  const cutoff = windowStartMs(days);
-  const totals = db.prepare(
-    `SELECT
-       COUNT(*) AS total,
-       SUM(CASE WHEN written = 1 THEN 1 ELSE 0 END) AS actual_writes,
-       SUM(CASE WHEN written = 0 THEN 1 ELSE 0 END) AS hash_gate_skips
-     FROM context_write_log
-     WHERE written_at >= ?`
-  ).get(cutoff);
-  const topHashes = db.prepare(
-    `SELECT content_hash,
-            COUNT(*) AS n,
-            SUM(CASE WHEN written = 1 THEN 1 ELSE 0 END) AS writes,
-            SUM(CASE WHEN written = 0 THEN 1 ELSE 0 END) AS skips,
-            MAX(bytes) AS bytes,
-            MIN(written_at) AS first_at,
-            MAX(written_at) AS last_at
-     FROM context_write_log
-     WHERE written_at >= ?
-       AND content_hash != 'empty'
-     GROUP BY content_hash
-     ORDER BY n DESC, last_at DESC
-     LIMIT 10`
-  ).all(cutoff).map((row) => ({
-    content_hash: row.content_hash,
-    count: Number(row.n ?? 0),
-    writes: Number(row.writes ?? 0),
-    skips: Number(row.skips ?? 0),
-    bytes: Number(row.bytes ?? 0),
-    first_at: row.first_at,
-    last_at: row.last_at
-  }));
-
-  const total = Number(totals?.total ?? 0);
-  const actualWrites = Number(totals?.actual_writes ?? 0);
-  const hashGateSkips = Number(totals?.hash_gate_skips ?? 0);
-  return {
-    mode: 'summary',
-    days,
-    total,
-    actual_writes: actualWrites,
-    hash_gate_skips: hashGateSkips,
-    gate_efficiency: total > 0 ? (hashGateSkips / total) : 0,
-    top_hashes: topHashes
-  };
 }
 
 function loadSecurityDiagnostics(db) {
@@ -665,60 +566,6 @@ function computeRevalidationThresholdSuggestion(db, cfg, startMs) {
   );
 }
 
-function computeEmbeddingWeightSuggestion(db, cfg, startMs) {
-  const current = Number(cfg.retrieval?.weights?.semantic ?? 0.4);
-  const metricsPath = metricsFile();
-  let lines = [];
-
-  try {
-    lines = readFileSync(metricsPath, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
-  } catch {
-    lines = [];
-  }
-
-  const relevant = lines.filter((row) => (
-    row.hook === 'prompt_submit'
-    && typeof row.ts === 'number'
-    && row.ts >= startMs
-    && typeof row.cosine_contribution === 'number'
-  ));
-
-  if (relevant.length < 50) {
-    return buildKeepSuggestion(
-      'retrieval.weights.semantic',
-      current,
-      formatKeepRationale('prompt_submit cosine samples', relevant.length, 50)
-    );
-  }
-
-  const avg = relevant.reduce((sum, row) => sum + row.cosine_contribution, 0) / relevant.length;
-  if (avg < 0.15) {
-    return buildSuggestion(
-      'retrieval.weights.semantic',
-      current,
-      Math.min(0.7, round(current + 0.1, 1)),
-      `cosine avg contribution ${round(avg * 100, 0)}% across ${relevant.length} prompt_submit samples`,
-      'increase semantic retrieval influence'
-    );
-  }
-
-  if (avg > 0.6) {
-    return buildSuggestion(
-      'retrieval.weights.semantic',
-      current,
-      Math.max(0.2, round(current - 0.1, 1)),
-      `cosine avg contribution ${round(avg * 100, 0)}% across ${relevant.length} prompt_submit samples`,
-      'reduce semantic dominance in fused retrieval scoring'
-    );
-  }
-
-  return buildKeepSuggestion(
-    'retrieval.weights.semantic',
-    current,
-    `cosine avg contribution ${round(avg * 100, 0)}% stayed balanced`
-  );
-}
-
 export function computeTuningSuggestions(db, cfg = loadConfig()) {
   const startMs = windowStartMs(TUNING_WINDOW_DAYS);
 
@@ -727,7 +574,6 @@ export function computeTuningSuggestions(db, cfg = loadConfig()) {
     computeDedupSuggestion(db, cfg, startMs),
     computeSunsetSuggestion(db, cfg, startMs),
     computeRevalidationThresholdSuggestion(db, cfg, startMs),
-    computeEmbeddingWeightSuggestion(db, cfg, startMs),
     // #568: `time-bound` with no date is a label nothing consumes; name the count so the field stops silently misleading.
     computeInertTimeBoundSuggestion(db, cfg),
     // #570: trust is derived; a live row that differs from deriveTrust means a new writer appeared.
@@ -1126,7 +972,7 @@ function stableFitByScope(db) {
   }
 }
 
-function getInjectionDiagnostics(db, { days = 14, cfg = loadConfig() } = {}) {
+function getInjectionDiagnostics(db, { days = 14 } = {}) {
   const rows = collectInjectionRows(db, days);
   const promptMetrics = readMetricsLines(days).filter((row) => row.hook === 'prompt_submit');
   const total = rows.length;
@@ -1173,12 +1019,8 @@ function getInjectionDiagnostics(db, { days = 14, cfg = loadConfig() } = {}) {
   }));
   decorated.sort((a, b) => b.count - a.count || b.avgFused - a.avgFused || a.id - b.id);
 
-  const lowThreshold = Number(cfg.injection_observability?.low_quality_threshold ?? 0.30);
   const perf = aggregateRetrievalTiming(days);
-  const emptyAcCount = promptMetrics.filter((row) => row.additional_context_empty === true).length;
-  const fileWrites = promptMetrics.filter((row) => row.context_file_written === true).length;
-  const totalBytes = promptMetrics.reduce((sum, row) => sum + Number(row.context_file_bytes ?? 0), 0);
-
+  const measured = promptMetrics.filter((row) => Number.isFinite(row.delivered_bytes));
   return {
     days,
     total,
@@ -1188,17 +1030,14 @@ function getInjectionDiagnostics(db, { days = 14, cfg = loadConfig() } = {}) {
     fused_p50: round(percentile([...fusedValues].sort((a, b) => a - b), 0.5) ?? 0, 2),
     fused_p95: round(percentile([...fusedValues].sort((a, b) => a - b), 0.95) ?? 0, 2),
     top10: decorated.slice(0, 10),
-    low_threshold: lowThreshold,
-    low_quality: decorated.filter((item) => item.avgFused < lowThreshold).slice(0, 10),
     never_count: countNeverInjected(db, 30),
     stable_fit: stableFitByScope(db),
     perf,
-    cache: {
-      total_prompts: promptMetrics.length,
-      empty_additional_context: emptyAcCount,
-      context_file_writes: fileWrites,
-      total_file_bytes: totalBytes,
-      additional_context_all_empty: promptMetrics.length === 0 || emptyAcCount === promptMetrics.length
+    delivery: {
+      prompts: measured.length,
+      with_text: measured.filter((row) => row.delivered_bytes > 0).length,
+      bytes: measured.reduce((sum, row) => sum + row.delivered_bytes, 0),
+      repeated: measured.reduce((sum, row) => sum + Number(row.retrieval_repeated ?? 0), 0)
     }
   };
 }
@@ -1390,14 +1229,11 @@ export async function cmdAdminDiagnose(
     synthesis = false,
     restartHistory = false,
     injections = false,
-    contextHistory = false,
-    sessionId = null,
-    contentHash = null,
     days = 14,
     cfg = loadConfig()
   } = {}
 ) {
-  if (!migrations && (tuning || metrics || retrieval || synthesis || injections || contextHistory)) {
+  if (!migrations && (tuning || metrics || retrieval || synthesis || injections)) {
     try {
       maybeRunTier15(db);
     } catch {}
@@ -1432,10 +1268,7 @@ export async function cmdAdminDiagnose(
   const embeddingCircuitStatus = embeddingCircuit ? setCircuitState(db, embeddingCircuitVerb) : null;
   const retrievalCheckAudit = retrieval ? getRetrievalCheckAudit(db) : null;
   const synthesisDiagnostics = synthesis ? getSynthesisDiagnostics(db, { days: 30 }) : null;
-  const injectionDiagnostics = injections ? getInjectionDiagnostics(db, { days, cfg }) : null;
-  const contextHistoryDiagnostics = contextHistory
-    ? getContextHistoryDiagnostics(db, { days, sessionId, hash: contentHash })
-    : null;
+  const injectionDiagnostics = injections ? getInjectionDiagnostics(db, { days }) : null;
 
   if (!migrations && tuningDiagnostics && !tuningDiagnostics.insufficient) {
     tuningDiagnostics.audit_id = writeAudit(db, 'tuning_suggestion_emitted', null, {
@@ -1509,7 +1342,6 @@ export async function cmdAdminDiagnose(
     embedding_circuit: embeddingCircuitStatus,
     synthesis: synthesisDiagnostics,
     injections: injectionDiagnostics,
-    context_history: contextHistoryDiagnostics,
     restart_history: restartHistory ? loadRestartHistory(db) : null,
     memory_feedback_schema: null,
     ...schemaDiagnostics,

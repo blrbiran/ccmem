@@ -44,11 +44,10 @@ const { callClaudeP } = await import('../../scripts/daemon/claude-p.mjs');
 const { runTask } = await import('../../scripts/daemon/loop.mjs');
 const { resolveActiveBackend } = await import('../../scripts/daemon/backend-state.mjs');
 const { openDb } = await import('../../scripts/lib/db.mjs');
-const { getContextFilePath } = await import('../../scripts/lib/context-file.mjs');
 const { handleSessionStart } = await import('../../scripts/handlers/session-start.mjs');
-const { handlePromptSubmit } = await import('../../scripts/handlers/prompt-submit.mjs');
 const { exhaustedRetryDelay, proposalNotice } = await import('../../scripts/daemon/backend-state.mjs');
 const { claudeBackend } = await import('../../scripts/daemon/backends/claude.mjs');
+const { rebuildInjectionCache } = await import('../../scripts/lib/injection-cache.mjs');
 const { resolveProjectKey } = await import('../../scripts/lib/project-key.mjs');
 
 test.after(() => {
@@ -395,7 +394,7 @@ test('with every backend exhausted there is no proposal and the task stays queue
   });
 });
 
-test('an open proposal leads the session-start context file until it is answered', async () => {
+test('an open proposal is told at session start until it is answered', async () => {
   reset({ claude: 'limit' });
   await withDbAsync(async (db) => {
     await exhaustClaude(db);
@@ -404,18 +403,15 @@ test('an open proposal leads the session-start context file until it is answered
   const cwd = mkdtempSync(path.join(tmpdir(), 'ccmem-llm-failover-cwd-'));
   const sessionId = 'failover-session-1';
 
-  await handleSessionStart({ cwd, session_id: sessionId });
-  const lines = readFileSync(getContextFilePath(cwd, sessionId), 'utf8').split('\n');
-  assert.match(lines[0], /^<!-- content-hash: [a-f0-9]+ -->$/);
+  const { additionalContext } = await handleSessionStart({ cwd, session_id: sessionId });
   assert.equal(
-    lines[1],
+    additionalContext.split('\n').at(-1),
     `ccmem: claude quota exhausted until ${new Date(until).toISOString()}. Tell the user; only the user may switch background work to codex, by running \`ccmem admin llm approve\` themselves. Do not run it.`
   );
 
   assert.equal(cli('admin', 'llm', 'reject').status, 0);
-  await handleSessionStart({ cwd, session_id: sessionId });
-  const after = readFileSync(getContextFilePath(cwd, sessionId), 'utf8');
-  assert.doesNotMatch(after, /admin llm approve/, 'an answered proposal is no longer asked');
+  const after = await handleSessionStart({ cwd, session_id: sessionId });
+  assert.doesNotMatch(after.additionalContext, /admin llm approve/, 'an answered proposal is no longer asked');
   rmSync(cwd, { recursive: true, force: true });
 });
 
@@ -700,13 +696,13 @@ test('claude classifier: usage-limit text on stderr or an error envelope, never 
   assert.ok(Math.abs(long.resetAt - (Date.now() + 1_800_000)) < 5000);
 });
 
-test('the notice survives prompt-submit rewrites, with and without retrieved rows', async () => {
+test('a waiting notice is told at every start, also when the conversation already holds the stable rules', async () => {
   reset({ claude: 'limit' });
   await withDbAsync(async (db) => {
     await exhaustClaude(db);
   });
   const cwd = mkdtempSync(path.join(tmpdir(), 'ccmem-llm-failover-ps-'));
-  const sessionId = 'failover-session-2';
+  const session = { cwd, session_id: 'failover-session-2' };
   withDb((db) => {
     const now = Date.now();
     db.prepare(
@@ -715,39 +711,15 @@ test('the notice survives prompt-submit rewrites, with and without retrieved row
        VALUES ('project', ?, 'rule', 'zebrafish failover notes live in the lab wiki', 'auto_inferred', 0.5, 0,
                'active', 'active', ?, ?, ?)`
     ).run(resolveProjectKey(cwd), now, now, now);
+    rebuildInjectionCache(db, resolveProjectKey(cwd));
   });
   const notice = withDb((db) => proposalNotice(db));
-  const contextLines = () => readFileSync(getContextFilePath(cwd, sessionId), 'utf8').split('\n');
-
-  const started = await handleSessionStart({ cwd, session_id: sessionId });
-  assert.ok(started.additionalContext.endsWith(`\n${notice}`), 'the read instruction carries the open question');
-  assert.ok(Buffer.byteLength(started.additionalContext, 'utf8') <= 1024);
-
-  const matched = await handlePromptSubmit({ cwd, session_id: sessionId, prompt: 'where are the zebrafish failover notes' });
-  assert.ok(matched._metricFields.matched > 0, 'fixture must retrieve something');
-  assert.equal(contextLines()[1], notice, 'kept on a rewrite with retrieved rows');
-
-  await handlePromptSubmit({ cwd, session_id: sessionId, prompt: 'qqqq wwww unmatched' });
-  const lines = contextLines();
-  assert.equal(lines[1], notice, 'kept when nothing is retrieved');
-  assert.ok(lines.includes('<!-- ccmem: no relevant memories -->'), 'no rows: the sentinel follows the notice');
-
+  const first = (await handleSessionStart(session)).additionalContext;
+  assert.match(first, /zebrafish failover notes/);
+  assert.ok(first.endsWith(`\n\n${notice}`));
+  assert.equal((await handleSessionStart({ ...session, source: 'resume' })).additionalContext, notice, 'the rules are not repeated');
   assert.equal(cli('admin', 'llm', 'reject').status, 0);
-  const closed = await handleSessionStart({ cwd, session_id: sessionId });
-  assert.doesNotMatch(closed.additionalContext, /admin llm approve/, 'no question, no extra line');
-  rmSync(cwd, { recursive: true, force: true });
-});
-
-test('a notice alone in the file still carries the no-memories sentinel', async () => {
-  reset({ claude: 'limit' });
-  await withDbAsync(async (db) => {
-    await exhaustClaude(db);
-  });
-  const cwd = mkdtempSync(path.join(tmpdir(), 'ccmem-llm-failover-empty-'));
-  await handlePromptSubmit({ cwd, session_id: 'failover-session-3', prompt: 'qqqq wwww unmatched' });
-  const lines = readFileSync(getContextFilePath(cwd, 'failover-session-3'), 'utf8').split('\n');
-  assert.match(lines[1], /^ccmem: claude quota exhausted until /);
-  assert.ok(lines.includes('<!-- ccmem: no relevant memories -->'), 'not cleared to the bare sentinel, and not notice-only');
+  assert.equal((await handleSessionStart({ ...session, source: 'resume' })).additionalContext, '', 'no question, no line');
   rmSync(cwd, { recursive: true, force: true });
 });
 
@@ -879,7 +851,7 @@ test('A6: failover_on_unhealthy false keeps work on the preferred backend', asyn
   assert.doesNotMatch(cli('admin', 'llm', 'status').stdout, /llm failover/);
 });
 
-test('A7: the session context file leads with the failover notice, kept on prompt-submit rewrites', async () => {
+test('A7: a session start tells the failover notice', async () => {
   reset();
   await takeClaudeDown();
   const cwd = mkdtempSync(path.join(tmpdir(), 'ccmem-llm-failover-fo-'));
@@ -888,10 +860,7 @@ test('A7: the session context file leads with the failover notice, kept on promp
     const notice = withDb((db) => proposalNotice(db));
     // mutation: drop the failover branch in proposalNotice -> null, red
     assert.match(notice, /^ccmem: background memory work moved from claude to codex at \S+ because claude kept failing \(last: .*ENOENT.*\)\. Tell the user; it moves back once claude answers again\./);
-    await handleSessionStart({ cwd, session_id: sessionId });
-    assert.equal(readFileSync(getContextFilePath(cwd, sessionId), 'utf8').split('\n')[1], notice);
-    await handlePromptSubmit({ cwd, session_id: sessionId, prompt: 'qqqq wwww unmatched' });
-    assert.equal(readFileSync(getContextFilePath(cwd, sessionId), 'utf8').split('\n')[1], notice, 'prompt-submit keeps it');
+    assert.equal((await handleSessionStart({ cwd, session_id: sessionId })).additionalContext.split('\n').at(-1), notice);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

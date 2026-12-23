@@ -11,14 +11,15 @@ import {
 } from '../shared/hook-runner.ts';
 
 /**
- * ccmem for pi (#577). pi runs no command hooks, so this extension forwards three pi events to ccmem's hook entry,
+ * ccmem for pi (#577). pi runs no command hooks, so this extension forwards four pi events to ccmem's hook entry,
  * `scripts/hook.mjs <mode> --agent pi`, through the runner it shares with the omp adapter:
  *
- *   session_start      -> session-start: the short read instruction, sent once per session as a hidden next-turn
- *                         message. pi re-fires session_start on /reload for the same session and rebuilds this
- *                         extension, and a nextTurn message is only queued, so neither memory nor the session's
- *                         messages can say "already sent". A non-context marker entry (appendEntry, customType
- *                         'ccmem-instruction') on the active branch does.
+ *   session_start      -> session-start: the stable rules, as a hidden next-turn message. pi re-fires session_start on
+ *                         /reload for the same session; ccmem knows which conversations hold them already and then
+ *                         says nothing.
+ *   session_compact    -> session-start with source compact: the history that held them is gone, so they are sent again,
+ *                         at once (a run can be compacted midway: without options pi steers a running agent and appends
+ *                         to an idle session).
  *   before_agent_start -> prompt-submit, for every run that starts from text: a typed prompt (messageType 'user')
  *                         or another extension's custom message with triggerTurn (messageType 'custom', e.g. a
  *                         cafe order). Returns the hook's additionalContext, if any, as a hidden ccmem message.
@@ -34,18 +35,12 @@ import {
 
 // Structural slices of pi's extension API, checked against pi 1.6.0 and 1.7.0 (dist/core/extensions/types.d.ts,
 // dist/core/session-manager.d.ts). Only what this file uses is declared.
-interface PiBranchEntry {
-  type: string;
-  customType?: string;
-}
-
 interface PiContext extends NotifyContext {
   cwd: string;
   mode?: string;
   sessionManager: {
     getSessionId(): string;
     getSessionFile(): string | undefined;
-    getBranch(): PiBranchEntry[];
   };
 }
 
@@ -57,16 +52,13 @@ type PiBeforeAgentStartEvent =
   | { messageType: 'custom'; message?: { customType?: string; content?: PiCustomContent } };
 
 interface PiExtensionApi {
-  on(event: 'session_start', handler: (event: unknown, ctx: PiContext) => Promise<undefined>): void;
+  on(event: 'session_start' | 'session_compact', handler: (event: unknown, ctx: PiContext) => Promise<undefined>): void;
   on(event: 'before_agent_start', handler: (event: PiBeforeAgentStartEvent, ctx: PiContext) => Promise<{ message: CcmemMessage } | undefined>): void;
   on(event: 'agent_settled', handler: (event: unknown, ctx: PiContext) => Promise<undefined>): void;
-  sendMessage(message: CcmemMessage, options: { deliverAs: 'nextTurn' }): void;
-  appendEntry(customType: string, data?: unknown): void;
+  sendMessage(message: CcmemMessage, options?: { deliverAs: 'nextTurn' }): void;
 }
 
 export type CcmemPiExtensionOptions = HookRunnerOptions;
-
-const INSTRUCTION_MARKER = 'ccmem-instruction';
 
 // The text a run starts from, or '' when there is none to retrieve for. ccmem's own messages never start a run
 // (they are nextTurn), but are excluded anyway so a future triggerTurn of ours cannot feed itself.
@@ -93,40 +85,26 @@ export function runPrompt(event: PiBeforeAgentStartEvent): string {
 
 export function createCcmemPiExtension(opts: CcmemPiExtensionOptions): (pi: PiExtensionApi) => void {
   const skip = (ctx: PiContext) => skipped('pi', ctx);
-  const instructed = (ctx: PiContext) => ctx.sessionManager.getBranch()
-    .some((entry) => entry.type === 'custom' && entry.customType === INSTRUCTION_MARKER);
 
   return (pi: PiExtensionApi) => {
-    // Two session_start events racing within one runtime: the second must not start a second hook.
-    const pending = new Set<string>();
-
-    pi.on('session_start', async (_event, ctx) => {
+    const sendStart = (source?: 'compact') => async (_event: unknown, ctx: PiContext): Promise<undefined> => {
       try {
-        if (skip(ctx) || instructed(ctx)) {
-          return undefined;
-        }
-        const input = sessionInput(ctx);
-        if (pending.has(input.session_id)) {
-          return undefined;
-        }
-        pending.add(input.session_id);
-        try {
-          const stdout = await runHook(opts, 'pi', 'session-start', input);
+        if (!skip(ctx)) {
+          const stdout = await runHook(opts, 'pi', 'session-start', { ...sessionInput(ctx), ...(source ? { source } : {}) });
           // #593: a pending migration turns memory off; say so instead of starting silently empty.
           notifySystemMessage(stdout, ctx);
-          const instruction = additionalContextOf(stdout);
-          if (instruction !== '' && !instructed(ctx)) {
-            pi.sendMessage({ customType: 'ccmem', content: instruction, display: false }, { deliverAs: 'nextTurn' });
-            pi.appendEntry(INSTRUCTION_MARKER, { session_id: input.session_id });
+          const content = additionalContextOf(stdout);
+          if (content !== '') {
+            pi.sendMessage({ customType: 'ccmem', content, display: false }, source ? undefined : { deliverAs: 'nextTurn' });
           }
-        } finally {
-          pending.delete(input.session_id);
         }
       } catch {
         // Never let ccmem break the session.
       }
       return undefined;
-    });
+    };
+    pi.on('session_start', sendStart());
+    pi.on('session_compact', sendStart('compact'));
 
     pi.on('before_agent_start', async (event, ctx) => {
       try {

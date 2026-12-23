@@ -46,7 +46,7 @@ const jsonl = (rows) => rows.map((row) => `${JSON.stringify(row)}\n`).join('');
 const readJson = (entry) => JSON.parse(readFileSync(file(entry), 'utf8'));
 const out = (value) => process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 const round = (value, digits = 3) => Number(value.toFixed(digits));
-const COMPARED = Object.keys(ARMS).filter((arm) => arm !== 'touched' && arm !== 'latest');
+const COMPARED = Object.keys(ARMS).filter((arm) => arm !== 'latest');
 
 function freeze() {
   ensurePrivateDir(dir);
@@ -313,8 +313,7 @@ function report() {
       models: [...new Set(spent.map((row) => row.model).filter(Boolean))], costUsd: round(spent.reduce((sum, row) => sum + (row.costUsd ?? 0), 0), 2), rubricSha256: RUBRIC_SHA256, humanReviewed: human.length },
     agreement: { betweenSeeds: agreement(seedPairs), ...(other ? { betweenModels: agreement([...other].filter(([key]) => labels.has(key)).map(([key, row]) => [labels.get(key).labels, row.labels])) } : {}),
       ...(human.length ? { withPerson: SEEDS.map((seed) => agreement(human.filter((row) => labels.has(`${row.caseId}|${seed}`)).map((row) => [labels.get(`${row.caseId}|${seed}`).labels, { [row.memoryId]: row }]))) } : {}) },
-    lastTouchedSensitivity: changed.touched.changed, latestExitSensitivity: changed.latest.changed, belowLimitShare: round(mean(cases.map((row) => Number(arms.full.get(row.id).ids.length < manifest.k)))),
-    fullText: { noHit: cases.filter((row) => arms.full.get(row.id).fts === 0).length, belowThree: cases.filter((row) => arms.full.get(row.id).fts < 3).length },
+    latestExitSensitivity: changed.latest.changed, belowLimitShare: round(mean(cases.map((row) => Number(arms.full.get(row.id).ids.length < manifest.k)))),
     largeProjects: { atLeast: LARGE_PROJECT, projects: largeProjects.length, prompts: largeProjects.flat().length }, arms: results
   });
 }

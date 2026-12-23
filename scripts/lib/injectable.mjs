@@ -1,7 +1,7 @@
 import { notRetrievalOnlySql } from './retrieval-only.mjs';
 
 // #585: "injectable" was written out three times — twice in injection-cache.mjs (the global and project cache writers)
-// and once in context-file.mjs (the reader that turns cached member_ids back into rows). The reader's copy omitted the
+// and once in stable-section.mjs (the reader that turns cached member_ids back into rows). The reader's copy omitted the
 // retrieval-only term, so an Orca correction that reached a cache by any path stayed injectable after the writers would
 // have dropped it. The tester measured the gap and could inject a row the writer excludes. One predicate now, used by
 // all three, so a fourth caller cannot copy two thirds of it.
@@ -13,12 +13,18 @@ const TERMS = [
   "decay_status IN ('active', 'probation')",
 ];
 
-/** Stable admission uses the legacy clock unless the caller binds one observed instant. */
-export function injectableWhere(alias = '', { bindAsOf = false } = {}) {
+const visibleTerms = (prefix) => [
+  ...TERMS.map((term) => `AND ${prefix}${term}`),
+  `AND (${prefix}expires_at IS NULL OR ${prefix}expires_at > (strftime('%s','now') * 1000))`
+];
+
+/** What a prompt may be given: live and unexpired. The caller adds the scope. */
+export const RETRIEVABLE_WHERE = visibleTerms('').join('\n       ');
+
+/** What may be injected unasked: the same, without retrieval-only rows. */
+export function injectableWhere(alias = '') {
   const prefix = alias ? `${alias}.` : '';
-  const own = TERMS.map((term) => `AND ${term.replace(/^(\w+)/, (_m, column) => `${prefix}${column}`)}`);
-  const asOf = bindAsOf ? '?' : "(strftime('%s','now') * 1000)";
-  return [...own, `AND (expires_at IS NULL OR expires_at > ${asOf})`, `AND ${notRetrievalOnlySql(alias)}`].join('\n       ');
+  return [...visibleTerms(prefix), `AND ${notRetrievalOnlySql(alias)}`].join('\n       ');
 }
 
 /** The current visible rows at a single read instant. Bind project key, then the instant twice. */

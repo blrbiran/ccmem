@@ -47,14 +47,16 @@ import { gunzipSync } from 'node:zlib';
 // a line (optionally after a Read tool's line number), so ccmem's own source
 // code quoting them is not counted.
 export const CCMEM_MARKERS = [
-  '## ccmem context', //                           SessionStart read instruction: scripts/handlers/session-start.mjs:34
-  '=== ccmem: retrieved for current prompt ===', // UserPromptSubmit / context-file retrieved block: scripts/lib/render.mjs:10
-  '=== ccmem: stable context ===', //              stable context (inline or in the file): scripts/lib/render.mjs:20
-  '<!-- content-hash: ', //                        context file header: scripts/lib/context-file.mjs:161
-  '<!-- ccmem: no relevant memories -->' //        empty context file: scripts/lib/context-file.mjs:17
+  'ccmem: notes from earlier sessions.', //        a prompt's memories: scripts/lib/delivery.mjs
+  '=== ccmem: stable context ===', //              the stable rules: scripts/lib/render.mjs
+  // Archived bodies from before 2026-12-24, when a file carried the memories:
+  '## ccmem context',
+  '=== ccmem: retrieved for current prompt ===',
+  '<!-- content-hash: ',
+  '<!-- ccmem: no relevant memories -->'
 ];
 const PARTS = ['system', 'tools', 'skills', 'memory', 'files', 'results', 'chat']; // prompt.go:41
-const CONTEXT_FILE = /(^|\/)\.ccmem\/context-[^/]+\.md$/; // scripts/lib/context-file.mjs:121-123
+const CONTEXT_FILE = /(^|\/)\.ccmem\/context-[^/]+\.md$/; // before 2026-12-24
 
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const MARKER_RE = new RegExp(`(?:^|\\n)[ \\t]*(?:\\d+[\\t→])?(${CCMEM_MARKERS.map(escapeRe).join('|')})`);

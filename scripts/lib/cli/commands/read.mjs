@@ -30,7 +30,7 @@ export async function list({ query, limit = 20, offset = 0, days = 30, scope = '
   } else {
     for (const row of rows) {
       const scoreSuffix = score && row.score
-        ? ` | score fused=${Number(row.score.fused ?? 0).toFixed(3)} fts=${Number(row.score.fts ?? 0).toFixed(3)} jaccard=${Number(row.score.jaccard ?? 0).toFixed(3)} semantic=${Number(row.score.semantic ?? 0).toFixed(3)}`
+        ? ` | score fused=${row.score.fused.toFixed(3)} semantic=${row.score.semantic.toFixed(3)} lexical=${row.score.lexical.toFixed(3)}`
         : '';
       const neverSuffix = neverInjected
         ? ` | trust=${Number(row.trust_score ?? 0).toFixed(2)}`
@@ -55,7 +55,7 @@ export async function show({ id, json }, { openStore }) {
     process.stdout.write('\nRecent injections (last 14d):\n');
     for (const item of row.injection_history) {
       process.stdout.write(
-        `  ${formatAgeDays(item.created_at)}  fts=${Number(item.score?.fts ?? 0).toFixed(3)} jac=${Number(item.score?.jac ?? 0).toFixed(3)} cos=${Number(item.score?.cos ?? 0).toFixed(3)} fused=${Number(item.score?.f ?? 0).toFixed(3)}\n`
+        `  ${formatAgeDays(item.created_at)}  cos=${Number(item.score?.cos ?? 0).toFixed(3)} lex=${Number(item.score?.lex ?? 0).toFixed(3)} fused=${Number(item.score?.f ?? 0).toFixed(3)}\n`
       );
     }
     process.stdout.write(`  (${row.injection_history.length} times in 14d)\n`);

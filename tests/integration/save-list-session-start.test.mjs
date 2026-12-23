@@ -76,13 +76,6 @@ const { cmdList } = await import('../../scripts/lib/cmd/list.mjs');
 const { setMode } = await import('../../scripts/lib/mode.mjs');
 const { handlePromptSubmit } = await import('../../scripts/handlers/prompt-submit.mjs');
 const { handleSessionStart } = await import('../../scripts/handlers/session-start.mjs');
-const { contextFileName, getContextFilePath } = await import('../../scripts/lib/context-file.mjs');
-
-// Spec §5.2: stable rules are written to the session's context file; the
-// conversation only gets the read instruction.
-function readSessionContextFile(sessionId) {
-  return readFileSync(getContextFilePath(process.cwd(), sessionId), 'utf8');
-}
 
 function resetSaveListTables(db) {
   db.prepare(`DELETE FROM daemon_lock`).run();
@@ -144,11 +137,9 @@ test('save -> list -> session start inject works and records session diagnostics
      WHERE session_id = 's-start'`
   ).get();
 
-  assert.match(readSessionContextFile('s-start'), /Prefer concise answers/);
-  assert.doesNotMatch(result.additionalContext, /Prefer concise answers/);
-  assert.match(result.additionalContext, /Read `\.ccmem\/context-unknown\.md` at session start and after each \/compact\./);
+  assert.match(result.additionalContext, /Prefer concise answers/);
   assert.equal(injection.prompt_idx, 0);
-  assert.equal(injection.inject_source, 'session_start');
+  assert.equal(injection.inject_source, 'window_start');
   assert.deepEqual(JSON.parse(injection.mem_ids), [saved.id]);
   assert.equal(session.session_id, 's-start');
   assert.equal(typeof session.project_key, 'string');
@@ -350,10 +341,7 @@ test('cli list query --score prints score breakdown when semantic is enabled', a
   });
 
   assert.match(output, /\[m\d+\] fact \| project Semantic score target memory/);
-  assert.match(output, /score fused=/);
-  assert.match(output, /fts=/);
-  assert.match(output, /jaccard=/);
-  assert.match(output, /semantic=/);
+  assert.match(output, /score fused=\S+ semantic=\S+ lexical=/);
 });
 
 test('cli show prints recent injection history when scores are present', async () => {
@@ -385,8 +373,7 @@ test('cli show prints recent injection history when scores are present', async (
   });
 
   assert.match(output, /Recent injections \(last 14d\):/);
-  assert.match(output, /fts=/);
-  assert.match(output, /jac=/);
+  assert.match(output, /lex=/);
   assert.match(output, /cos=/);
   assert.match(output, /fused=/);
 });
@@ -594,9 +581,6 @@ test('session-start runs mini-prelude cleanup after writing injection', async ()
   const result = await handleSessionStart({ cwd: process.cwd(), session_id: 's-mini' });
   const stale = db.prepare(`SELECT COUNT(*) AS n FROM recent_injections WHERE session_id = 's-old'`).get();
   const kept = db.prepare(`SELECT COUNT(*) AS n FROM recent_injections WHERE session_id = 's-many'`).get();
-  const oldestKept = db.prepare(
-    `SELECT MIN(prompt_idx) AS min_prompt_idx FROM recent_injections WHERE session_id = 's-many'`
-  ).get();
   const oldTasks = db.prepare(`SELECT COUNT(*) AS n FROM task_runs WHERE type = 'summarize_pending'`).get();
   const lease = db.prepare(
     `SELECT status FROM task_runs WHERE type = 'tier1_5_mini_prelude'`
@@ -605,14 +589,12 @@ test('session-start runs mini-prelude cleanup after writing injection', async ()
     `SELECT inject_source FROM recent_injections WHERE session_id = 's-mini' AND prompt_idx = 0`
   ).get();
 
-  assert.match(readSessionContextFile('s-mini'), /Prefer concise answers/);
-  assert.match(result.additionalContext, /ALWAYS re-read regardless of compressed summary content/);
+  assert.match(result.additionalContext, /Prefer concise answers/);
   assert.equal(stale.n, 0);
-  assert.equal(kept.n, 20);
-  assert.equal(oldestKept.min_prompt_idx, 1);
+  assert.equal(kept.n, 22, 'age alone prunes the delivery record: a live session needs all of it');
   assert.equal(oldTasks.n, 0);
   assert.equal(lease.status, 'completed');
-  assert.equal(sessionInjection.inject_source, 'session_start');
+  assert.equal(sessionInjection.inject_source, 'window_start');
   db.close();
 });
 
@@ -654,8 +636,7 @@ test('handleSessionStart records the local calendar day mini-prelude lease at ea
        LIMIT 1`
     ).get();
 
-    assert.match(readSessionContextFile('s-local-day'), /Prefer concise answers/);
-    assert.ok(result.additionalContext.includes(`Read \`.ccmem/${contextFileName('s-local-day')}\``), result.additionalContext);
+    assert.match(result.additionalContext, /Prefer concise answers/);
     assert.equal(lease.date_key, '2026-06-08');
     assert.equal(lease.status, 'completed');
     assert.equal(typeof lease.completed_at, 'number');
@@ -759,7 +740,7 @@ test('session-start hook ignores expired blacklisted sessions and proceeds norma
   ).get('s-expired');
 
   assert.match(output, /"hookEventName":"SessionStart"/);
-  assert.match(readSessionContextFile('s-expired'), /Prefer concise answers/);
+  assert.match(output, /Prefer concise answers/);
   assert.equal(injection.n, 1);
   assert.equal(session.n, 1);
   assert.equal(blacklist.n, 1);

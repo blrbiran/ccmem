@@ -12,19 +12,21 @@ import {
 
 /**
  * ccmem for oh-my-pi (OMP). OMP does not run Claude-style command hooks, so
- * this extension forwards three OMP events to ccmem's existing hook entry,
+ * this extension forwards the OMP events below to ccmem's existing hook entry,
  * `scripts/hook.mjs <mode> --agent omp`, with the Claude-shaped stdin JSON the
  * handlers already read:
  *
- *   session_start,     -> session-start: the short read instruction is sent once
- *   session_switch        per session as a hidden next-turn message (OMP emits
- *                         session_start only at startup; /new, /resume and fork
- *                         emit session_switch with the new session in ctx)
- *   before_agent_start -> prompt-submit: rewrites the context file, and returns
- *                         the hook's additionalContext (if any) as a hidden
- *                         ccmem message. That context is non-empty only with
- *                         injection.inline_bounded on or file_based off; OMP's
- *                         system prompt is never touched
+ *   session_start,     -> session-start: the stable rules, as a hidden next-turn
+ *   session_switch        message (OMP emits session_start only at startup; /new,
+ *                         /resume and fork emit session_switch with the new
+ *                         session in ctx). ccmem knows which conversations hold
+ *                         them already and then says nothing
+ *   session_compact,   -> session-start with source compact / clear: the history
+ *   session_clear         that held them is gone, so they are sent again, at once:
+ *                         a run can be compacted midway
+ *   before_agent_start -> prompt-submit: returns the memories for this prompt (if
+ *                         any) as a hidden ccmem message; OMP's system prompt is
+ *                         never touched
  *   agent_start,       -> prompt-submit for a run another extension's message
  *   context               started (#579: a cafe order, sent with triggerTurn).
  *                         omp fires no before_agent_start for such a run; it
@@ -86,14 +88,14 @@ interface OmpSessionStopEvent {
 }
 
 interface OmpExtensionApi {
-  on(event: 'session_start' | 'session_switch', handler: (event: unknown, ctx: OmpContext) => Promise<undefined>): void;
+  on(event: 'session_start' | 'session_switch' | 'session_compact' | 'session_clear', handler: (event: unknown, ctx: OmpContext) => Promise<undefined>): void;
   on(event: 'before_agent_start', handler: (event: OmpBeforeAgentStartEvent, ctx: OmpContext) => Promise<{ message: CcmemMessage } | undefined>): void;
   on(event: 'agent_start', handler: (event: unknown, ctx: OmpContext) => Promise<undefined>): void;
   on(event: 'context', handler: (event: OmpContextEvent, ctx: OmpContext) => Promise<{ messages: OmpAgentMessage[] } | undefined>): void;
   on(event: 'session_stop', handler: (event: OmpSessionStopEvent, ctx: OmpContext) => Promise<undefined>): void;
   sendMessage(
     message: { customType: string; content: string; display: boolean },
-    options: { deliverAs: 'nextTurn' }
+    options?: { deliverAs: 'nextTurn' }
   ): void;
 }
 
@@ -125,33 +127,26 @@ export function createCcmemExtension(opts: CcmemExtensionOptions): (pi: OmpExten
   const skip = (ctx: OmpContext) => skipped('omp', ctx);
 
   return (pi: OmpExtensionApi) => {
-    const instructedSessions = new Set<string>();
-
-    const instructOnce = async (_event: unknown, ctx: OmpContext): Promise<undefined> => {
+    const sendStart = (source?: 'compact' | 'clear') => async (_event: unknown, ctx: OmpContext): Promise<undefined> => {
       try {
-        if (skip(ctx)) {
-          return undefined;
+        if (!skip(ctx)) {
+          const stdout = await runHook(opts, 'omp', 'session-start', { ...sessionInput(ctx), ...(source ? { source } : {}) });
+          // #593: a pending migration turns memory off; say so instead of starting silently empty.
+          notifySystemMessage(stdout, ctx);
+          const content = additionalContextOf(stdout);
+          if (content !== '') {
+            pi.sendMessage({ customType: 'ccmem', content, display: false }, source ? undefined : { deliverAs: 'nextTurn' });
+          }
         }
-        const input = sessionInput(ctx);
-        if (instructedSessions.has(input.session_id)) {
-          return undefined;
-        }
-        const stdout = await runHook(opts, 'omp', 'session-start', input);
-        // #593: a pending migration turns memory off; say so instead of starting silently empty.
-        notifySystemMessage(stdout, ctx);
-        const instruction = additionalContextOf(stdout);
-        if (instruction === '' || instructedSessions.has(input.session_id)) {
-          return undefined;
-        }
-        instructedSessions.add(input.session_id);
-        pi.sendMessage({ customType: 'ccmem', content: instruction, display: false }, { deliverAs: 'nextTurn' });
       } catch {
         // Never let ccmem break the session.
       }
       return undefined;
     };
-    pi.on('session_start', instructOnce);
-    pi.on('session_switch', instructOnce);
+    pi.on('session_start', sendStart());
+    pi.on('session_switch', sendStart());
+    pi.on('session_compact', sendStart('compact'));
+    pi.on('session_clear', sendStart('clear'));
 
     // A run's starting message gets prompt-submit once: from before_agent_start for a typed prompt, otherwise from
     // the first `context` call after agent_start. omp fires before_agent_start before that run's agent_start.

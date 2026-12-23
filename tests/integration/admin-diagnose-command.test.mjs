@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,7 +32,6 @@ const { cmdAdminDiagnose } = await import('../../scripts/lib/admin/diagnose.mjs'
 const { fallbackProjectKey } = await import('../../scripts/lib/project-key.mjs');
 const { handleSessionStart } = await import('../../scripts/handlers/session-start.mjs');
 const { handlePromptSubmit } = await import('../../scripts/handlers/prompt-submit.mjs');
-const { cleanupStaleContextFiles, contextFileName } = await import('../../scripts/lib/context-file.mjs');
 const { recordMetric } = await import('../../scripts/lib/metrics.mjs');
 const { writeMetricsDailyRollup } = await import('../../scripts/lib/metrics-rollup.mjs');
 const { probeFile } = await import('../../scripts/daemon/tasks/embed-latency-probe.mjs');
@@ -506,7 +505,7 @@ test('cli admin diagnose --sessions reflects hook-produced session diagnostics',
   await handlePromptSubmit({
     cwd: diagnoseCwd,
     session_id: 's-hook',
-    prompt: 'add a route under app api'
+    prompt: 'app api route guidance'
   });
 
   const output = execFileSync(NODE, [CLI, 'admin', '--', 'diagnose', '--sessions'], {
@@ -518,7 +517,7 @@ test('cli admin diagnose --sessions reflects hook-produced session diagnostics',
   assert.match(output, /ccmem: sessions 1/);
   assert.match(output, /session s-hook msgs=0 tools=0 duration_ms=0 last_seq=0/);
   assert.match(output, new RegExp(`inject prompt=1 source=user_prompt_submit mems=${retrieved.id}`));
-  assert.match(output, new RegExp(`inject prompt=0 source=session_start mems=${globalMem.id},${projectMem.id}`));
+  assert.match(output, new RegExp(`inject prompt=0 source=window_start mems=${globalMem.id},${projectMem.id}`));
 });
 
 test('cli admin diagnose --security prints security diagnostics', async () => {
@@ -798,25 +797,13 @@ test('admin tasks-prune previews by default and only applies the two explicit cu
   }
 });
 
-test('cli admin diagnose --retrieval reports the lexical channel and the candidate denominator (#583 #584)', async () => {
+test('cli admin diagnose --retrieval reports the candidate denominator (#584)', async () => {
   const db = openDb();
   resetDiagnoseTables(db);
   const metricsPath = path.join(dataRoot, 'metrics.jsonl');
   rmSync(metricsPath, { force: true });
   rmSync(`${metricsPath}.1`, { force: true });
   const now = Date.now();
-  // Two recent injections: one carried an FTS signal, one had none. Scored rows
-  // (not injection count) must be the denominator, so a store where every row is
-  // fts=0 must read as such rather than being silently omitted.
-  const mem = await cmdSave(db, { cwd: diagnoseCwd, content: 'lexical readout fixture memory' });
-  db.prepare(
-    `INSERT INTO recent_injections (session_id, prompt_idx, inject_source, mem_ids, scores, created_at)
-     VALUES (?, 1, 'user_prompt_submit', ?, ?, ?)`
-  ).run('sess-readout', JSON.stringify([mem.id]), JSON.stringify([{ id: mem.id, f: 0.5, fts: 0.33, jac: 0.1, cos: 0.7, sem: 0.7 }]), now - 1000);
-  db.prepare(
-    `INSERT INTO recent_injections (session_id, prompt_idx, inject_source, mem_ids, scores, created_at)
-     VALUES (?, 2, 'user_prompt_submit', ?, ?, ?)`
-  ).run('sess-readout', JSON.stringify([mem.id]), JSON.stringify([{ id: mem.id, f: 0.4, fts: 0, jac: 0.2, cos: 0.6, sem: 0.6 }]), now);
   // The candidate-set size is recorded on prompt_submit metrics. Row 1 carries the
   // explicit count; row 3's matched+gated (25) differs from its recorded count (30),
   // so the median 30 proves the explicit field was used; row 2 predates the field
@@ -833,27 +820,10 @@ test('cli admin diagnose --retrieval reports the lexical channel and the candida
     encoding: 'utf8'
   });
 
-  // 1 of 2 scored rows had an FTS signal.
-  assert.match(output, /lexical: 1\/2 scored rows had an FTS signal/);
+  assert.match(output, /Minimum word share: [\d.]+ \(retrieval\.min_lexical_share\)/);
   // Candidate denominator is the recorded set size, named, not left to be derived.
   assert.match(output, /candidates: 30 of 30/);
-  assert.match(output, /denominator is the candidate set/);
-});
-
-test('cli admin diagnose --retrieval says the lexical weight is unmeasurable when nothing was scored (#583)', async () => {
-  const db = openDb();
-  resetDiagnoseTables(db);
-  rmSync(path.join(dataRoot, 'metrics.jsonl'), { force: true });
-  rmSync(path.join(dataRoot, 'metrics.jsonl.1'), { force: true });
-  db.close();
-
-  const output = execFileSync(NODE, [CLI, 'admin', '--', 'diagnose', '--retrieval'], {
-    cwd: diagnoseCwd,
-    env,
-    encoding: 'utf8'
-  });
-
-  assert.match(output, /lexical: no scored rows in the window \(weight 0\.4 cannot be measured\)/);
+  assert.match(output, /rows scored, of the vectors held/);
 });
 
 test('cli admin diagnose --retrieval shows kv-aware embedding state and open circuit', async () => {
@@ -1069,12 +1039,16 @@ test('cli admin diagnose --injections prints injection observability summary', a
   ).run(
     JSON.stringify([memA.id, memB.id]),
     JSON.stringify([
-      { id: memA.id, fts: 0.8, jac: 0.6, cos: 0.9, f: 0.82 },
-      { id: memB.id, fts: 0.4, jac: 0.3, cos: 0.2, f: 0.25 }
+      { id: memA.id, cos: 0.7, lex: 0.5, f: 0.82 },
+      { id: memB.id, cos: 0.2, lex: 0.2, f: 0.25 }
     ]),
     Date.now(),
     Date.now()
   );
+  const metricsPath = path.join(dataRoot, 'metrics.jsonl');
+  rmSync(metricsPath, { force: true });
+  recordMetric({ hook: 'prompt_submit', ts: Date.now(), delivered_bytes: 3072, retrieval_repeated: 2 });
+  recordMetric({ hook: 'prompt_submit', ts: Date.now(), delivered_bytes: 0, retrieval_repeated: 0 });
   db.close();
 
   const output = execFileSync(NODE, [CLI, 'admin', '--', 'diagnose', '--injections', '--days', '14'], {
@@ -1086,14 +1060,7 @@ test('cli admin diagnose --injections prints injection observability summary', a
   assert.match(output, /Injection overview \(last 14 days\)/);
   assert.match(output, /Volume/);
   assert.match(output, /Top 10 most injected/);
-  assert.match(output, /Low-quality injections/);
-  // Ruling: Orca session 0e0391 authorized necessary criteria changes. These
-  // hook counters show local delivery, not a provider cache measurement.
-  assert.match(output, /Local context delivery/);
-  assert.match(output, /additionalContext empty:/);
-  assert.match(output, /context file writes:/);
-  assert.match(output, /provider cache:\s+unmeasured/);
-  assert.doesNotMatch(output, /cache impact:/);
+  assert.match(output, /prompts given memories: 1\/2\n\s+text:\s+3\.0 KB\n\s+not sent again:\s+2 rows/);
   assert.match(output, /Never injected \(30d, active\): 1 memories/);
   assert.match(output, new RegExp(`m${memA.id}`));
   assert.match(output, new RegExp(`m${memB.id}`));
@@ -1101,102 +1068,7 @@ test('cli admin diagnose --injections prints injection observability summary', a
   assert.doesNotMatch(output, new RegExp(`m${memC.id}.*avg=`));
 });
 
-test('cli admin diagnose --context-history prints summary, session rows, and hash content', async () => {
-  const db = openDb();
-  resetDiagnoseTables(db);
-  db.prepare(
-    `INSERT INTO context_snapshots (content_hash, content, first_seen_at, hit_count)
-     VALUES ('abc12345', '=== ccmem: retrieved for current prompt ===\n\n[m1] fact | project Example', ?, 2)`
-  ).run(Date.now() - 5000);
-  db.prepare(
-    `INSERT INTO context_write_log (session_id, prompt_idx, content_hash, bytes, written, written_at)
-     VALUES
-     ('ctx-session', 1, 'abc12345', 72, 1, ?),
-     ('ctx-session', 2, 'abc12345', 72, 0, ?),
-     ('ctx-session', 3, 'empty', 0, 1, ?)`
-  ).run(Date.now() - 4000, Date.now() - 3000, Date.now() - 2000);
-  db.close();
-
-  const summaryOutput = execFileSync(NODE, [CLI, 'admin', '--', 'diagnose', '--context-history'], {
-    cwd: diagnoseCwd,
-    env,
-    encoding: 'utf8'
-  });
-  const sessionOutput = execFileSync(NODE, [CLI, 'admin', '--', 'diagnose', '--context-history', '--session', 'ctx-session'], {
-    cwd: diagnoseCwd,
-    env,
-    encoding: 'utf8'
-  });
-  const hashOutput = execFileSync(NODE, [CLI, 'admin', '--', 'diagnose', '--context-history', '--hash', 'abc12345'], {
-    cwd: diagnoseCwd,
-    env,
-    encoding: 'utf8'
-  });
-
-  assert.match(summaryOutput, /Context write history \(last 7 days\)/);
-  assert.match(summaryOutput, /Total writes: 3/);
-  assert.match(summaryOutput, /Actual writes: 2/);
-  assert.match(summaryOutput, /Hash gate skips: 1/);
-  assert.match(summaryOutput, /abc12345/);
-
-  assert.match(sessionOutput, /Session: ctx-session \(3 writes\)/);
-  assert.match(sessionOutput, /prompt 1: abc12345 72B written/);
-  assert.match(sessionOutput, /prompt 2: abc12345 72B skipped \(hash gate\)/);
-  assert.match(sessionOutput, /prompt 3: empty 0B written/);
-
-  assert.match(hashOutput, /Hash: abc12345/);
-  assert.match(hashOutput, /Hit count: 2/);
-  assert.match(hashOutput, /=== ccmem: retrieved for current prompt ===/);
-});
-
-test('cmdAdminDiagnose returns context history diagnostics when requested', async () => {
-  const db = openDb();
-  resetDiagnoseTables(db);
-  db.prepare(
-    `INSERT INTO context_snapshots (content_hash, content, first_seen_at, hit_count)
-     VALUES ('hash9999', 'snapshot body', ?, 1)`
-  ).run(Date.now() - 1000);
-  db.prepare(
-    `INSERT INTO context_write_log (session_id, prompt_idx, content_hash, bytes, written, written_at)
-     VALUES ('s-context', 1, 'hash9999', 33, 1, ?)`
-  ).run(Date.now() - 500);
-
-  const summary = await cmdAdminDiagnose(db, { cwd: diagnoseCwd, contextHistory: true, days: 7 });
-  const bySession = await cmdAdminDiagnose(db, { cwd: diagnoseCwd, contextHistory: true, sessionId: 's-context' });
-  const byHash = await cmdAdminDiagnose(db, { cwd: diagnoseCwd, contextHistory: true, contentHash: 'hash9999' });
-
-  assert.equal(summary.context_history.mode, 'summary');
-  assert.equal(summary.context_history.total, 1);
-  assert.equal(bySession.context_history.mode, 'session');
-  assert.equal(bySession.context_history.writes.length, 1);
-  assert.equal(byHash.context_history.mode, 'hash');
-  assert.equal(byHash.context_history.snapshot.content, 'snapshot body');
-  db.close();
-});
-
-
-test('cli admin diagnose --context-history reports empty results cleanly', () => {
-  const db = openDb();
-  resetDiagnoseTables(db);
-  db.close();
-
-  const sessionOutput = execFileSync(NODE, [CLI, 'admin', '--', 'diagnose', '--context-history', '--session', 'missing'], {
-    cwd: diagnoseCwd,
-    env,
-    encoding: 'utf8'
-  });
-  const hashOutput = execFileSync(NODE, [CLI, 'admin', '--', 'diagnose', '--context-history', '--hash', 'deadbeef'], {
-    cwd: diagnoseCwd,
-    env,
-    encoding: 'utf8'
-  });
-
-  assert.match(sessionOutput, /ccmem: no write history for session missing/);
-  assert.match(hashOutput, /ccmem: no snapshot found for hash deadbeef/);
-});
-
-
-test('prompt-submit lexical fallback survives embedding provider errors and keeps additionalContext empty', async () => {
+test('prompt-submit falls back to the words when the embedding provider fails', async () => {
   const db = openDb();
   resetDiagnoseTables(db);
   await cmdSave(db, {
@@ -1211,7 +1083,6 @@ test('prompt-submit lexical fallback survives embedding provider errors and keep
   const previous = process.env.CCMEM_CONFIG_PATH;
   const previousKey = process.env.OPENAI_API_KEY;
   writeFileSync(configPath, JSON.stringify({
-    injection: { file_based: true },
     embedding: {
       enabled: true,
       provider: 'openai',
@@ -1230,8 +1101,8 @@ test('prompt-submit lexical fallback survives embedding provider errors and keep
       prompt: 'where are app api routes'
     });
 
-    assert.equal(result.additionalContext, '');
-    assert.equal(existsSync(path.join(diagnoseCwd, '.ccmem', contextFileName('s-embed-fallback'))), true);
+    assert.match(result.additionalContext, /Embedding fallback remembers app api routes/);
+    assert.equal(result._metricFields.retrieval_path, 'B-fail');
   } finally {
     if (previous == null) {
       delete process.env.CCMEM_CONFIG_PATH;
@@ -1355,9 +1226,8 @@ test('config default version is 0.14', () => {
 });
 
 
-test('config defaults include context_history and openai timeout settings', () => {
+test('config defaults include the openai timeout and the memory size', () => {
   const raw = readFileSync(path.join(ROOT, 'config.default.json'), 'utf8');
-  assert.match(raw, /"context_history"/);
   assert.match(raw, /"openai_timeout_ms": 1200/);
   assert.match(raw, /"max_chars_per_memory": 500/);
 });
@@ -1378,96 +1248,6 @@ test('context history schema tables exist after openDb', () => {
   db.close();
 });
 
-
-test('session-start read instruction uses session-scoped context filename builder output', async () => {
-  const db = openDb();
-  resetDiagnoseTables(db);
-  await cmdSave(db, {
-    cwd: diagnoseCwd,
-    content: 'Session scoped instruction memory',
-    scope: 'global',
-    type: 'rule'
-  });
-  db.close();
-
-  const result = await handleSessionStart({ cwd: diagnoseCwd, session_id: 'abcdef12-3456-7890' });
-  const name = contextFileName('abcdef12-3456-7890');
-  assert.match(name, /^context-[0-9a-f]{16}\.md$/);
-  assert.ok(result.additionalContext.includes(`Read \`.ccmem/${name}\``), result.additionalContext);
-  assert.ok(existsSync(path.join(diagnoseCwd, '.ccmem', name)));
-});
-
-// Codex and OMP session ids are UUIDv7: the first 8 hex digits are a
-// millisecond timestamp, shared by every session started within ~65 s. Named
-// by that prefix, two such sessions in one project wrote the same file and
-// each overwrote the other's context.
-test('two UUIDv7 session ids sharing their first 8 chars get separate context files', async () => {
-  const idA = '019a0000-1111-7000-8000-00000000000a';
-  const idB = '019a0000-2222-7000-8000-00000000000b';
-  assert.notEqual(contextFileName(idA), contextFileName(idB));
-
-  const cwd = mkdtempSync(path.join(tmpdir(), 'ccmem-ctx-v7-'));
-  const db = openDb();
-  resetDiagnoseTables(db);
-  await cmdSave(db, { cwd, content: 'Project rule only session A should see in its file', scope: 'project', type: 'rule' });
-  db.close();
-
-  const resultA = await handleSessionStart({ cwd, session_id: idA });
-  const fileA = path.join(cwd, '.ccmem', contextFileName(idA));
-  const contentA = readFileSync(fileA, 'utf8');
-  assert.match(contentA, /Project rule only session A should see/);
-
-  // Session B starts after the memories changed, so its file has other content.
-  const db2 = openDb();
-  resetDiagnoseTables(db2);
-  await cmdSave(db2, { cwd, content: 'Project rule only session B should see in its file', scope: 'project', type: 'rule' });
-  db2.close();
-  await handleSessionStart({ cwd, session_id: idB });
-  const fileB = path.join(cwd, '.ccmem', contextFileName(idB));
-
-  assert.deepEqual(readdirSync(path.join(cwd, '.ccmem')).sort(), [contextFileName(idA), contextFileName(idB)].sort());
-  assert.equal(readFileSync(fileA, 'utf8'), contentA, 'session B must not overwrite session A\'s file');
-  assert.match(readFileSync(fileB, 'utf8'), /Project rule only session B should see/);
-  assert.doesNotMatch(readFileSync(fileB, 'utf8'), /Project rule only session A should see/);
-  assert.ok(resultA.additionalContext.includes(contextFileName(idA)));
-});
-
-
-test('cleanup removes legacy context.md but preserves fresh other-session files', () => {
-  const dir = path.join(diagnoseCwd, '.ccmem');
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true });
-
-  const legacy = path.join(dir, 'context.md');
-  const stale = path.join(dir, 'context-old1111.md');
-  const fresh = path.join(dir, 'context-fresh222.md');
-  writeFileSync(legacy, 'legacy', 'utf8');
-  writeFileSync(stale, 'stale', 'utf8');
-  writeFileSync(fresh, 'fresh', 'utf8');
-
-  const oldSeconds = (Date.now() - (48 * 60 * 60 * 1000)) / 1000;
-  utimesSync(stale, oldSeconds, oldSeconds);
-
-  // Hash-named files age out by the same rule; the current session's file is
-  // kept however old it is.
-  const staleHashed = path.join(dir, contextFileName('old-session-hashed'));
-  const freshHashed = path.join(dir, contextFileName('fresh-session-hashed'));
-  const current = path.join(dir, contextFileName('current-session'));
-  for (const file of [staleHashed, freshHashed, current]) {
-    writeFileSync(file, 'x', 'utf8');
-  }
-  utimesSync(staleHashed, oldSeconds, oldSeconds);
-  utimesSync(current, oldSeconds, oldSeconds);
-
-  cleanupStaleContextFiles(diagnoseCwd, 'current-session');
-
-  assert.equal(existsSync(legacy), false);
-  assert.equal(existsSync(stale), false);
-  assert.equal(existsSync(fresh), true);
-  assert.equal(existsSync(staleHashed), false);
-  assert.equal(existsSync(freshHashed), true);
-  assert.equal(existsSync(current), true);
-});
 
 test('cmdAdminAlias updates project keys, cache, and audit', async () => {
   const db = openDb();

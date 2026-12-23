@@ -10,7 +10,7 @@ process.env.CCMEM_DATA_ROOT = dataRoot;
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { rebuildInjectionCache } = await import('../../scripts/lib/injection-cache.mjs');
-const { selectStableRows } = await import('../../scripts/lib/context-file.mjs');
+const { selectStableRows } = await import('../../scripts/lib/stable-section.mjs');
 const { cmdOrcaCorrectionUpsert } = await import('../../scripts/lib/cmd/orca-correction.mjs');
 
 process.on('exit', () => rmSync(dataRoot, { recursive: true, force: true }));

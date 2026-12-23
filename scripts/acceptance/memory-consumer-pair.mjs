@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,existsSync,rmSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -13,7 +13,6 @@ assert.equal(process.argv.length,4,'usage: node --import tsx memory-consumer-pai
 const ccmem = resolve(process.argv[2]);
 const orca = resolve(process.argv[3]);
 const { ensureSchema } = await import(pathToFileURL(join(ccmem,'scripts/lib/db.mjs')));
-const { getContextFilePath } = await import(pathToFileURL(join(ccmem,'scripts/lib/context-file.mjs')));
 const { produceMemoryBundle } = await import(pathToFileURL(join(orca,'src/memory/bundle.ts')));
 const { encodeLifecycleRecords, openLifecycleReplica } = await import(pathToFileURL(join(ccmem,'scripts/analysis/lifecycle-replica.mjs')));
 const root = mkdtempSync(join(tmpdir(),'ccmem-synthetic-consumers.'));
@@ -42,12 +41,11 @@ const configured = (ranked, dataRoot) => ({ ...env, CCMEM_DATA_ROOT:dataRoot,
   CCMEM_CONFIG_PATH:join(dataRoot,'config.json'), ...(ranked ? {ORCA_CCMEM_TASK_RECALL:'1'} : {}) });
 const binary = join(ccmem,'bin/ccmem');
 const pack = (ranked,dataRoot,taskGoal) => produceMemoryBundle({ccmemBin:binary,env:configured(ranked,dataRoot),cwd:repo,taskGoal});
-const defineCfg = (at,replacement) => writeFileSync(join(at,'config.json'),JSON.stringify({embedding:{enabled:false},hook_service:{enabled:false},
-  retrieval:{applicable:{enabled:replacement,mode:'replace'}}}),{mode:0o600,flag:'wx'});
+const defineCfg = (at) => writeFileSync(join(at,'config.json'),JSON.stringify({embedding:{enabled:false},hook_service:{enabled:false}}),{mode:0o600,flag:'wx'});
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 try {
   const dataRoot = dirname(replica.database);
-  defineCfg(dataRoot,false);
+  defineCfg(dataRoot);
   const oldEnd = lines[0].length + lines[1].length;
   writeFileSync(replica.source,all.subarray(0,oldEnd));
   replica.consume({stream,from:0,through:oldEnd},replica.credential);
@@ -80,7 +78,7 @@ try {
   assert.deepEqual(readFileSync(replica.database),revertedSnapshot);
 
   const fixtureRoot = join(root,'fixture'); mkdirSync(fixtureRoot,{mode:0o700});
-  defineCfg(fixtureRoot,false);
+  defineCfg(fixtureRoot);
   const fixtureDb = join(fixtureRoot,'global.db');
   const seed = new DatabaseSync(fixtureDb); ensureSchema(seed);
   const add = seed.prepare(`INSERT INTO memories(id,scope,project_key,type,content,source,status,created_at,updated_at,last_touched_at,expires_at)
@@ -103,42 +101,37 @@ try {
     {id:'unavailable',prompt:'Inspect CASE_SLOT_01\nInspect CASE_SLOT_02\nInspect CASE_SLOT_03\nInspect CASE_SLOT_04\nInspect CASE_SLOT_05',expected:[],expectedUnavailable:true},
   ];
   const hook = join(ccmem,'scripts/hook.mjs');
-  function hookArm(replacement) {
-    const arm = mkdtempSync(join(root,`hook-${replacement ? 'replacement' : 'lexical'}.`));
-    defineCfg(arm,replacement);
+  function hookArm() {
+    const arm = mkdtempSync(join(root,'hook.'));
+    defineCfg(arm);
     writeFileSync(join(arm,'global.db'),frozenDb,{mode:0o600,flag:'wx'});
     return cases.map(({id,prompt}) => {
-      const session = `paired-${replacement}-${id}`;
+      const session = `paired-${id}`;
       const run = child(process.execPath,['--no-warnings',hook,'prompt-submit','--agent','claude-code'],{
         env:configured(false,arm), input:JSON.stringify({session_id:session,cwd:repo,prompt})});
-      JSON.parse(run.stdout);
-      const file = getContextFilePath(repo,session);
-      const body = existsSync(file) ? readFileSync(file,'utf8') : '';
+      const body = JSON.parse(run.stdout).hookSpecificOutput?.additionalContext ?? '';
       assert(!body.includes('=== ccmem: stable context ==='));
-      return {ids:[...body.matchAll(/^\[m(\d+)\]/gm)].map(hit=>Number(hit[1])),unavailable:/replacement recall unavailable/.test(run.stderr)};
+      return {ids:[...body.matchAll(/^\[m(\d+), /gm)].map(hit=>Number(hit[1])),unavailable:false};
     });
   }
-  const hookLegacy = hookArm(false);
-  const hookReplacement = hookArm(true);
+  const hookRows = hookArm();
   const report = [];
   for (const [i,item] of cases.entries()) {
     const a = await pack(false,fixtureRoot,item.prompt);
     const b = await pack(true,fixtureRoot,item.prompt);
     const compact = out => ({ids:out.bundle?.ids ?? [],unavailable:out.error !== undefined});
     report.push({id:item.id,gold:item.expected,expectedUnavailable:item.expectedUnavailable === true,
-      hookLexical:hookLegacy[i],hookReplacement:hookReplacement[i],orcaDefault:compact(a),orcaRanked:compact(b)});
+      hook:hookRows[i],orcaDefault:compact(a),orcaRanked:compact(b)});
   }
   assert.deepEqual(readFileSync(fixtureDb),frozenDb);
   // Legacy differences are measured, not assumed away by filtering inputs or outputs.
-  for (const r of report) for (const cell of ['hookReplacement','orcaDefault','orcaRanked']) {
+  for (const r of report) for (const cell of ['hook','orcaDefault','orcaRanked']) {
     assert(r[cell].ids.every(id => [1,3,7].includes(id)), JSON.stringify({case:r.id,cell,result:r[cell]}));
   }
   assert.deepEqual(report[0].orcaRanked.ids,[1]);
-  assert.deepEqual(report[1].hookReplacement.ids,[1]);
   assert.deepEqual(report[2].orcaRanked,{ids:[],unavailable:false});
   assert.deepEqual(report[5].orcaRanked,{ids:[],unavailable:true});
-  assert.deepEqual(report[5].hookReplacement,{ids:[],unavailable:true});
-  const arms = ['hookLexical','hookReplacement','orcaDefault','orcaRanked'];
+  const arms = ['hook','orcaDefault','orcaRanked'];
   const stats = Object.fromEntries(arms.map(arm => [arm, {
     cases:report.length,
     requiredHits:report.reduce((n,row) => n + row.gold.filter(id => row[arm].ids.includes(id)).length,0),

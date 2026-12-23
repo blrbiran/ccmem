@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ensureSchema } from '../../scripts/lib/db.mjs';
 import { cmdRevert } from '../../scripts/lib/cmd/revert.mjs';
-import { selectTaskRecall } from '../../scripts/lib/recall-intent.mjs';
+import { selectTaskRecall } from '../../scripts/lib/task-recall.mjs';
 import { modelAnswering, seedSummarizeTask } from '../helpers/summarize-task.mjs';
 import { supersedeInTxn } from '../../scripts/lib/supersede.mjs';
 import { runSummarizePending } from '../../scripts/daemon/tasks/summarize-pending.mjs';
@@ -41,7 +41,7 @@ test('a fixture-only coverage receipt can commit with a replacement, but legacy 
   const insert=db.prepare(`INSERT INTO memories(scope,project_key,type,content,source,created_at,updated_at,last_touched_at)
     VALUES ('project',?,'rule',?,'user_explicit',1,1,1)`);
   const oldId=Number(insert.run(scope,oldRule).lastInsertRowid);
-  const current=()=>selectTaskRecall(db,'Investigate BIRCH_LEDGER_187',scope,{forRun:true}).map(row=>row.content);
+  const current=()=>selectTaskRecall(db,'Investigate BIRCH_LEDGER_187',scope).map(row=>row.content);
   const source='synthetic-host:branch-1';
   const count=table=>db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n;
   function consume(lo,bytes,fail=false) {

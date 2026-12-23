@@ -47,7 +47,7 @@ All numbers are from this machine's own data, read-only.
 
 | Hook | `additionalContext` |
 |---|---|
-| SessionStart | the stable section (`buildStableSection`, unchanged selection and 4 KiB cap), then the backend-switch notice when one is waiting; after a compaction, also the rows the latest prompt was given, so a run that compacts midway keeps them |
+| SessionStart | the stable section (`buildStableSection`, unchanged selection and 4 KiB cap), then the backend-switch notice when one is waiting; after a compaction, also the rows last delivered (the newest distinct ones, up to `max_per_prompt`, within 8,192 bytes together with the stable section), so a run that compacts midway keeps them |
 | UserPromptSubmit | the rows selected for this prompt that this window has not had; `''` when there are none |
 
 One line introduces the rows: they are background from earlier sessions, may be out of date, and the prompt wins. Each row
@@ -55,7 +55,7 @@ reads `[m<id>, <created date>] <content>`. The id lets the person and the feedba
 model weigh an old fact against a new one. The type and scope words are dropped: they were engineering telemetry.
 
 The context file, the read instruction, `injection.file_based`, `inline_bounded`, `inline_stable`, `inline_retrieved` and
-the legacy `file_based: false` path are deleted, with `context_write_log`/`context_snapshots` writing and the diagnose
+the legacy `file_based: false` path are deleted, with the diagnose list of "low-quality injections" (a fixed 0.3 on the old score) and `context_write_log`/`context_snapshots` writing and the diagnose
 readouts over them. `injection_cache.rendered_text` had one reader, the legacy path; it is written as `''` from now on
 (1.4 MB of text rebuilt on each change on the real store). The tables and columns stay: dropping them would need an
 irreversible migration that buys nothing now. Daily maintenance keeps pruning the two tables by age until they are empty.
@@ -71,8 +71,11 @@ An old config that still names the removed keys loads as before; `admin diagnose
 
 - A SessionStart that sends the stable section writes a row with the new source `window_start` (`prompt_idx` 0), even when
   it delivers nothing. The table's `UNIQUE(session_id, prompt_idx) ON CONFLICT REPLACE` gives it a new, larger `id`.
-- **The window is the `window_start` row and the rows after it, of which the last 20 prompts count.** Without such a row
-  (a session older than this change, a start the hook could not record) nothing counts as delivered.
+- Every prompt writes its row, an empty list included, so that 20 rows are 20 prompts.
+- **The window is the `window_start` row and the rows after it, of which the last 20 prompts count** (the start row counts
+  while fewer than 20 have followed). A prompt that finds no window (a session older than this change, a start the hook
+  could not record) opens one, `window_opened_by_prompt`: its rows are not repeated either, and the next start still sends
+  the stable rules, because this source says they were never sent.
 - A start in a session that has a `window_start` row keeps the window unless its `source` is `compact` or `clear`: the host
   replays the conversation, hook text included (`resume`; pi's `/reload`; an omp or pi process reopening a session).
 - Every other start opens a new window. A fork has a new session id: it repeats what its copied history holds once.
@@ -143,7 +146,8 @@ Pinned rows lose their absolute priority in retrieval. They lead the stable sect
 
 `retrieval.weights`, `like_fallback`, `fts.*` (AND/OR, `max_df_ratio`, `shadow_or`), `gate.*`, `intent`, `applicable` in the
 prompt hook, `min_cosine_by_signature`, `legacySubstringSearch`, `likeSearch`, `scoreCandidates`, the shadow readout, and the
-tests and evaluation arms of those modes. Each switch was measured and lost: OR and CJK BM25 failed "not worse"; the
+tests and evaluation arms of those modes (`eval-corpus` keeps only Orca's own pair; ccmem `1f91e5b` is the last commit with the
+others). Each switch was measured and lost: OR and CJK BM25 failed "not worse"; the
 applicable cue and replacement were worse than the default twice (2026-12-18). FTS5 itself stays for write-time dedup and for
 `export --current-for-run`, which Orca uses.
 
@@ -154,7 +158,7 @@ of the shipped list and the new ranking's first ten, one new judgment each (10.3
 
 The rule committed before the labels were scored (`a61f14b`): the lower 95% bound of useful, clustered by session, is at
 least −0.10, **or** wasted falls by 25% with that bound at least −0.25; and precision rises. Weights and minimum were
-fitted on half A of the sessions (310 prompts) and half B (304 prompts, 86 sessions) was scored once with them:
+fitted on half A of the sessions (343 prompts, 310 of them with a labelled row) and half B (304 prompts, 86 sessions) was scored once with them:
 
 | half B, per prompt | shipped | new | difference [95%] |
 |---|---|---|---|

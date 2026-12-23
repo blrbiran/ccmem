@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,6 @@ const HOOK = path.join(ROOT, 'scripts/hook.mjs');
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { callClaudeP } = await import('../../scripts/daemon/claude-p.mjs');
-const { getContextFilePath } = await import('../../scripts/lib/context-file.mjs');
 const { cmdSave, insertMemory: insertTestMemory } = await import('../../scripts/lib/cmd/save.mjs');
 const { setMode } = await import('../../scripts/lib/mode.mjs');
 const { handleSessionStart } = await import('../../scripts/handlers/session-start.mjs');
@@ -134,7 +133,7 @@ test('prompt-submit retrieves relevant memories and records recent injections', 
   const result = await runPromptSubmit({
     cwd: process.cwd(),
     session_id: 's-retrieval',
-    prompt: 'add a route under app api'
+    prompt: 'api routes under app/api'
   });
   const injection = readOne(
     `SELECT prompt_idx, inject_source, mem_ids, scores
@@ -152,15 +151,14 @@ test('prompt-submit retrieves relevant memories and records recent injections', 
      WHERE session_id = 's-retrieval'`
   );
 
-  const contextPath = getContextFilePath(process.cwd(), 's-retrieval');
-
-  assert.equal(result.additionalContext, '');
-  assert.equal(existsSync(contextPath), true);
-  assert.match(readFileSync(contextPath, 'utf8'), /app\/api/);
+  assert.match(result.additionalContext, new RegExp(`\\[m${saved.id}, \\d{4}-\\d\\d-\\d\\d\\] API routes live under /app/api$`));
   assert.equal(injection.prompt_idx, 1);
   assert.equal(injection.inject_source, 'user_prompt_submit');
   assert.deepEqual(JSON.parse(injection.mem_ids), [saved.id]);
-  assert.equal(injection.scores, null);
+  // The words' share is recorded with the row; there was no embedding.
+  const [score] = JSON.parse(injection.scores);
+  assert.deepEqual([score.id, score.cos], [saved.id, 0]);
+  assert.ok(score.lex > 0 && score.f > 0);
   assert.equal(feedback.injection_source, 'user_prompt_submit');
   assert.deepEqual(JSON.parse(feedback.injected_ids), [saved.id]);
   assert.equal(feedback.outcome, 'unknown');
@@ -177,7 +175,6 @@ test('prompt-submit reports B-off metrics when embedding is disabled', async () 
     prompt: 'workspace app api route'
   });
 
-  assert.equal(result.additionalContext, '');
   assert.equal(result._metricFields.retrieval_path, 'B-off');
   assert.equal(result._metricFields.retrieval_embed_error, null);
   assert.equal(result._metricFields.retrieval_fallback, false);
@@ -197,7 +194,6 @@ test('prompt-submit reports B-circuit metrics when embedding circuit is open', a
   const previousConfigPath = process.env.CCMEM_CONFIG_PATH;
   const previousKey = process.env.OPENAI_API_KEY;
   writeFileSync(configPath, JSON.stringify({
-    injection: { file_based: true },
     embedding: {
       enabled: true,
       provider: 'openai',
@@ -212,10 +208,10 @@ test('prompt-submit reports B-circuit metrics when embedding circuit is open', a
     const result = await runPromptSubmit({
       cwd: process.cwd(),
       session_id: 's-b-circuit',
-      prompt: 'find lexical route memory under circuit open'
+      prompt: 'circuit-open lexical route memory'
     });
 
-    assert.equal(result.additionalContext, '');
+    assert.match(result.additionalContext, /Circuit-open retrieval should still find/);
     assert.equal(result._metricFields.retrieval_path, 'B-circuit');
     assert.equal(result._metricFields.retrieval_embed_error, null);
     assert.equal(result._metricFields.retrieval_fallback, false);
@@ -248,7 +244,6 @@ test('query embedding cache hit does not close an open circuit and increments hi
   const previousConfigPath = process.env.CCMEM_CONFIG_PATH;
   const previousKey = process.env.OPENAI_API_KEY;
   writeFileSync(configPath, JSON.stringify({
-    injection: { file_based: true },
     embedding: {
       enabled: true,
       provider: 'openai',
@@ -294,7 +289,7 @@ test('query embedding cache hit does not close an open circuit and increments hi
       prompt
     });
 
-    assert.equal(result.additionalContext, '');
+    assert.match(result.additionalContext, /semantic cache query for retry guidance memory/);
     assert.equal(result._metricFields.retrieval_path, 'A');
     assert.equal(result._metricFields.retrieval_embed_error, null);
 
@@ -332,7 +327,6 @@ test('cosine lane excludes vectors whose embedding_sig does not match the curren
   const previousConfigPath = process.env.CCMEM_CONFIG_PATH;
   const previousKey = process.env.OPENAI_API_KEY;
   writeFileSync(configPath, JSON.stringify({
-    injection: { file_based: true },
     embedding: {
       enabled: true,
       provider: 'openai',
@@ -419,32 +413,6 @@ test('cosine lane excludes vectors whose embedding_sig does not match the curren
   }
 });
 
-test('prompt-submit keeps session-scoped context files isolated across sessions', async () => {
-  await saveProjectFact('Session A unique token qqqalphaonly remembers alpha route');
-  await saveProjectFact('Session B unique token zzzbetaonly remembers beta route');
-
-  await runPromptSubmit({
-    cwd: process.cwd(),
-    session_id: 'aaaa1111-session',
-    prompt: 'qqqalphaonly'
-  });
-  const fileABefore = readFileSync(getContextFilePath(process.cwd(), 'aaaa1111-session'), 'utf8');
-
-  await runPromptSubmit({
-    cwd: process.cwd(),
-    session_id: 'bbbb2222-session',
-    prompt: 'zzzbetaonly'
-  });
-
-  const fileAAfter = readFileSync(getContextFilePath(process.cwd(), 'aaaa1111-session'), 'utf8');
-  const fileB = readFileSync(getContextFilePath(process.cwd(), 'bbbb2222-session'), 'utf8');
-
-  assert.match(fileABefore, /qqqalphaonly/);
-  assert.equal(fileAAfter, fileABefore);
-  assert.match(fileB, /zzzbetaonly/);
-  assert.equal(getContextFilePath(process.cwd(), 'aaaa1111-session') === getContextFilePath(process.cwd(), 'bbbb2222-session'), false);
-});
-
 // #705 F1: the next prompt's wording ("错了", "wrong", "redo", "yes exactly") no longer grades the previous turn. Nothing
 // decides on those rows since #570, so the per-turn regex only wrote false signal.
 test('a correction prompt leaves the previous turn\'s feedback row unknown (#705)', async () => {
@@ -453,7 +421,7 @@ test('a correction prompt leaves the previous turn\'s feedback row unknown (#705
   await runPromptSubmit({
     cwd: process.cwd(),
     session_id: 's-feedback',
-    prompt: 'add a route under app api'
+    prompt: 'api routes under app/api'
   });
   const before = readOne(`SELECT trust_score FROM memories WHERE id = ?`, saved.id);
 
@@ -479,7 +447,7 @@ test('a correction prompt leaves the previous turn\'s feedback row unknown (#705
   assert.equal(feedback.outcome, 'unknown');
   assert.equal(feedback.evidence, null);
   assert.equal(after.trust_score, before.trust_score);
-  assert.equal(injections.n, 1);
+  assert.equal(injections.n, 3, 'the window a prompt had to open, and one row per prompt');
 });
 
 
@@ -598,89 +566,14 @@ test('prompt-submit hook ignores expired blacklisted sessions and proceeds norma
   const output = execPromptSubmitHook({
     cwd: process.cwd(),
     session_id: 's-expired',
-    prompt: 'add a route under app api'
+    prompt: 'api routes under app/api'
   });
 
   assert.match(output, /"hookEventName":"UserPromptSubmit"/);
-  assert.equal(JSON.parse(output).hookSpecificOutput.additionalContext, '');
-  assert.equal(readCount(`SELECT COUNT(*) AS n FROM recent_injections WHERE session_id = ?`, 's-expired'), 1);
+  assert.match(JSON.parse(output).hookSpecificOutput.additionalContext, /API routes live under \/app\/api/);
+  assert.equal(readCount(`SELECT COUNT(*) AS n FROM recent_injections WHERE session_id = ? AND inject_source = 'user_prompt_submit'`, 's-expired'), 1);
   assert.equal(readCount(`SELECT COUNT(*) AS n FROM memory_feedback WHERE session_id = ?`, 's-expired'), 1);
   assert.equal(readCount(`SELECT COUNT(*) AS n FROM ccmem_blacklisted_sessions WHERE session_id = ?`, 's-expired'), 1);
-});
-
-test('prompt-submit falls back to non-FTS retrieval when FTS5 is unavailable', async () => {
-  await withEnv('CCMEM_DISABLE_FTS5', '1', async () => {
-    const saved = await saveRetrievedFact('Semantic fallback remembers API route handlers under /app/api');
-    await handleSessionStart({ cwd: process.cwd(), session_id: 's-no-fts' });
-
-    const result = await runPromptSubmit({
-      cwd: process.cwd(),
-      session_id: 's-no-fts',
-      prompt: 'where should I add api route handlers'
-    });
-    const injection = readOne(
-      `SELECT prompt_idx, inject_source, mem_ids
-       FROM recent_injections
-       WHERE session_id = 's-no-fts' AND inject_source = 'user_prompt_submit'`
-    );
-
-    assert.equal(result.additionalContext, '');
-    assert.equal(readFileSync(getContextFilePath(process.cwd(), 's-no-fts'), 'utf8').includes('/app/api'), true);
-    assert.equal(injection.prompt_idx, 1);
-    assert.equal(injection.inject_source, 'user_prompt_submit');
-    assert.equal(JSON.parse(injection.mem_ids).includes(saved.id), true);
-  });
-});
-
-// Spec §5.2: the session's stable section stays in the file across rewrites,
-// so an empty retrieval now drops only the stale retrieved block. The
-// sentinel path (neither stable nor retrieved rows) is covered in
-// bounded-session-start.test.mjs.
-test('prompt-submit drops the stale retrieved block but keeps the stable section when retrieval is empty', async () => {
-  const sessionId = 's-empty-1';
-  await saveProjectFact('Existing context memory under /app/api');
-  await saveRetrievedFact('Per-prompt seed for app api');
-  await runPromptSubmit({
-    cwd: process.cwd(),
-    session_id: sessionId,
-    prompt: 'app api seed'
-  });
-  assert.match(readFileSync(getContextFilePath(process.cwd(), sessionId), 'utf8'), /=== ccmem: retrieved for current prompt ===/);
-
-  const result = await runPromptSubmit({
-    cwd: process.cwd(),
-    session_id: sessionId,
-    prompt: 'completely unrelated phrase that matches nothing'
-  });
-
-  const text = readFileSync(getContextFilePath(process.cwd(), sessionId), 'utf8');
-  assert.equal(result.additionalContext, '');
-  assert.doesNotMatch(text, /=== ccmem: retrieved for current prompt ===/);
-  assert.match(text, /=== ccmem: stable context ===[\s\S]*Existing context memory under \/app\/api/);
-});
-
-test('prompt-submit falls back to inline additionalContext when file-based injection is disabled', async () => {
-  const configPath = path.join(process.env.CCMEM_DATA_ROOT, 'file-based-off.json');
-  writeFileSync(configPath, JSON.stringify({ injection: { file_based: false } }));
-  const previous = process.env.CCMEM_CONFIG_PATH;
-  process.env.CCMEM_CONFIG_PATH = configPath;
-
-  try {
-    await saveProjectFact('Inline fallback memory under /app/api');
-    const result = await runPromptSubmit({
-      cwd: process.cwd(),
-      session_id: 's-inline',
-      prompt: 'app api inline fallback'
-    });
-
-    assert.match(result.additionalContext, /Inline fallback memory under \/app\/api/);
-  } finally {
-    if (previous == null) {
-      delete process.env.CCMEM_CONFIG_PATH;
-    } else {
-      process.env.CCMEM_CONFIG_PATH = previous;
-    }
-  }
 });
 
 test('prompt_submit records the embedded prompt length as prompt_chars', async () => {

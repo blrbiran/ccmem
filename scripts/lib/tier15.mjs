@@ -37,22 +37,6 @@ export function runSessionStartMiniPrelude(db) {
     `DELETE FROM config_kv WHERE key LIKE 'l25_probe_last_idx:%' AND set_at < ?`
   ).run(Date.now() - (cfg.recent_injections.retention_days * 86400000));
 
-  db.prepare(
-    `DELETE FROM recent_injections
-     WHERE id IN (
-       SELECT id
-       FROM (
-         SELECT id,
-                ROW_NUMBER() OVER (
-                  PARTITION BY session_id
-                  ORDER BY created_at DESC, id DESC
-                ) AS rn
-         FROM recent_injections
-       )
-       WHERE rn > ?
-     )`
-  ).run(cfg.recent_injections.max_per_session);
-
   const leaseCutoff = Date.now() - 30 * 86400000;
   pruneTaskRuns(db, leaseCutoff, dayKey(new Date(leaseCutoff)));
 

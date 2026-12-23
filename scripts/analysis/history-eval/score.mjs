@@ -2,7 +2,7 @@
 import { mulberry32 } from '../eval-corpus/cases.mjs';
 
 export const MARGIN = 0.1;
-export const STAGE_ARMS = Object.freeze(['no-merge', 'no-abstract', 'no-aging', 'no-floor', 'no-scope', 'no-trust']);
+export const STAGE_ARMS = Object.freeze(['no-merge', 'no-abstract', 'no-aging', 'no-floor', 'no-scope']);
 
 /** id -> representative of its duplicate group. */
 function groupOf(labels) {

@@ -4,7 +4,7 @@ import { appendFileSync, truncateSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { acquireDaemonLock, releaseDaemonLock } from '../../scripts/daemon/lock.mjs';
 import { cmdTaskMemoryExport } from '../../scripts/lib/cmd/export.mjs';
-import { selectTaskRecall } from '../../scripts/lib/recall-intent.mjs';
+import { selectTaskRecall } from '../../scripts/lib/task-recall.mjs';
 import { encodeLifecycleRecords, openLifecycleReplica } from '../../scripts/analysis/lifecycle-replica.mjs';
 
 const stream = {project:'fixture/project', session:'session-a', generation:'branch-a'};
@@ -96,7 +96,7 @@ test('a receipt failure rolls back the old state, new row, audit and cursor toge
   assert.deepEqual(state(other),before);
   const query = 'Inspect SHELF_ORDER_821';
   assert.deepEqual(cmdTaskMemoryExport(other,{projectKey:stream.project,query,asOf}).memories.map(row => row.content),[initial.content]);
-  assert.deepEqual(selectTaskRecall(other,query,stream.project,{asOf,replacement:true}).map(row => row.content),[initial.content]);
+  assert.deepEqual(selectTaskRecall(other,query,stream.project,{asOf}).map(row => row.content),[initial.content]);
   assert.equal(other.prepare('SELECT at_byte FROM lifecycle_progress').get().at_byte,begin.through);
   assert.equal(other.prepare('SELECT superseded_by FROM memories').get().superseded_by,null);
   other.exec('DROP TRIGGER reject_receipt');

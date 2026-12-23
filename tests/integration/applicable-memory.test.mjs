@@ -7,14 +7,11 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { ensureSchema } from '../../scripts/lib/db.mjs';
-import { getContextFilePath, selectStableRows } from '../../scripts/lib/context-file.mjs';
-import { selectTaskRecall } from '../../scripts/lib/recall-intent.mjs';
+import { selectTaskRecall } from '../../scripts/lib/task-recall.mjs';
 
 const cli = fileURLToPath(new URL('../../scripts/cli.mjs', import.meta.url));
-const hook = fileURLToPath(new URL('../../scripts/hook.mjs', import.meta.url));
 const ranked = ['export','--json','--current-for-run','--query-stdin'];
 const current = 'RIVER_WRITE_364 requires the current bounded writer';
-const head = 'HAZEL_ROUTE_408 uses the existing lookup';
 // Exact evidence whose indexed word text ("amber", "semaphore") is not a token: its bound exceeds its evidence, so
 // with `saturated` below the selector must verify every such row before it can rank them.
 const decoy = `${current} amberx semaphorex`;
@@ -33,7 +30,6 @@ function isolated(t) {
     cwd, db, path, config,
     seed: (text, { scope='global', key=null, created=1, status='active', expiry=null, tags=null } = {}) =>
       Number(insert.run(scope,key,text,created,status,expiry,tags).lastInsertRowid),
-    configAs: enabled => writeFileSync(config,JSON.stringify({hook_service:{enabled:false},embedding:{enabled:false},retrieval:{applicable:{enabled}}}),{mode:0o600}),
     run: (file,args,input) => spawnSync(process.execPath,['--no-warnings',file,...args],{
       cwd, env:{...process.env, CCMEM_DATA_ROOT:cwd, CCMEM_CONFIG_PATH:config, CCMEM_DEBUG:'1'}, input, encoding:'utf8', timeout:8000
     })
@@ -44,213 +40,6 @@ function json(result) {
   assert.equal(result.status,0,result.stderr);
   return JSON.parse(result.stdout);
 }
-
-function replacementConfig(f, {limit = 6, enabled = true, inline = false, disableScopeIsolation = false} = {}) {
-  writeFileSync(f.config, JSON.stringify({
-    hook_service:{enabled:false}, embedding:{enabled:false},
-    retrieval:{intent:{enabled:true}, applicable:{enabled,mode:'replace'},fts:{shadow_or:true}},
-    inject:{max_per_prompt:limit}, injection:{inline_bounded:inline}, eval:{disable_scope_isolation:disableScopeIsolation}
-  }), {mode:0o600});
-}
-
-function runTurn(f, prompt, session_id = 'replacement-turn') {
-  const reply = f.run(hook, ['prompt-submit','--agent','claude-code'], JSON.stringify({session_id,prompt,cwd:f.cwd}));
-  const output = json(reply);
-  let file = '';
-  try { file = readFileSync(getContextFilePath(f.cwd,session_id),'utf8'); }
-  catch (error) { if (error.code !== 'ENOENT') throw error; }
-  return {file, reply, output};
-}
-
-function stableMembers(f, ...ids) {
-  f.db.prepare(`INSERT INTO injection_cache(scope,rendered_text,member_ids,rendered_at) VALUES ('global','',?,1)`)
-    .run(JSON.stringify(ids));
-}
-
-test('replacement takes a current middle task without keeping the unrelated legacy head', t => {
-  const f = isolated(t);
-  f.seed(head);
-  f.seed(current);
-  f.db.close();
-  // #699: retrieval reads head + tail of a long prompt, so the task sits in the unread middle.
-  const prompt = `${'HAZEL_ROUTE_408 '.repeat(145)}\nPlease investigate RIVER_WRITE_364\n${'HAZEL_ROUTE_408 '.repeat(70)}\nEnd of report`;
-  replacementConfig(f,{enabled:false});
-  const legacy = runTurn(f,prompt,'replacement-control').file;
-  assert.ok(legacy.includes(head));
-  assert.ok(!legacy.includes(current));
-  replacementConfig(f);
-  const answer = runTurn(f,prompt);
-  assert.ok(answer.file.includes(current));
-  assert.ok(!answer.file.includes(head));
-});
-
-test('replacement shares a plain task decision with offline replay but excludes quoted commands and bare continuation', t => {
-  const f = isolated(t);
-  const memo = 'Amber semaphore requires a fixed read order';
-  f.seed(memo);
-  f.db.close();
-  replacementConfig(f);
-  const cases = [
-    {id:'plain',prompt:'Amber semaphore read order',required:['rule']},
-    // 2026-12-18 eval (hook-20261218, 60 cases): every multi-line prompt (15) returned nothing, because only a single
-    // prose line was a cue. Mutation: back to `proseLines === 1` -> this case is empty, red.
-    {id:'multiline',prompt:'We hit this again after the merge.\nAmber semaphore read order',required:['rule']},
-    {id:'quoted',prompt:'"Inspect amber semaphore"',empty:true},
-    {id:'continue',prompt:'继续',priorPrompt:'Inspect amber semaphore',empty:true}
-  ];
-  const bundle = join(f.cwd,'replacement.json');
-  writeFileSync(bundle,JSON.stringify({version:'ccmem-lexical-fixture-v1',policy:'replacement-v1',asOf:20,
-    memories:[{id:'rule',content:memo}],cases:cases.map(item=>({...item,projectKey:'demo'}))}),{mode:0o600});
-  for (const item of cases) {
-    assert.equal(runTurn(f,item.prompt).file.includes(memo),!item.empty,item.id);
-  }
-  const result = json(f.run(cli,['eval','replay','--bundle',bundle,'--json']));
-  assert.deepEqual(result.cases.map(item=>item.returned),[['rule'],['rule'],[],[]]);
-});
-
-test('a saturated replacement drops the preceding dynamic selection and names unavailable', t => {
-  const f = isolated(t);
-  f.seed(current);
-  f.db.close();
-  replacementConfig(f);
-  assert.ok(runTurn(f,saturated).file.includes(current));
-  const writer = new DatabaseSync(f.path);
-  writer.exec('BEGIN');
-  const add = writer.prepare("INSERT INTO memories(scope,type,content,source,created_at,updated_at,last_touched_at) VALUES ('global','rule',?,'user_explicit',1,1,1)");
-  for (let i=0;i<257;i++) add.run(`${decoy} ${i}`);
-  writer.exec('COMMIT');
-  writer.close();
-  const answer = runTurn(f,saturated);
-  assert.ok(!answer.file.includes(current));
-  assert.match(answer.reply.stderr,/replacement recall unavailable/);
-});
-
-test('the replacement applies the budget after excluding delivered and foreign stable members', t => {
-  const f = isolated(t);
-  const stable = f.seed(current);
-  const another = 'RIVER_WRITE_364 uses an independently applicable procedure';
-  f.seed(another);
-  const foreign = f.seed('FOREIGN_STABLE_299 must never be delivered',{scope:'project',key:'foreign'});
-  stableMembers(f,stable,foreign);
-  f.db.close();
-  replacementConfig(f,{limit:1,disableScopeIsolation:true});
-  const answer = runTurn(f,'Investigate RIVER_WRITE_364').file;
-  assert.ok(answer.includes(current));
-  assert.ok(answer.includes(another));
-  assert.ok(!answer.includes('FOREIGN_STABLE_299'));
-});
-
-test('delivered exact evidence does not admit weaker terms in the same replacement clause', t => {
-  const f = isolated(t);
-  const stable = f.seed(current);
-  const weak = 'Amber semaphore applies without the exact identifier';
-  f.seed(weak);
-  stableMembers(f,stable);
-  f.db.close();
-  replacementConfig(f);
-  const answer = runTurn(f,'Investigate RIVER_WRITE_364 amber semaphore').file;
-  assert.ok(answer.includes(current));
-  assert.ok(!answer.includes(weak));
-  assert.ok(!answer.includes('retrieved for current prompt'));
-});
-
-test('replacement rejects a foreign cached member at session start as well as at each turn', t => {
-  const f = isolated(t);
-  const global = f.seed('Genuine global stable convention');
-  const foreign = f.seed('FOREIGN_STABLE_299 must never be delivered',{scope:'project',key:'foreign'});
-  const future = f.seed('FUTURE_STABLE_415 is not effective yet',{created:8_000_000_000_000});
-  stableMembers(f,global,foreign,future);
-  f.db.close();
-  replacementConfig(f,{inline:true,disableScopeIsolation:true});
-  const output = json(f.run(hook,['session-start','--agent','claude-code'],JSON.stringify({session_id:'replacement-start',cwd:f.cwd})));
-  const context = output.hookSpecificOutput.additionalContext;
-  assert.match(context,/Genuine global stable convention/);
-  assert.doesNotMatch(context,/FOREIGN_STABLE_299/);
-  assert.doesNotMatch(context,/FUTURE_STABLE_415/);
-});
-
-test('a zero replacement budget disables dynamic delivery, not stable delivery', t => {
-  const f = isolated(t);
-  f.seed(current);
-  stableMembers(f,f.seed('Stable fixture convention survives zero dynamic budget'));
-  f.db.close();
-  replacementConfig(f,{limit:0});
-  const answer = runTurn(f,'Investigate RIVER_WRITE_364').file;
-  assert.ok(answer.includes('Stable fixture convention survives zero dynamic budget'));
-  assert.ok(!answer.includes(current));
-});
-
-function startReplacement(f, session_id = 'replacement-turn') {
-  return json(f.run(hook,['session-start','--agent','claude-code'],JSON.stringify({session_id,cwd:f.cwd})));
-}
-
-test('review replacement: failed feedback rolls back the receipt but does not swallow inline recall', t => {
-  const f = isolated(t);
-  f.seed(current);
-  f.db.exec(`CREATE TRIGGER no_feedback BEFORE INSERT ON memory_feedback BEGIN SELECT RAISE(ABORT, 'fixture feedback refusal'); END`);
-  f.db.close();
-  replacementConfig(f,{inline:true});
-  const {output,reply} = runTurn(f,'Inspect RIVER_WRITE_364');
-  const db=new DatabaseSync(f.path);
-  try {
-    assert.match(output.hookSpecificOutput.additionalContext,/RIVER_WRITE_364/);
-    assert.match(reply.stderr,/replacement recall bookkeeping unavailable/);
-    assert.equal(db.prepare('SELECT count(*) AS n FROM recent_injections').get().n,0);
-  } finally { db.close(); }
-});
-
-test('review replacement: a refused session observation cannot retain dynamic content from the previous turn', t => {
-  const f = isolated(t);
-  f.seed(current);
-  f.db.close();
-  replacementConfig(f);
-  assert.ok(runTurn(f,'Inspect RIVER_WRITE_364').file.includes(current));
-  const db=new DatabaseSync(f.path);
-  db.exec(`CREATE TRIGGER no_session BEFORE UPDATE ON session_context BEGIN SELECT RAISE(ABORT, 'fixture session refusal'); END`);
-  db.close();
-  startReplacement(f);
-  assert.doesNotMatch(readFileSync(getContextFilePath(f.cwd,'replacement-turn'),'utf8'),/RIVER_WRITE_364/);
-});
-
-test('review replacement: an empty repeated inline start replaces the preceding stable receipt', t => {
-  const f = isolated(t);
-  const id=f.seed(current);
-  stableMembers(f,id);
-  f.db.close();
-  replacementConfig(f,{inline:true});
-  assert.match(startReplacement(f).hookSpecificOutput.additionalContext,/RIVER_WRITE_364/);
-  const db=new DatabaseSync(f.path);
-  const update=db.prepare("UPDATE injection_cache SET member_ids=? WHERE scope='global'");
-  update.run('[]');
-  assert.doesNotMatch(startReplacement(f).hookSpecificOutput.additionalContext,/RIVER_WRITE_364/);
-  update.run(JSON.stringify([id]));
-  db.close();
-  assert.match(runTurn(f,'Inspect RIVER_WRITE_364').output.hookSpecificOutput.additionalContext,/RIVER_WRITE_364/);
-});
-
-test('review replacement: stable and dynamic validity use the same supplied instant', t => {
-  const f = isolated(t);
-  const id=f.seed(current,{expiry:21});
-  stableMembers(f,id);
-  try {
-    assert.deepEqual(selectStableRows(f.db,'fixture',{strictScope:true,asOf:20}).map(row=>row.id),[id]);
-    assert.deepEqual(selectStableRows(f.db,'fixture',{strictScope:true,asOf:21}).map(row=>row.id),[]);
-  } finally { f.db.close(); }
-});
-
-test('review replacement: an indented code fence cannot hide a subsequent real task', t => {
-  const f = isolated(t);
-  f.seed(current); f.db.close(); replacementConfig(f);
-  assert.match(runTurn(f,'    ```\n\nInspect RIVER_WRITE_364').file,/RIVER_WRITE_364/);
-});
-
-test('review replacement: tabs advance indentation to a code block, not a user task', t => {
-  const f = isolated(t);
-  f.seed(current); f.db.close(); replacementConfig(f);
-  const answer=runTurn(f,'   \tInspect RIVER_WRITE_364');
-  assert.doesNotMatch(answer.file,/RIVER_WRITE_364/);
-  assert.match(runTurn(f,'Inspect RIVER_WRITE_364').file,/RIVER_WRITE_364/);
-});
 
 test('ranked export limits only current, scoped, literally evidenced rows and never reads config', t => {
   const f = isolated(t);
@@ -285,29 +74,6 @@ test('invalid stdin is refused before opening the store and never echoed in debu
     assert.equal(reply.stdout,'');
     assert.match(reply.stderr,/ccmem-task-query-invalid/);
     assert.doesNotMatch(reply.stderr,/PRIVATE_GOAL_MARKER|at file:/);
-  }
-});
-
-test('all four shared prompt-hook inputs acquire one exact cue without dropping baseline head context', t => {
-  const f=isolated(t);
-  f.seed(current); f.seed(head); f.db.close();
-  // #699: retrieval reads head + tail of a long prompt, so the cue sits in the unread middle.
-  const prompt=`${'HAZEL_ROUTE_408 '.repeat(145)}\nPlease investigate RIVER_WRITE_364\n${'HAZEL_ROUTE_408 '.repeat(70)}`;
-  const run=(agent, enabled, promptText, idx)=> {
-    f.configAs(enabled);
-    const session_id=`applicable-${agent}-${idx}`;
-    json(f.run(hook,['prompt-submit','--agent',agent],JSON.stringify({session_id,prompt:promptText,cwd:f.cwd})));
-    return readFileSync(getContextFilePath(f.cwd,session_id),'utf8');
-  };
-  for (const agent of ['claude-code','codex','pi','omp']) {
-    const old=run(agent,false,prompt,1);
-    assert.ok(old.includes(head)); assert.ok(!old.includes(current));
-    const next=run(agent,true,prompt,2);
-    assert.ok(next.includes(current),agent);
-    assert.ok(next.includes(head),agent);
-    assert.ok(next.indexOf(current)<next.indexOf(head),agent);
-    const miss=prompt.replace('RIVER_WRITE_364','GARDEN_READ_441');
-    assert.equal(run(agent,true,miss,3),run(agent,false,miss,4));
   }
 });
 
@@ -416,7 +182,7 @@ test('short word recall ranks the whole visible store rather than its first rows
 // #696/#700: on the owner's ~23,000-row store both candidates returned "unavailable" for almost every prompt, because a
 // 256-hit union cap and a 4,096-row store cap were calibrated on small fixtures. This store has the same shape: common
 // words hit thousands of rows, two-character Han terms need the substring scan, and the best rows come last.
-test('a realistic 20,000-row store still decides task recall in both consumers', t => {
+test('a realistic 20,000-row store still decides task recall', t => {
   const f = isolated(t);
   f.db.exec('BEGIN');
   for (let i = 0; i < 9000; i += 1) f.seed(`Deployment pipeline note ${i} 部署 记录`);
@@ -426,16 +192,16 @@ test('a realistic 20,000-row store still decides task recall in both consumers',
   for (let i = 0; i < 8; i += 1) exact.push(f.seed(`${current} step ${i}`, {scope: 'project', key: 'demo'}));
   f.db.exec('COMMIT');
   const rollback = f.seed('Deployment pipeline rollback requires the previous artifact 部署 回滚');
-  const pick = (text, options) => selectTaskRecall(f.db, text, 'demo', {asOf: 20, ...options})?.map(row => row.id) ?? null;
+  const pick = text => selectTaskRecall(f.db, text, 'demo', {asOf: 20})?.map(row => row.id) ?? null;
   assert.ok(f.db.prepare('SELECT count(*) n FROM memories').get().n >= 20000);
   // Ordinary evidence: the strongest row is the newest; the rest of the budget is the strongest older rows.
-  const ordinary = pick('Inspect deployment pipeline rollback 部署 回滚', {forRun: true});
+  const ordinary = pick('Inspect deployment pipeline rollback 部署 回滚');
   assert.equal(ordinary?.[0], rollback);
   assert.equal(ordinary.length, 6);
   // Two-character Han terms alone: only the row holding both terms has evidence.
-  assert.deepEqual(pick('部署 回滚', {replacement: true, limit: 6}), [rollback]);
+  assert.deepEqual(pick('部署 回滚'), [rollback]);
   // Exact evidence beside 3,000 rows that share the identifier's indexed text but not its boundary.
-  assert.deepEqual(pick('Investigate RIVER_WRITE_364', {forRun: true}), exact.slice(0, 6));
+  assert.deepEqual(pick('Investigate RIVER_WRITE_364'), exact.slice(0, 6));
   f.db.close();
   assert.deepEqual(json(f.run(cli, ranked, '部署 回滚')).memories.map(row => row.id), [rollback]);
 });
@@ -504,25 +270,6 @@ test('applicable replay distinguishes a qualified empty result from saturation',
     assert.equal(output.cases[0].path, 'applicable-unavailable');
     assert.equal(output.cases[0].availabilityMismatch === true, label === 'empty');
   }
-});
-
-test('a cue already present in the stable section does not spend a retrieved slot', t => {
-  const f=isolated(t);
-  const stable=f.seed(current);
-  f.db.prepare(`INSERT INTO injection_cache(scope,rendered_text,member_ids,rendered_at) VALUES ('global','',?,1)`).run(JSON.stringify([stable]));
-  for (let i=0;i<6;i++) f.seed(`HAZEL_ROUTE_408 candidate ${i}`);
-  f.db.close();
-  const run=enabled=>{
-    f.configAs(enabled);
-    const session_id=`stable-applicable-${enabled}`;
-    const prompt=`${'HAZEL_ROUTE_408 '.repeat(145)}\nPlease investigate RIVER_WRITE_364`;
-    json(f.run(hook,['prompt-submit'],JSON.stringify({session_id,prompt,cwd:f.cwd})));
-    return readFileSync(getContextFilePath(f.cwd,session_id),'utf8');
-  };
-  const baseline=run(false);
-  assert.equal((baseline.match(/HAZEL_ROUTE_408 candidate/g)??[]).length,6);
-  assert.ok(baseline.includes(current));
-  assert.equal(run(true),baseline);
 });
 
 test('new replay applies the fixed clock before candidate limit, not an evaluation-only prefilter', t => {
@@ -609,32 +356,6 @@ test('quoted and fenced actions are not confirmed tasks, including under a list 
   assert.deepEqual(json(f.run(cli, ranked, resumed)).memories.map(row => row.id), [exact]);
 });
 
-test('interactive augmentation uses the same clause order and keeps interactive-only candidates out of run packs', t => {
-  const f = isolated(t);
-  f.seed(current);
-  const ordinary = 'Amber semaphore for interactive repair';
-  f.seed(ordinary, {tags:'["retrieval_only"]'});
-  f.db.close();
-  // #699: retrieval reads head + tail of a long prompt, so both clauses sit in the unread middle.
-  const body = `${'puddle '.repeat(350)}\nInspect amber semaphore.\nInvestigate RIVER_WRITE_364\n${'puddle '.repeat(160)}`;
-  let seq = 0;
-  const run = (text, enabled) => {
-    f.configAs(enabled);
-    const session_id = `multi-clause-${++seq}`;
-    json(f.run(hook, ['prompt-submit'], JSON.stringify({session_id,prompt:text,cwd:f.cwd})));
-    try { return readFileSync(getContextFilePath(f.cwd,session_id),'utf8'); }
-    catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
-  };
-  assert.ok(!run(body, false).includes(ordinary));
-  const enabled = run(body, true);
-  assert.ok(enabled.includes(ordinary));
-  assert.ok(!enabled.includes(current));
-  for (const text of [`${'puddle '.repeat(350)}\n- > Inspect amber semaphore`, `${'puddle '.repeat(350)}\n\`\`\`\nInspect amber semaphore`]) {
-    assert.equal(run(text, true), run(text, false));
-  }
-  assert.deepEqual(json(f.run(cli, ranked, 'Inspect amber semaphore')).memories, []);
-});
-
 test('real applicable replay records compound hits, protected excerpts, and a refusal as distinct outcomes', t => {
   const f = isolated(t); f.db.close();
   const bundle = join(f.cwd, 'compound.json');
@@ -643,7 +364,7 @@ test('real applicable replay records compound hits, protected excerpts, and a re
     memories:[{id:'exact',content:current},{id:'ordinary',content:'Amber semaphore requires inspection'}],
     cases:[{id:'compound', projectKey:'wanted', prompt:`${action}\nInspect amber semaphore.`, required:['exact','ordinary']},
       {id:'quote', projectKey:'wanted', prompt:`> ${action}`, empty:true},
-      {id:'bare-continue', projectKey:'wanted', prompt:'继续', priorPrompt:action, empty:true},
+      {id:'bare-continue', projectKey:'wanted', prompt:'继续', empty:true},
       {id:'clauses', projectKey:'wanted', prompt:`${action}\nReview MOSS_QUAD_101\nReview MOSS_QUAD_102\nReview MOSS_QUAD_103\nReview MOSS_QUAD_104`, unavailable:true},
       {id:'bytes', projectKey:'wanted', prompt:`${action} ${'界'.repeat(5462)}`, unavailable:true}]}));
   const report = json(f.run(cli, ['eval','replay','--bundle',bundle,'--json']));
@@ -691,7 +412,7 @@ test('the selector owns a single read snapshot while another connection commits 
     }};
   }};
   const goal = 'Investigate RIVER_WRITE_364\nInspect amber semaphore';
-  const pick = db => selectTaskRecall(db, goal, 'synthetic', {forRun:true,asOf:20}).map(row => row.id);
+  const pick = db => selectTaskRecall(db, goal, 'synthetic', {asOf:20}).map(row => row.id);
   assert.deepEqual(pick(reader), [exact, ordinary]);
   assert.equal(searches, 2);
   assert.deepEqual(pick(f.db), [exact]);
@@ -707,7 +428,7 @@ test('multiple short-Han clauses share one substring scan of the visible store',
     if (sql.includes('instr(m.content, ?)')) probes++;
     return f.db.prepare(sql);
   }};
-  const rows = selectTaskRecall(reader, '排查 部署 回滚\n检查 缓存 清理', 'synthetic', {forRun:true,asOf:20});
+  const rows = selectTaskRecall(reader, '排查 部署 回滚\n检查 缓存 清理', 'synthetic', {asOf:20});
   assert.deepEqual(rows.map(row => row.id), [release, cache]);
   assert.equal(probes, 1);
 });
@@ -721,16 +442,6 @@ test('action recognition never consumes a filename that begins with an English v
   for (const goal of ['review.md runtime', 'Inspect review.md runtime', 'Review: review.md runtime']) {
     assert.deepEqual(json(f.run(cli, ranked, goal)).memories.map(row => row.id), [right], goal);
   }
-  const run = (goal, enabled) => {
-    const session_id = `filename-${enabled}-${goal.length}`;
-    const prompt = `${'mangrove '.repeat(260)}\n${goal}`;
-    f.configAs(enabled);
-    json(f.run(hook, ['prompt-submit'], JSON.stringify({session_id,prompt,cwd:f.cwd})));
-    try { return readFileSync(getContextFilePath(f.cwd,session_id),'utf8'); }
-    catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
-  };
-  assert.equal(run('review.md runtime', true), run('review.md runtime', false));
-  assert.ok(run('Inspect review.md runtime', true).includes(filename));
 });
 
 test('line endings cannot open up a fenced excerpt of a request', t => {

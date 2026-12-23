@@ -1,28 +1,10 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { getConfigPath } from './paths.mjs';
 
-export function replacementRecallEnabled(config, mode) {
-  const applicable = config.retrieval?.applicable;
-  return mode === 'active' && applicable?.enabled === true && applicable.mode === 'replace';
-}
-
-/**
- * #701: the two inline channels, each on only with file-based injection. `inline_stable` (SessionStart inlines the
- * capped stable section once) and `inline_retrieved` (each prompt inlines its retrieved rows) are independent; a
- * switch left null follows the legacy `inline_bounded`, which turned both on, so existing configs are unchanged.
- */
-export function inlineSwitches(config) {
-  const injection = config.injection ?? {};
-  const on = (value) => injection.file_based !== false && (typeof value === 'boolean' ? value : injection.inline_bounded === true);
-  return { stable: on(injection.inline_stable), retrieved: on(injection.inline_retrieved) };
-}
-
 export const DEFAULT_CONFIG = {
   version: '0.14',
   inject: { max_per_prompt: 6 },
   save: { max_chars_per_memory: 500 },
-  // #701: inline_stable / inline_retrieved switch the two inline channels independently; null follows inline_bounded.
-  injection: { file_based: true, inline_bounded: false, inline_stable: null, inline_retrieved: null },
   eval: {
     disable_scope_isolation: false,
     record_rejected: false
@@ -89,42 +71,14 @@ export const DEFAULT_CONFIG = {
     op_floor: 0.75
   },
   retrieval: {
-    intent: { enabled: false },
-    applicable: { enabled: false },
-    like_fallback: {
-      enabled: true,
-      trigger_when_fts_below: 3,
-      max_terms: 10
+    // One score for every prompt (retrieval.mjs). Its scale belongs to the embedding model, so the two bounds are kept
+    // per signature: a row below min_score is not sent, nor one as close as same_cosine to a row already sent. A model
+    // without a record gets the same ranking and neither bound. Calibrated 2026-12-24 on 614 labelled prompts.
+    calibration: {
+      'ollama:bge-m3:1024': { min_score: 0.6, same_cosine: 0.88 }
     },
-    weights: {
-      fts: 0.4,
-      jaccard: 0.2,
-      semantic: 0.4
-    },
-    // #453: calibrated 2026-11-24 on a 16.7k-vector bge-m3 store (24 off-topic vs 80 real prompts):
-    // 0.60 kept 1/144 off-topic rows and emptied 1/80 real prompts.
-    min_cosine_by_signature: {
-      'ollama:bge-m3:1024': 0.6
-    },
-    // FTS OR switch (docs/superpowers/specs/2026-11-25-fts-or-relevance-gate-design.md). "and" is the pre-switch
-    // query; "or" searches the prompt's discriminative words (stop words and words held by more than
-    // max_df_ratio of the store dropped) and lets a row holding min_fts_terms of them (30% when there are more
-    // than 6) pass the relevance gate below the cosine floor. Human ruling 2026-11-25: default stays "and".
-    fts: {
-      mode: 'and',
-      max_df_ratio: 0.2,
-      // #583: while mode is "and", prompt-submit also computes what "or" (with lexical_rescue off) would have selected
-      // and writes ids, counts, cosines and timings -- never prompt text -- to metrics.jsonl. It never changes what is
-      // injected; `admin diagnose --retrieval` summarizes it. Off by default since 2026-12-02 (Orca session b1bc857e,
-      // human ruling): it cost every prompt p50 132 ms / p95 357 ms on the hook path, and "how much OR changes" cannot say
-      // whether OR is better -- the offline labelled evaluation (scripts/analysis/retrieval-eval.mjs) decides that.
-      shadow_or: false
-    },
-    gate: {
-      min_fts_terms: 2,
-      // #583: false keeps OR scoring with the cosine-only gate (no below-floor rescue).
-      lexical_rescue: true
-    }
+    // Without an embedding: the least weighted share of the prompt's words a row must hold.
+    min_lexical_share: 0.3
   },
   feedback: {
     // `enabled` here gates EXISTENCE (false = no probe rows are produced at
@@ -140,7 +94,7 @@ export const DEFAULT_CONFIG = {
       control_sample_size: 3
     }
   },
-  recent_injections: { retention_days: 14, max_per_session: 20 },
+  recent_injections: { retention_days: 14 },
   summarize: {
     // Transcript cursor R4.3: characters of conversation text per extraction call (one chunk). 16,000 holds 97.8 % of
     // measured turns whole; the value can be lowered without a migration.
@@ -186,8 +140,7 @@ export const DEFAULT_CONFIG = {
     time_bound_default_days: 30
   },
   injection_observability: {
-    never_injected_alert_ratio: 0.15,
-    low_quality_threshold: 0.3
+    never_injected_alert_ratio: 0.15
   },
   cross_project: {
     audit: {

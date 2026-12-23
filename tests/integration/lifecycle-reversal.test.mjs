@@ -54,12 +54,12 @@ test('the first reversal creates a new row with the exact previous value and rep
   });
 });
 
-test('lifecycle replay returns just the new revision under both recall ports', () => {
+test('lifecycle replay returns just the new revision ', () => {
   const result = replayLifecycleFixture({version:'ccmem-lifecycle-fixture-v1',asOf,stream,query,
     records:[a,b,x,c,revert(4)],stages:[{through:4,expected:[4]},{through:5,expected:[5]},{through:5,expected:[5]}]});
   assert.equal(result.passed,true);
-  assert.deepEqual(result.stages.map(({ranked,interactive,foreign,replayed}) => [ranked,interactive,foreign,replayed]),[
-    [[4],[4],[],false],[[5],[5],[],false],[[5],[5],[],true]]);
+  assert.deepEqual(result.stages.map(({ranked,foreign,replayed}) => [ranked,foreign,replayed]),[
+    [[4],[],false],[[5],[],false],[[5],[],true]]);
 });
 
 for (const [label,events,reason] of [

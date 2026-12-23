@@ -27,7 +27,7 @@ test.after(() => {
 test('prompt-submit stamps the hook\'s agent on the injection and feedback rows, and returns it for the metric line (#576)', async () => {
   const word = `agentneedle${Date.now()}`;
   await insertMemory(db, { cwd: TEST_CWD, content: `${word} codex target`, scope: 'project', type: 'fact', tags: ['retrieval_only'], embedSync: false });
-  const result = await handlePromptSubmit({ cwd: TEST_CWD, session_id: 's-agent', ccmem_agent: 'codex', prompt: `tell me about ${word}` });
+  const result = await handlePromptSubmit({ cwd: TEST_CWD, session_id: 's-agent', ccmem_agent: 'codex', prompt: `${word} codex target` });
   // mutation: drop the agent argument from writeRecentInjection / the feedback INSERT -> these are null, red
   const injection = db.prepare("SELECT agent FROM recent_injections WHERE session_id='s-agent' ORDER BY id DESC LIMIT 1").get();
   assert.equal(injection.agent, 'codex');

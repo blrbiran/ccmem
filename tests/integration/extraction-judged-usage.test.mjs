@@ -208,7 +208,7 @@ test('#570 a used id among the candidates is recorded once with the judged ids; 
   }
 });
 
-test('#570 a later snapshot judges only injections since the last judgment and merges into the same rows', async () => {
+test('#570 a later snapshot is offered every row delivered up to it and merges into the same rows', async () => {
   const [a, b, c] = [mem('merge memory a'), mem('merge memory b'), mem('merge memory c')];
   session('s-merge');
   inject('s-merge', [a, b], T0);
@@ -219,9 +219,9 @@ test('#570 a later snapshot judges only injections since the last judgment and m
   inject('s-merge', [late], T0 + 9000);
   const seen = await extract('s-merge', { output: { synthesized: [], used_memory_ids: [c] }, snapshotAt: T0 + 8000 });
 
-  // R1.1: b was judged by the first snapshot and is not re-asked; a was re-injected after it, so it is.
-  // mutation: ignore judged_through -> b listed again; ignore the snapshot bound -> late listed
-  assert.deepEqual(candidates(seen.stdin).map(([id]) => id), [c, a]);
+  // b was delivered once, before the first judgment, and can be used in these turns: it is offered again.
+  // mutation: bound by the last judgment -> b missing; ignore the snapshot bound -> late listed
+  assert.deepEqual(candidates(seen.stdin).map(([id]) => id), [c, a, b]);
   const used = row('s-merge', 'used_by_extraction');
   const judged = row('s-merge', 'judged_by_extraction');
   // mutation: insert a new row each time -> two rows of each

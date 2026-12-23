@@ -66,7 +66,7 @@ test('operator queries return JSON instead of throwing (#414)', () => {
   assert.equal(cpp.query, 'C++');
   assert.equal(cpp.total, 1);
   assert.match(cpp.memories[0].content, /C\+\+/);
-  assert.deepEqual(Object.keys(cpp.memories[0].score).sort(), ['fts', 'fused', 'jaccard', 'semantic']);
+  assert.deepEqual(Object.keys(cpp.memories[0].score).sort(), ['fused', 'lexical', 'semantic']);
 
   const flags = runJson(['list', 'foo -bar', '--json']);
   assert.equal(flags.query, 'foo -bar');

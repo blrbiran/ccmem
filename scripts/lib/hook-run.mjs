@@ -30,12 +30,12 @@ export async function hookOutcome(mode, argv, hookData, deps = {}) {
 
     if (mode === 'session-start') {
       const { handleSessionStart } = await import('../handlers/session-start.mjs');
-      return timed('session_start', HOOK_BUDGET_MS.session_start, async () => metric(await handleSessionStart(input)));
+      return timed('session_start', HOOK_BUDGET_MS.session_start, async (live) => metric(await handleSessionStart(input, { live })));
     }
 
     if (mode === 'prompt-submit') {
       const { handlePromptSubmit } = await import('../handlers/prompt-submit.mjs');
-      return timed('prompt_submit', PROMPT_SUBMIT_BUDGET_MS, async () => metric(await handlePromptSubmit(input, deps)));
+      return timed('prompt_submit', PROMPT_SUBMIT_BUDGET_MS, async (live) => metric(await handlePromptSubmit(input, { ...deps, live })));
     }
 
     if (mode === 'stop') {

@@ -11,7 +11,7 @@ import { assertIsolatedRoot } from '../eval-corpus/replay.mjs';
 import { deriveFacts, intervalsFor } from './visibility.mjs';
 
 const ALL_OFF = { merge: false, abstract: false, aging: false };
-/** `touched` and `latest` are not compared: they show how much a frozen column and the approximated exits can matter. */
+/** `latest` is not compared: it shows how much the approximated exits can matter. `lexical` answers without an embedding. */
 export const ARMS = Object.freeze({
   full: {},
   'no-merge': { population: { merge: false } },
@@ -19,11 +19,10 @@ export const ARMS = Object.freeze({
   'no-aging': { population: { aging: false } },
   'no-floor': { floor: false },
   'no-scope': { scope: false },
-  'no-trust': { trust: false },
   'no-maintenance': { population: ALL_OFF },
-  naive: { population: ALL_OFF, floor: false, scope: false, trust: false },
+  naive: { population: ALL_OFF, floor: false, scope: false },
   recent: { recent: true },
-  touched: { touched: true },
+  lexical: { lexical: true },
   latest: { population: { latest: true } }
 });
 
@@ -56,20 +55,22 @@ export async function replayArm({ bundleDir, manifest, cases, arm, dataRoot }) {
   delete process.env.CCMEM_CONFIG_PATH;
   const { openDb } = await import('../../lib/db.mjs');
   const { loadConfig } = await import('../../lib/config.mjs');
-  const { ftsSearch, retrievalQueryText, retrieveMemories, sanitizeFtsQuery } = await import('../../lib/retrieval.mjs');
+  const { promptLimit, retrieveMemories } = await import('../../lib/retrieval.mjs');
   const { createVectorIndex } = await import('../../lib/vector-index.mjs');
 
   const frozen = loadConfig();
-  const config = spec.scope === false ? { ...frozen, eval: { ...frozen.eval, disable_scope_isolation: true } } : frozen;
-  const k = Number(config.inject?.max_per_prompt ?? 6);
+  const config = {
+    ...frozen,
+    ...(spec.scope === false ? { eval: { ...frozen.eval, disable_scope_isolation: true } } : {}),
+    ...(spec.floor === false ? { retrieval: {} } : {})
+  };
+  const k = promptLimit(config);
   const db = openDb();
   const vectorIndex = createVectorIndex({ open: () => openDb() });
   try {
     const events = toEvents(intervalsFor(readFacts(db, manifest), spec.population));
     // Retrieval compares expires_at with today's clock; the date is already an interval end, so the column must not act again.
     db.exec("UPDATE memories SET expires_at = NULL, status = 'active', decay_status = 'archived'");
-    if (spec.trust === false) db.exec('UPDATE memories SET trust_score = 0.5');
-    if (spec.touched) db.exec('UPDATE memories SET last_touched_at = created_at');
     const setState = db.prepare('UPDATE memories SET decay_status = ? WHERE id = ?');
     const sessionRows = db.prepare("SELECT id FROM memories WHERE session_id = ? AND decay_status = 'active'");
     const newest = db.prepare(`SELECT id, content FROM memories WHERE decay_status = 'active' AND (scope = 'global' OR project_key = ?)
@@ -93,14 +94,12 @@ export async function replayArm({ bundleDir, manifest, cases, arm, dataRoot }) {
       const outcome = spec.recent
         ? { rows: newest.all(testCase.projectKey, k), retrievalPath: 'recent' }
         : await retrieveMemories(db, testCase.prompt, testCase.projectKey, config, {
-          limit: k, relevanceFloor: spec.floor !== false, queryVec: new Float32Array(testCase.vector), queryVecSig: manifest.signature, vectorIndex
+          now: testCase.askedAt,
+          ...(spec.lexical ? { forceLexical: true } : { queryVec: new Float32Array(testCase.vector), queryVecSig: manifest.signature, vectorIndex })
         });
-      // How many rows full-text search itself offers; below three, retrieval adds rows that contain any query term.
-      const ftsQuery = sanitizeFtsQuery(retrievalQueryText(testCase.prompt));
-      const fts = ftsQuery ? ftsSearch(db, ftsQuery, testCase.projectKey, k, spec.scope === false).length : 0;
       show(own, 'active');
       const rows = outcome.rows.slice(0, k);
-      out.push({ id: testCase.id, ids: rows.map((row) => Number(row.id)), chars: rows.reduce((sum, row) => sum + row.content.length, 0), path: outcome.retrievalPath ?? null, fts });
+      out.push({ id: testCase.id, ids: rows.map((row) => Number(row.id)), chars: rows.reduce((sum, row) => sum + row.content.length, 0), path: outcome.retrievalPath ?? null });
     }
     return out;
   } finally {

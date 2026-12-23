@@ -89,8 +89,8 @@ test('--agent pi after migration 024: session_context, the three CHECKed columns
 
   const start = runHook(['session-start', '--agent', 'pi'], { session_id: sessionId, cwd });
   assert.equal(start.status, 0, start.stderr);
-  assert.match(JSON.parse(start.stdout).hookSpecificOutput.additionalContext, /After compaction, ALWAYS re-read/, 'pi gets the omp wording, not /compact');
-  const prompt = runHook(['prompt-submit', '--agent', 'pi'], { session_id: sessionId, cwd, prompt: `tell me about ${word}` });
+  assert.match(JSON.parse(start.stdout).hookSpecificOutput.additionalContext, /pi attribution seed rule/);
+  const prompt = runHook(['prompt-submit', '--agent', 'pi'], { session_id: sessionId, cwd, prompt: `${word} retrieval target` });
   assert.equal(prompt.status, 0, prompt.stderr);
   const stop = runHook(['stop', '--agent', 'pi'], { session_id: sessionId, cwd, transcript_path: PI_FIXTURE });
   assert.equal(stop.status, 0, stop.stderr);
@@ -100,7 +100,7 @@ test('--agent pi after migration 024: session_context, the three CHECKed columns
   // mutation: remove 'pi' from KNOWN_AGENTS -> session_context.agent NULL (and claude wording), red
   assert.deepEqual(rows.context, [{ agent: 'pi' }]);
   // mutation: leave 'pi' out of STORABLE_AGENTS (phase-1 mapping) -> NULL here, red
-  assert.deepEqual(rows.injections, [{ inject_source: 'session_start', agent: 'pi' }, { inject_source: 'user_prompt_submit', agent: 'pi' }]);
+  assert.deepEqual(rows.injections, [{ inject_source: 'window_start', agent: 'pi' }, { inject_source: 'user_prompt_submit', agent: 'pi' }]);
   assert.deepEqual(rows.feedback, [{ agent: 'pi' }]);
   // Transcript cursor: the queued row names the session; the parser is recorded beside the attribution, and the daemon
   // derives the memory's origin from session_context.agent when it runs.
@@ -124,11 +124,12 @@ test('an unrecognised --agent: Claude Code output byte for byte, a stderr warnin
   const sessionId = 'bogus-1';
 
   const plainStart = runHook(['session-start'], { session_id: sessionId, cwd });
-  const plainPrompt = runHook(['prompt-submit'], { session_id: sessionId, cwd, prompt: `tell me about ${word}` });
+  const plainPrompt = runHook(['prompt-submit'], { session_id: sessionId, cwd, prompt: `${word} retrieval target` });
   const metricsBefore = metricLines().length;
   const plainRows = rowsFor(sessionId);
-  const bogusStart = runHook(['session-start', '--agent', 'bogus'], { session_id: sessionId, cwd });
-  const bogusPrompt = runHook(['prompt-submit', '--agent', 'bogus'], { session_id: sessionId, cwd, prompt: `tell me about ${word}` });
+  // A cleared conversation is sent everything again, so the two runs are comparable.
+  const bogusStart = runHook(['session-start', '--agent', 'bogus'], { session_id: sessionId, cwd, source: 'clear' });
+  const bogusPrompt = runHook(['prompt-submit', '--agent', 'bogus'], { session_id: sessionId, cwd, prompt: `${word} retrieval target` });
   for (const result of [plainStart, plainPrompt, bogusStart, bogusPrompt]) assert.equal(result.status, 0, result.stderr);
   assert.equal(bogusStart.stdout, plainStart.stdout);
   assert.equal(bogusPrompt.stdout, plainPrompt.stdout);
@@ -142,8 +143,9 @@ test('an unrecognised --agent: Claude Code output byte for byte, a stderr warnin
   // The no-agent runs before it are claude-code; every row the bogus runs wrote is NULL.
   assert.ok(plainRows.injections.length > 0 && plainRows.injections.every((row) => row.agent === 'claude-code'));
   assert.deepEqual(plainRows.feedback, [{ agent: 'claude-code' }]);
-  const bogusInjections = rows.injections.slice(plainRows.injections.length);
-  assert.ok(bogusInjections.length > 0, 'the bogus prompt wrote an injection row');
+  // The new window's row replaced the first one (same prompt_idx), so one row fewer than were written.
+  const bogusInjections = rows.injections.slice(plainRows.injections.length - 1);
+  assert.equal(bogusInjections.length, 2, 'the bogus start and prompt each wrote a row');
   assert.ok(bogusInjections.every((row) => row.agent === null), JSON.stringify(bogusInjections));
   assert.deepEqual(rows.feedback.slice(plainRows.feedback.length), [{ agent: null }]);
   const metrics = metricLines().slice(metricsBefore);

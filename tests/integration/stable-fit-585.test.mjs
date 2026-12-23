@@ -20,7 +20,7 @@ test.after(() => rmSync(dataRoot, { recursive: true, force: true }));
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { rebuildInjectionCache } = await import('../../scripts/lib/injection-cache.mjs');
-const { selectStableRows, stableSectionFit, writeContextFile } = await import('../../scripts/lib/context-file.mjs');
+const { buildStableSection, selectStableRows, stableSectionFit } = await import('../../scripts/lib/stable-section.mjs');
 
 const KEY = 'github.com/example/fit';
 function seed(db, scope, content) {
@@ -46,11 +46,10 @@ test('stableSectionFit counts what a real write keeps: rows that fit the 4 KiB s
     const fit = stableSectionFit(db, KEY);
     assert.equal(fit.members, 30);
     assert.equal(fit.injectable, 29);
-    // The same rows a real context file gets from the same store.
-    const cwd = mkdtempSync(path.join(dataRoot, 'cwd-'));
-    const written = writeContextFile(cwd, [], 'fit-session', null, { stableRows: selectStableRows(db, KEY), projectKey: KEY });
+    // The same rows a session start sends from the same store.
+    const sent = buildStableSection(KEY, selectStableRows(db, KEY));
     // mutation: count every injectable row as fitting (skip buildStableSection) -> 29, red
-    assert.equal(fit.fit, written.stableIds.length);
+    assert.equal(fit.fit, sent.ids.length);
     assert.ok(fit.fit > 0 && fit.fit < 29, String(fit.fit));
     assert.equal(fit.global.fit + fit.project.fit, fit.fit);
     // The project share (2 KiB) is filled before globals: project rules are not starved.

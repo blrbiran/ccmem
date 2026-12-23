@@ -1,5 +1,5 @@
 import { cmdAdminDiagnose, cmdDiagnoseCost, cmdDiagnoseFeedback } from '../../admin/diagnose.mjs';
-import { candidateLine, lexicalLine, shadowOrLine } from '../../admin/retrievalReadouts.mjs';
+import { candidateLine } from '../../admin/retrievalReadouts.mjs';
 import { CliError } from '../../cli-intent.mjs';
 import { getDbPath } from '../../db.mjs';
 import { formatLocalTimestamp } from '../text.mjs';
@@ -7,7 +7,7 @@ import { formatLocalTimestamp } from '../text.mjs';
 /** The views in the order they win when several flags are given. */
 const VIEWS = [
   ['key', printKey], ['sessions', printSessions], ['security', printSecurity], ['tuning', printTuning], ['metrics', printMetrics],
-  ['retrieval', printRetrieval], ['embedding-circuit', printCircuitStatus], ['context-history', printContextHistory],
+  ['retrieval', printRetrieval], ['embedding-circuit', printCircuitStatus],
   ['injections', printInjections], ['synthesis', printSynthesis], ['restart-history', printRestartHistory], ['config', printConfig]
 ];
 
@@ -33,10 +33,7 @@ export async function diagnose(intent, { openStore }) {
     restartHistory: intent['restart-history'],
     synthesis: intent.synthesis,
     injections: intent.injections,
-    contextHistory: intent['context-history'],
-    sessionId: intent.session,
-    contentHash: intent.hash,
-    days: intent.days ?? (intent['context-history'] ? 7 : 14)
+    days: intent.days ?? 14
   });
 
   const schemas = [['memory_feedback', result.memory_feedback_schema], ['tasks', result.tasks_schema]];
@@ -123,46 +120,6 @@ function printSecurity(result) {
   );
 }
 
-function printContextHistory(result) {
-  const history = result.context_history;
-  if (history.mode === 'hash') {
-    if (!history.snapshot) {
-      process.stdout.write(`ccmem: no snapshot found for hash ${history.hash}\n`);
-    } else {
-      process.stdout.write(`Hash: ${history.snapshot.content_hash}\n`);
-      process.stdout.write(`First seen: ${formatLocalTimestamp(history.snapshot.first_seen_at)}\n`);
-      process.stdout.write(`Hit count: ${history.snapshot.hit_count}\n\n`);
-      process.stdout.write('Content:\n');
-      process.stdout.write(`${history.snapshot.content}\n`);
-    }
-  } else if (history.mode === 'session') {
-    if (history.total === 0) {
-      process.stdout.write(`ccmem: no write history for session ${history.session_id}\n`);
-    } else {
-      process.stdout.write(`Session: ${history.session_id} (${history.total} writes)\n\n`);
-      for (const row of history.writes) {
-        process.stdout.write(
-          `  prompt ${row.prompt_idx}: ${row.content_hash} ${row.bytes}B ${row.written ? 'written' : 'skipped (hash gate)'} ${formatLocalTimestamp(row.written_at)}\n`
-        );
-      }
-    }
-  } else {
-    process.stdout.write(`Context write history (last ${history.days} days)\n\n`);
-    process.stdout.write(`  Total writes: ${history.total}\n`);
-    process.stdout.write(`  Actual writes: ${history.actual_writes}\n`);
-    process.stdout.write(`  Hash gate skips: ${history.hash_gate_skips}\n`);
-    process.stdout.write(`  Gate efficiency: ${(history.gate_efficiency * 100).toFixed(1)}%\n`);
-    if (history.top_hashes.length > 0) {
-      process.stdout.write('\n  Top hashes\n');
-      for (const row of history.top_hashes) {
-        process.stdout.write(
-          `    ${row.content_hash}  count=${row.count}  writes=${row.writes}  skips=${row.skips}  bytes=${row.bytes}\n`
-        );
-      }
-    }
-  }
-}
-
 function printInjections(result) {
   const inj = result.injections;
   process.stdout.write(`Injection overview (last ${inj.days} days)\n\n`);
@@ -179,13 +136,6 @@ function printInjections(result) {
     for (const row of inj.top10) {
       process.stdout.write(`    m${row.id}  ${row.type}|${row.scope}  ${row.count}x  avg=${row.avgFused.toFixed(2)}  ${String(row.content ?? '').slice(0, 50)}\n`);
     }
-  }
-  if (inj.low_quality.length > 0) {
-    process.stdout.write(`\n  Low-quality injections (fused < ${inj.low_threshold})\n`);
-    for (const row of inj.low_quality) {
-      process.stdout.write(`    m${row.id}  ${row.type}|${row.scope}  ${row.count}x  avg=${row.avgFused.toFixed(2)}  ${String(row.content ?? '').slice(0, 50)}\n`);
-    }
-    process.stdout.write('    Run /ccmem:forget mNNN to remove, or wait for adaptive decay.\n');
   }
   // #585 criterion 5: the stable section is capped at 4 KiB; say how much of each scope's cache reaches a session.
   if (inj.stable_fit.length > 0) {
@@ -209,11 +159,11 @@ function printInjections(result) {
       process.stdout.write(`    listed during the embedding (${a.n} prompts, not in db/cosine above): list p50=${a.list.p50}ms p95=${a.list.p95}ms; after it: db p50=${a.db.p50}ms, cosine (scoring) p50=${a.cosine.p50}ms p95=${a.cosine.p95}ms\n`);
     }
   }
-  process.stdout.write('\n  Local context delivery\n');
-  process.stdout.write(`    additionalContext empty: ${inj.cache.empty_additional_context}/${inj.cache.total_prompts} (${inj.cache.total_prompts > 0 ? ((inj.cache.empty_additional_context / inj.cache.total_prompts) * 100).toFixed(0) : '0'}%)\n`);
-  process.stdout.write(`    context file writes:     ${inj.cache.context_file_writes}/${inj.cache.total_prompts}\n`);
-  process.stdout.write(`    total file bytes:        ${(inj.cache.total_file_bytes / 1024).toFixed(1)} KB\n`);
-  process.stdout.write('    provider cache:          unmeasured\n');
+  const { delivery } = inj;
+  process.stdout.write('\n  Delivery into the conversation\n');
+  process.stdout.write(`    prompts given memories: ${delivery.with_text}/${delivery.prompts}\n`);
+  process.stdout.write(`    text:                   ${(delivery.bytes / 1024).toFixed(1)} KB\n`);
+  process.stdout.write(`    not sent again:         ${delivery.repeated} rows the conversation already held\n`);
 }
 
 function printSynthesis(result) {
@@ -323,17 +273,11 @@ function printRetrieval(result) {
     process.stdout.write(` until ${formatLocalTimestamp(retrieval.circuit_open_until)}`);
   }
   process.stdout.write('\n');
-  // #583 / #584: make the two facts readable — how much the lexical channel actually contributed,
-  // and what the candidate denominator is. Pure lines live in retrievalReadouts so the wording is
-  // one place and the test pins it.
-  if (retrieval.lexical) {
-    process.stdout.write(`${lexicalLine(retrieval.lexical, retrieval.lexical.weight, retrieval.lexical.fts_mode)}\n`);
-  }
+  process.stdout.write(retrieval.embedding_enabled
+    ? `Minimum score: ${retrieval.min_score ?? 'none'} (retrieval.calibration["${retrieval.embedding_sig}"])\n`
+    : `Minimum word share: ${retrieval.min_lexical_share} (retrieval.min_lexical_share)\n`);
   if (retrieval.candidate_ratio) {
     process.stdout.write(`${candidateLine(retrieval.candidate_ratio)}\n`);
-  }
-  if (retrieval.shadow_or) {
-    process.stdout.write(`${shadowOrLine(retrieval.shadow_or)}\n`);
   }
   if (retrieval.benchmark) {
     process.stdout.write(`Benchmark: recall@3=${retrieval.benchmark.recall_at_3 ?? 'n/a'} total=${retrieval.benchmark.total} last run=${formatLocalTimestamp(retrieval.benchmark.run_at ?? retrieval.benchmark.ts)}\n`);

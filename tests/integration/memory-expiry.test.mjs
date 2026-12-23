@@ -21,7 +21,7 @@ const { loadConfig } = await import('../../scripts/lib/config.mjs');
 const { runDailyMaintenance } = await import('../../scripts/daemon/tasks/daily-maintenance.mjs');
 const { runDatingPass } = await import('../../scripts/lib/expiry.mjs');
 const { cmdPin } = await import('../../scripts/lib/cmd/pin.mjs');
-const { selectStableRows } = await import('../../scripts/lib/context-file.mjs');
+const { selectStableRows } = await import('../../scripts/lib/stable-section.mjs');
 const { computeTuningSuggestions } = await import('../../scripts/lib/admin/diagnose.mjs');
 
 const db = openDb();

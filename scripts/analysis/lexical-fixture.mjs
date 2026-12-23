@@ -1,7 +1,9 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { ensureSchema, hasUsableFts } from '../lib/db.mjs';
-import { retrieveWithIntent, selectTaskRecall } from '../lib/recall-intent.mjs';
+import { DEFAULT_CONFIG } from '../lib/config.mjs';
+import { retrieveMemories } from '../lib/retrieval.mjs';
+import { selectTaskRecall } from '../lib/task-recall.mjs';
 import { LIFECYCLE_FIXTURE_VERSION, replayLifecycleFixture } from './lifecycle-fixture.mjs';
 import { LifecycleFixtureError } from './lifecycle-replica.mjs';
 
@@ -16,7 +18,7 @@ const time = value => Number.isSafeInteger(value) && value >= 0;
 const record = (value, fields) => value !== null && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).every(key => fields.includes(key));
 const own = (value, key) => Object.hasOwn(value, key);
-const taskPolicy = policy => policy === 'applicable-v1' || policy === 'replacement-v1';
+const taskPolicy = policy => policy === 'applicable-v1';
 
 function readFixture(file) {
   let fd;
@@ -55,9 +57,8 @@ function validate(bundle) {
   const cases = new Set();
   for (const item of bundle.cases) {
     const optional = taskPolicy(bundle.policy) ? ['unavailable'] : [];
-    requireFixture(record(item, ['id','prompt','projectKey','required','forbidden','empty','priorPrompt', ...optional]) && text(item.id, 96) &&
-      !cases.has(item.id) && text(item.prompt, 32768) && text(item.projectKey, 256) &&
-      (!own(item,'priorPrompt') || text(item.priorPrompt, 2000)), 'invalid or repeated case');
+    requireFixture(record(item, ['id','prompt','projectKey','required','forbidden','empty', ...optional]) && text(item.id, 96) &&
+      !cases.has(item.id) && text(item.prompt, 32768) && text(item.projectKey, 256), 'invalid or repeated case');
     const {required = [], forbidden = [], empty = false, unavailable = false} = item;
     requireFixture(Array.isArray(required) && Array.isArray(forbidden) && typeof empty === 'boolean' &&
       (!own(item, 'unavailable') || unavailable === true) && !(empty && unavailable) &&
@@ -77,13 +78,12 @@ async function replay(bundle) {
     ensureSchema(db);
     requireFixture(hasUsableFts(db), 'fixture replay requires Node SQLite with FTS5');
     const applicable = taskPolicy(bundle.policy);
-    const replacement = bundle.policy === 'replacement-v1';
     const insert = db.prepare(`INSERT INTO memories (scope, project_key, type, content, source, last_touched_at, created_at, updated_at, expires_at, status)
       VALUES (?, ?, 'rule', ?, 'user_explicit', ?, ?, ?, ?, ?)`);
     const ids = new Map();
     for (const row of bundle.memories) {
       const created = row.createdAt ?? 0;
-      // The old policy projects at load time; the new one sees all rows and owns the as-of predicate.
+      // Prompt retrieval reads the rows visible now, so they are projected at load time; task recall sees all rows and owns the as-of predicate.
       if (!applicable && (created > bundle.asOf || (row.expiresAt !== undefined && row.expiresAt <= bundle.asOf))) continue;
       const project = row.projectKey ?? null;
       const saved = insert.run(project === null ? 'global' : 'project', project, row.content, created, created, created,
@@ -93,8 +93,8 @@ async function replay(bundle) {
     const cases = [];
     for (const item of bundle.cases) {
       const outcome = applicable
-        ? { rows: selectTaskRecall(db,item.prompt,item.projectKey,{forRun:!replacement,asOf:bundle.asOf,replacement,limit:6}), retrievalPath:bundle.policy }
-        : await retrieveWithIntent(db, item.prompt, item.projectKey, {}, {forceLexical:true, relevanceFloor:true}, item.priorPrompt);
+        ? { rows: selectTaskRecall(db,item.prompt,item.projectKey,{asOf:bundle.asOf}), retrievalPath:bundle.policy }
+        : await retrieveMemories(db, item.prompt, item.projectKey, DEFAULT_CONFIG, {forceLexical:true, now:bundle.asOf});
       const unavailable = outcome.rows === null;
       const returned = (outcome.rows ?? []).map(row => ids.get(row.id));
       const missing = (item.required ?? []).filter(id => !returned.includes(id));

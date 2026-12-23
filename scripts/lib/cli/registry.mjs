@@ -53,7 +53,6 @@ const DIAGNOSE_VIEWS = {
   tuning: 'threshold suggestions from the daily rollups',
   metrics: 'hook latency, LLM calls and pool flow',
   retrieval: 'lexical share, candidates, vectors',
-  'context-history': 'context file writes',
   injections: 'injection volume, scores and coverage',
   synthesis: 'the weekly synthesis pipeline',
   'restart-history': 'daemon restarts',
@@ -389,9 +388,7 @@ export const COMMANDS = [
       ...JSON_FLAG,
       ...flags(DIAGNOSE_VIEWS),
       'embedding-circuit': { type: 'string', choices: ['open', 'close', 'status'], optionalValue: 'status', help: 'show or set the embedding circuit breaker' },
-      session: { type: 'string', value: 'ID', help: 'with --context-history' },
-      hash: { type: 'string', value: 'HASH', help: 'with --context-history' },
-      ...days('the window; default 14 (--context-history, --feedback and --cost: 7)')
+      ...days('the window; default 14 (--feedback and --cost: 7)')
     },
     check: checkDiagnose,
     store: diagnoseStore,

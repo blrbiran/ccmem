@@ -20,6 +20,8 @@ export interface HookInput {
   cwd: string;
   transcript_path?: string;
   prompt?: string;
+  /** session-start only: the host dropped the conversation's history. */
+  source?: 'compact' | 'clear';
 }
 
 export interface HookRunnerOptions {
@@ -145,8 +147,7 @@ export function notifySystemMessage(stdout: string, ctx: NotifyContext): void {
   }
 }
 
-// #579: what a before_agent_start handler returns. prompt-submit's additionalContext is empty with the file-based
-// default; it carries the injection only with injection.inline_bounded on, or file_based off.
+// #579: what a before_agent_start handler returns; nothing when no memory is due.
 export function promptMessage(stdout: string): { message: CcmemMessage } | undefined {
   const content = additionalContextOf(stdout);
   return content === '' ? undefined : { message: { customType: 'ccmem', content, display: false } };

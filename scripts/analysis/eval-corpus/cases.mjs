@@ -10,20 +10,6 @@ import path from 'node:path';
 import { tokenize } from '../../lib/retrieval.mjs';
 import { secretScan } from '../../lib/threat-scan.mjs';
 
-// Off-domain prompts with no user data in them (spec §1): a store holding nothing about them should return nothing.
-const SYNTHETIC_PROMPTS = [
-  '明天上海会下雨吗，需要带伞吗',
-  '红烧肉怎么做才不腻',
-  '去京都旅游三天怎么安排行程',
-  '推荐几本适合睡前读的小说',
-  '家里的绿萝叶子发黄是什么原因',
-  'What is a good recipe for sourdough bread for beginners?',
-  'How many days should I plan for a trip to Iceland in winter?',
-  'Which running shoes are best for flat feet?',
-  'Explain the offside rule in football in simple terms.',
-  'What houseplants survive in a room with no direct sunlight?'
-];
-
 const DROP_PREFIXES = ['<command-name>', '<command-message>', '<local-command-stdout>', 'Caveat:', '[Request interrupted'];
 // Text that opens with a wrapper tag (<task-notification>, <local-command-caveat>, ...) is harness- or agent-written.
 const WRAPPER_TAG = /^<[a-z][a-z0-9-]*>/i;
@@ -234,11 +220,4 @@ export function readOrcaGoals(orcaRoot) {
     }
   }
   return out.sort((a, b) => a.id.localeCompare(b.id));
-}
-
-export function syntheticCases() {
-  return SYNTHETIC_PROMPTS.map((prompt, index) => ({
-    id: `s-${String(index + 1).padStart(2, '0')}`, prompt, cwd: null, sessionId: null, timestamp: null,
-    project: null, script: scriptOf(prompt), origin: 'synthetic'
-  }));
 }

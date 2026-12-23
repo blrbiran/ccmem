@@ -38,8 +38,9 @@ const repoC = makeRepo('c', PROJECT_C);
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { insertMemory } = await import('../../scripts/lib/cmd/save.mjs');
-const { selectStableRows } = await import('../../scripts/lib/context-file.mjs');
-const { ftsSearch } = await import('../../scripts/lib/retrieval.mjs');
+const { selectStableRows } = await import('../../scripts/lib/stable-section.mjs');
+const { rankMemories } = await import('../../scripts/lib/retrieval.mjs');
+const LEXICAL_ONLY = { embedding: { enabled: false } };
 
 process.on('exit', () => {
   rmSync(process.env.CCMEM_DATA_ROOT, { recursive: true, force: true });
@@ -305,7 +306,7 @@ test('recording an outcome does not move trust, recent_injections, the stable se
         .all(one.id, two.id),
       injections: db.prepare('SELECT COUNT(*) AS n FROM recent_injections').get().n,
       stable: selectStableRows(db, PROJECT_A).map((row) => row.id),
-      hits: ftsSearch(db, 'uniquealpha', PROJECT_A, 10).map((row) => row.id),
+      hits: (await rankMemories(db, 'uniquealpha', PROJECT_A, LEXICAL_ONLY)).rows.map((row) => row.id),
       memoryCount: db.prepare('SELECT COUNT(*) AS n FROM memories').get().n
     };
   } finally {
@@ -327,7 +328,7 @@ test('recording an outcome does not move trust, recent_injections, the stable se
         .all(one.id, two.id),
       injections: db2.prepare('SELECT COUNT(*) AS n FROM recent_injections').get().n,
       stable: selectStableRows(db2, PROJECT_A).map((row) => row.id),
-      hits: ftsSearch(db2, 'uniquealpha', PROJECT_A, 10).map((row) => row.id),
+      hits: (await rankMemories(db2, 'uniquealpha', PROJECT_A, LEXICAL_ONLY)).rows.map((row) => row.id),
       memoryCount: db2.prepare('SELECT COUNT(*) AS n FROM memories').get().n
     };
     assert.deepEqual(after.trust, before.trust, 'trust_score and its counters must not move');

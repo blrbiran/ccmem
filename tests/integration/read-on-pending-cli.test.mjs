@@ -47,7 +47,7 @@ const VERBS = [
   ['admin', 'diagnose'],
   ['admin', 'diagnose', '--json'],
   ...['--migrations', '--key', '--sessions', '--security', '--tuning', '--metrics', '--retrieval', '--restart-history',
-    '--synthesis', '--injections', '--context-history', '--feedback', '--cost'].map((flag) => ['admin', 'diagnose', flag]),
+    '--synthesis', '--injections', '--feedback', '--cost'].map((flag) => ['admin', 'diagnose', flag]),
   ['admin', 'diagnose', '--embedding-circuit', 'status']
 ];
 

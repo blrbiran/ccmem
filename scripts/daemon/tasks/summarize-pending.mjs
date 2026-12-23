@@ -20,6 +20,7 @@ import { classifyOp, convergeMode, readShownSet, restateInShadow, writeShadowAud
 import { currentEmbeddingSig } from '../../lib/embedding/signature.mjs';
 import { TASK_OUTCOME } from '../../lib/task-outcome.mjs';
 import { ensureSummarizeQueued } from './summarize-queue.mjs';
+import { parseIdList } from '../../lib/recent-injections.mjs';
 
 // Transcript cursor spec (2026-12-18, rev1 as amended by Rev2-Rev5): the sizes every decision below is made in.
 const CHUNK_CHARS_FALLBACK = 16000; // R4.3: summarize.transcript_excerpt_max, conversation characters per chunk
@@ -105,15 +106,6 @@ const USED_CANDIDATE_TEXT_MAX = 200;
 const JUDGED = 'judged_by_extraction';
 const USED = 'used_by_extraction';
 
-function parseIdList(value) {
-  try {
-    const parsed = JSON.parse(value ?? '[]');
-    return Array.isArray(parsed) ? parsed.map(Number).filter(Number.isInteger) : [];
-  } catch {
-    return [];
-  }
-}
-
 function extractionRow(db, sessionId, outcome) {
   return db.prepare(
     `SELECT id, injected_ids, recorded_at
@@ -124,19 +116,16 @@ function extractionRow(db, sessionId, outcome) {
   ).get(sessionId, outcome);
 }
 
-/**
- * R1.1: the excerpt is the last ~4,000 chars, so only injections made since this session's previous judgment (the
- * judged row's recorded_at) and at or before this task's snapshot are judged -- "used" means applied in the turns the
- * extractor saw. Newest injection first, distinct ids that still exist in memories, capped.
- */
+// A memory is delivered once and stays in the conversation, so it can be used long after: every row delivered up to the
+// chunk's time is offered, not only those since the last judgment. Newest injection first,
+// distinct ids that still exist in memories, capped.
 function readUsedCandidates(db, sessionId, snapshotAt) {
-  const judgedThrough = Number(extractionRow(db, sessionId, JUDGED)?.recorded_at ?? -Infinity);
   const injections = db.prepare(
     `SELECT mem_ids
      FROM recent_injections
-     WHERE session_id = ? AND created_at > ? AND created_at <= ?
+     WHERE session_id = ? AND created_at <= ?
      ORDER BY created_at DESC, id DESC`
-  ).all(sessionId, judgedThrough, snapshotAt);
+  ).all(sessionId, snapshotAt);
   const exists = db.prepare('SELECT content FROM memories WHERE id = ?');
   const candidates = [];
   const seen = new Set();

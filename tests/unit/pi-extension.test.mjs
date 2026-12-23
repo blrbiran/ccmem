@@ -7,11 +7,10 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
-// The pi extension (#577) runs inside every pi session the person starts. What these pin: the read instruction reaches a
-// session once, even across /reload (which re-fires session_start on the same session and rebuilds the extension, so an
-// in-memory set is not enough); a user prompt runs prompt-submit and only a user prompt does; a settled run hands the
-// session file to stop; print/json runs and ccmem's own children run nothing; and pi, which puts no timeout on handlers,
-// is bounded by the shared runner's kill. Fakes only: no real pi, no real ~/.pi.
+// The pi extension (#577) runs inside every pi session the person starts. What these pin: every start is reported to ccmem,
+// which alone decides what the conversation still lacks; a compaction says so and its answer goes in at once; a run that
+// starts from text runs prompt-submit; a settled run hands the session file to stop; print/json runs and ccmem's own
+// children run nothing; and pi, which puts no timeout on handlers, is bounded by the shared runner's kill. Fakes only.
 const scratch = mkdtempSync(path.join(tmpdir(), 'ccmem-pi-ext-'));
 process.env.CCMEM_TEST_MODE = '1';
 process.env.CCMEM_DATA_ROOT = path.join(scratch, 'data');
@@ -22,14 +21,13 @@ const { createCcmemPiExtension } = await import('../../integrations/pi/ccmem-ext
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const NODE = '/opt/fake/bin/node';
 const HOOK = '/opt/fake/ccmem/scripts/hook.mjs';
-const INSTRUCTION = 'Read .ccmem/s1.md now. After compaction, ALWAYS re-read it.';
+const STABLE = '=== ccmem: stable context ===\n\n[GLOBAL]\n- (rule) seed';
 
-// A pi session's active branch, shared by the runtime and every rebuilt extension instance (as pi's session file is).
 function session(sessionId = 's1', file = '/pi/sessions/s1.jsonl') {
-  return { sessionId, file, branch: [] };
+  return { sessionId, file };
 }
 
-function fakePi(sess) {
+function fakePi() {
   const pi = {
     handlers: {},
     sent: [],
@@ -38,24 +36,13 @@ function fakePi(sess) {
     },
     sendMessage(message, options) {
       pi.sent.push({ message, options });
-    },
-    appendEntry(customType, data) {
-      sess.branch.push({ type: 'custom', id: `c${sess.branch.length}`, customType, data });
     }
   };
   return pi;
 }
 
 function ctx(sess, { mode = 'tui', cwd = '/work/repo' } = {}) {
-  return {
-    cwd,
-    mode,
-    sessionManager: {
-      getSessionId: () => sess.sessionId,
-      getSessionFile: () => sess.file,
-      getBranch: () => [...sess.branch]
-    }
-  };
+  return { cwd, mode, sessionManager: { getSessionId: () => sess.sessionId, getSessionFile: () => sess.file } };
 }
 
 function fakeChild(behaviour) {
@@ -95,52 +82,43 @@ function fakeSpawn(behaviour) {
 const hookOutput = (eventName, additionalContext) => JSON.stringify({ hookSpecificOutput: { hookEventName: eventName, additionalContext } });
 const userEvent = (prompt) => ({ type: 'before_agent_start', messageType: 'user', prompt, systemPrompt: 'SYSTEM', systemPromptOptions: {} });
 
-function load(sess, spawnImpl, extra = {}) {
-  const pi = fakePi(sess);
+function load(spawnImpl, extra = {}) {
+  const pi = fakePi();
   createCcmemPiExtension({ node: NODE, hookScript: HOOK, spawnImpl, ...extra })(pi);
   return pi;
 }
 
-test('session_start sends the instruction once, hidden, next turn, and leaves a marker that survives /reload', async () => {
+test('every session_start asks ccmem and sends its answer, hidden, next turn; no answer sends nothing', async () => {
   const sess = session();
-  const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('SessionStart', INSTRUCTION) });
-  const pi = load(sess, spawnImpl);
-
+  const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('SessionStart', STABLE) });
+  const pi = load(spawnImpl);
   assert.equal(await pi.handlers.session_start({ type: 'session_start', reason: 'startup' }, ctx(sess)), undefined);
   assert.deepEqual(calls[0].args, ['--no-warnings', '--experimental-sqlite', HOOK, 'session-start', '--agent', 'pi']);
   assert.deepEqual(JSON.parse(calls[0].child.stdinText()), { session_id: 's1', cwd: '/work/repo', transcript_path: '/pi/sessions/s1.jsonl' });
-  assert.deepEqual(pi.sent, [{ message: { customType: 'ccmem', content: INSTRUCTION, display: false }, options: { deliverAs: 'nextTurn' } }]);
-  // The marker is a non-context custom entry with its own type, not the ccmem message type per-prompt injections use.
-  assert.deepEqual(sess.branch.map((entry) => [entry.type, entry.customType]), [['custom', 'ccmem-instruction']]);
+  assert.deepEqual(pi.sent, [{ message: { customType: 'ccmem', content: STABLE, display: false }, options: { deliverAs: 'nextTurn' } }]);
 
-  // /reload rebuilds the extension (fresh closure) and re-fires session_start on the same session: nothing is sent,
-  // and the instruction is still only queued (no custom_message on the branch yet) -- only the marker can tell.
-  const reloaded = load(sess, spawnImpl);
+  // /reload re-fires session_start: ccmem knows the conversation holds the rules and answers nothing.
+  const quiet = fakeSpawn({ stdout: hookOutput('SessionStart', '') });
+  const reloaded = load(quiet.spawnImpl);
   await reloaded.handlers.session_start({ type: 'session_start', reason: 'reload' }, ctx(sess));
-  // mutation: drop the marker check -> the hook runs again and a second instruction is sent, red
-  assert.equal(calls.length, 1);
+  assert.equal(quiet.calls.length, 1);
   assert.deepEqual(reloaded.sent, []);
-
-  // A new session (pi's /new: a new runtime on a new session file) gets its own instruction.
-  const next = session('s2', '/pi/sessions/s2.jsonl');
-  const fresh = load(next, spawnImpl);
-  await fresh.handlers.session_start({ type: 'session_start', reason: 'new' }, ctx(next));
-  assert.equal(calls.length, 2);
-  assert.equal(fresh.sent.length, 1);
 });
 
-test('session_start leaves no marker when the hook has no instruction, so a later start can still send one', async () => {
-  const sess = session();
-  const pi = load(sess, fakeSpawn({ stdout: hookOutput('SessionStart', '') }).spawnImpl);
-  await pi.handlers.session_start({ type: 'session_start', reason: 'startup' }, ctx(sess));
-  assert.deepEqual(pi.sent, []);
-  assert.deepEqual(sess.branch, []);
+test('session_compact asks again with source compact and puts the answer in at once', async () => {
+  const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('SessionStart', STABLE) });
+  const pi = load(spawnImpl);
+  assert.equal(await pi.handlers.session_compact({ type: 'session_compact' }, ctx(session())), undefined);
+  // mutation: drop the source -> ccmem believes the rules are still there and answers nothing, red
+  assert.equal(JSON.parse(calls[0].child.stdinText()).source, 'compact');
+  // mutation: deliver at the next turn -> a run compacted midway goes on without the rules, red
+  assert.deepEqual(pi.sent, [{ message: { customType: 'ccmem', content: STABLE, display: false }, options: undefined }]);
 });
 
 test('a user before_agent_start runs prompt-submit --agent pi and returns its context', async () => {
   const sess = session();
   const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('UserPromptSubmit', 'X') });
-  const pi = load(sess, spawnImpl);
+  const pi = load(spawnImpl);
 
   const result = await pi.handlers.before_agent_start(userEvent('fix the flaky test'), ctx(sess));
   assert.deepEqual(result, { message: { customType: 'ccmem', content: 'X', display: false } });
@@ -149,7 +127,7 @@ test('a user before_agent_start runs prompt-submit --agent pi and returns its co
     session_id: 's1', cwd: '/work/repo', transcript_path: '/pi/sessions/s1.jsonl', prompt: 'fix the flaky test'
   });
 
-  const empty = load(sess, fakeSpawn({ stdout: hookOutput('UserPromptSubmit', '') }).spawnImpl);
+  const empty = load(fakeSpawn({ stdout: hookOutput('UserPromptSubmit', '') }).spawnImpl);
   assert.equal(await empty.handlers.before_agent_start(userEvent('p'), ctx(sess)), undefined);
 });
 
@@ -161,7 +139,7 @@ const customEvent = (message) => ({ type: 'before_agent_start', messageType: 'cu
 test('a run started by another extension\'s custom message (a cafe order) runs prompt-submit with its text (#579)', async () => {
   const sess = session();
   const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('UserPromptSubmit', 'X') });
-  const pi = load(sess, spawnImpl);
+  const pi = load(spawnImpl);
 
   // mutation: restore the messageType === 'user' guard -> no spawn, red
   const order = customEvent({ role: 'custom', customType: 'cafe-order', content: 'Order 7: fix the flaky test', display: true });
@@ -191,7 +169,7 @@ test('a run started by another extension\'s custom message (a cafe order) runs p
 test('agent_settled runs stop with the session file; session_shutdown runs nothing', async () => {
   const sess = session();
   const { spawnImpl, calls } = fakeSpawn({ stdout: '{}' });
-  const pi = load(sess, spawnImpl);
+  const pi = load(spawnImpl);
 
   // mutation: map stop to session_shutdown instead -> no agent_settled handler, red
   assert.equal(await pi.handlers.agent_settled({ type: 'agent_settled', aborted: false }, ctx(sess)), undefined);
@@ -203,8 +181,8 @@ test('agent_settled runs stop with the session file; session_shutdown runs nothi
 test('print and json runs and ccmem\'s own children run no hook; tui and rpc are served', async (t) => {
   const run = async (context) => {
     const sess = session();
-    const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('SessionStart', INSTRUCTION) });
-    const pi = load(sess, spawnImpl);
+    const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('SessionStart', STABLE) });
+    const pi = load(spawnImpl);
     await pi.handlers.session_start({ type: 'session_start', reason: 'startup' }, context(sess));
     await pi.handlers.before_agent_start(userEvent('p'), context(sess));
     await pi.handlers.agent_settled({ type: 'agent_settled', aborted: false }, context(sess));
@@ -223,12 +201,13 @@ test('a hook that never exits: every pi and omp handler resolves within timeoutM
   const timeoutMs = 300;
   const sess = session();
   const { spawnImpl, calls } = fakeSpawn({ hang: true });
-  const pi = load(sess, spawnImpl, { timeoutMs });
+  const pi = load(spawnImpl, { timeoutMs });
   const omp = { handlers: {}, on(name, handler) { omp.handlers[name] = handler; }, sendMessage() {} };
   createCcmemExtension({ node: NODE, hookScript: HOOK, spawnImpl, timeoutMs })(omp);
   const ompCtx = { cwd: '/w', mode: 'tui', agent: { kind: 'main' }, sessionManager: { getSessionId: () => 'o1', getSessionFile: () => '/o.jsonl' } };
   const runs = [
     () => pi.handlers.session_start({ type: 'session_start', reason: 'startup' }, ctx(sess)),
+    () => pi.handlers.session_compact({ type: 'session_compact' }, ctx(sess)),
     () => pi.handlers.before_agent_start(userEvent('p'), ctx(sess)),
     () => pi.handlers.agent_settled({ type: 'agent_settled', aborted: false }, ctx(sess)),
     () => omp.handlers.session_start({ type: 'session_start' }, ompCtx),
@@ -271,11 +250,10 @@ test('session_start shows a pending-migration notice through ctx.ui.notify (#593
   const sess = session();
   const notice = 'ccmem: memory is off for this session -- schema migration required (24 → 25)';
   const { spawnImpl } = fakeSpawn({ stdout: JSON.stringify({ systemMessage: notice, ...JSON.parse(hookOutput('SessionStart', '')) }) });
-  const pi = load(sess, spawnImpl);
+  const pi = load(spawnImpl);
   const notified = [];
   await pi.handlers.session_start({ type: 'session_start', reason: 'startup' }, { ...ctx(sess), hasUI: true, ui: { notify: (message, type) => notified.push([message, type]) } });
   // mutation: drop the notifySystemMessage call -> red
   assert.deepEqual(notified, [[notice, 'warning']]);
   assert.deepEqual(pi.sent, []);
-  assert.deepEqual(sess.branch, [], 'no marker: the instruction can still be sent once the store is migrated');
 });

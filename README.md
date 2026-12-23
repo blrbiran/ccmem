@@ -50,12 +50,12 @@ See [Agent setup](docs/agent-setup.md) for plugin launch, installer details, and
 ## What runs where
 
 - **Storage** is local SQLite under `~/.claude/ccmem/` by default. Set `CCMEM_DATA_ROOT` to choose another location.
-- **Retrieval** is lexical by default. SQLite FTS5 provides full-text search, with a simpler text search on builds without it. Embeddings are disabled by default. You can enable a local or remote provider for semantic search.
+- **Retrieval** is lexical by default. Without an embedding, memories are ranked by the share of the prompt's words they hold. Embeddings are disabled by default; a local or remote provider adds semantic similarity to the same score.
 - **Background extraction** is optional. The daemon can turn session transcripts into memories and run scheduled maintenance. Extraction sends transcript content to your configured model backend and consumes model usage.
 
 ## Documentation
 
 - [Agent setup](docs/agent-setup.md) covers hook approval, extension paths, and memory injection.
-- [CLI and operations](docs/operations.md) covers memory commands, configuration, embeddings, the daemon, and database maintenance and repair. Semantic search offers `--provider transformers-local`, `openai`, `jina`, or `ollama`. The shadow OR retrieval diagnostic is off by default: set `retrieval.fts.shadow_or: true` to collect it as described in the guide.
+- [CLI and operations](docs/operations.md) covers memory commands, configuration, embeddings, the daemon, and database maintenance and repair. Semantic search offers `--provider transformers-local`, `openai`, `jina`, or `ollama`.
 - [JSON output and Orca integration](docs/integration.md) covers `list --json`, `orca-outcome`, and `orca-correction`.
 - Developing ccmem? Run `npm test` from the source checkout; see [test setup](docs/operations.md).

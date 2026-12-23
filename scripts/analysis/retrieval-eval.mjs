@@ -181,14 +181,14 @@ async function main() {
   const results = [];
   for (const testCase of bundle.cases) {
     const outcome = await retrieveMemories(db, testCase.prompt, 'eval', config, {
-      limit: k, relevanceFloor: true, queryVec: new Float32Array(testCase.vector), queryVecSig: bundle.signature
+      limit: k, queryVec: new Float32Array(testCase.vector), queryVecSig: bundle.signature
     });
     const rows = outcome.rows.map((row) => ({ ...row, id: [...localIds.entries()].find(([, local]) => local === Number(row.id))?.[0] ?? String(row.id) }));
     results.push({
       ...scoreCase(testCase, rows, k),
       retrievalPath: outcome.retrievalPath,
       candidates: outcome.candidates ?? null,
-      gated: outcome.gated ?? null,
+      gated: (outcome.candidates ?? 0) - (outcome.total ?? 0),
       returnedIds: rows.map((row) => row.id)
     });
   }

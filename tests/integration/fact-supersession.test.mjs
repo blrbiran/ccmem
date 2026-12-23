@@ -20,7 +20,7 @@ const { openDb } = await import('../../scripts/lib/db.mjs');
 const { supersedeMemory } = await import('../../scripts/lib/supersede.mjs');
 const { cmdRevert } = await import('../../scripts/lib/cmd/revert.mjs');
 const { retrieveMemories } = await import('../../scripts/lib/retrieval.mjs');
-const { selectStableRows } = await import('../../scripts/lib/context-file.mjs');
+const { selectStableRows } = await import('../../scripts/lib/stable-section.mjs');
 const { rebuildInjectionCache } = await import('../../scripts/lib/injection-cache.mjs');
 const { loadConfig } = await import('../../scripts/lib/config.mjs');
 

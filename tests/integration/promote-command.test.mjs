@@ -112,7 +112,7 @@ test('cmdPromote refreshes both project and global cache on global promotion', a
   assert.equal(result.status, 'promoted');
   assert.equal(caches.length, 2);
   assert.equal(caches[0].scope, 'global');
-  assert.match(caches[0].rendered_text, /share this everywhere/);
+  assert.equal(caches[0].rendered_text, '', 'the ids are the cache; the text is rendered when it is sent');
   assert.equal(caches[0].member_ids, `[${id}]`);
   assert.equal(caches[1].scope, 'project:demo/repo');
   assert.equal(caches[1].member_ids, '[]');

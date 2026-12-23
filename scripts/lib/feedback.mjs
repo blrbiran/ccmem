@@ -1,5 +1,7 @@
 import { parseTranscript, extractAssistantText } from './transcript.mjs';
+import { readWindow } from './delivery.mjs';
 import { recordDecisionMetric } from './metrics.mjs';
+import { parseIdList } from './recent-injections.mjs';
 
 const SELF_CORRECT = /(actually|on second thought|i was wrong|更准确地说|我之前.*错了)/i;
 
@@ -10,15 +12,6 @@ function getLastAssistantText(transcriptPath, agent = 'claude-code', entries = u
     .find((entry) => entry.type === 'assistant');
 
   return lastAssistant ? extractAssistantText(lastAssistant) : '';
-}
-
-function parseJsonArray(value) {
-  try {
-    const parsed = JSON.parse(value ?? '[]');
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
 }
 
 function getLastUnknownFeedback(db, sessionId) {
@@ -32,25 +25,10 @@ function getLastUnknownFeedback(db, sessionId) {
   ).get(sessionId);
 }
 
-function getRecentMemories(db, sessionId) {
-  const injection = db.prepare(
-    `SELECT mem_ids
-     FROM recent_injections
-     WHERE session_id = ?
-     ORDER BY created_at DESC, id DESC
-     LIMIT 1`
-  ).get(sessionId);
-  const ids = parseJsonArray(injection?.mem_ids).filter((id) => Number.isFinite(Number(id)));
-
-  if (!ids.length) {
-    return [];
-  }
-
-  return db.prepare(
-    `SELECT id, content
-     FROM memories
-     WHERE id IN (${ids.map(() => '?').join(',')})`
-  ).all(...ids);
+/** The memories this conversation holds: what was delivered in its current window. */
+function windowMemories(db, sessionId) {
+  return db.prepare('SELECT id, content FROM memories WHERE id IN (SELECT value FROM json_each(?))')
+    .all(JSON.stringify(readWindow(db, sessionId) ?? []));
 }
 
 function noteFeedback(db, feedbackId, outcome, evidence) {
@@ -69,7 +47,7 @@ function matchesImplicitReference(assistantText, memory) {
     return false;
   }
 
-  return text.includes(content) || text.includes(`m${memory.id}`);
+  return text.includes(content) || new RegExp(`\\bm${memory.id}\\b`).test(text);
 }
 
 function isSelfCorrection(text) {
@@ -92,10 +70,6 @@ function lastAssistantTextOrEmpty(transcriptPath, agent = 'claude-code', entries
   return getLastAssistantText(transcriptPath, agent, entries);
 }
 
-function recentSessionMemories(db, sessionId) {
-  return getRecentMemories(db, sessionId);
-}
-
 function updateUnknownFeedback(db, feedback, outcome, evidence) {
   if (hasUnknownFeedback(feedback)) {
     noteFeedback(db, feedback.id, outcome, evidence);
@@ -103,7 +77,7 @@ function updateUnknownFeedback(db, feedback, outcome, evidence) {
 }
 
 function referencedMemories(db, sessionId, assistantText) {
-  return recentMemoriesReferenced(assistantText, recentSessionMemories(db, sessionId));
+  return recentMemoriesReferenced(assistantText, windowMemories(db, sessionId));
 }
 
 function lastFeedback(db, sessionId) {
@@ -125,16 +99,18 @@ function isAlreadyBoostedInSession(db, sessionId, memId) {
   ).get(sessionId, memId));
 }
 
+// #570: the outcome is recorded on the feedback row that delivered the memory; the memories row is not touched.
 function updateImplicitHelpful(db, sessionId, assistantText) {
-  const feedback = lastFeedback(db, sessionId);
-  const memories = referencedMemories(db, sessionId, assistantText)
-    .filter((memory) => !isAlreadyBoostedInSession(db, sessionId, memory.id));
-  if (!memories.length) {
-    return;
+  const undecided = db.prepare(
+    `SELECT id, injected_ids FROM memory_feedback
+     WHERE session_id = ? AND injection_source = 'user_prompt_submit' AND outcome = 'unknown'
+     ORDER BY recorded_at DESC, id DESC`
+  ).all(sessionId).map((row) => ({ id: row.id, ids: new Set(parseIdList(row.injected_ids)) }));
+  for (const memory of referencedMemories(db, sessionId, assistantText)) {
+    if (isAlreadyBoostedInSession(db, sessionId, memory.id)) continue;
+    const feedback = undecided.find((row) => row.ids.has(Number(memory.id)));
+    if (feedback) noteFeedback(db, feedback.id, 'helpful_implicit', 'assistant_reference');
   }
-
-  // #570: the outcome is recorded on the feedback row only; the memories rows (trust, counters) are not touched.
-  updateUnknownFeedback(db, feedback, 'helpful_implicit', 'assistant_reference');
 }
 
 function updateSelfCorrection(db, sessionId) {
@@ -235,8 +211,7 @@ export function longestCommonPhrase(memWords, replyText) {
 }
 
 /**
- * Fetch memories for the probe. The existing getRecentMemories() selects only
- * (id, content) and resolves ids its own way, so it is not reusable here.
+ * Fetch memories for the probe, which also needs their type and source.
  */
 function probeMemoriesByIds(db, ids) {
   if (!ids.length) return [];
@@ -255,7 +230,7 @@ function probeMemoriesByIds(db, ids) {
  * via additionalContext at UserPromptSubmit, which persists in the model's
  * context for every later turn of the session, so those rows measure a STALE
  * INJECTION (still in context, just not retrieved for this turn), not an absent
- * one. They also never fire in practice — retrieval's LIKE fallback means a
+ * one. They also rarely fire in practice — retrieval's LIKE fallback means a
  * populated store retrieves something nearly every turn, which is why 281 live
  * rows contained zero of them — and when they do fire, a zero-retrieval streak
  * re-probes the same few memories once per turn, which is a biased sample.
@@ -293,11 +268,11 @@ function latestPromptInjectionIds(db, sessionId) {
   const row = db.prepare(
     `SELECT mem_ids, prompt_idx
      FROM recent_injections
-     WHERE session_id = ? AND inject_source = 'user_prompt_submit'
+     WHERE session_id = ? AND inject_source = 'user_prompt_submit' AND mem_ids <> '[]'
      ORDER BY prompt_idx DESC, id DESC
      LIMIT 1`
   ).get(sessionId);
-  const ids = parseJsonArray(row?.mem_ids).map(Number).filter(Number.isFinite);
+  const ids = parseIdList(row?.mem_ids);
   return { ids, promptIdx: row?.prompt_idx ?? null };
 }
 
@@ -429,8 +404,8 @@ export function recordL25Probe(db, sessionId, transcriptPath, config, agent = 'c
   const { ids, promptIdx } = latestPromptInjectionIds(db, sessionId);
   if (!ids.length) return;
 
-  // A turn that retrieved nothing writes no recent_injections row, so Stop
-  // would otherwise re-pick the previous turn's row on this turn's reply.
+  // A turn that was given nothing has an empty recent_injections row, which
+  // is passed over, so Stop would otherwise re-pick the previous turn's row on this turn's reply.
   // The probe LABELS, it does not suppress: still record every row, and only
   // advance the probed-floor on turn_aligned=true turns.
   //

@@ -156,7 +156,7 @@ test('spellings accepted before the command table still work', () => {
     ['pin', `m${memoryId}`], ['pin', '--remove', memoryId], ['save', '--global', '--', '-dash body'], ['list', '--score', 'blue', 'pipeline'],
     ['mode', '--', 'active'], ['admin', '--', 'daemon', 'status'], ['admin', 'daemon', 'status', '--json'],
     ['admin', 'diagnose', '--embedding-circuit'], ['admin', 'diagnose', '--embedding-circuit', '--json'], ['admin', 'diagnose', '--embedding-circuit', 'status'],
-    ['admin', 'diagnose', '--context-history', '--days', '3'], ['admin', 'diagnose', '--key', '--json'], ['admin', 'diagnose', '--migrations'],
+    ['admin', 'diagnose', '--injections', '--days', '3'], ['admin', 'diagnose', '--key', '--json'], ['admin', 'diagnose', '--migrations'],
     ['admin', 'cron', 'list', '--verbose'], ['admin', 'cron', 'list', '--issues'],
     ['admin', 'cron', 'list', '--history', '--task', 'daily_maintenance'], ['admin', 'cron', 'list', '--task', 'daily_maintenance', '--history', '3', '--verbose'],
     ['admin', 'repair-legacy-schema', '--table', 'tasks', '--table', 'memory_feedback', '--json'],

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { dedupe, readCandidates, sampleCases, syntheticCases } from '../../scripts/analysis/eval-corpus/cases.mjs';
+import { dedupe, readCandidates, sampleCases } from '../../scripts/analysis/eval-corpus/cases.mjs';
 
 // Spec 2026-12-02-eval-corpus-pooled-model-labels-design.md §1 + Revision 1 (MUST 3, SUGGEST 16), criterion 10. A case
 // must be a prompt the owner typed: anything an agent, a hook or the harness wrote would measure retrieval on text no
@@ -61,11 +61,4 @@ test('the sample is seeded, capped per project and split by script', () => {
   assert.ok(first.filter((c) => c.project === 'big').length <= 3, 'no project above 25% of n');
   assert.equal(first.length, 12);
   assert.ok(first.some((c) => c.script === 'cjk'));
-});
-
-test('synthetic cases carry no session and are marked as such', () => {
-  const cases = syntheticCases();
-  assert.equal(cases.length, 10);
-  assert.ok(cases.every((c) => c.origin === 'synthetic' && c.sessionId === null));
-  assert.equal(cases.filter((c) => c.script === 'cjk').length, 5);
 });

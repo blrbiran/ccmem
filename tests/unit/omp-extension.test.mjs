@@ -1,24 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 // The OMP extension runs inside every oh-my-pi session the human starts. What
-// these pin is what that session relies on: ccmem speaks at most once per
-// session (a short read instruction, never the system prompt), it stays out of
-// subagents and print runs, and a broken or hanging hook can neither throw into
-// OMP nor hold a turn longer than the timeout.
+// these pin is what that session relies on: every start is reported to ccmem,
+// which alone decides what the conversation still lacks; the system prompt is
+// never touched; it stays out of subagents and print runs, and a broken or
+// hanging hook can neither throw into OMP nor hold a turn past the timeout.
 const scratch = mkdtempSync(path.join(tmpdir(), 'ccmem-omp-ext-'));
 process.env.CCMEM_TEST_MODE = '1';
 process.env.CCMEM_DATA_ROOT = path.join(scratch, 'data');
 delete process.env.CCMEM_INTERNAL;
 
 const { createCcmemExtension } = await import('../../integrations/omp/ccmem-extension.ts');
-const { contextFileName, getContextFilePath } = await import('../../scripts/lib/context-file.mjs');
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { rebuildInjectionCache } = await import('../../scripts/lib/injection-cache.mjs');
 
@@ -103,52 +102,27 @@ function load(spawnImpl, extra = {}) {
   return pi;
 }
 
-const INSTRUCTION = 'Read .ccmem/s1.md now. After compaction, ALWAYS re-read it.';
+const STABLE = '=== ccmem: stable context ===\n\n[GLOBAL]\n- (rule) seed';
 
-test('session_start sends the read instruction once per session, hidden, for the next turn', async () => {
-  const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('SessionStart', INSTRUCTION) });
-  const pi = load(spawnImpl);
-
-  assert.equal(await pi.handlers.session_start({ type: 'session_start' }, ctx()), undefined);
-  await pi.handlers.session_start({ type: 'session_start' }, ctx());
-
-  assert.equal(calls.length, 1, 'the second session_start of the same session must not run the hook again');
-  assert.equal(calls[0].command, NODE);
-  assert.deepEqual(calls[0].args, ['--no-warnings', '--experimental-sqlite', HOOK, 'session-start', '--agent', 'omp']);
-  assert.deepEqual(JSON.parse(calls[0].child.stdinText()), {
-    session_id: 's1',
-    cwd: '/work/repo',
-    transcript_path: '/omp/sessions/s1.jsonl'
+for (const [event, source] of [['session_start'], ['session_switch'], ['session_compact', 'compact'], ['session_clear', 'clear']]) {
+  test(`${event} asks ccmem and sends its answer, hidden, ${source ? 'at once' : 'for the next turn'}`, async () => {
+    const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('SessionStart', STABLE) });
+    const pi = load(spawnImpl);
+    // ctx is already on the new session when OMP emits session_switch.
+    assert.equal(await pi.handlers[event]({ type: event }, ctx({ sessionId: 's2', file: '/omp/sessions/s2.jsonl' })), undefined);
+    assert.equal(calls[0].command, NODE);
+    assert.deepEqual(calls[0].args, ['--no-warnings', '--experimental-sqlite', HOOK, 'session-start', '--agent', 'omp']);
+    // mutation: drop the source -> ccmem believes the rules are still there and answers nothing, red
+    assert.deepEqual(JSON.parse(calls[0].child.stdinText()), {
+      session_id: 's2', cwd: '/work/repo', transcript_path: '/omp/sessions/s2.jsonl', ...(source ? { source } : {})
+    });
+    // mutation: deliver a compaction's answer at the next turn -> the run goes on without the rules, red
+    assert.deepEqual(pi.sent, [{
+      message: { customType: 'ccmem', content: STABLE, display: false },
+      options: source ? undefined : { deliverAs: 'nextTurn' }
+    }]);
   });
-  assert.deepEqual(pi.sent, [{
-    message: { customType: 'ccmem', content: INSTRUCTION, display: false },
-    options: { deliverAs: 'nextTurn' }
-  }]);
-});
-
-test('session_switch (/new, /resume, fork) instructs the new session once; the old one is not repeated', async () => {
-  // OMP emits session_start only when the runtime starts; switching sessions
-  // emits session_switch, with ctx.sessionManager already on the new session.
-  const { spawnImpl, calls } = fakeSpawn((args) => ({ stdout: hookOutput('SessionStart', `instruction for ${args.length}`) }));
-  const pi = load(spawnImpl);
-  await pi.handlers.session_start({ type: 'session_start' }, ctx());
-
-  const switched = ctx({ sessionId: 's2', file: '/omp/sessions/s2.jsonl' });
-  const event = { type: 'session_switch', reason: 'new', previousSessionFile: '/omp/sessions/s1.jsonl' };
-  assert.equal(await pi.handlers.session_switch(event, switched), undefined);
-  await pi.handlers.session_switch({ ...event, reason: 'resume' }, switched);
-  // Resuming back into s1 within the same process: it already has the instruction.
-  await pi.handlers.session_switch({ ...event, reason: 'resume' }, ctx());
-
-  assert.equal(calls.length, 2);
-  assert.deepEqual(JSON.parse(calls[1].child.stdinText()), {
-    session_id: 's2',
-    cwd: '/work/repo',
-    transcript_path: '/omp/sessions/s2.jsonl'
-  });
-  assert.equal(pi.sent.length, 2, 'one instruction for s1 at start, one for s2 at the switch');
-  assert.deepEqual(pi.sent[1].options, { deliverAs: 'nextTurn' });
-});
+}
 
 test('an aborted session_stop kills the hook and resolves at once', { timeout: 10_000 }, async () => {
   const { spawnImpl, calls } = fakeSpawn({ hang: true });
@@ -170,7 +144,7 @@ test('an aborted session_stop kills the hook and resolves at once', { timeout: 1
   assert.equal(calls[1].child.killed, true);
 });
 
-test('session_start sends nothing when the hook returns no instruction', async () => {
+test('session_start sends nothing when the conversation already holds the rules', async () => {
   const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('SessionStart', '') });
   const pi = load(spawnImpl);
   await pi.handlers.session_start({ type: 'session_start' }, ctx());
@@ -179,8 +153,7 @@ test('session_start sends nothing when the hook returns no instruction', async (
 });
 
 test('before_agent_start returns the prompt-submit context as a hidden ccmem message, never the system prompt (#579)', async () => {
-  // With injection.inline_bounded on (or file_based off) prompt-submit's additionalContext is the injection; omp used to
-  // drop it. It now goes back as the handler's `message`, persisted as a custom_message the transcript reader skips.
+  // Persisted as a custom_message, which the transcript reader skips.
   const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('UserPromptSubmit', 'X') });
   const pi = load(spawnImpl);
   const event = { type: 'before_agent_start', prompt: 'fix the flaky test', images: [], systemPrompt: ['SYSTEM'] };
@@ -201,7 +174,7 @@ test('before_agent_start returns the prompt-submit context as a hidden ccmem mes
   });
 });
 
-test('before_agent_start returns undefined when prompt-submit has no context (the file-based default)', async () => {
+test('before_agent_start returns undefined when prompt-submit has no context', async () => {
   const { spawnImpl } = fakeSpawn({ stdout: hookOutput('UserPromptSubmit', '') });
   const pi = load(spawnImpl);
   // mutation: drop the empty check -> an empty message is returned, red
@@ -321,7 +294,7 @@ test('subagents, print runs and ccmem\'s own summarizer children run no hook at 
 
   for (const [label, context, arrange] of cases) {
     arrange();
-    const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('SessionStart', INSTRUCTION) });
+    const { spawnImpl, calls } = fakeSpawn({ stdout: hookOutput('SessionStart', STABLE) });
     const pi = load(spawnImpl);
     await pi.handlers.session_start({ type: 'session_start' }, context);
     assert.equal(await pi.handlers.before_agent_start(promptEvent, context), undefined);
@@ -348,7 +321,7 @@ test('extension swallows hook failure and timeout', { timeout: 10_000 }, async (
     'spawn throws': () => () => {
       throw new Error('EAGAIN');
     },
-    'hook exits non-zero': () => fakeSpawn({ stdout: hookOutput('SessionStart', INSTRUCTION), code: 1 }).spawnImpl,
+    'hook exits non-zero': () => fakeSpawn({ stdout: hookOutput('SessionStart', STABLE), code: 1 }).spawnImpl,
     'hook prints garbage': () => fakeSpawn({ stdout: 'not json' }).spawnImpl
   };
 
@@ -406,7 +379,7 @@ console.log('resolved');
 });
 
 test('a sendMessage that throws does not escape session_start', async () => {
-  const { spawnImpl } = fakeSpawn({ stdout: hookOutput('SessionStart', INSTRUCTION) });
+  const { spawnImpl } = fakeSpawn({ stdout: hookOutput('SessionStart', STABLE) });
   const pi = load(spawnImpl);
   pi.sendMessage = () => {
     throw new Error('Extension runtime not initialized');
@@ -414,8 +387,10 @@ test('a sendMessage that throws does not escape session_start', async () => {
   assert.equal(await pi.handlers.session_start({ type: 'session_start' }, ctx()), undefined);
 });
 
-test('against the real hook: session_start sends the short omp instruction and prompt-submit writes the context file', { timeout: 30_000 }, async () => {
-  // One pinned global rule, so prompt-submit has a stable section to write.
+test('against the real hook: the rules once, a matching memory once, and the rules again after a compaction', { timeout: 30_000 }, async () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'ccmem-omp-ext-cwd-'));
+  const word = `ompinline${Date.now()}`;
+  const { insertMemory } = await import('../../scripts/lib/cmd/save.mjs');
   const db = openDb();
   try {
     const now = Date.now();
@@ -426,55 +401,26 @@ test('against the real hook: session_start sends the short omp instruction and p
                'active', 'active', ?, ?, ?)`
     ).run(now, now, now);
     rebuildInjectionCache(db, null);
+    insertMemory(db, { cwd, content: `${word} is the retrieval target`, scope: 'project', type: 'fact', tags: ['retrieval_only'], embedSync: false });
   } finally {
     db.close();
   }
-  const cwd = mkdtempSync(path.join(tmpdir(), 'ccmem-omp-ext-cwd-'));
   const pi = fakePi();
   createCcmemExtension({ node: process.execPath, hookScript: path.join(ROOT, 'scripts/hook.mjs') })(pi);
   const context = ctx({ sessionId: 'omp-real-1', cwd, file: path.join(cwd, 'omp-real-1.jsonl') });
+  const prompt = () => pi.handlers.before_agent_start({ type: 'before_agent_start', prompt: `${word} retrieval`, systemPrompt: [] }, context);
 
   await pi.handlers.session_start({ type: 'session_start' }, context);
-  assert.equal(pi.sent.length, 1);
-  const { content } = pi.sent[0].message;
-  assert.ok(content.includes(`.ccmem/${contextFileName('omp-real-1')}`), content);
-  assert.match(content, /After compaction/, 'the omp wording, not Claude\'s /compact');
-  assert.ok(Buffer.byteLength(content) <= 1024, `instruction is ${Buffer.byteLength(content)} bytes`);
-
-  const result = await pi.handlers.before_agent_start({ type: 'before_agent_start', prompt: 'hello', systemPrompt: [] }, context);
-  assert.equal(result, undefined, 'file-based default: prompt-submit has no context to return');
-  assert.match(readFileSync(getContextFilePath(cwd, 'omp-real-1'), 'utf8'), /omp extension seed rule/, 'prompt-submit writes the context file');
-  assert.equal(pi.sent.length, 1, 'per turn nothing is sent into the conversation');
-});
-
-test('against the real hook with injection.inline_bounded on: the omp message carries prompt-submit\'s context (#579)', { timeout: 30_000 }, async (t) => {
-  const { writeFileSync } = await import('node:fs');
-  const { spawnSync } = await import('node:child_process');
-  const configPath = path.join(scratch, 'inline-config.json');
-  writeFileSync(configPath, JSON.stringify({ injection: { file_based: true, inline_bounded: true } }));
-  process.env.CCMEM_CONFIG_PATH = configPath;
-  t.after(() => delete process.env.CCMEM_CONFIG_PATH);
-  const cwd = mkdtempSync(path.join(tmpdir(), 'ccmem-omp-inline-cwd-'));
-  const word = `ompinline${Date.now()}`;
-  const { insertMemory } = await import('../../scripts/lib/cmd/save.mjs');
-  const db = openDb();
-  try {
-    await insertMemory(db, { cwd, content: `${word} is the retrieval target`, scope: 'project', type: 'fact', tags: ['retrieval_only'], embedSync: false });
-  } finally {
-    db.close();
-  }
-  const pi = fakePi();
-  createCcmemExtension({ node: process.execPath, hookScript: path.join(ROOT, 'scripts/hook.mjs') })(pi);
-  const input = { session_id: 'omp-inline-1', cwd, transcript_path: path.join(cwd, 'omp-inline-1.jsonl'), prompt: `tell me about ${word}` };
-  const result = await pi.handlers.before_agent_start({ type: 'before_agent_start', prompt: input.prompt, systemPrompt: [] },
-    ctx({ sessionId: input.session_id, cwd, file: input.transcript_path }));
-  // The same hook, called directly: what omp returns is exactly its additionalContext.
-  const direct = spawnSync(process.execPath, ['--no-warnings', '--experimental-sqlite', path.join(ROOT, 'scripts/hook.mjs'), 'prompt-submit', '--agent', 'omp'],
-    { input: JSON.stringify({ ...input, session_id: 'omp-inline-direct' }), encoding: 'utf8', env: { ...process.env } });
-  const expected = JSON.parse(direct.stdout).hookSpecificOutput.additionalContext;
-  assert.ok(expected.includes(word), expected);
-  // mutation: make prompt-submit ignore inline_bounded -> its context is '' and the result undefined, red
-  assert.deepEqual(result, { message: { customType: 'ccmem', content: expected, display: false } });
+  assert.match(pi.sent[0].message.content, /omp extension seed rule/);
+  const { message } = await prompt();
+  assert.match(message.content, new RegExp(`${word} is the retrieval target`));
+  assert.doesNotMatch(message.content, /omp extension seed rule/);
+  assert.equal(await prompt(), undefined, 'the conversation holds it');
+  await pi.handlers.session_switch({ type: 'session_switch', reason: 'resume' }, context);
+  assert.equal(pi.sent.length, 1, 'a resumed conversation holds the rules');
+  await pi.handlers.session_compact({ type: 'session_compact' }, context);
+  assert.equal(pi.sent.length, 2);
+  assert.match(pi.sent[1].message.content, /omp extension seed rule[^]*is the retrieval target/);
 });
 
 // #593: with a migration pending, the hook injects nothing and says why in a top-level systemMessage. OMP shows a hook's

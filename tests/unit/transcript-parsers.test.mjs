@@ -355,6 +355,7 @@ test('stop: a codex session is counted and learned from through the codex parser
        VALUES ('global', NULL, 'rule', 'pnpm from now on.', 'auto_inferred', 0.5,
                'active', 'active', ?, ?, ?)`
     ).run(now, now, now);
+    db.prepare(`INSERT INTO recent_injections (session_id, prompt_idx, inject_source, mem_ids, created_at) VALUES (?, 0, 'window_start', '[]', ?)`).run(sessionId, now);
     db.prepare(
       `INSERT INTO recent_injections (session_id, prompt_idx, inject_source, mem_ids, created_at)
        VALUES (?, 1, 'user_prompt_submit', ?, ?)`

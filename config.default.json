@@ -6,12 +6,6 @@
   "save": {
     "max_chars_per_memory": 500
   },
-  "injection": {
-    "file_based": true,
-    "inline_bounded": false,
-    "inline_stable": null,
-    "inline_retrieved": null
-  },
   "eval": {
     "_comment": "评测专用。true 会关掉跨项目 scope 隔离，让本机所有项目的记忆互相可见。默认 false，不要在真实数据目录上打开。",
     "disable_scope_isolation": false,
@@ -61,32 +55,11 @@
     "op_floor": 0.75
   },
   "retrieval": {
-    "intent": { "enabled": false },
-    "applicable": { "enabled": false },
-    "like_fallback": {
-      "enabled": true,
-      "trigger_when_fts_below": 3,
-      "max_terms": 10
+    "_comment": "calibration is per embedding signature: a row scoring below min_score is not sent, nor one whose cosine to a row already sent reaches same_cosine. min_lexical_share applies when there is no embedding: the least weighted share of the prompt's words a row must hold.",
+    "calibration": {
+      "ollama:bge-m3:1024": { "min_score": 0.6, "same_cosine": 0.88 }
     },
-    "weights": {
-      "fts": 0.4,
-      "jaccard": 0.2,
-      "semantic": 0.4
-    },
-    "min_cosine_by_signature": {
-      "ollama:bge-m3:1024": 0.6
-    },
-    "fts": {
-      "_comment": "mode \"and\" (default) matches every prompt word; \"or\" matches any discriminative word (stop words and words in more than max_df_ratio of the store dropped), and a row holding gate.min_fts_terms of them (30% when more than 6) passes the relevance gate below the cosine floor. See docs/superpowers/specs/2026-11-25-fts-or-relevance-gate-design.md.",
-      "mode": "and",
-      "max_df_ratio": 0.2,
-      "shadow_or": false
-    },
-    "gate": {
-      "_comment": "lexical_rescue (or mode only): keep a row below the cosine floor when it holds min_fts_terms prompt words. false keeps OR scoring with the cosine-only gate (#583).",
-      "min_fts_terms": 2,
-      "lexical_rescue": true
-    }
+    "min_lexical_share": 0.3
   },
   "feedback": {
     "l25_probe": {
@@ -97,8 +70,7 @@
     }
   },
   "recent_injections": {
-    "retention_days": 14,
-    "max_per_session": 20
+    "retention_days": 14
   },
   "summarize": {
     "transcript_excerpt_max": 16000,
@@ -139,8 +111,7 @@
     "time_bound_default_days": 30
   },
   "injection_observability": {
-    "never_injected_alert_ratio": 0.15,
-    "low_quality_threshold": 0.3
+    "never_injected_alert_ratio": 0.15
   },
   "cross_project": {
     "audit": {

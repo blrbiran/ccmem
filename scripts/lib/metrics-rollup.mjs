@@ -24,7 +24,6 @@ function aggregateHookLatencies(startMs, endMs) {
   const buckets = {
     session_start: [],
     prompt_submit: [],
-    prompt_submit_cosine: [],
     stop: []
   };
 
@@ -51,9 +50,6 @@ function aggregateHookLatencies(startMs, endMs) {
       }
 
       buckets[row.hook].push(row.ms_total);
-      if (row.hook === 'prompt_submit' && typeof row.cosine_contribution === 'number') {
-        buckets.prompt_submit_cosine.push(row.cosine_contribution);
-      }
     }
   } catch {
     return {};
@@ -65,17 +61,8 @@ function aggregateHookLatencies(startMs, endMs) {
       continue;
     }
 
-    if (hook === 'prompt_submit_cosine') {
-      output.prompt_submit = {
-        ...(output.prompt_submit ?? {}),
-        avg_cosine_contribution: values.reduce((sum, value) => sum + value, 0) / values.length
-      };
-      continue;
-    }
-
     values.sort((a, b) => a - b);
     output[hook] = {
-      ...(output[hook] ?? {}),
       p50: percentile(values, 0.5),
       p95: percentile(values, 0.95)
     };

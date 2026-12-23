@@ -58,12 +58,12 @@ export async function cmdRetrievalCheck(db, { corpus = null, items = readCorpus(
 
   const runs = [];
   for (const [index, item] of items.entries()) {
-    const { rows, retrievalPath, gated, total } = await retrieveMemories(
-      db, item.prompt, projectKey, config, { relevanceFloor: true }
+    const { rows, retrievalPath, candidates, total } = await retrieveMemories(
+      db, item.prompt, projectKey, config
     );
     const firstHitIndex = rows.findIndex((row) => expected[index]?.has(row.id));
     runs.push({ first_hit_rank: firstHitIndex >= 0 ? firstHitIndex + 1 : null });
-    process.stdout.write(`run ${index + 1}: retrievalPath=${retrievalPath ?? 'n/a'} gated=${gated ?? 0} total=${total}\n`);
+    process.stdout.write(`run ${index + 1}: retrievalPath=${retrievalPath ?? 'n/a'} gated=${(candidates ?? 0) - total} total=${total}\n`);
   }
 
   const metrics = ks.map((value) => {

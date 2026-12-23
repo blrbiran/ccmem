@@ -29,7 +29,7 @@ export const PROMPT_SUBMIT_BUDGET_MS = HOOK_BUDGET_MS.prompt_submit;
 /**
  * How much wall clock must still be available AFTER the embed call gives up.
  * A timed-out embed is not the end of the hook: prompt_submit then runs the
- * whole lexical fallback and writes its context file, and that work is
+ * whole lexical fallback, and that work is
  * synchronous, so no budget can interrupt it — only the harness kill can.
  *
  * 1500 is the measured max of (ms_total - embedMs) across the B-fail rows of
@@ -102,10 +102,12 @@ export async function frozenError(db, error) {
  */
 export async function runWithBudget(hookName, timeoutMs, fn) {
   let timer;
+  // An expired handler keeps running after its empty answer was given; it asks `live()` before recording a delivery.
+  let expired = false;
   try {
     return await Promise.race([
-      fn(),
-      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), timeoutMs); })
+      fn(() => !expired),
+      new Promise((_, reject) => { timer = setTimeout(() => { expired = true; reject(new Error('timeout')); }, timeoutMs); })
     ]);
   } catch (error) {
     process.stderr.write(`ccmem: ${hookName} failed (${error.message})\n`);

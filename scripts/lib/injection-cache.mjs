@@ -1,5 +1,4 @@
 import { computePriority } from './priority.mjs';
-import { renderStableContext } from './render.mjs';
 import { injectableWhere } from './injectable.mjs';
 
 function rankRows(rows) {
@@ -12,7 +11,7 @@ function rankRows(rows) {
 
 export function rebuildInjectionScope(db, projectKey) {
   const rows = db.prepare(
-    `SELECT id, scope, content, pinned, type, trust_score, helpful_count, unhelpful_count,
+    `SELECT id, pinned, type, trust_score, helpful_count, unhelpful_count,
             last_touched_at, consolidation_depth, temporal_type
      FROM memories
      WHERE ${projectKey === null ? "scope = 'global'" : "scope = 'project' AND project_key = ?"}
@@ -21,12 +20,12 @@ export function rebuildInjectionScope(db, projectKey) {
   const ranked = rankRows(rows);
   db.prepare(
     `INSERT INTO injection_cache (scope, rendered_text, member_ids, rendered_at)
-     VALUES (?, ?, ?, ?)
+     VALUES (?, '', ?, ?)
      ON CONFLICT(scope) DO UPDATE SET
        rendered_text = excluded.rendered_text,
        member_ids = excluded.member_ids,
        rendered_at = excluded.rendered_at`
-  ).run(projectKey === null ? 'global' : `project:${projectKey}`, renderStableContext(projectKey, ranked), JSON.stringify(ranked.map((row) => row.id)), Date.now());
+  ).run(projectKey === null ? 'global' : `project:${projectKey}`, JSON.stringify(ranked.map((row) => row.id)), Date.now());
 }
 
 /** The cache of every scope that holds one of `rows` ({ scope, project_key }). */

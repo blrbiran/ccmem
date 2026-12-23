@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -12,11 +12,10 @@ test.after(() => rmSync(process.env.CCMEM_DATA_ROOT, { recursive: true, force: t
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { retrieveMemories } = await import('../../scripts/lib/retrieval.mjs');
-const { handlePromptSubmit } = await import('../../scripts/handlers/prompt-submit.mjs');
 
 /**
  * Spec 2026-12-09 §11 A2. The embedding request is the prompt hook's one wait on the network (~60 ms of ollama); the
- * reads that do not need its vector -- the lexical candidates, the stable rows -- run while it is in flight. That only
+ * reads that do not need its vector (the vector listing, the stale count) run while it is in flight. That only
  * saves anything if the request has LEFT the process before the thread goes busy: a request still queued in the event
  * loop is sent after the busy work, and the two run back to back as before. So: a fake ollama in another process drops a
  * marker file when the prompt's request arrives, and the in-flight work -- the thread busy, its event loop stopped --
@@ -71,94 +70,6 @@ function startFakeOllama(t, { delayMs = 300 } = {}) {
   const within = (promise, label) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`no ${label} from the fake ollama in 5 s`)), 5000))]);
   return { marker, port: within(seen('port '), 'port'), arrived: () => within(seen('arrived '), 'request') };
 }
-
-test('the embedding request has left the process before the reads that overlap it start', async (t) => {
-  const fake = startFakeOllama(t);
-  const port = await fake.port;
-  const config = { embedding: { enabled: true, provider: 'ollama', ollama_base_url: `http://127.0.0.1:${port}`, ollama_model: 'fake', ollama_dim: 4 } };
-  const db = openDb();
-  t.after(() => db.close());
-  let ran = false;
-  let seenWhileBusy = false;
-  const result = await retrieveMemories(db, 'how do quokkaflux deploys run', 'github.com/acme/widgets', config, {
-    whileEmbedding: () => {
-      ran = true;
-      // The thread stays busy (its event loop cannot send anything) until the fake has the request, or 2 s: a request
-      // still queued here can only arrive after this returns.
-      const until = Date.now() + 2000;
-      while (!seenWhileBusy && Date.now() < until) seenWhileBusy = existsSync(fake.marker);
-    }
-  });
-  assert.equal(result.retrievalPath, 'A', 'the prompt was embedded');
-  assert.ok(ran, 'the in-flight work ran');
-  assert.ok(seenWhileBusy, 'the request reached the provider while the in-flight work held the thread');
-});
-
-test('a read made while the request was in flight fails where it used to: the hook still reports the file write failed', async (t) => {
-  // The prompt hook reads its stable rows ahead (spec §11 A2). Their failure used to surface inside the context-file
-  // step -- logged, the file left alone, context_file_bytes -1 -- and must still, not earlier and not swallowed.
-  const fake = startFakeOllama(t);
-  const port = await fake.port;
-  const root = process.env.CCMEM_DATA_ROOT;
-  writeFileSync(path.join(root, 'config.json'), JSON.stringify({
-    embedding: { enabled: true, provider: 'ollama', ollama_base_url: `http://127.0.0.1:${port}`, ollama_model: 'fake', ollama_dim: 4 }
-  }));
-  t.after(() => rmSync(path.join(root, 'config.json'), { force: true }));
-  const project = mkdtempSync(path.join(tmpdir(), 'ccmem-embed-overlap-project-'));
-  t.after(() => rmSync(project, { recursive: true, force: true }));
-  const db = openDb();
-  db.exec('DROP TABLE injection_cache');
-  db.close();
-  const stderr = [];
-  const write = process.stderr.write;
-  process.stderr.write = (chunk) => {
-    stderr.push(String(chunk));
-    return true;
-  };
-  let result;
-  try {
-    // A prompt the first test did not embed: a query-cache hit would skip the request, and with it the read ahead.
-    result = await handlePromptSubmit({ session_id: 'overlap-session', cwd: project, prompt: 'where do quokkaflux rollbacks go' });
-  } finally {
-    process.stderr.write = write;
-  }
-  assert.equal(result._metricFields.retrieval_path, 'A');
-  assert.ok(await fake.arrived(), 'the prompt was sent to the provider, so the stable rows were read while it was in flight');
-  assert.equal(result._metricFields.context_file_bytes, -1);
-  assert.match(stderr.join(''), /context file write failed \(no such table: injection_cache\)/);
-});
-
-test('a lexical read made while the request was in flight fails where it used to: after the vector is cached (review of §11 A2)', async (t) => {
-  // The FTS/LIKE candidates used to be read after the embedding's bookkeeping (circuit, query cache). Read early, an
-  // error from them must still surface there -- with that bookkeeping done -- not before it and not swallowed.
-  const fake = startFakeOllama(t);
-  const port = await fake.port;
-  const config = { embedding: { enabled: true, provider: 'ollama', ollama_base_url: `http://127.0.0.1:${port}`, ollama_model: 'fake', ollama_dim: 4 } };
-  const real = openDb();
-  t.after(() => real.close());
-  const failing = new Proxy(real, {
-    get(target, prop) {
-      if (prop === 'prepare') {
-        return (sql) => {
-          if (/content LIKE \?/.test(sql)) throw new Error('SQLITE_IOERR on the LIKE read (injected)');
-          return target.prepare(sql);
-        };
-      }
-      const value = target[prop];
-      return typeof value === 'function' ? value.bind(target) : value;
-    }
-  });
-  const cached = () => real.prepare('SELECT COUNT(*) AS n FROM query_embedding_cache').get().n;
-  const before = cached();
-  // A prompt no other test embedded (a cache hit would skip the request and the early read), with no FTS match, so
-  // the LIKE fallback runs.
-  await assert.rejects(
-    retrieveMemories(failing, 'which quokkaflux canaries fail', 'github.com/acme/widgets', config, {}),
-    /LIKE read \(injected\)/
-  );
-  assert.ok(await fake.arrived(), 'the prompt was sent, so the LIKE read was made while it was in flight');
-  assert.equal(cached(), before + 1, 'the vector was cached before the error surfaced, as when the read came after it');
-});
 
 /**
  * Round nine (#644 R9-11). With the resident index, the vector reads that do not need the query vector -- refresh and
@@ -358,22 +269,32 @@ test('the stale-vector count is made while the embedding is in flight (review of
 });
 
 test('a candidate re-keyed to another project while the embedding was in flight is not injected under this one (review of round nine)', async (t) => {
-  // The lexical candidates are read ahead (warm-hook spec §11 A2), the rows themselves after the embedding: the row
-  // load must apply the scope the candidate reads applied, or a row moved to another project in between is injected.
+  // The candidate ids come from a listing made ahead, the rows themselves after the embedding: the row load must apply
+  // the scope again, or a row moved to another project in between is injected.
   const fake = startFakeOllama(t);
   const port = await fake.port;
   const db = openDb();
   t.after(() => db.close());
+  const calls = [];
+  const index = recordingIndex(calls, { config: OLLAMA(port) });
+  t.after(() => index.real.close());
+  const sig = currentEmbeddingSig(getProvider(OLLAMA(port)), OLLAMA(port));
   const id = Number(db.prepare(
-    `INSERT INTO memories (scope, project_key, type, content, source, status, decay_status, last_touched_at, created_at, updated_at)
-     VALUES ('project', 'github.com/acme/widgets', 'fact', 'quokkaflux zebrawing rekey procedure', 'user_explicit', 'active', 'active', 1, 1, 1)
+    `INSERT INTO memories (scope, project_key, type, content, source, status, decay_status, embedding, embedding_sig, last_touched_at, created_at, updated_at)
+     VALUES ('project', 'github.com/acme/widgets', 'fact', 'quokkaflux zebrawing rekey procedure', 'user_explicit', 'active', 'active', ?, ?, 1, 1, 1)
      RETURNING id`
-  ).get().id);
-  const kept = await retrieveMemories(db, 'quokkaflux zebrawing rekey procedure', 'github.com/acme/widgets', OLLAMA(port), {});
+  ).get(Buffer.from(Float32Array.from([0.1, 0.2, 0.3, 0.4]).buffer), sig).id);
+  const kept = await retrieveMemories(db, 'quokkaflux zebrawing rekey procedure', 'github.com/acme/widgets', OLLAMA(port), { vectorIndex: index });
   assert.ok(kept.rows.some((row) => row.id === id), 'the row is a candidate when nothing moves it (the criterion is live)');
-  const moved = await retrieveMemories(db, 'zebrawing rekey procedure for quokkaflux', 'github.com/acme/widgets', OLLAMA(port), {
-    whileEmbedding: () => db.prepare("UPDATE memories SET project_key = 'github.com/acme/other' WHERE id = ?").run(id)
-  });
+  const moving = {
+    ...index,
+    prepare(callerDb, args) {
+      const listing = index.prepare(callerDb, args);
+      db.prepare("UPDATE memories SET project_key = 'github.com/acme/other' WHERE id = ?").run(id);
+      return listing;
+    }
+  };
+  const moved = await retrieveMemories(db, 'zebrawing rekey procedure for quokkaflux', 'github.com/acme/widgets', OLLAMA(port), { vectorIndex: moving });
   assert.equal(moved.retrievalPath, 'A');
   assert.ok(!moved.rows.some((row) => row.id === id), 'the re-keyed row is not injected');
 });

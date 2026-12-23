@@ -36,13 +36,12 @@ function replay(bundle) {
   } finally { rmSync(root, {recursive:true, force:true}); }
 }
 
-test('the real offline CLI creates and supersedes a middling source fact, then reads it once per consumer', () => {
+test('the real offline CLI creates and supersedes a middling source fact, then reads it once', () => {
   const first = replay(fixture);
   assert.equal(first.status, 0, first.stderr);
   const result = JSON.parse(first.stdout);
   assert.equal(result.version, 'ccmem-lifecycle-replay-v1');
   assert.deepEqual(result.stages.map(stage => stage.ranked), [[2],[4],[4]]);
-  assert.deepEqual(result.stages.map(stage => stage.interactive), [[2],[4],[4]]);
   assert.deepEqual(result.stages.map(stage => stage.foreign), [[],[],[]]);
   assert.deepEqual(result.stages.map(stage => stage.replayed), [false,false,true]);
   assert.deepEqual(result.stages.map(stage => stage.revisions), [1,2,2]);

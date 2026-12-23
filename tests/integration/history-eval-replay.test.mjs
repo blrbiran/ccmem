@@ -25,7 +25,7 @@ const { currentEmbeddingSig } = await import('../../scripts/lib/embedding/signat
 const { loadConfig } = await import('../../scripts/lib/config.mjs');
 const { replayArm } = await import('../../scripts/analysis/history-eval/replay.mjs');
 const signature = currentEmbeddingSig(getProvider(loadConfig()), loadConfig());
-writeFileSync(path.join(bundleDir, 'config.json'), JSON.stringify({ embedding, inject: { max_per_prompt: 2 }, retrieval: { min_cosine_by_signature: { [signature]: 0.6 } } }));
+writeFileSync(path.join(bundleDir, 'config.json'), JSON.stringify({ embedding, inject: { max_per_prompt: 2 }, retrieval: { calibration: { [signature]: { min_score: 0.6 } } } }));
 
 const DAY = 86_400_000;
 const frozenAt = Date.now();

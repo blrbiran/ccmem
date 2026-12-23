@@ -7,20 +7,20 @@ function parseJson(value, fallback) {
   }
 }
 
+/** The ids of a stored JSON list; anything else is no ids. */
+export function parseIdList(value) {
+  try {
+    const parsed = JSON.parse(value ?? '[]');
+    return Array.isArray(parsed) ? parsed.map(Number).filter(Number.isInteger) : [];
+  } catch {
+    return [];
+  }
+}
+
 function cutoffMs(days) {
   const n = Number(days ?? 30);
   const clamped = Number.isFinite(n) ? Math.max(1, Math.min(365, Math.trunc(n))) : 30;
   return Date.now() - (clamped * 86400000);
-}
-
-export function getNextPromptIdx(db, sessionId) {
-  const row = db.prepare(
-    `SELECT MAX(prompt_idx) AS max_prompt_idx
-     FROM recent_injections
-     WHERE session_id = ?`
-  ).get(sessionId);
-
-  return (row?.max_prompt_idx ?? 0) + 1;
 }
 
 export function writeRecentInjection(db, sessionId, promptIdx, injectSource, memIds, scores = null, agent = null) {

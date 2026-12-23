@@ -1,7 +1,7 @@
 import { loadConfig } from '../config.mjs';
 import { resolveProjectKey } from '../project-key.mjs';
 import { listNeverInjected } from '../recent-injections.mjs';
-import { retrieveMemories } from '../retrieval.mjs';
+import { rankMemories, scoreOf } from '../retrieval.mjs';
 import { maybeRunTier15 } from '../tier15.mjs';
 
 const READ_COLUMNS = `id, scope, project_key, type, content, pinned, source,
@@ -31,34 +31,26 @@ function readPayload({ query, scope, projectKey, total, rows }) {
   };
 }
 
-/** Retrieval rows carry only id/type/content/scope/score; a JSON consumer also wants the export columns. */
+/** The ranked page with the export columns a JSON consumer also wants. */
 function hydrateScoreRows(db, rows) {
-  if (!rows.length) {
-    return [];
-  }
-
   const byId = new Map(
     db.prepare(
       `SELECT ${READ_COLUMNS}
        FROM memories
-       WHERE id IN (${rows.map(() => '?').join(',')})
+       WHERE id IN (SELECT value FROM json_each(?))
          AND ${VISIBLE}`
-    ).all(...rows.map((row) => row.id)).map((row) => [row.id, row])
+    ).all(JSON.stringify(rows.map((row) => row.id))).map((row) => [row.id, row])
   );
 
   return rows.flatMap((row) => {
     const full = byId.get(row.id);
-    return full ? [{ ...full, score: row.score ?? null }] : [];
+    return full ? [{ ...full, score: scoreOf(row) }] : [];
   });
 }
 
 async function searchPage(db, { query, projectKey, limit, offset }) {
-  const end = offset + limit;
-  const result = await retrieveMemories(db, query, projectKey, loadConfig(), { limit: end, order: 'fused' });
-  return {
-    rows: hydrateScoreRows(db, result.rows).slice(offset, end),
-    total: result.total ?? result.rows.length
-  };
+  const { rows } = await rankMemories(db, query, projectKey, loadConfig(), { union: true });
+  return { rows: hydrateScoreRows(db, rows.slice(offset, offset + limit)), total: rows.length };
 }
 
 /**

@@ -1,4 +1,4 @@
-import { selectTaskRecall, TASK_QUERY_MAX_BYTES } from '../recall-intent.mjs';
+import { selectTaskRecall, TASK_QUERY_MAX_BYTES } from '../task-recall.mjs';
 import { currentVisibleMemoryWhere } from '../injectable.mjs';
 
 export async function readTaskQuery(input) {
@@ -23,7 +23,7 @@ export function encodeTaskMemoryExport(response) {
 
 export function cmdTaskMemoryExport(db,{ projectKey, query, asOf = Date.now() }) {
   if (Buffer.byteLength(projectKey) > 512) return null;
-  const memories = selectTaskRecall(db,query,projectKey,{forRun:true,asOf});
+  const memories = selectTaskRecall(db,query,projectKey,{asOf});
   return memories && { version:'orca-task-memory-v1',project_key:projectKey,exported_at:asOf,memories };
 }
 

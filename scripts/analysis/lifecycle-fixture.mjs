@@ -1,6 +1,6 @@
 import { appendFileSync } from 'node:fs';
 import { cmdTaskMemoryExport } from '../lib/cmd/export.mjs';
-import { selectTaskRecall, TASK_QUERY_MAX_BYTES } from '../lib/recall-intent.mjs';
+import { TASK_QUERY_MAX_BYTES } from '../lib/task-recall.mjs';
 import { encodeLifecycleRecords, LifecycleFixtureError, openLifecycleReplica } from './lifecycle-replica.mjs';
 
 export const LIFECYCLE_FIXTURE_VERSION = 'ccmem-lifecycle-fixture-v1';
@@ -57,12 +57,11 @@ export function replayLifecycleFixture(bundle) {
       last = stage.through;
       end = receipt.end;
       const ranked = selected(cmdTaskMemoryExport(replica.db,{projectKey:stream.project,query,asOf})?.memories);
-      const interactive = selected(selectTaskRecall(replica.db,query,stream.project,{replacement:true,asOf,limit:6}));
       const foreign = selected(cmdTaskMemoryExport(replica.db,{projectKey:foreignProject,query,asOf})?.memories);
       const revisions = replica.db.prepare('SELECT count(*) AS n FROM lifecycle_identity').get().n;
       const matches = actual => actual.length === stage.expected.length && actual.every((seq,i) => seq === stage.expected[i]);
-      stages.push({through:last, ranked, interactive, foreign, replayed:receipt.replayed, revisions,
-        passed:matches(ranked) && matches(interactive) && foreign.length === 0});
+      stages.push({through:last, ranked, foreign, replayed:receipt.replayed, revisions,
+        passed:matches(ranked) && foreign.length === 0});
     }
     return {version:'ccmem-lifecycle-replay-v1', asOf, stages, passed:stages.every(stage => stage.passed)};
   } finally {

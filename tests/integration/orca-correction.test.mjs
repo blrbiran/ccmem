@@ -26,8 +26,9 @@ spawnSync('git', ['-C', repo, 'remote', 'add', 'origin', `https://${PROJECT_KEY}
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { cmdSave } = await import('../../scripts/lib/cmd/save.mjs');
 const { cmdExport } = await import('../../scripts/lib/cmd/export.mjs');
-const { selectStableRows } = await import('../../scripts/lib/context-file.mjs');
-const { ftsSearch } = await import('../../scripts/lib/retrieval.mjs');
+const { selectStableRows } = await import('../../scripts/lib/stable-section.mjs');
+const { rankMemories } = await import('../../scripts/lib/retrieval.mjs');
+const LEXICAL_ONLY = { embedding: { enabled: false } };
 const { selectBatch } = await import('../../scripts/daemon/tasks/weekly-synthesis.mjs');
 const { loadProjectRows } = await import('../../scripts/daemon/tasks/cross-project-patterns.mjs');
 const { rebuildInjectionCache } = await import('../../scripts/lib/injection-cache.mjs');
@@ -142,7 +143,7 @@ test('a correction never enters the stable section, an ordinary project memory d
     const stableIds = selectStableRows(db, PROJECT_KEY).map((row) => row.id);
     assert.ok(stableIds.includes(ordinary.id), 'positive control: an ordinary project memory is in the stable section');
     assert.ok(!stableIds.includes(up.json.memoryId), 'the correction must not be in the stable section');
-    const hits = ftsSearch(db, 'zebrafjord', PROJECT_KEY, 10).map((row) => row.id);
+    const hits = (await rankMemories(db, 'zebrafjord', PROJECT_KEY, LEXICAL_ONLY)).rows.map((row) => row.id);
     assert.ok(hits.includes(up.json.memoryId), 'per-prompt retrieval must find the correction');
   } finally {
     db.close();

@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Codex and oh-my-pi call the same hook entry as Claude Code, each passing
 // `--agent <id>`. These tests spawn the real scripts/hook.mjs and pin that the
-// agent id reaches the read instruction, session_context and the stop task.
+// agent id reaches session_context and the stop task, and never the text.
 const dataRoot = mkdtempSync(path.join(tmpdir(), 'ccmem-hook-agent-'));
 process.env.CCMEM_TEST_MODE = '1';
 process.env.CCMEM_DATA_ROOT = dataRoot;
@@ -59,62 +59,22 @@ function newCwd() {
   return mkdtempSync(path.join(tmpdir(), 'ccmem-hook-agent-cwd-'));
 }
 
-test('codex session-start returns hookSpecificOutput with the codex instruction', () => {
-  seedGlobalRule();
-  const result = runHook(['session-start', '--agent', 'codex'], { session_id: 'codex-sess-1', cwd: newCwd() });
-  const out = JSON.parse(result.stdout);
-  assert.equal(out.hookSpecificOutput.hookEventName, 'SessionStart');
-  const text = additionalContextOf(result);
-  assert.ok(text.includes('.ccmem/'));
-  assert.ok(text.includes('after context compaction'));
-  assert.ok(!text.includes('/compact'), text);
-  assert.ok(!/claude/i.test(text), text);
-  assert.ok(Buffer.byteLength(text, 'utf8') <= 1024);
-  assert.equal(withDb((db) => db.prepare('SELECT agent FROM session_context WHERE session_id = ?').get('codex-sess-1').agent), 'codex');
-});
-
-test('omp session-start uses the omp wording', () => {
-  seedGlobalRule();
-  const text = additionalContextOf(runHook(['session-start', '--agent', 'omp'], { session_id: 'omp-sess-1', cwd: newCwd() }));
-  assert.ok(text.includes('after compaction'));
-  assert.ok(!text.includes('/compact'), text);
-  assert.ok(!/claude/i.test(text), text);
-  assert.equal(withDb((db) => db.prepare('SELECT agent FROM session_context WHERE session_id = ?').get('omp-sess-1').agent), 'omp');
-});
-
-test('no --agent keeps the claude-code instruction byte-identical', async () => {
-  seedGlobalRule();
-  const { buildReadInstruction } = await import('../../scripts/handlers/session-start.mjs');
-  const text = additionalContextOf(runHook(['session-start'], { session_id: 'cc-sess-1', cwd: newCwd() }));
-  assert.equal(text, [
-    '## ccmem context',
-    `Read \`.ccmem/${text.match(/context-[^`]+\.md/)[0]}\` at session start and after each /compact.`,
-    'After /compact, ALWAYS re-read regardless of compressed summary content.',
-    "Re-read if you haven't read it in the last 5 turns or when switching to a different task.",
-    "Context is session-scoped; prioritize the user's current prompt over cached context.",
-    'If file contains only "<!-- ccmem: no relevant memories -->" or is missing, proceed normally.'
-  ].join('\n'));
-  assert.equal(text, buildReadInstruction('cc-sess-1', 'claude-code'));
-  assert.equal(text, buildReadInstruction('cc-sess-1'));
-  assert.equal(withDb((db) => db.prepare('SELECT agent FROM session_context WHERE session_id = ?').get('cc-sess-1').agent), 'claude-code');
-});
-
-test('an unknown --agent value gets Claude Code\'s output with a stderr warning, and no attribution (#577)', () => {
-  seedGlobalRule();
-  const result = runHook(['session-start', '--agent', 'bogus'], { session_id: 'bogus-sess-1', cwd: newCwd() });
-  const text = additionalContextOf(result);
-  assert.ok(text.includes('/compact'));
-  assert.match(result.stderr, /unrecognised --agent 'bogus'; using Claude Code's output, not attributed/);
-  assert.equal(withDb((db) => db.prepare('SELECT agent FROM session_context WHERE session_id = ?').get('bogus-sess-1').agent), null);
-});
-
-test('instruction is identical across calls within one session for every agent', async () => {
-  const { buildReadInstruction } = await import('../../scripts/handlers/session-start.mjs');
-  for (const agent of ['claude-code', 'codex', 'omp', 'pi']) {
-    assert.equal(buildReadInstruction('same-session', agent), buildReadInstruction('same-session', agent));
-    assert.ok(Buffer.byteLength(buildReadInstruction('same-session', agent), 'utf8') <= 1024);
-  }
-});
+for (const [args, agent] of [[['--agent', 'codex'], 'codex'], [['--agent', 'omp'], 'omp'], [['--agent', 'pi'], 'pi'], [[], 'claude-code'], [['--agent', 'bogus'], null]]) {
+  test(`session-start ${args.join(' ') || 'without --agent'} sends the stable rules and records the agent as ${agent}`, () => {
+    seedGlobalRule();
+    const session = `start-${agent}`;
+    const cwd = newCwd();
+    const result = runHook(['session-start', ...args], { session_id: session, cwd });
+    assert.equal(JSON.parse(result.stdout).hookSpecificOutput.hookEventName, 'SessionStart');
+    assert.equal(additionalContextOf(result), '=== ccmem: stable context ===\n\n[GLOBAL]\n- (pinned) agent-arg seed rule');
+    // #577: an unknown value warns and is not attributed.
+    if (agent === null) assert.match(result.stderr, /unrecognised --agent 'bogus'; using Claude Code's output, not attributed/);
+    const row = withDb((db) => db.prepare('SELECT agent, project_key FROM session_context WHERE session_id = ?').get(session));
+    assert.equal(row.agent, agent);
+    assert.ok(row.project_key.startsWith('path:'), 'a directory outside git has a path key');
+    assert.deepEqual(readdirSync(cwd), [], 'nothing is written into the project');
+  });
+}
 
 test('stop with --agent omp enqueues agent omp', () => {
   const transcript = path.join(dataRoot, 'omp-session.jsonl');
@@ -152,14 +112,3 @@ test('prompt-submit --agent codex records the agent on session_context', () => {
   assert.equal(withDb((db) => db.prepare('SELECT agent FROM session_context WHERE session_id = ?').get('codex-prompt-1').agent), 'codex');
 });
 
-test('codex session-start in a non-git dir writes the context file and a path: project key', () => {
-  seedGlobalRule();
-  const cwd = newCwd();
-  const result = runHook(['session-start', '--agent', 'codex'], { session_id: 'codex-nogit-1', cwd });
-  assert.equal(result.status, 0, result.stderr);
-  const dir = path.join(cwd, '.ccmem');
-  assert.ok(existsSync(dir));
-  assert.ok(readdirSync(dir).some((name) => name.startsWith('context-')));
-  const key = withDb((db) => db.prepare('SELECT project_key FROM session_context WHERE session_id = ?').get('codex-nogit-1').project_key);
-  assert.ok(key.startsWith('path:'), key);
-});

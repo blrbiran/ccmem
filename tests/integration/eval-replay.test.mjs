@@ -62,17 +62,6 @@ test('changing only the gold does not change any candidates and makes the exit n
   assert.deepEqual(item.unexpected, ['local']);
 }));
 
-test('an exact continuation inherits bounded user intent in replay, but a new request does not', () => sandbox(replay => {
-  const result = replay({...fixture, cases:[
-    {id:'continue', projectKey:'mine', prompt:'继续。', priorPrompt:'starfruit', required:['local']},
-    {id:'switch', projectKey:'mine', prompt:'kumquat', priorPrompt:'starfruit', empty:true}
-  ]});
-  assert.equal(result.status, 0, result.stderr);
-  const [continued, switched] = JSON.parse(result.stdout).cases;
-  assert(continued.returned.includes('local'));
-  assert.deepEqual(switched.returned, []);
-}));
-
 test('unsupported keys and conflicting gold fail validation, not retrieval', () => sandbox(replay => {
   for (const bundle of [{...fixture,config:{provider:'openai'}}, {...fixture,cases:[{...fixture.cases[0],forbidden:['local']}]}]) {
     const result=replay(bundle);

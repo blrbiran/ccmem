@@ -21,7 +21,6 @@ const { resolveProjectKey } = await import('../../scripts/lib/project-key.mjs');
 const { handleSessionStart } = await import('../../scripts/handlers/session-start.mjs');
 const { handlePromptSubmit } = await import('../../scripts/handlers/prompt-submit.mjs');
 const { rebuildInjectionCache } = await import('../../scripts/lib/injection-cache.mjs');
-const { getContextFilePath } = await import('../../scripts/lib/context-file.mjs');
 
 // Project keys are computed, never literals: resolveProjectKey(cwd) shells
 // out to `git config --get remote.origin.url` in that cwd and falls back to
@@ -32,15 +31,6 @@ const PROJ_B_CWD = mkdtempSync(path.join(tmpdir(), 'ccmem-w2-proj-b-'));
 const KEY_A = resolveProjectKey(PROJ_A_CWD);
 const KEY_B = resolveProjectKey(PROJ_B_CWD);
 assert.notEqual(KEY_A, KEY_B, 'fixture requires two distinct project keys');
-
-const SCOPE_A = `project:${KEY_A}`;
-const SCOPE_B = `project:${KEY_B}`;
-// Derived, not assumed: which of A/B sorts second (by the ORDER BY's
-// secondary key, plain `scope` ascending) is whatever the computed hashes
-// dictate, not something this file gets to pick.
-const [FIRST_LABEL, FIRST_SCOPE, SECOND_LABEL, SECOND_SCOPE] =
-  SCOPE_A < SCOPE_B ? ['A', SCOPE_A, 'B', SCOPE_B] : ['B', SCOPE_B, 'A', SCOPE_A];
-const EXPECTED_ALL_ROWS = `G\n\n${FIRST_LABEL}\n\n${SECOND_LABEL}`;
 
 const CONFIG_PATH = path.join(process.env.CCMEM_DATA_ROOT, 'session-start-config.json');
 let previousConfigPath;
@@ -58,49 +48,32 @@ test.afterEach(() => {
   }
 });
 
-// injection.file_based defaults to true, which would append
-// buildReadInstruction() to additionalContext and break the exact-string
-// assertions below. Turning it off here (alongside the eval switch under
-// test) makes additionalContext === the raw joined injection_cache text.
-// loadConfig() re-reads from disk every call — no cache — so this can
-// change per test without restarting the process.
+// loadConfig() re-reads from disk every call, so this can change per test without restarting the process.
 function writeConfig(disableScopeIsolation) {
   writeFileSync(CONFIG_PATH, JSON.stringify({
-    injection: { file_based: false },
     eval: { disable_scope_isolation: disableScopeIsolation }
   }));
 }
 
-// Seeds injection_cache with the fixture rows against the real db.mjs
-// openDb() — the same module the handler opens internally — so seeding and
-// the handler's own read land in the same on-disk db under CCMEM_DATA_ROOT.
-// Row insertion order is deliberately the REVERSE of the alphabetical
-// scope order the correct query must produce: if Step 6's mutation (dropping
-// the secondary `, scope` sort key) leaves SQLite's tie-break at scan/
-// insertion order instead of scope order, this guarantees a mismatch
-// regardless of which of KEY_A/KEY_B happens to hash lower — the test can't
-// accidentally stay green by luck of the hash.
+// One stable rule per scope behind a real cache, in the same on-disk db the handlers open.
 function seed() {
   const db = openDb();
-  db.exec('DELETE FROM injection_cache');
-  db.exec('DELETE FROM session_context');
-  db.exec('DELETE FROM recent_injections');
+  db.exec('DELETE FROM memories; DELETE FROM injection_cache; DELETE FROM recent_injections; DELETE FROM session_context');
   db.exec("DELETE FROM config_kv WHERE key = 'mode'");
-
   const now = Date.now();
-  const insertRow = db.prepare(
-    `INSERT INTO injection_cache (scope, rendered_text, member_ids, rendered_at)
-     VALUES (?, ?, ?, ?)`
+  const insert = db.prepare(
+    `INSERT INTO memories (scope, project_key, type, content, source, trust_score,
+                           status, decay_status, created_at, updated_at, last_touched_at)
+     VALUES (?, ?, 'rule', ?, 'auto_inferred', 0.5, 'active', 'active', ?, ?, ?)`
   );
-  insertRow.run('global', 'G', '["g1"]', now);
-  const rowByLabel = { A: [SCOPE_A, 'A', '["a1"]'], B: [SCOPE_B, 'B', '["b1"]'] };
-  // second-sorting row inserted first, first-sorting row inserted second:
-  // reverse of the required output order.
-  insertRow.run(...rowByLabel[SECOND_LABEL], now);
-  insertRow.run(...rowByLabel[FIRST_LABEL], now);
-
+  insert.run('global', null, 'GLOBAL-MARK', now, now, now);
+  insert.run('project', KEY_A, 'PROJ-A-MARK', now, now, now);
+  insert.run('project', KEY_B, 'PROJ-B-MARK', now, now, now);
+  rebuildInjectionCache(db, KEY_A);
+  rebuildInjectionCache(db, KEY_B);
   return db;
 }
+const marks = (out) => out.additionalContext.match(/\S+-MARK/g);
 
 // runSessionStart takes NO db parameter — handleSessionStart(hookData)
 // opens its own db via openDb() (see the real call sites at
@@ -126,22 +99,14 @@ function captureStderr() {
 // read every scope in injection_cache.
 test('session_start reads only own project + global when the switch is off', async () => {
   seed();
-  const out = await runSessionStart(false);
-  // cwd is pinned to PROJ_A_CWD, so the WHERE clause matches SCOPE_A only —
-  // its rendered_text is always 'A', independent of how A/B sort relative
-  // to each other (there is no B row in the result set to tie-break against).
-  assert.equal(out.additionalContext, 'G\n\nA');
+  assert.deepEqual(marks(await runSessionStart(false)), ['GLOBAL-MARK', 'PROJ-A-MARK']);
 });
 
-// WHY: multiple project:* rows have no stable ordering on their own; if the
-// injected text's join order is nondeterministic, the eval harness this
-// switch exists for is not reproducible. The secondary sort key is a
-// correctness requirement, not a style preference, so this asserts the
-// full exact string (row set AND order), never a substring.
-test('session_start reads every row, global first, then project keys sorted', async () => {
+test('session_start reads every row, global first, when the switch is on', async () => {
   seed();
-  const out = await runSessionStart(true);
-  assert.equal(out.additionalContext, EXPECTED_ALL_ROWS);
+  const found = marks(await runSessionStart(true));
+  assert.equal(found[0], 'GLOBAL-MARK');
+  assert.deepEqual([...found].sort(), ['GLOBAL-MARK', 'PROJ-A-MARK', 'PROJ-B-MARK']);
 });
 
 // WHY: diagnose's default output is only a count, no key names. This stderr
@@ -213,11 +178,11 @@ test('does not warn in off mode', async () => {
 // of it.
 test('session_start keeps isolation and does not warn when config.eval is malformed', async () => {
   seed();
-  writeFileSync(CONFIG_PATH, JSON.stringify({ injection: { file_based: false }, eval: true }));
+  writeFileSync(CONFIG_PATH, JSON.stringify({ eval: true }));
   const cap = captureStderr();
   try {
     const out = await handleSessionStart({ cwd: PROJ_A_CWD, session_id: 's-w2-malformed-eval' });
-    assert.equal(out.additionalContext, 'G\n\nA', 'own project + global only — the other project row must not leak');
+    assert.deepEqual(marks(out), ['GLOBAL-MARK', 'PROJ-A-MARK'], 'own project + global only — the other project row must not leak');
     assert.doesNotMatch(cap.read(), /disable_scope_isolation is ON/);
   } finally {
     cap.restore();
@@ -239,9 +204,8 @@ test('session_start keeps isolation and does not warn when config.eval is malfor
 // only thing standing between the switch and that irreversible damage.
 // ============================================================
 
-// session-start writes ONLY recent_injections (see writeRecentInjection at
-// session-start.mjs:105); it never touches memory_feedback — that INSERT
-// lives solely in prompt-submit.mjs:108-116. The memory_feedback assertion
+// session-start writes ONLY recent_injections; it never touches memory_feedback — that INSERT
+// lives solely in deliverToPrompt (delivery.mjs). The memory_feedback assertion
 // below is therefore a guard against a future change to this handler, not
 // evidence that this task's fix does anything for that table — the real
 // proof for memory_feedback is in the prompt-submit tests further down.
@@ -259,20 +223,11 @@ test('session-start writes no recent_injections rows while the switch is on', as
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM memory_feedback').get().n, 0);
 });
 
-// prompt-submit is the handler the brief's own tests never exercised: it
-// writes BOTH recent_injections AND memory_feedback (memory_feedback INSERT
-// at prompt-submit.mjs:108-116), both inside the single
-// `if (hookData.session_id && rows.length && !disableScopeIsolation)` guard.
-// Task 4's seed() above only seeds injection_cache — a different table that
-// session-start reads directly and prompt-submit never touches — so
-// exercising this handler requires seeding `memories`, the table
-// retrieveMemories() actually queries.
-const PROMPT_SUBMIT_TEXT = 'tell me about the zebrafish research notes';
+// prompt-submit writes both recent_injections and memory_feedback, under one guard.
+const PROMPT_SUBMIT_TEXT = 'zebrafish research notes';
 
 // Seeds one project-scoped memory for PROJ_A/KEY_A whose content shares
-// tokens with PROMPT_SUBMIT_TEXT, so lexicalRetrieve's FTS/LIKE/legacy-
-// substring lanes (whichever is active in this environment) all have
-// something real to match — this is what lets the non-vacuity probe below
+// words with PROMPT_SUBMIT_TEXT — this is what lets the non-vacuity probe below
 // assert `matched > 0` instead of hoping.
 function seedMemories() {
   const db = openDb();
@@ -325,71 +280,6 @@ test('prompt-submit writes both recent_injections and memory_feedback as usual w
   assert.ok(out._metricFields.matched > 0, 'fixture must actually match — otherwise this test is vacuous');
   assert.ok(db.prepare('SELECT COUNT(*) AS n FROM recent_injections').get().n > 0);
   assert.ok(db.prepare('SELECT COUNT(*) AS n FROM memory_feedback').get().n > 0);
-});
-
-// ============================================================
-// File-based injection (the default, spec §5.2): the stable section is
-// written to the session's context file instead of additionalContext, and
-// read through selectStableRows — a second copy of the scope clause. The
-// tests above pin the legacy inline path; these pin the same isolation on
-// the file, with real memories behind the cache (selectStableRows resolves
-// member_ids to memories rows, so the fake 'g1'-style ids would not land).
-// ============================================================
-const FILE_SESSION_ID = 'w2-file-session';
-
-function seedStableMemories() {
-  const db = openDb();
-  db.exec('DELETE FROM memories');
-  db.exec('DELETE FROM injection_cache');
-  db.exec('DELETE FROM recent_injections');
-  db.exec('DELETE FROM session_context');
-  db.exec("DELETE FROM config_kv WHERE key = 'mode'");
-
-  const now = Date.now();
-  const insert = db.prepare(
-    `INSERT INTO memories (scope, project_key, type, content, source, trust_score,
-                           status, decay_status, created_at, updated_at, last_touched_at)
-     VALUES (?, ?, 'rule', ?, 'auto_inferred', 0.5, 'active', 'active', ?, ?, ?)`
-  );
-  insert.run('global', null, 'GLOBAL-STABLE-MARK', now, now, now);
-  insert.run('project', KEY_A, 'PROJ-A-STABLE-MARK', now, now, now);
-  insert.run('project', KEY_B, 'PROJ-B-STABLE-MARK', now, now, now);
-  rebuildInjectionCache(db, KEY_A);
-  rebuildInjectionCache(db, KEY_B);
-  return db;
-}
-
-async function runFileBasedSessionStart(disableScopeIsolation) {
-  writeFileSync(CONFIG_PATH, JSON.stringify({ eval: { disable_scope_isolation: disableScopeIsolation } }));
-  // Swallowed, not passed through: the switch-on warning is asserted by the
-  // legacy tests above and would only be noise here.
-  const original = process.stderr.write;
-  process.stderr.write = () => true;
-  try {
-    const out = await handleSessionStart({ cwd: PROJ_A_CWD, session_id: FILE_SESSION_ID });
-    return { out, text: readFileSync(getContextFilePath(PROJ_A_CWD, FILE_SESSION_ID), 'utf8') };
-  } finally {
-    process.stderr.write = original;
-  }
-}
-
-test('file-based session_start writes only own project + global into the context file when the switch is off', async () => {
-  const db = seedStableMemories();
-  const { out, text } = await runFileBasedSessionStart(false);
-  assert.match(text, /GLOBAL-STABLE-MARK/);
-  assert.match(text, /PROJ-A-STABLE-MARK/);
-  assert.doesNotMatch(text, /PROJ-B-STABLE-MARK/, 'the other project row must not leak into the file');
-  assert.doesNotMatch(out.additionalContext, /STABLE-MARK/);
-  assert.ok(db.prepare('SELECT COUNT(*) AS n FROM recent_injections').get().n > 0);
-});
-
-test('file-based session_start reads every scope and writes no recent_injections while the switch is on', async () => {
-  const db = seedStableMemories();
-  const { text } = await runFileBasedSessionStart(true);
-  assert.match(text, /GLOBAL-STABLE-MARK/);
-  assert.match(text, /PROJ-A-STABLE-MARK/);
-  assert.match(text, /PROJ-B-STABLE-MARK/);
-  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM recent_injections').get().n, 0);
 });
 
 test.after(() => {

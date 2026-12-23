@@ -8,7 +8,6 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { getContextFilePath } from '../../scripts/lib/context-file.mjs';
 import { GO_WAIT_MS, callHookService, lineReader } from '../../scripts/lib/hook-service.mjs';
 import { isolatedEnv, metricsLines } from '../helpers/frozen-store.mjs';
 
@@ -140,17 +139,11 @@ test('the service answers every hook exactly as the inline hook does, and the cl
 
   for (const [mode, extra] of SCRIPT) {
     const input = { session_id: SESSION, cwd: project, transcript_path: transcript, ...extra };
-    const context = getContextFilePath(project, SESSION);
     const inline = hook(REPO, inlineRoot, mode, input);
-    const inlineContext = existsSync(context) ? readFileSync(context, 'utf8') : null;
-    rmSync(context, { force: true });
     const served = hook(REPO, serviceRoot, mode, input);
-    const servedContext = existsSync(context) ? readFileSync(context, 'utf8') : null;
-    rmSync(context, { force: true });
     assert.equal(inline.status, 0, inline.stderr);
     assert.equal(served.status, 0, `${served.stderr}\n${service.stderr()}`);
     assert.equal(served.stdout, inline.stdout, `${mode} stdout`);
-    assert.equal(servedContext, inlineContext, `${mode} context file`);
     // The handler's own stderr reaches the person's terminal, not the daemon's log (review finding 7).
     assert.equal(served.stderr, inline.stderr, `${mode} stderr`);
     appendFileSync(transcript, `${JSON.stringify({ type: 'user', message: { role: 'user', content: extra.prompt ?? mode } })}\n`);
@@ -196,7 +189,7 @@ test('changed code on disk: the service refuses before running anything, the hoo
   assert.equal(lines[1].service_refused, 'refused:code-changed');
   assert.equal(typeof lines[1].service_wait_ms, 'number', 'a refused hook records its wait for the verdict too');
   assert.equal(typeof lines[1].load1, 'number');
-  assert.equal(rowsOf(root).injections.length, 2, 'two prompts, two injections: nothing ran twice');
+  assert.deepEqual(rowsOf(root).injections.map((row) => row.prompt_idx), [0, 1, 2], 'one window, two prompts: nothing ran twice');
 });
 
 function fakeService(t, behave) {

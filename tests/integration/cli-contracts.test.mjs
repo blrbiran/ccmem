@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -166,4 +166,22 @@ test('spellings accepted before the command table still work', () => {
     ['admin', 'release', 'list', '--json'], ['admin', 'db-stats', '--json'], ['admin', 'store', 'backup']
   ];
   for (const argv of accepted) ok(argv);
+});
+
+test('retrieval-check names a bad --corpus or --k, exit 64, and opens no store (tester #783)', () => {
+  const dataRoot = path.join(dir, 'untouched');
+  const file = (name, text) => { const at = path.join(dir, name); writeFileSync(at, text); return at; };
+  for (const [flag, value, said] of [
+    ['--corpus', path.join(dir, 'nope.json'), /cannot be read \(ENOENT\)/],
+    ['--corpus', file('bad.json', 'not json'), /not valid JSON/],
+    ['--corpus', file('object.json', '{}'), /must hold a JSON array/],
+    ['--k', 'bogus', /positive safe integer/],
+    ['--k', '1,0', /positive safe integer/]
+  ]) {
+    const out = run(['admin', 'retrieval-check', flag, value], { dataRoot });
+    assert.equal(out.status, 64, `${flag} ${value}: ${out.stderr}`);
+    assert.match(out.stderr, said);
+    assert.doesNotMatch(out.stderr, /admin diagnose/);
+  }
+  assert.equal(existsSync(path.join(dataRoot, 'global.db')), false);
 });

@@ -340,7 +340,10 @@ export const COMMANDS = [
   {
     path: ['admin', 'retrieval-check'],
     summary: 'recall and precision over a corpus file',
-    options: { corpus: { type: 'string', value: '<path>' }, k: { type: 'string', value: '1,3,5' } },
+    options: {
+      corpus: { type: 'string', value: '<path>' },
+      k: { type: 'string', value: 'N,N', parse: (raw, name) => [...new Set(raw.split(',').map((n) => positiveInteger(n.trim(), name)))], help: 'default 1,3,5' }
+    },
     store: 'write',
     run: ['retrieval', 'retrievalCheck']
   },

@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { writeAudit } from '../audit.mjs';
+import { CliUsageError } from '../cli-intent.mjs';
 import { loadConfig } from '../config.mjs';
 import { resolveProjectKey } from '../project-key.mjs';
 import { retrieveMemories } from '../retrieval.mjs';
@@ -8,19 +9,22 @@ function defaultCorpusPath() {
   return new URL('../benchmark/corpus.json', import.meta.url).pathname;
 }
 
-function parseKList(raw) {
-  const values = String(raw ?? '1,3,5')
-    .split(',')
-    .map((value) => Number.parseInt(value, 10))
-    .filter((value) => Number.isFinite(value) && value > 0);
-
-  return values.length ? [...new Set(values)] : [1, 3, 5];
+/** The corpus items; a path that names no JSON array is a bad argument (tester #783). */
+export function readCorpus(corpus) {
+  const file = corpus ?? defaultCorpusPath();
+  let items;
+  try {
+    items = JSON.parse(readFileSync(file, 'utf8'));
+  } catch (error) {
+    throw new CliUsageError(error instanceof SyntaxError
+      ? `--corpus ${file}: not valid JSON`
+      : `--corpus ${file}: cannot be read (${error.code ?? error.message})`);
+  }
+  if (!Array.isArray(items)) throw new CliUsageError(`--corpus ${file}: must hold a JSON array of items`);
+  return items;
 }
 
-export async function cmdRetrievalCheck(db, { corpus = null, k = null, cwd = process.cwd() } = {}) {
-  const corpusPath = corpus ?? defaultCorpusPath();
-  const items = JSON.parse(readFileSync(corpusPath, 'utf8'));
-  const ks = parseKList(k);
+export async function cmdRetrievalCheck(db, { corpus = null, items = readCorpus(corpus), k: ks = [1, 3, 5], cwd = process.cwd() } = {}) {
   const baseConfig = loadConfig();
   const config = {
     ...baseConfig,
@@ -83,6 +87,6 @@ export async function cmdRetrievalCheck(db, { corpus = null, k = null, cwd = pro
     metrics,
     recall_at_3: recallAt3,
     run_at: runAt,
-    corpus_path: corpusPath
+    corpus_path: corpus ?? defaultCorpusPath()
   };
 }

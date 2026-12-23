@@ -1,5 +1,5 @@
 import { cmdRecallReport, formatRecallReport } from '../../admin/recall-report.mjs';
-import { cmdRetrievalCheck } from '../../admin/retrieval-check.mjs';
+import { cmdRetrievalCheck, readCorpus } from '../../admin/retrieval-check.mjs';
 import { cmdAdminSemantic } from '../../admin/semantic.mjs';
 import { CliError } from '../../cli-intent.mjs';
 
@@ -16,9 +16,10 @@ export function recallReport({ days, top, 'by-agent': byAgent, json }, { openSto
 }
 
 export async function retrievalCheck({ corpus, k }, { openStore }) {
+  const items = readCorpus(corpus); // before the store opens
   let result;
   try {
-    result = await cmdRetrievalCheck(openStore(), { cwd: process.cwd(), corpus, k });
+    result = await cmdRetrievalCheck(openStore(), { cwd: process.cwd(), corpus, items, k });
   } catch (error) {
     // Tester #525: a corpus that does not fit this store is the person's next step, not a crash.
     const text = String(error?.message ?? error);

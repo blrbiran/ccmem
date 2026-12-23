@@ -68,7 +68,14 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 >
 > **#761 周综合仍待真验**（2026-12-21，会话 `cccf6387`）：`fix(synthesis): keep weekly verdict writes within a cluster (#761)`。周综合不是已退役的周矛盾审计。严格旧库只让 `consolidated` 存 `parent_ids`；`rule`／降级输出在审计保留来源并据此判断 `origin_agent`。模型、改写和 embedding 在事务外；单簇去重、写入、成功审计和受影响的注入缓存同事务提交，失败的簇不留下半写，周汇总记部分失败且不结清失败租约。原 schema、生产库和已提交历史不改；精确同租约重放仍缺有界簇清单／回执。低并发触发入口 126/126、串行全门 2,022/2,022、合后周综合夹具 11/11；前两次并发门的 hook／failover 时序失败不计通过。未运行真实周任务、未主动重启 daemon；先读回下一次真实周任务。#686 仍待测试者安装读回和 Codex `/hooks`；#698/#742/#743 等 12-26 后 S1，#743 判据 9 已由 #754 交付。
 
-### 1.最新 2026-12-21 第七轮（Orca 会话 `ad3b363e`）—— PATH 上的 `ccmem` 跟随 current，安装不再需要 sudo（#686）
+### 1.最新 2026-12-23（Orca 会话 `e9fcad69`）—— 没拿到回答的调用不再算到内容头上
+
+- **问题**：后台摘要的 `claude -p` 超时后，这段对话的失败次数照样加一，加满就被放弃；而现场的超时来自后端变慢，不是内容有问题。
+- **规则**（设计 `docs/superpowers/specs/2026-12-18-transcript-cursor-design.md` Rev 8；主题行 `fix(summarize): a call that gave no answer no longer costs its chunk`）：没有任何回答的调用由 `claude-p.mjs` 标 `callFailed`；只有当后端在该任务入队之后答过别的调用时，才把这次失败算给这段内容。后端整体不通时只等，不扣次数。
+- **教训**：第一次快进 main 时带进了一个语法错误的测试文件（用例名里有撇号），因为合入命令没有用测试的退出码把关；随即由 `test(daemon): fix the quote that kept daemon-loop.test.mjs from parsing` 修好，完整套件 2,126 测／2,124 过／2 跳、exit 0。**合入前看退出码，不看尾行。**
+- 现场：开发机的 `current` 就是本仓主检出，daemon 只在启动时读代码；看 `ps -o lstart` 是否晚于 `git reflog show main` 里合入的时刻，不晚就还在跑旧规则。2026-12-23 现查：daemon 在合入之后启动，已是新规则。
+
+### 1.上一轮 2026-12-21 第七轮（Orca 会话 `ad3b363e`）—— PATH 上的 `ccmem` 跟随 current，安装不再需要 sudo（#686）
 
 - **人裁（本会话）**：按 agent 建议走；授权改写判据、本地合入、推四仓。
 - **根因（agent 现核）**：开发机与测试者的 `/usr/local/bin` 都归 root，`install claude` 先检查两个链接再写，bin 写不了就连用户自己目录里的 plugin 链接也不写；`ccmem install` 遇首个失败即停，`claude` 排第一，于是 daemon/codex/omp/pi 也都没跑。一个 root 链接卡住六个面，几天没人跑 `ccmem install`。
@@ -81,7 +88,6 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 - **验证**：变异 9 条全红（`git clone --local` 副本，还原后 diff 0 字节）；全量 **2,018/2,018**（Node 24.22.3）。实测启动器多一跳：经 PATH 跟随中位 123 ms 对直接 108 ms（各 10 次，负载 12–16），约 +14 ms。
 - **开发机**：合入后 `ccmem admin release status` 的 bin 立刻是 `through-current … (its launcher follows current)`；无 sudo 跑 `ccmem install`：只写了 plugin 链接，六个面全部经过 current、无 `not through current` 行。**Codex `/hooks` 重新批准仍待人。**
 - **测试者**：拉 ccmem 后直接 `ccmem install`（不需要 sudo；current 不存在时它会先建 current → 检出）→ `ccmem admin release status` 应无 `not through current`；Codex 里 `/hooks` 重新批准。
-- 本轮 ccmem worktree 合入后不带 force 删除，分支 `-d`。
 
 ### 1.上一轮 2026-12-20 第五轮（Orca 会话 `26f94fae`）—— `ccmem install` 一条命令修完安装面（#686）；Rule 6 与水位 hook（Orca #709）
 
@@ -505,6 +511,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 | `:621` install falls back（`waitForDaemonLock` 3s） | 修后 432 次等待零超时，但三条锁修复同期落地、**归因未分离**；不算已解决 |
 | `daemon-loop.test.mjs` 一次整文件红（2026-08-09，5333ms） | n=1，之后 0/48，**不可判定**，别当已知抖动 |
 | `daemon status`／`restart` 负载敏感假阴性 | 未修、未开单 |
+| 测试留下 daemon（2026-12-23） | 每跑一次全量，会留下一个从**被测工作树**启动的 `scripts/daemon/main.mjs`（ppid 1）；源头未查。认它的办法：`ps` 里路径指向工作树、不是 `current`。停之前核对路径，别停到真 daemon |
 | `$TMPDIR` 存量 | 回归已修（`fix(test): point TMPDIR under the suite's data root`，在 main：每跑 16 → 0，且以后漏的测试也落在被删的 data root 里）。**存量待人删**：人同意「只删 `ccmem-*`、`tmp.*` 不动」，命令 `find "$TMPDIR" -maxdepth 1 -name 'ccmem-*' -mmin +60 -exec rm -rf {} +`（2026-10-18 现数 577）。旧记录：套件看不见这类泄漏（变异实测：漏回 12，10 条测试照绿）。 |
 | `stop-daemon-flow.test.mjs` 的 `Promise.race` | 1000ms 硬上限框真实子进程工作 + 50ms 任务超时，负载敏感；登记"没动"，无修复证据 |
 | 扫描器盲区 | 根钩子普查的扫描器只认行首 `test(`；循环／缩进里注册的测试它看不见（43 文件里没遇到 ≠ 不可能） |
@@ -566,7 +573,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-23，Orca 会话 `36606d77`：ccmem CLI 边界、#701 stable-only 动态文件 cue 与 #767 任务分类已本地合入 main 并过全量门（2,125 测／2,123 过／2 跳）；本轮收尾按授权推送四仓（以 `ls-remote` 为准），未改真实 hook/daemon/真库；剩项见本仓 §1 与 Orca handoff §3.最新。
+- 2026-12-23，Orca 会话 `e9fcad69`：本仓只改了后台摘要的失败记账（见 §1.最新）；export 接口、schema、hook 都没动。Orca 侧的改动、等人的事与推送情况看 Orca handoff §3.最新／§八首条。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

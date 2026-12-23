@@ -150,9 +150,11 @@ applicable cue and replacement were worse than the default twice (2026-12-18). F
 ## 5. Validation
 
 **Retrieval (historical replay, paid labels).** The frozen bundle and rubric of `history-eval`; 614 real prompts, the union
-of the shipped list and the new ranking's first ten, one new judgment each (10.39 USD). No window applies in the replay. The
-rule was written down before the labels were read: weights and minimum are fitted on half A of the sessions; on half B the
-95% session-clustered lower bound of useful − wasted must be above 0 and that of useful above −0.30. Taken once:
+of the shipped list and the new ranking's first ten, one new judgment each (10.39 USD). No window applies in the replay.
+
+The rule committed before the labels were scored (`a61f14b`): the lower 95% bound of useful, clustered by session, is at
+least −0.10, **or** wasted falls by 25% with that bound at least −0.25; and precision rises. Weights and minimum were
+fitted on half A of the sessions (310 prompts) and half B (304 prompts, 86 sessions) was scored once with them:
 
 | half B, per prompt | shipped | new | difference [95%] |
 |---|---|---|---|
@@ -160,7 +162,15 @@ rule was written down before the labels were read: weights and minimum are fitte
 | wasted | 1.836 | 1.349 | −0.49 [−0.60, −0.38] |
 | useful − wasted | 0.247 | 0.773 | +0.53 [0.34, 0.76] |
 
-The labels are a model's; no person has checked them. The path without an embedding is judged separately against today's
+It passes on the first clause, narrowly (−0.090 against −0.10), and precision rises from 0.439 to 0.505.
+
+What this does not show. The *form* of the score (which three terms, the pool of 60, `same_cosine`) was chosen earlier on the
+2026-12-23 labels of the same bundle, so half B is held out for the constants, not for the form. The review asked for one
+primary clause and a bound on the difference; `useful − wasted` is reported for that, but it was picked after half B had
+been seen and decides nothing. Five of the new ranking's half-B rows had no label and were left out; counted as wasted, the
+difference is +0.51 [0.32, 0.74]. The labels are a model's; no person has checked them.
+
+The path without an embedding is judged separately against today's
 lexical path by the same rule, on at least 150 prompts. The finished code's replay must reproduce the evaluated lists.
 
 **Delivery (live sessions, paid).** Real `claude` processes, an isolated data root, a small synthetic store with planted
@@ -212,8 +222,8 @@ The two installed loaders import the extension from `<data root>/current`, so an
 ## 9. Review
 
 Independent review 2026-12-24, 24 findings. Taken as proposed: 1, 4–8, 10–14, 16, 17, 19, 22, 24. Answered differently:
-2, 3, 23 (records that outlive the text) by the 20-prompt bound instead of one mechanism per host; 9 by the half-A/half-B
-rule in §5 (the labels were being collected, not read); 15 by changing Orca's schema instead of keeping two dead numbers; 18
+2, 3, 23 (records that outlive the text) by the 20-prompt bound instead of one mechanism per host; 9 in
+part (constants held out, the rest stated as a limit in §5; the committed OR rule was kept, not rewritten afterwards); 15 by changing Orca's schema instead of keeping two dead numbers; 18
 is accepted (kept-tail rows may repeat); 20 by moving the notice to session start; 21 (three separate steps) by two commits
 with separate evidence, merged together, because the file path is what makes both halves complicated.
 

@@ -61,25 +61,24 @@ export function recentInjectionHistoryForMemory(db, memId, limit = 10) {
   }).filter((row) => row.score);
 }
 
+// The injected ids are read once, as a set. Asked per memory, the same JSON was parsed again for each of them: on a store of
+// 26,000 memories and 4,200 injections `ccmem stats` did not finish in two minutes. Parameters: the cutoff, twice.
+export const NEVER_INJECTED_SQL = `FROM memories m
+     WHERE m.status = 'active'
+       AND m.decay_status IN ('active', 'probation')
+       AND m.id NOT IN (
+         SELECT CAST(je.value AS INTEGER) FROM recent_injections ri, json_each(ri.mem_ids) je
+         WHERE ri.created_at > ? AND je.value IS NOT NULL
+         UNION
+         SELECT CAST(je.value AS INTEGER) FROM memory_feedback f, json_each(f.injected_ids) je
+         WHERE f.recorded_at > ? AND je.value IS NOT NULL
+       )`;
+
 export function countNeverInjected(db, days = 30) {
   const cutoff = cutoffMs(days);
   return Number(db.prepare(
     `SELECT COUNT(*) AS n
-     FROM memories m
-     WHERE m.status = 'active'
-       AND m.decay_status IN ('active', 'probation')
-       AND NOT EXISTS (
-         SELECT 1
-         FROM recent_injections ri, json_each(ri.mem_ids) je
-         WHERE CAST(je.value AS INTEGER) = m.id
-           AND ri.created_at > ?
-       )
-       AND NOT EXISTS (
-         SELECT 1
-         FROM memory_feedback f, json_each(f.injected_ids) je
-         WHERE CAST(je.value AS INTEGER) = m.id
-           AND f.recorded_at > ?
-       )`
+     ${NEVER_INJECTED_SQL}`
   ).get(cutoff, cutoff)?.n ?? 0);
 }
 
@@ -87,21 +86,7 @@ export function listNeverInjected(db, { days = 30, limit = 20 } = {}) {
   const cutoff = cutoffMs(days);
   return db.prepare(
     `SELECT m.id, m.type, m.scope, m.content, m.trust_score, m.created_at
-     FROM memories m
-     WHERE m.status = 'active'
-       AND m.decay_status IN ('active', 'probation')
-       AND NOT EXISTS (
-         SELECT 1
-         FROM recent_injections ri, json_each(ri.mem_ids) je
-         WHERE CAST(je.value AS INTEGER) = m.id
-           AND ri.created_at > ?
-       )
-       AND NOT EXISTS (
-         SELECT 1
-         FROM memory_feedback f, json_each(f.injected_ids) je
-         WHERE CAST(je.value AS INTEGER) = m.id
-           AND f.recorded_at > ?
-       )
+     ${NEVER_INJECTED_SQL}
      ORDER BY m.created_at ASC, m.id ASC
      LIMIT ?`
   ).all(cutoff, cutoff, limit);

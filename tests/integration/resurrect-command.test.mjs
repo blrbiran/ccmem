@@ -243,6 +243,7 @@ test('cli resurrect --quarantined restores quarantined memories', async () => {
   const memId = await seedQuarantinedMemory(db);
   db.close();
 
+  const startedAt = Date.now();
   const output = execFileSync(NODE, [CLI, 'resurrect', '--quarantined', '--limit', '1'], {
     cwd: REPO_ROOT,
     env,
@@ -252,7 +253,7 @@ test('cli resurrect --quarantined restores quarantined memories', async () => {
 
   const verifyDb = openDb();
   const row = verifyDb.prepare(
-    `SELECT decay_status, quarantined_at, trust_score
+    `SELECT decay_status, quarantined_at, trust_score, last_touched_at
      FROM memories
      WHERE id = ?`
   ).get(memId);
@@ -269,6 +270,7 @@ test('cli resurrect --quarantined restores quarantined memories', async () => {
   assert.match(output, /ccmem: resurrected 1, archived 0, skipped 0/);
   assert.equal(row.decay_status, 'active');
   assert.equal(row.quarantined_at, null);
+  assert.ok(row.last_touched_at >= startedAt, 'keeping it counts as a use');
   // #570: keeping a quarantined row restores its status only; trust is derived, not set by the person's verdict.
   assert.equal(row.trust_score, 0.12);
   assert.equal(JSON.parse(audit.details).user_action, 'keep');

@@ -115,6 +115,16 @@ test('the weekly stale check names what it flagged and why, and the run points a
   assert.equal(audits('lifecycle_flagged').length, 1);
 });
 
+test('a row edited while the model was judging it is not flagged on the old text', async () => {
+  const ids = Array.from({ length: 5 }, () => seed({ scope: 'global', project_key: null }));
+  // The global batch is read before the first await, so this edit lands between the read and the verdict.
+  const run = weekly(ids.slice(0, 2).map((id) => ({ id })));
+  assert.equal(audits('weekly_synthesis_run').length, 0);
+  db.prepare("UPDATE memories SET content = 'rewritten meanwhile' WHERE id = ?").run(ids[0]);
+  await run;
+  assert.deepEqual(states(ids.slice(0, 2)), ['active', 'candidate_expire']);
+});
+
 test('each daily bulk move is one audit that names its rows', async () => {
   const old = Date.now() - 61 * DAY;
   const waited = [seed({ decay_status: 'candidate_expire', updated_at: Date.now() - 31 * DAY }), seed({ decay_status: 'candidate_expire', updated_at: Date.now() - 31 * DAY })];

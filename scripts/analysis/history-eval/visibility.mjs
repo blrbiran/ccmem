@@ -73,7 +73,7 @@ export function deriveFacts({ rows, audits, deliveries, frozenAt, archiveWaitMs 
       const at = Math.max(Number(row.expires_at), expiryLiveAt);
       if (at <= frozenAt) age(id, at);
     }
-    if (row.decay_status === 'candidate_expire' && !isOpen(flagged, id)) age(id, Number(row.updated_at));
+    if (row.decay_status === 'candidate_expire') age(id, Number(row.updated_at));
     if (row.decay_status === 'archived' && !expiredAudit.has(id) && !quarantine.has(id) && !isOpen(flagged, id)) {
       archivedAt.set(id, { likely: Number(row.updated_at) - archiveWaitMs, latest: Number(row.updated_at) });
       approximate.add(id);

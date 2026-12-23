@@ -1,6 +1,6 @@
 # Session-scoped recall: deliver each memory once, in the conversation, by one score — design
 
-Status: draft for independent review. Author: Orca session `9204b9d7` (Claude Opus 5.6), 2026-12-24, on ccmem main
+Status: revised after independent review (24 findings; the answers are in §9). Author: Orca session `9204b9d7` (Claude Opus 5.6), 2026-12-24, on ccmem main
 `0bbb546`. Tester ledger: #701, #795, #796, #798 (and #795's dead half-life rule, done separately with #799).
 Human, 2026-12-24: 「都按你的建议走」「这一轮批准改写所有必要的判据」「允许必要的付费真跑」.
 
@@ -32,8 +32,9 @@ All numbers are from this machine's own data, read-only.
 
 - **I1 Delivery is by construction.** What the hook records as delivered is text it put into the conversation. No step
   depends on the model choosing to read something.
-- **I2 Once per context window.** A memory whose text is still in the conversation is not sent again. After the host
-  drops the conversation (compaction, `/clear`, a new session) it may be sent again.
+- **I2 Not repeated while it is recent.** A memory delivered in this conversation within the last 20 prompts is not sent
+  again. After the host drops the conversation (compaction, `/clear`, a new session) it may be sent again. When the hook
+  cannot know, it repeats rather than hides: every wrong "delivered" record heals within 20 prompts.
 - **I3 One score.** One function ranks memories for a prompt, with or without an embedding. No modes.
 - **I4 Bounded.** Session start adds at most 4,096 bytes of stable rules; a prompt adds at most `inject.max_per_prompt`
   rows in 8,192 bytes, below every host's limit (§8). Nothing unbounded is inlined.
@@ -46,7 +47,7 @@ All numbers are from this machine's own data, read-only.
 
 | Hook | `additionalContext` |
 |---|---|
-| SessionStart | the stable section (`buildStableSection`, unchanged selection and 4 KiB cap), then the backend-switch notice when one is waiting |
+| SessionStart | the stable section (`buildStableSection`, unchanged selection and 4 KiB cap), then the backend-switch notice when one is waiting; after a compaction, also the rows the latest prompt was given, so a run that compacts midway keeps them |
 | UserPromptSubmit | the rows selected for this prompt that this window has not had; `''` when there are none |
 
 One line introduces the rows: they are background from earlier sessions, may be out of date, and the prompt wins. Each row
@@ -59,7 +60,8 @@ readouts over them. `injection_cache.rendered_text` had one reader, the legacy p
 (1.4 MB of text rebuilt on each change on the real store). The tables and columns stay: dropping them would need an
 irreversible migration that buys nothing now. Daily maintenance keeps pruning the two tables by age until they are empty.
 Session start still deletes ccmem's own `context-*.md` files older than 24 hours in the session's directory, and the
-`.ccmem` directory once empty, so existing installations clean themselves up.
+`.ccmem` directory once empty, and each prompt deletes its own session's file, so a session still told to read it finds none.
+The notice moves to session start (on a kept window it is sent alone); it is no longer refreshed on every prompt.
 
 An old config that still names the removed keys loads as before; `admin diagnose --config` lists them as unknown.
 
@@ -67,23 +69,22 @@ An old config that still names the removed keys loads as before; `admin diagnose
 
 `recent_injections` already records what each hook delivered. It becomes the window's ledger; no schema change:
 
-- SessionStart always writes its row (`prompt_idx` 0), even when it delivers nothing. The table's
-  `UNIQUE(session_id, prompt_idx) ON CONFLICT REPLACE` gives the new row a new, larger `id`.
-- **The window is every row of the session whose `id` is at least that of the session's `session_start` row**; with no
-  such row (a store older than this change, or a host that never ran the start hook) every row of the session.
-- A start in a session that already has a start row keeps the window unless its `source` is `compact` or `clear`: the host
-  replays the conversation, hook text included (`resume`; pi's `/reload`; an omp or pi process reopening a session, which
-  report no reason or `startup`). It returns `''` and writes nothing.
+- A SessionStart that sends the stable section writes a row with the new source `window_start` (`prompt_idx` 0), even when
+  it delivers nothing. The table's `UNIQUE(session_id, prompt_idx) ON CONFLICT REPLACE` gives it a new, larger `id`.
+- **The window is the `window_start` row and the rows after it, of which the last 20 prompts count.** Without such a row
+  (a session older than this change, a start the hook could not record) nothing counts as delivered.
+- A start in a session that has a `window_start` row keeps the window unless its `source` is `compact` or `clear`: the host
+  replays the conversation, hook text included (`resume`; pi's `/reload`; an omp or pi process reopening a session).
 - Every other start opens a new window. A fork has a new session id: it repeats what its copied history holds once.
-
-A session that was open across the upgrade has rows recorded by the file delivery. They count as delivered until its next
-compaction; telling them apart would need a schema change for a one-time case.
+- Reading the window, choosing the rows and writing the record are one `BEGIN IMMEDIATE` transaction after the embedding
+  has returned, so two prompts of one session cannot take the same index.
+- A handler whose budget has expired records nothing: its answer was already given as empty. `runWithBudget` hands the
+  handler a `live()` test, checked inside that transaction.
+- `off` and `shadow` send and record nothing. A frozen store (pending migration) sends and cannot record, so it may repeat.
+  `eval.disable_scope_isolation` and a missing session id do the same.
 
 `recent_injections.max_per_session` (20) would silently forget the start of a long window; it is removed. The 14-day
 retention stays and bounds the table.
-
-The record is written before the hook answers. If the hook is killed in between, those rows count as delivered though they
-were not, until the next window. The opposite order would repeat rows; both are rare and neither loses data.
 
 ### 3.3 Hosts
 
@@ -94,9 +95,11 @@ add its text to that prompt.
 ### 3.4 Readers of the ledger
 
 - Extraction asks the model which delivered memories were used in the turns it reads. It offered only rows delivered
-  since the previous judgment; a row delivered once and used ten prompts later would never be offered. It now offers the
-  window's delivered rows, newest first, same cap.
-- The Stop hook's reference matcher looks at the last delivery only; it now looks at the window, for the same reason.
+  since the previous judgment; a row delivered once and used ten prompts later would never be offered. It now offers every
+  row delivered in the session up to the chunk's time, newest first, same cap of 50. It is not tied to the window: a chunk
+  is often read after the compaction that closed it.
+- The Stop hook's reference matcher looks at the last delivery only and marks the newest feedback row
+  whatever matched. It now looks at the window, marks the row that holds the matched memory, and matches `m12` as a word.
 - The L2.5 probe's `stale_injection` cohort is by definition "delivered earlier, still in context". Unchanged.
 
 ## 4. The score
@@ -104,29 +107,35 @@ add its text to that prompt.
 For a prompt with tokens `t` and a candidate pool `P`:
 
 ```
-lex(row)   = Σ idf(t) over tokens the row contains / Σ idf(t) over all tokens,   idf(t) = ln((|P|+1)/(df_P(t)+1))
-score(row) = cosine(row) + LEX·lex(row) − AGE·ln(1 + age in days)
+lex(row)   = Σ idf(t) over tokens the row contains / Σ idf(t) over all tokens,   idf(t) = ln((|P|+2)/(df_P(t)+1))
+score(row) = cosine(row) + 0.24·lex(row) − 0.014·ln(1 + days since created_at)
 ```
 
+`idf` is always positive. A prompt with no tokens selects nothing, as today.
+
 - Pool with an embedding: the 60 highest cosines among eligible rows (from the resident index, as today).
-- Pool without one (embedding off, failed, or circuit open): every eligible row holding at least one token, and
-  `score = lex − AGE·ln(1+age)`, kept when the row holds at least two of the prompt's tokens, or all of them. One read of the visible rows
-  and a substring count: 22 ms p50, 45 ms p95 over 12,378 rows (40 real prompts).
+- Pool without one (embedding off, failed, or circuit open): every eligible row holding at least one token, `cosine` 0, same
+  formula, kept when `lex` reaches a minimum share. One read of the visible rows and a substring count: 22 ms p50, 45 ms
+  p95 over 12,378 rows (40 real prompts).
 - `search`/`list --query` use the same function over the union of both pools with no minimum, so an identifier or an exact
   phrase that cosine ranks low is still found.
 
-`LEX = 0.28`, `AGE = 0.011` and the minimum score are calibrated for `ollama:bge-m3:1024` and stored per embedding
-signature as one record, replacing `min_cosine_by_signature`. A signature without a record ranks by the same formula and
-applies no minimum, as today.
+The minimum score 0.60 and `same_cosine` 0.88 belong to `ollama:bge-m3:1024` and are stored per embedding signature as
+`retrieval.calibration["<signature>"]`, replacing `min_cosine_by_signature`. A signature without a record uses the same
+weights and applies neither, as today. The replay passes the clock (`now`), so ages are those of the day of the prompt.
 
 Why these three terms: cross-validated by session on 3,307 labelled rows, cosine alone gives precision 0.520; with the word
-term and age 0.540; "was it ever used" and "what is its type" add nothing (AUC change ≤ 0.001) and are not included. Usage
+term and age 0.540 (these labels are the 2026-12-23 bundle's); "was it ever used" and "what is its type" add nothing (AUC change ≤ 0.001) and are not included. Usage
 could not be trusted anyway: until this change 73% of prompts never saw their rows. Trust is constant for 98% of rows and
 is not included.
 
 Selection: drop rows in the window; walk by score; stop at the minimum or at `max_per_prompt`; skip a row whose cosine to an
 already chosen or already delivered row is at least `same_cosine` (0.88 for bge-m3: 92% of such pairs were labelled the same
 fact; it finds 16% of them). This last rule is deliberately narrow: restatements are fixed at the source (#698), not here.
+
+The score object keeps `fused` and `semantic` and gains `lexical`; `fts` and `jaccard` go. Orca's list schema is strict, so
+Orca accepts the new shape first (its own change, released before this one is merged). `total` for a query is the number
+of rows scored, independent of the page.
 
 Pinned rows lose their absolute priority in retrieval. They lead the stable section, which every session gets.
 
@@ -140,28 +149,37 @@ applicable cue and replacement were worse than the default twice (2026-12-18). F
 
 ## 5. Validation
 
-**Retrieval (historical replay, paid labels).** Same frozen bundle and rubric as `history-eval`; 614 real prompts, the
-union of the shipped list and the new ranking down to 0.58, one new judgment per prompt. Merge when, on per-prompt means
-with a session-clustered bootstrap: useful is not worse than −0.10 (lower 95% bound) **or** wasted falls by at least 25%
-with useful not worse than −0.25; and precision rises. The minimum score is chosen on half of the sessions and confirmed on
-the other half. The implementation's replay must reproduce the evaluated lists.
+**Retrieval (historical replay, paid labels).** The frozen bundle and rubric of `history-eval`; 614 real prompts, the union
+of the shipped list and the new ranking's first ten, one new judgment each (10.39 USD). No window applies in the replay. The
+rule was written down before the labels were read: weights and minimum are fitted on half A of the sessions; on half B the
+95% session-clustered lower bound of useful − wasted must be above 0 and that of useful above −0.30. Taken once:
 
-**Delivery (live sessions, paid).** Real `claude` processes with the hooks of each tree, an isolated data root, and a small
-synthetic store: planted facts that exist nowhere else, plus distractors. One session asks for facts across ten turns, does
-unrelated work in between, compacts, then asks again. Success is an exact string in the answer, so no judge is needed. Arms:
-file-based main and this branch, at least five sessions each, alternated. Merge when: correct answers not fewer; after
-compaction not fewer; total cost not more than 10% higher; cache-read share not lower by more than two points.
+| half B, per prompt | shipped | new | difference [95%] |
+|---|---|---|---|
+| useful | 2.082 | 2.122 | +0.04 [−0.09, 0.21] |
+| wasted | 1.836 | 1.349 | −0.49 [−0.60, −0.38] |
+| useful − wasted | 0.247 | 0.773 | +0.53 [0.34, 0.76] |
+
+The labels are a model's; no person has checked them. The path without an embedding is judged separately against today's
+lexical path by the same rule, on at least 150 prompts. The finished code's replay must reproduce the evaluated lists.
+
+**Delivery (live sessions, paid).** Real `claude` processes, an isolated data root, a small synthetic store with planted
+facts and distractors, 17 turns with a compaction. Tasks have a plausible default answer and the memory has another, so an
+exact string in the answer decides. Three arms, five sessions each, fixed in advance: file-based main, main with
+`inline_bounded: true`, this branch. Merge when the branch's correct answers are not fewer than either arm's, in total and
+after compaction; total cost is at most 10% above file-based; cache-read share is at most two points lower. Hook latency on
+a copy of the real store: p50 and p95 not above main's.
 
 **Codex and omp**: one real session each showing the stable section and one retrieved row in the model's context.
-
-The §1 pre-check used main's own switch; the numbers that decide are taken again on the finished branch.
 
 ## 6. Risks
 
 - Noise now really reaches the model (today about 850 characters are selected per prompt, mostly unread). The minimum score and the window cut
   both the count and the waste; §5 measures it.
 - Text injected per prompt stays in history. It is appended after the cached prefix, so it does not invalidate the cache.
-- A host that compacts without telling the hook would leave rows marked as delivered. §8 lists each host's event.
+- Rewinding (Claude Code: 19 times in 30 days here; pi and omp `/tree`) removes delivered text under the same session id, and
+  an omp run started by another extension keeps its text only while the process lives. The rows heal within 20 prompts; the
+  stable section after a rewind to before the first prompt does not, until the next compaction.
 
 ## 7. Rollback
 
@@ -179,7 +197,7 @@ Codex, omp and pi was not run live.
 | After compaction | SessionStart `compact`, text placed after the summary | SessionStart `compact`, run before the next model request | extension event `session_compact` | `session_compact` |
 | `/clear` | SessionStart `clear`, new id | SessionStart `clear`, new id | `session_clear`, **same id** | none (`/new`: new id) |
 | Resume | `resume`, same id, hook text replayed | `resume`, same id | `session_start` or `session_switch`, same id | `session_start`, same id |
-| Per-prompt text on later turns | kept in the transcript | kept as a developer item | kept as a custom message | kept as a custom message |
+| Per-prompt text on later turns | kept in the transcript | kept as a developer item | kept as a custom message (typed prompts); in memory only for a run another extension started | kept as a custom message |
 | Limit | 10,000 characters; over it a path and a preview | about 2,500 tokens, estimated from bytes; over it a preview | none found | none found |
 
 So Claude Code and Codex need no adapter change. The omp and pi extensions today send the start text once per session id and
@@ -190,3 +208,13 @@ pi) is removed: the ledger answers it.
 
 The two installed loaders import the extension from `<data root>/current`, so an installation picks this up without
 `ccmem install`.
+
+## 9. Review
+
+Independent review 2026-12-24, 24 findings. Taken as proposed: 1, 4–8, 10–14, 16, 17, 19, 22, 24. Answered differently:
+2, 3, 23 (records that outlive the text) by the 20-prompt bound instead of one mechanism per host; 9 by the half-A/half-B
+rule in §5 (the labels were being collected, not read); 15 by changing Orca's schema instead of keeping two dead numbers; 18
+is accepted (kept-tail rows may repeat); 20 by moving the notice to session start; 21 (three separate steps) by two commits
+with separate evidence, merged together, because the file path is what makes both halves complicated.
+
+The paper (`ccmem_paper`) reproduces from ccmem `0bbb546`, the last commit with the arms `no-trust` and `touched`.

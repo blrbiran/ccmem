@@ -280,7 +280,7 @@ test('ccmem install omp prints the target and diff; uninstall undoes it', () => 
   assert.match(installed.stdout, new RegExp(`added the ccmem extension at ${dirs.target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
   assert.match(installed.stdout, /^\+ export default createCcmemExtension/m);
   // #686: the loader names <dataRoot>/current, created on first install as a link to this checkout (dev mode).
-  // mutation: pass REPO_ROOT instead of installRoot() in cli.mjs -> the bytes name the checkout, red
+  // mutation: pass REPO_ROOT instead of installRoot() in commands/install.mjs -> the bytes name the checkout, red
   assert.equal(readFileSync(dirs.target, 'utf8'), ompLoaderSource({ repoRoot: path.join(dirs.dataRoot, 'current'), execPath: NODE }));
   assert.equal(realpathSync(path.join(dirs.dataRoot, 'current')), realpathSync(ROOT));
 

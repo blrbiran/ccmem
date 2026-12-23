@@ -184,7 +184,7 @@ test('an agent that starts sessions but never runs the prompt hook is named (#57
   runHook('prompt-submit', 'pi', 'pi-cov-1', { prompt: 'how does the daemon restart' });
 
   const text = diagnose();
-  // mutation: drop the WARN loop in cli.mjs (or make no_prompt_coverage always false) -> no line, red
+  // mutation: drop the WARN loop in commands/diagnose.mjs (or make no_prompt_coverage always false) -> no line, red
   assert.match(text, /^WARN {5}: omp ran 2 session starts and 0 prompt hooks in the last 14 days -- none of its prompts got per-prompt memory retrieval/m);
   // mutation: drop the prompt_submit === 0 condition -> pi is named too, red
   assert.doesNotMatch(text, /^WARN {5}: pi ran/m, 'pi ran its prompt hook');

@@ -66,7 +66,7 @@ test('admin diagnose --injections prints "stable: N of M fit" per project scope 
   const result = spawnSync(process.execPath, ['--no-warnings', '--experimental-sqlite', CLI, 'admin', '--', 'diagnose', '--injections'],
     { cwd: dataRoot, env: { ...process.env, CCMEM_TEST_MODE: '1', CCMEM_DATA_ROOT: dataRoot }, encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
-  // mutation: drop the stable_fit block in cli.mjs -> no line, red
+  // mutation: drop the stable_fit block in commands/diagnose.mjs -> no line, red
   assert.match(result.stdout, /^ {4}project:github\.com\/example\/fit: stable: \d+ of 29 fit \(global \d+\/20, project \d+\/9\); 1 cached ids no longer injectable$/m);
   assert.doesNotMatch(result.stderr, /stable section trimmed/, 'the readout is quiet: it does not log as a write would');
 });

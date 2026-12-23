@@ -8,6 +8,19 @@ User data lives outside the plugin directory under `~/.claude/ccmem/` (or `CCMEM
 `ccmem admin recall-report` and `ccmem admin semantic status` were verified against a fresh temporary store.
 Other commands below are untested in this update.
 
+## Arguments, help and exit codes
+
+`ccmem --help` lists every command. `ccmem <command> --help` prints the options of one command, and
+`ccmem admin cron --help` lists a group. Help never writes anything.
+
+- An unknown, repeated, surplus or missing argument exits 64. stderr names it and prints the usage line; no store is opened.
+- Everything after `--` is text: `ccmem save -- --help` saves "--help".
+- With `--json`, a refusal or failure is one JSON object on stdout, `{"status", "error"}` with `id` or more fields where they
+  help; the message is on stderr too. A command without a JSON form refuses `--json`.
+- Other exits: 2 for a memory or audit row that is not available here, 77 for an approval that needs a terminal, 78 for a
+  memory that must not become global, 1 for any other failure.
+- `ccmem export --current-for-run` and `ccmem eval` answer a bad call with exit 2.
+
 ## Basic usage
 
 ### Save a memory
@@ -61,16 +74,14 @@ ccmem admin diagnose
 `ccmem admin diagnose --feedback --json` and `ccmem admin diagnose --cost --json` return one JSON object computed from
 the same result as their text reports. Populated results have `status: "available"` (`available: true`); missing files or
 windows report `status: "no_data"` (`available: false`, `no_data: true`) with a `reason` instead of a table of zeros.
-Invalid `--days` values and unknown options exit 64 before touching files or a store; errors under `--json` are emitted
-as a JSON error object on stdout without prose.
+Errors under `--json` are a JSON object too; see [Arguments, help and exit codes](#arguments-help-and-exit-codes).
 
 ### Promote or review memories
 
 ```bash
 ccmem promote 12
 ccmem promote 12 --global
-ccmem resurrect
-ccmem resurrect --quarantined
+ccmem resurrect --quarantined   # a mode is required
 ccmem revert 42                 # undo a current weekly synthesis merge
 ```
 

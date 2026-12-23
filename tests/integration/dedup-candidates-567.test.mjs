@@ -104,7 +104,7 @@ test('ccmem save stores a near-duplicate, names it on stderr and exits 0 (#567)'
   const firstId = Number(/#(\d+)/.exec(first.stdout)[1]);
   const second = cli('save', 'Always run the linter before pushing any branch');
   assert.equal(second.status, 0, second.stderr);
-  // mutation: drop the near-duplicate stderr line in cli.mjs -> red
+  // mutation: drop the near-duplicate stderr line in commands/save.mjs -> red
   assert.match(second.stderr, new RegExp(`^ccmem: near-duplicate of m${firstId} \\(jaccard 0\\.\\d\\d\\)$`, 'm'));
   const check = openDb();
   try {

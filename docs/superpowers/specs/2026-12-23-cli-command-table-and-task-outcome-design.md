@@ -214,3 +214,20 @@ Each names the sentence it corrects; the rest of Part B and R9 to R20 was built 
   in 5 runs on a loaded machine; the whole `openDb({ migrate: true })`, backup included, 4.8 s once. The 24-hour counts were the
   same before and after (failed 12, skipped 20, reclaimed 2, chunk_retry 8, observation_gap 2). The rollback SQL took 89 ms on that
   copy, and the base release's `daemon status` answered on it both at 27 and after the rollback.
+
+# Corrections from the implementation of Part A (2026-12-23, session `df795fb6`, base `bb729f8`, rebased onto `651c06b`)
+
+- **C-A1 one table file (replaces A3's first sentence).** All entries are in `scripts/lib/cli/registry.mjs`, and `run` is
+  `[module, export]`, imported when that command runs. Entries exported from `commands/*.mjs` would load every command's
+  implementation at each start.
+- **C-A2 `run(intent, { openStore, verb, invokedRoot })`.** The command opens the store itself, in the mode its entry declares, so one that
+  refuses early creates nothing. It returns the exit code.
+- **C-A3 `choices`, `parse` and `required`** are declared on options and positionals. `check` holds only rules across arguments.
+  This is what R7 left to `run` or `check`; help and validation then read the same words.
+- **C-A4 `when`.** `export --current-for-run` is a second entry for the path `export`, chosen by its flags, because its options, exits
+  and store use share nothing with `export`.
+- **C-A5 `diagnose --migrations` is `existing-read`**, not `none` (R1): it reads an existing store and never creates one.
+- **C-A6 `orca-correction upsert|withdraw` and `orca-outcome upsert` accept `--json`.** Their success answer is always JSON; the flag
+  adds the JSON form of a refusal.
+- **C-A7 `admin cron list`**: `--history` and `--task` go together, and `--issues` goes with neither. One of them alone was ignored.
+- **C-A8 `ccmem admin llm use <unknown>` stays exit 1**: the backend names are the command's own check, not the table's.

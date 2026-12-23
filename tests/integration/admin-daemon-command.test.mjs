@@ -1938,7 +1938,7 @@ test('#625 install keeps a gone claude command and says so when the discovered o
 // CLI's try (which has only a finally) let Node print a stack trace. A mistyped verb is an input error: usage, exit 64.
 test('#525 an unknown admin daemon verb prints the usage and exits 64, not a stack trace', () => {
   const result = spawnSync(NODE, [CLI, 'admin', 'daemon', 'bogus'], { cwd: ROOT, env, encoding: 'utf8' });
-  // mutation: drop the verb check in cli.mjs -> exit 1 with "at cmdAdminDaemon" in stderr, red
+  // mutation: drop answerGroup in cli.mjs -> a stack instead of the usage line, red
   assert.equal(result.status, 64, result.stderr);
   assert.match(result.stderr, /ccmem: unknown admin daemon verb: bogus/);
   assert.match(result.stderr, /usage: ccmem admin daemon <status\|start\|stop\|restart\|install\|uninstall\|rotate-log>/);

@@ -218,7 +218,7 @@ test('admin daemon start and restart are not refused by the pending migration th
   // the stop would find no daemon to signal. Every full run used to leave one behind.
   try {
     const start = f.cli('admin', 'daemon', 'start');
-    // mutation: leave start/restart out of forDaemonStop in cli.mjs -> "schema migration required", red
+    // mutation: give start or restart `store: write` in the command table -> "schema migration required", red
     assert.doesNotMatch(`${start.stdout}${start.stderr}`, /schema migration required/);
     assert.equal(start.status, 0, start.stdout + start.stderr);
     // The daemon it started applied the migration before it reported alive.

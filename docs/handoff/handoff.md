@@ -511,7 +511,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 | `:621` install falls back（`waitForDaemonLock` 3s） | 修后 432 次等待零超时，但三条锁修复同期落地、**归因未分离**；不算已解决 |
 | `daemon-loop.test.mjs` 一次整文件红（2026-08-09，5333ms） | n=1，之后 0/48，**不可判定**，别当已知抖动 |
 | `daemon status`／`restart` 负载敏感假阴性 | 未修、未开单 |
-| 测试留下 daemon（2026-12-23） | 每跑一次全量，会留下一个从**被测工作树**启动的 `scripts/daemon/main.mjs`（ppid 1）；源头未查。认它的办法：`ps` 里路径指向工作树、不是 `current`。停之前核对路径，别停到真 daemon |
+| 测试留下 daemon | ✅ 已修（2026-12-23，主题行 `test(daemon): stop the restarted daemon before the fixture removes its store`）：`node:test` 的 `t.after` 按**登记顺序**执行，夹具先删了库，后面的 `daemon stop` 找不到 daemon。要停进程的测试自己在 `finally` 里停，并断言进程已退出 |
 | `$TMPDIR` 存量 | 回归已修（`fix(test): point TMPDIR under the suite's data root`，在 main：每跑 16 → 0，且以后漏的测试也落在被删的 data root 里）。**存量待人删**：人同意「只删 `ccmem-*`、`tmp.*` 不动」，命令 `find "$TMPDIR" -maxdepth 1 -name 'ccmem-*' -mmin +60 -exec rm -rf {} +`（2026-10-18 现数 577）。旧记录：套件看不见这类泄漏（变异实测：漏回 12，10 条测试照绿）。 |
 | `stop-daemon-flow.test.mjs` 的 `Promise.race` | 1000ms 硬上限框真实子进程工作 + 50ms 任务超时，负载敏感；登记"没动"，无修复证据 |
 | 扫描器盲区 | 根钩子普查的扫描器只认行首 `test(`；循环／缩进里注册的测试它看不见（43 文件里没遇到 ≠ 不可能） |
@@ -573,7 +573,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-23，Orca 会话 `e9fcad69`：本仓只改了后台摘要的失败记账（见 §1.最新）；export 接口、schema、hook 都没动。Orca 侧的改动、等人的事与推送情况看 Orca handoff §3.最新／§八首条。
+- 2026-12-23，Orca 会话 `e9fcad69`：本仓改了后台摘要的失败记账（见 §1.最新）和一处测试残留 daemon（见 §4）；export 接口、schema、hook 都没动。Orca 侧的改动、等人的事与推送情况看 Orca handoff §3.最新／§八首条。
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 

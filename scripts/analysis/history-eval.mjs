@@ -10,7 +10,9 @@
  *   selfcheck --name <b>                    were delivered rows visible; does `full` find what production injected
  *   field     --name <b>                    what the deployment itself recorded: flow, use by age, cost, latency
  *   judge     --name <b> --max-cost-usd <n> [--model sonnet] [--limit <cases>] [--out judge.jsonl]
- *   report    --name <b> [--judge judge.jsonl] [--compare other.jsonl]    aggregates only: no text, ids or project names
+ *   sheet     --name <b> [--n 100]          human-sheet.html: an offline page for a person to label pairs blind
+ *   report    --name <b> [--judge judge.jsonl] [--compare other.jsonl] [--human human.jsonl]
+ *                                           aggregates only: no text, ids or project names
  */
 import { spawn } from 'node:child_process';
 import { constants, copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -26,6 +28,7 @@ import { fieldReport } from './history-eval/field.mjs';
 import { judgeSets, readJudgments, RUBRIC_SHA256 } from './history-eval/judge.mjs';
 import { ARMS, readFacts, replayArm } from './history-eval/replay.mjs';
 import { clusterBootstrap, holm, MARGIN, scoreList, STAGE_ARMS, verdict } from './history-eval/score.mjs';
+import { samplePairs, sheetHtml } from './history-eval/sheet.mjs';
 import { intervalsFor, visibleAt } from './history-eval/visibility.mjs';
 
 const [command, ...argv] = process.argv.slice(2);
@@ -33,7 +36,7 @@ const opt = (name, fallback) => (argv.includes(`--${name}`) ? argv[argv.indexOf(
 const DAY = 86_400_000;
 const SEEDS = [20261202, 20261203];
 const name = opt('name');
-if (!name || !/^[A-Za-z0-9._-]+$/.test(name)) throw new Error('usage: history-eval.mjs <freeze|build|replay|selfcheck|field|judge|report> --name <bundle>');
+if (!name || !/^[A-Za-z0-9._-]+$/.test(name)) throw new Error('usage: history-eval.mjs <freeze|build|replay|selfcheck|field|judge|sheet|report> --name <bundle>');
 const dir = path.join(getEvalDir(), name);
 const file = (entry) => path.join(dir, entry);
 const readJsonl = (entry) => readFileSync(file(entry), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
@@ -190,9 +193,8 @@ function field() {
 
 const sampled = () => shuffled(readJsonl('cases.jsonl').sort((a, b) => a.id.localeCompare(b.id)), SEEDS[0]).slice(0, Number(opt('limit', Infinity)));
 
-async function judge() {
-  const maxCostUsd = Number(opt('max-cost-usd'));
-  if (!(maxCostUsd > 0)) throw new Error('judge needs --max-cost-usd <n>');
+/** Per sampled prompt, every row any arm delivered, as the judge (or a person) sees it. */
+function candidateSets() {
   const arms = loadArms();
   const db = new DatabaseSync(file('source.db'), { readOnly: true });
   const rowOf = db.prepare(`SELECT m.content, m.scope, m.project_key, COALESCE(r.created_at, m.created_at) AS recorded
@@ -205,8 +207,21 @@ async function judge() {
     })
   })).filter((item) => item.rows.length);
   db.close();
+  return work;
+}
+
+async function judge() {
+  const maxCostUsd = Number(opt('max-cost-usd'));
+  if (!(maxCostUsd > 0)) throw new Error('judge needs --max-cost-usd <n>');
+  const work = candidateSets();
   const { needed, ...stats } = await judgeSets({ work, seeds: SEEDS, file: file(opt('out', 'judge.jsonl')), model: opt('model', 'sonnet'), maxCostUsd });
   out({ needed, meanSetSize: round(work.reduce((sum, item) => sum + item.rows.length, 0) / work.length, 1), ...stats, costUsd: round(stats.costUsd, 2) });
+}
+
+function sheet() {
+  const pairs = samplePairs(candidateSets(), { n: Number(opt('n', 100)), seed: SEEDS[1] });
+  writePrivate(file('human-sheet.html'), sheetHtml(pairs));
+  out({ pairs: pairs.length, page: file('human-sheet.html'), next: `put the exported human.jsonl in the bundle, then: report --human human.jsonl` });
 }
 
 const labelsBy = (entry) => {
@@ -268,16 +283,18 @@ function report() {
   }
   const seedPairs = cases.filter((row) => !nothing(row.id)).map((row) => SEEDS.map((seed) => labels.get(`${row.id}|${seed}`).labels));
   const other = opt('compare') ? labelsBy(opt('compare')) : null;
+  const human = opt('human') ? readJsonl(opt('human')) : [];
   const spent = readJudgments(file(opt('judge', 'judge.jsonl')));
   out({
     window: [Math.min(...all.map((row) => row.askedAt)), manifest.frozenAt].map((ts) => new Date(ts).toISOString().slice(0, 10)), k: manifest.k, margin: MARGIN, counts: manifest.counts,
     judged: { prompts: cases.length, sessions: new Set(cases.map((row) => row.sessionId)).size, nothingDelivered: cases.filter((row) => nothing(row.id)).length, beforeExpiryShipped: cases.filter((row) => row.askedAt < manifest.expiryLiveAt).length,
-      models: [...new Set(spent.map((row) => row.model).filter(Boolean))], costUsd: round(spent.reduce((sum, row) => sum + (row.costUsd ?? 0), 0), 2), rubricSha256: RUBRIC_SHA256, humanReviewed: 0 },
-    agreement: { betweenSeeds: agreement(seedPairs), ...(other ? { betweenModels: agreement([...other].filter(([key]) => labels.has(key)).map(([key, row]) => [labels.get(key).labels, row.labels])) } : {}) },
+      models: [...new Set(spent.map((row) => row.model).filter(Boolean))], costUsd: round(spent.reduce((sum, row) => sum + (row.costUsd ?? 0), 0), 2), rubricSha256: RUBRIC_SHA256, humanReviewed: human.length },
+    agreement: { betweenSeeds: agreement(seedPairs), ...(other ? { betweenModels: agreement([...other].filter(([key]) => labels.has(key)).map(([key, row]) => [labels.get(key).labels, row.labels])) } : {}),
+      ...(human.length ? { withPerson: agreement(SEEDS.flatMap((seed) => human.filter((row) => labels.has(`${row.caseId}|${seed}`)).map((row) => [labels.get(`${row.caseId}|${seed}`).labels, { [row.memoryId]: row }]))) } : {}) },
     lastTouchedSensitivity: changed.touched.changed, arms: results
   });
 }
 
-const commands = { freeze, build, arm, replay, selfcheck, field, judge, report };
+const commands = { freeze, build, arm, replay, selfcheck, field, judge, sheet, report };
 if (!commands[command]) throw new Error(`unknown command ${command}`);
 await commands[command]();

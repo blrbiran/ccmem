@@ -64,11 +64,20 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-> **Orca 联动（2026-12-23，保留 `c943e3f0` 的证据；Orca 会话 `36606d77`）**：ccmem CLI 意图边界（#774/#776/#778/#779/#780/#770/#775）、#701 stable-only 动态文件 cue、#767 任务失败分类已合入本仓本地 `main`。集中在 `scripts/lib/cli-intent.mjs`、各命令先校验再开库/写盘、#701 SessionStart 在 stable-only 时补一次读取提示、#767 以共享分类/SQL 谓词区分 reclaimed/recovered 与真实失败并兼容 pre-021 旧库；未改真实 hook/daemon/真库。#697 显式合成回放、Hook 默认排序、真实质量基线、correction 写回未动。合后最终 `npm test`：2,125 测／2,123 过／2 跳（既有）、0 失败；与 Orca/SyncSkill 的联动变更见 Orca handoff §3.最新。
+> **Orca 联动**：只走 CLI。Orca 用到的调用是 `list/show --json`、`export --json --current-for-run [--query-stdin]`、`orca-outcome upsert`、`orca-correction upsert|withdraw`，并用 `--help` 里有没有 `orca-outcome` 判断能不能回写。#697 显式合成回放、Hook 默认排序、真实质量基线、correction 写回未动。
 >
 > **#761 周综合仍待真验**（2026-12-21，会话 `cccf6387`）：`fix(synthesis): keep weekly verdict writes within a cluster (#761)`。周综合不是已退役的周矛盾审计。严格旧库只让 `consolidated` 存 `parent_ids`；`rule`／降级输出在审计保留来源并据此判断 `origin_agent`。模型、改写和 embedding 在事务外；单簇去重、写入、成功审计和受影响的注入缓存同事务提交，失败的簇不留下半写，周汇总记部分失败且不结清失败租约。原 schema、生产库和已提交历史不改；精确同租约重放仍缺有界簇清单／回执。低并发触发入口 126/126、串行全门 2,022/2,022、合后周综合夹具 11/11；前两次并发门的 hook／failover 时序失败不计通过。未运行真实周任务、未主动重启 daemon；先读回下一次真实周任务。#686 仍待测试者安装读回和 Codex `/hooks`；#698/#742/#743 等 12-26 后 S1，#743 判据 9 已由 #754 交付。
 
-### 1.最新 2026-12-23（Orca 会话 `e9fcad69`）—— 没拿到回答的调用不再算到内容头上
+### 1.最新 2026-12-23 夜（Orca 会话 `df795fb6`）—— 任务结果落成一列（迁移 027）；所有命令走一张表；`stats` 从两分钟降到不到一秒
+
+- ⚠️ **合入 main 就等于上线**：开发机 `current` 指本仓主检出，CLI 与 hook 立刻用新代码，daemon 会自己重启并跑待迁移。带迁移或改 CLI 契约的改动，先在库的副本上验完再合。027 就是这样在 22:34 被 daemon 自动应用的（备份 `global.db.bak.1798036479361`；核对：完整性 ok、记忆条数前后一致）。
+- **`tasks.outcome`**（设计 `docs/superpowers/specs/2026-12-23-cli-command-table-and-task-outcome-design.md` Part B）：任务怎么结束由结算它的那个进程写一次（`scripts/lib/task-outcome.mjs`），健康、cron、日汇总都读这一列，不再从 `error_excerpt` 的文字猜；`task-failure-classification.mjs` 已删。后端没回答且已排好重试的记 `backend_retry`，不计失败（#782，daemon status 有 `backend_retry_24h`）；重试与结算在同一事务。旧行按旧规则回填，与旧分类器在真库副本 19,326 行上 0 差异。**回滚步骤写在 `027_task_outcome.sql` 文件头**，不要用迁移前的备份整库还原（会丢之后存的记忆）。
+- **命令表**（同一 spec Part A，更正 C-A1–C-A8）：`scripts/lib/cli/registry.mjs` 一张表写明每条命令收什么、帮助怎么说、怎么开库、跑哪个函数；`scripts/cli.mjs` 只剩分发。加命令只加一项，`cli-registry-walk.test.mjs` 会自动用坏参数和 `--help` 走一遍。用户可见：未知、重复、多余、缺少的参数一律 exit 64 且不开库；`show --json` 找不到时 exit 2（以前 exit 0 加 `memory: null`）；`--json` 下的拒绝也在 stdout 给 `{status,error}`。Orca 依赖的调用形状由 `cli-contracts.test.mjs` 钉住，改之前先看它。
+- **`stats`**：`countNeverInjected` 原来对每条记忆重新解析全部注入记录；改为先算一次「注入过的 id 集合」。真库只读实测该查询 60 秒以上没跑完 → 128–190 ms（3 次，机器负载高）。
+- **#783**：`retrieval-check` 的坏 `--corpus`、`--k` 具名拒绝，且先于开库。
+- **验证**：最终树 `npm test` 2,365 测／2,363 过／2 跳、exit 0。Orca 的记忆适配器、`export --current-for-run`、`orca-outcome`、`orca-correction` 对新旧 CLI 逐项比对一致。没验：真 launchd 安装；`backend_retry` 还没在生产中出现过。
+
+### 1.上一轮 2026-12-23（Orca 会话 `e9fcad69`）—— 没拿到回答的调用不再算到内容头上
 
 - **问题**：后台摘要的 `claude -p` 超时后，这段对话的失败次数照样加一，加满就被放弃；而现场的超时来自后端变慢，不是内容有问题。
 - **规则**（设计 `docs/superpowers/specs/2026-12-18-transcript-cursor-design.md` Rev 8；主题行 `fix(summarize): a call that gave no answer no longer costs its chunk`）：没有任何回答的调用由 `claude-p.mjs` 标 `callFailed`；只有当后端在该任务入队之后答过别的调用时，才把这次失败算给这段内容。后端整体不通时只等，不扣次数。

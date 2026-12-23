@@ -110,3 +110,24 @@ test('the latest bound keeps an approximated exit visible until the row was arch
   assert.equal(seen(f, 1, 60), false);
   assert.deepEqual([60, 81].map((day) => visibleAt(latest, 1, day * DAY)), [true, false]);
 });
+
+test('a recorded flag is the exit, to the moment; nothing is approximated', () => {
+  const flag = audit('lifecycle_flagged', 45 * DAY, [1, 2]);
+  const f = facts(
+    [row(1, { decay_status: 'archived', updated_at: 90 * DAY }), row(2, { decay_status: 'candidate_expire', updated_at: 70 * DAY })],
+    [flag]
+  );
+  for (const id of [1, 2]) assert.deepEqual([44, 45, 95].map((day) => seen(f, id, day)), [true, false, false]);
+  assert.equal(seen(f, 1, 95, { aging: false }), true, 'the flag is part of the aging stage');
+  assert.deepEqual([...f.approximate], []);
+  const expired = facts([row(1, { decay_status: 'archived', expires_at: 80 * DAY })],
+    [flag, audit('memory_expired', 80 * DAY, [1], { previous_decay_status: 'candidate_expire' })]);
+  assert.equal(seen(expired, 1, 50), false);
+  assert.deepEqual([...expired.staleBeforeExpiry], [], 'its time was recorded, not lost');
+});
+
+test('a reverted flag is a gap; reverting only the archive step brings nothing back', () => {
+  const undo = (ts, to) => audit('lifecycle_reverted', ts, [1], { lifecycle: { from: {}, to } });
+  const f = facts([row(1)], [audit('lifecycle_flagged', 40 * DAY, [1]), undo(50 * DAY, 'candidate_expire'), undo(60 * DAY, 'active')]);
+  assert.deepEqual([39, 45, 55, 61].map((day) => seen(f, 1, day)), [true, false, false, true]);
+});

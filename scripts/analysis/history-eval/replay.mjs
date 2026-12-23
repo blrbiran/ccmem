@@ -28,7 +28,7 @@ export const ARMS = Object.freeze({
 });
 
 const AUDIT_ACTIONS = ['synthesis_dedup_merged', 'memory_expired', 'security_quarantine_in', 'revalidation_quarantine_in',
-  'security_quarantine_released', 'trust_floor_archive_reverted'];
+  'security_quarantine_released', 'trust_floor_archive_reverted', 'lifecycle_flagged', 'lifecycle_reverted'];
 
 /** The lifecycle facts of a frozen store. Reads ids, states and times only, never content. */
 export function readFacts(db, { frozenAt, archiveWaitMs }) {

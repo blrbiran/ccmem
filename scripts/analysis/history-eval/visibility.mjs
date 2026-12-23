@@ -10,6 +10,11 @@ const parse = (text, fallback) => {
   try { return JSON.parse(text) ?? fallback; } catch { return fallback; }
 };
 
+// Hidden spans per memory: at most one is open (to === Infinity) at a time.
+const isOpen = (spans, id) => spans.get(id)?.at(-1)?.to === Infinity;
+const open = (spans, id, ts) => { if (!isOpen(spans, id)) spans.set(id, [...(spans.get(id) ?? []), { from: ts, to: Infinity }]); };
+const close = (spans, id, ts) => { if (isOpen(spans, id)) spans.get(id).at(-1).to = ts; };
+
 export function deriveFacts({ rows, audits, deliveries, frozenAt, archiveWaitMs }) {
   const byId = new Map(rows.map((row) => [Number(row.id), row]));
   const supersededAt = new Map(); // id -> { ts, product, versioned }
@@ -18,6 +23,7 @@ export function deriveFacts({ rows, audits, deliveries, frozenAt, archiveWaitMs 
   // Judged stale before they expired: expiry overwrote the earlier time, so they stay visible until their date.
   const staleBeforeExpiry = new Set();
   const quarantine = new Map(); // id -> [{ from, to }]
+  const flagged = new Map(); // id -> [{ from, to }], the recorded verdicts of the automatic lifecycle batches
   const reverted = new Map();
   let expiryLiveAt = Infinity;
 
@@ -32,15 +38,16 @@ export function deriveFacts({ rows, audits, deliveries, frozenAt, archiveWaitMs 
     } else if (audit.action === 'memory_expired') {
       expiryLiveAt = Math.min(expiryLiveAt, audit.ts);
       const stale = parse(audit.details, {}).previous_decay_status === 'candidate_expire';
-      for (const id of ids) { expiredAudit.add(id); if (stale) staleBeforeExpiry.add(id); }
+      for (const id of ids) { expiredAudit.add(id); if (stale && !isOpen(flagged, id)) staleBeforeExpiry.add(id); }
     } else if (QUARANTINE_IN.has(audit.action)) {
-      for (const id of ids) {
-        const spans = quarantine.get(id) ?? [];
-        if (!spans.some((span) => span.to === Infinity)) spans.push({ from: audit.ts, to: Infinity });
-        quarantine.set(id, spans);
-      }
+      for (const id of ids) open(quarantine, id, audit.ts);
     } else if (audit.action === 'security_quarantine_released') {
-      for (const id of ids) for (const span of quarantine.get(id) ?? []) if (span.to === Infinity) span.to = audit.ts;
+      for (const id of ids) close(quarantine, id, audit.ts);
+    } else if (audit.action === 'lifecycle_flagged') {
+      for (const id of ids) open(flagged, id, audit.ts);
+    } else if (audit.action === 'lifecycle_reverted') {
+      // Undoing only the archive step leaves the row flagged, so still hidden.
+      if (parse(audit.details, {}).lifecycle?.to === 'active') for (const id of ids) close(flagged, id, audit.ts);
     } else if (audit.action === 'trust_floor_archive_reverted') {
       for (const id of ids) reverted.set(id, audit.ts);
     }
@@ -66,8 +73,8 @@ export function deriveFacts({ rows, audits, deliveries, frozenAt, archiveWaitMs 
       const at = Math.max(Number(row.expires_at), expiryLiveAt);
       if (at <= frozenAt) age(id, at);
     }
-    if (row.decay_status === 'candidate_expire') age(id, Number(row.updated_at));
-    if (row.decay_status === 'archived' && !expiredAudit.has(id) && !quarantine.has(id)) {
+    if (row.decay_status === 'candidate_expire' && !isOpen(flagged, id)) age(id, Number(row.updated_at));
+    if (row.decay_status === 'archived' && !expiredAudit.has(id) && !quarantine.has(id) && !isOpen(flagged, id)) {
       archivedAt.set(id, { likely: Number(row.updated_at) - archiveWaitMs, latest: Number(row.updated_at) });
       approximate.add(id);
     }
@@ -82,7 +89,7 @@ export function deriveFacts({ rows, audits, deliveries, frozenAt, archiveWaitMs 
     if (leaves.every(isAbstract)) abstract.add(id);
     else if (products.has(id) && leaves.some(isAbstract)) mixedProducts += 1;
   }
-  return { byId, supersededAt, products, quarantine, gaps, agedAt, archivedAt, abstract, approximate, staleBeforeExpiry, mixedProducts, leavesOf, expiryLiveAt };
+  return { byId, supersededAt, products, quarantine, flagged, gaps, agedAt, archivedAt, abstract, approximate, staleBeforeExpiry, mixedProducts, leavesOf, expiryLiveAt };
 }
 
 /**
@@ -100,7 +107,7 @@ export function intervalsFor(facts, { merge = true, abstract = true, aging = tru
     if (aging && facts.agedAt.has(id)) end = Math.min(end, facts.agedAt.get(id));
     if (aging && facts.archivedAt.has(id)) end = Math.min(end, facts.archivedAt.get(id)[latest ? 'latest' : 'likely']);
     let spans = [{ from: Number(row.created_at), to: end }];
-    for (const gap of [...(facts.quarantine.get(id) ?? []), ...(facts.gaps.has(id) && !latest ? [facts.gaps.get(id)] : [])]) {
+    for (const gap of [...(facts.quarantine.get(id) ?? []), ...(aging ? facts.flagged.get(id) ?? [] : []), ...(facts.gaps.has(id) && !latest ? [facts.gaps.get(id)] : [])]) {
       spans = spans.flatMap((span) => [{ from: span.from, to: Math.min(span.to, gap.from) }, { from: Math.max(span.from, gap.to), to: span.to }]);
     }
     spans = spans.filter((span) => span.from < span.to);

@@ -35,7 +35,8 @@ function killIfAlive(pid, signal = 'SIGKILL') {
   try {
     process.kill(pid, signal);
   } catch (error) {
-    if (error?.code !== 'ESRCH') {
+    // macOS answers EPERM, not ESRCH, for a process group whose only process has exited but is not reaped yet.
+    if (error?.code !== 'ESRCH' && !(error?.code === 'EPERM' && pid < 0)) {
       throw error;
     }
   }

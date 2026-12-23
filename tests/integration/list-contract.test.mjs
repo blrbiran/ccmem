@@ -16,7 +16,6 @@ delete process.env.CCMEM_CONFIG_PATH;
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { insertMemory } = await import('../../scripts/lib/cmd/save.mjs');
-const { cmdList } = await import('../../scripts/lib/cmd/list.mjs');
 const { resolveProjectKey } = await import('../../scripts/lib/project-key.mjs');
 
 test.before(async () => {
@@ -73,7 +72,8 @@ test('ordinary text and JSON page one order and preserve their row contracts', (
   const args = ['--scope', 'all', '--limit', '1', '--offset', '2'];
   const text = cli('list', ...args);
   assert.match(text, /^\[m1\].*origin_agent=codex$/m);
-  assert.equal(text.trim().split('\n').length, 1);
+  assert.equal(text.trim().split('\n').length, 2, 'one row and the count');
+  assert.match(text, /^ccmem: 3-3 of 3$/m);
   const payload = jsonList(...args);
   assert.deepEqual(Object.keys(payload).sort(), ['memories', 'project_key', 'query', 'scope', 'total', 'version']);
   assert.equal(payload.version, 1);
@@ -96,6 +96,8 @@ test('list query pages matching current-project and global hits in the same orde
 });
 
 test('diagnostic lists retain their cross-project queries', () => {
+  assert.match(cli('list', '--quarantined'), /\nccmem: 1-1 of 1\n$/);
+  assert.match(cli('list', '--never-injected', '--limit', '2'), /\nccmem: 1-2 of 3\n$/);
   assert.deepEqual(textIds('--quarantined'), [4]);
   assert.deepEqual(textIds('--never-injected'), [1, 2, 3]);
 });
@@ -108,16 +110,4 @@ test('legacy export without scope returns all rows, and Orca fallback scopes rem
   const global = JSON.parse(cli('export', '--json', '--scope', 'global')).memories;
   assert.deepEqual(project.map(({ id, scope, project_key }) => [id, scope, project_key]), [[2, 'project', projectKey]]);
   assert.deepEqual(global.map(({ id, scope, project_key }) => [id, scope, project_key]), [[1, 'global', null]]);
-});
-
-
-test('cmdList rejects an incompatible query scope before Tier 1.5 maintenance', async () => {
-  const db = openDb();
-  try {
-    db.exec('DELETE FROM task_runs');
-    await assert.rejects(() => cmdList(db, { cwd: dataRoot, query: 'scope', scope: 'global' }), /--scope project/);
-    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM task_runs WHERE type = 'tier1_5_maintenance'").get().n, 0);
-  } finally {
-    db.close();
-  }
 });

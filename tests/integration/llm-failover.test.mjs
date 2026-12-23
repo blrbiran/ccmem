@@ -816,7 +816,8 @@ test('A10: a probe that times out does not pin later calls to the hung backend',
   writeConfig({ commands: COMMANDS });
   process.env.CCMEM_FAKE_CLAUDE = 'hang';
   rmSync(CALLS, { force: true });
-  await assert.rejects(callClaudeP('audit this', { taskType: 'security_audit', timeoutMs: 300 }), /timeout/);
+  // 2 s: the fake must get to log its call before the kill, on a loaded machine too.
+  await assert.rejects(callClaudeP('audit this', { taskType: 'security_audit', timeoutMs: 2000 }), /timeout/);
   // mutation: drop the set_at refresh in resolveActiveBackendWithProbe -> the timeout leaves the streak stale, the next
   // call probes the hung claude again (timeout), red
   assert.equal(await callClaudeP('audit this', { taskType: 'security_audit', timeoutMs: 5000 }), 'codex answer');

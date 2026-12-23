@@ -9,7 +9,6 @@ process.env.CCMEM_DATA_ROOT = mkdtempSync(path.join(tmpdir(), 'ccmem-cmds-'));
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { cmdSave } = await import('../../scripts/lib/cmd/save.mjs');
-const { cmdList } = await import('../../scripts/lib/cmd/list.mjs');
 const { cmdPin } = await import('../../scripts/lib/cmd/pin.mjs');
 const { cmdForget } = await import('../../scripts/lib/cmd/forget.mjs');
 const { cmdShow } = await import('../../scripts/lib/cmd/show.mjs');
@@ -54,26 +53,12 @@ function insertMemory(db, content) {
   ).run(content, now, now, now);
 }
 
-function insertCache(db, memoryId, content) {
-  db.prepare(
-    `INSERT INTO injection_cache (scope, rendered_text, member_ids, rendered_at)
-     VALUES ('project:demo/repo', ?, ?, ?)`
-  ).run(`[m${memoryId}] rule | project ${content}`, `[${memoryId}]`, Date.now());
-}
-
 function memoryId(result) {
   return Number(result.lastInsertRowid ?? result.id);
 }
 
 function loadMemory(db, id) {
   return db.prepare(`SELECT * FROM memories WHERE id = ?`).get(id);
-}
-
-function primeMemoryForReadCommand(db, content) {
-  const inserted = insertMemory(db, content);
-  const id = memoryId(inserted);
-  insertCache(db, id, content);
-  return id;
 }
 
 function clearPreludeLease(db) {
@@ -93,10 +78,6 @@ function saveProjectRule(db, content) {
   });
 }
 
-function countListed(rows, id) {
-  return rows.filter((row) => row.id === id).length;
-}
-
 function shownMemoryId(row) {
   return Number(row.id);
 }
@@ -111,10 +92,6 @@ function pinnedValue(row) {
 
 function showMemory(db, id) {
   return cmdShow(db, { id });
-}
-
-function listMemories(db) {
-  return cmdList(db, { limit: 20, scope: 'all' });
 }
 
 test('pin, show, forget update records and cache', async () => {
@@ -305,130 +282,6 @@ test('cmdSave records the local calendar day lease at early-morning local times'
     ).get();
 
     assert.equal(Number(saved.id) > 0, true);
-    assert.equal(lease.date_key, '2026-06-08');
-    assert.equal(lease.status, 'completed');
-    assert.equal(typeof lease.completed_at, 'number');
-  } finally {
-    global.Date = OriginalDate;
-    db.close();
-  }
-});
-
-test('cmdList runs Tier 1.5 prelude cleanup', async () => {
-  const db = openDb();
-  resetCommandTables(db);
-  const id = primeMemoryForReadCommand(db, 'Read-side prelude list');
-  clearPreludeLease(db);
-  seedStaleMaintenanceState(db);
-
-  const rows = await listMemories(db);
-
-  assert.equal(countListed(rows, id), 1);
-  assertPreludeCleanup(db);
-  db.close();
-});
-
-test('cmdList records the local calendar day lease at early-morning local times', async () => {
-  const db = openDb();
-  resetCommandTables(db);
-  primeMemoryForReadCommand(db, 'Read-side local-day lease');
-  const fixedNow = new Date(2026, 5, 8, 2, 17, 0, 0);
-  const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
-
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
-
-  try {
-    const rows = await listMemories(db);
-    const lease = db.prepare(
-      `SELECT date_key, status, completed_at
-       FROM task_runs
-       WHERE type = 'tier1_5_maintenance'
-       ORDER BY id DESC
-       LIMIT 1`
-    ).get();
-
-    assert.equal(rows.length, 1);
-    assert.equal(lease.date_key, '2026-06-08');
-    assert.equal(lease.status, 'completed');
-    assert.equal(typeof lease.completed_at, 'number');
-  } finally {
-    global.Date = OriginalDate;
-    db.close();
-  }
-});
-
-test('cmdShow runs Tier 1.5 prelude cleanup', async () => {
-  const db = openDb();
-  resetCommandTables(db);
-  const id = primeMemoryForReadCommand(db, 'Read-side prelude show');
-  clearPreludeLease(db);
-  seedStaleMaintenanceState(db);
-
-  const shown = await showMemory(db, id);
-
-  assert.equal(shownMemoryId(shown), id);
-  assertPreludeCleanup(db);
-  db.close();
-});
-
-test('cmdShow records the local calendar day lease at early-morning local times', async () => {
-  const db = openDb();
-  resetCommandTables(db);
-  const id = primeMemoryForReadCommand(db, 'Read-side show local-day lease');
-  const fixedNow = new Date(2026, 5, 8, 2, 17, 0, 0);
-  const fixedNowMs = fixedNow.getTime();
-  const OriginalDate = global.Date;
-
-  class FixedDate extends OriginalDate {
-    constructor(...args) {
-      super(...(args.length ? args : [fixedNow]));
-    }
-
-    static now() {
-      return fixedNowMs;
-    }
-
-    static parse(value) {
-      return OriginalDate.parse(value);
-    }
-
-    static UTC(...args) {
-      return OriginalDate.UTC(...args);
-    }
-  }
-
-  global.Date = FixedDate;
-
-  try {
-    const shown = await showMemory(db, id);
-    const lease = db.prepare(
-      `SELECT date_key, status, completed_at
-       FROM task_runs
-       WHERE type = 'tier1_5_maintenance'
-       ORDER BY id DESC
-       LIMIT 1`
-    ).get();
-
-    assert.equal(shownMemoryId(shown), id);
     assert.equal(lease.date_key, '2026-06-08');
     assert.equal(lease.status, 'completed');
     assert.equal(typeof lease.completed_at, 'number');

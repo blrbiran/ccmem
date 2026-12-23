@@ -1,12 +1,7 @@
 import { recentInjectionHistoryForMemory } from '../recent-injections.mjs';
-import { maybeRunTier15 } from '../tier15.mjs';
 import { parseMemoryId } from '../memory-id.mjs';
 
 export async function cmdShow(db, { id }) {
-  try {
-    maybeRunTier15(db);
-  } catch {}
-
   const memId = parseMemoryId(id);
   const row = memId != null
     ? db.prepare(`SELECT * FROM memories WHERE id = ?`).get(memId)

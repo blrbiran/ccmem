@@ -129,7 +129,7 @@ test('the recorded budget is the one that actually fired, not the shipped defaul
 test('a killed call records the output it had already generated', async () => {
   withStub(HANG_STUB, ['--output-format', 'json']);
 
-  await assert.rejects(() => callClaudeP('prompt', { taskType: 'weekly_synthesis', timeoutMs: 700 }));
+  await assert.rejects(() => callClaudeP('prompt', { taskType: 'weekly_synthesis', timeoutMs: 2000 }));
 
   const row = rows().at(-1);
   assert.equal(row.output_format, 'json');

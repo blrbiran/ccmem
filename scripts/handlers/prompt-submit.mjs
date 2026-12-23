@@ -8,6 +8,7 @@ import { removeSessionContextFile } from '../lib/old-context-files.mjs';
 import { resolveProjectKey } from '../lib/project-key.mjs';
 import { QUERY_TEXT_MAX_CHARS, rankMemories } from '../lib/retrieval.mjs';
 import { registerSession, sessionOf } from '../lib/session-context.mjs';
+import { personWords } from '../lib/transcripts/conversation.mjs';
 
 const SHADOW_NOTICE = 'ccmem: mode=shadow (read-only diagnostic — no writes, no inject)\n';
 
@@ -23,14 +24,18 @@ export async function handlePromptSubmit(hookData, { vectorIndex, live = () => t
     if (mode === 'shadow') process.stderr.write(SHADOW_NOTICE);
     if (mode === 'off' || mode === 'shadow') return { additionalContext: '' };
 
-    const config = loadConfig();
     const projectKey = resolveProjectKey(hookData.cwd);
-    const prompt = String(hookData.prompt ?? '');
     const sessionId = hookData.session_id;
     const attribution = attributionOf(hookData);
     if (!frozen) registerSession(db, sessionOf(hookData, projectKey, attribution));
     removeSessionContextFile(hookData.cwd, sessionId);
 
+    // A background task's notice or another agent's message starts a turn too. Nobody asked anything, so nothing is
+    // recalled, and nothing is recorded: the window counts a person's prompts.
+    const prompt = personWords(hookData.prompt);
+    if (prompt === null) return { additionalContext: '', _metricFields: { recall_skipped: 'not_a_person', ...frozenMetricFields(db) } };
+
+    const config = loadConfig();
     const ranking = await rankMemories(db, prompt, projectKey, config, { vectorIndex });
     const delivery = deliverToPrompt(db, ranking, config, {
       sessionId,

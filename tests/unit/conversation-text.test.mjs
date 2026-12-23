@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 // transcripts; the text is invented). Everything that is not the user talking or the agent's prose must come back null:
 // tool output is one-off evidence and the main source of noise and secret leakage, hook context is the host's, and
 // ccmem's own injected text would let the summarizer re-learn its own output.
-const { conversationText, CCMEM_MARKERS, startsWithCcmemMarker, stripClosedBlocks } =
+const { conversationText, CCMEM_MARKERS, startsWithCcmemMarker, stripClosedBlocks, personWords } =
   await import('../../scripts/lib/transcripts/conversation.mjs');
 
 const USER = 'Always run the release script with --dry-run first.';
@@ -124,3 +124,23 @@ test('codex and omp parsers drop a ccmem marker only at the start of user text (
   assert.deepEqual(normalizeOmpEntry(ompUser(quoted)), { type: 'user', message: { content: quoted } });
   assert.equal(normalizeOmpEntry(ompUser('## ccmem context\n- x')), null);
 });
+
+// The prompt hook gets only the text, no `origin`, so what another writer sends is told apart by how it opens.
+for (const [name, text] of [
+  ['a background task', '<task-notification>\n<task-id>b1</task-id>\n</task-notification>'],
+  ['a background task inside the host envelope', '[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is automated.\n\n<task-notification>\n</task-notification>'],
+  ['an agent', '<agent-message from="a1">\nThe review is done\n</agent-message>'],
+  ['an agent, host wording', 'Another Claude session sent a message:\n<agent-message from="a1">\nThe review is done'],
+  ['an agent, mid-turn', 'Another Claude session sent a message while you were working:\nThe review is done'],
+  ['a plugin', 'The cafe plugin sent a message:\n[cafe order]'],
+  ['a reminder and nothing else', '<system-reminder>context</system-reminder>'],
+  ['nothing', '']
+]) test(`personWords: ${name} is not a person`, () => assert.equal(personWords(text), null));
+
+for (const [name, text, expected] of [
+  ['pasted text', '<pasted_content id="1">\nfix this\n</pasted_content>', '<pasted_content id="1">\nfix this\n</pasted_content>'],
+  ['words about a notice', 'why did <task-notification> arrive twice?', 'why did <task-notification> arrive twice?'],
+  ['words about a command tag', 'what does <command-name> mean here?', 'what does <command-name> mean here?'],
+  ['words about an agent', 'Did another Claude session sent a message: yes or no?', 'Did another Claude session sent a message: yes or no?'],
+  ['words beside a reminder', '<system-reminder>context</system-reminder>\nrun the linter', 'run the linter']
+]) test(`personWords: ${name}`, () => assert.equal(personWords(text), expected));

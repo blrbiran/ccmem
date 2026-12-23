@@ -3,9 +3,9 @@
 ## Memory rows
 
 `list --json` and `show --json` answer the same row shape `export` writes (plus `score`), so a caller that needs one
-query's hits does not have to pull the whole store. Both are read-only: neither runs the periodic maintenance `list`
-does in its text form. `list --json` uses the same default project visibility and explicit `--scope project|global|all`,
-and the same `--limit`/`--offset` paging, as text `list`; queries support only project scope. `show --json` keeps the v1
+query's hits does not have to pull the whole store. `list` runs one query for both forms: the JSON carries `total`, the
+text ends with `ccmem: 1-20 of 5406`. `list` and `show` only read. Visibility is the project's by default, or
+`--scope project|global|all`; queries support only project scope. `show --json` keeps the v1
 payload. `export --json --scope project` and `--scope global` remain separate projections for callers that read them
 independently.
 

@@ -162,3 +162,24 @@ test('readWindow is null for an unknown session', () => withDb((db) => {
   assert.equal(readWindow(db, 'never-seen'), null);
   assert.equal(readWindow(db, undefined), null);
 }));
+
+test('a notice or another agent asks for nothing and does not use up the window', async () => {
+  const s = 'machine';
+  await start(s);
+  // mutation: rank the raw prompt instead of a person's words -> the walrus row is delivered here, red
+  for (const text of ['<task-notification>\n<summary>walrus port</summary>\n</task-notification>',
+    'Another Claude session sent a message:\n<agent-message from="a1">\nwalrus port']) {
+    const out = await handlePromptSubmit({ session_id: s, cwd, prompt: text });
+    assert.equal(out.additionalContext, '');
+    assert.equal(out._metricFields.recall_skipped, 'not_a_person');
+  }
+  assert.deepEqual((await ledger(s)).map((row) => row[1]), ['window_start'], 'neither is a prompt of the window');
+  // mutation: rank the raw prompt -> the reminder's words match, red
+  assert.equal(await ask(s, '<system-reminder>walrus port</system-reminder>\nsomething unrelated'), '');
+  assert.match(await ask(s, 'walrus port'), /7311/);
+});
+
+test('a session whose first prompt is a notice is still registered', async () => {
+  await handlePromptSubmit({ session_id: 'notice-first', cwd, prompt: '<task-notification>\n</task-notification>' });
+  assert.equal(await withDb((db) => db.prepare("SELECT COUNT(*) AS n FROM session_context WHERE session_id = 'notice-first'").get().n), 1);
+});

@@ -122,7 +122,7 @@ async function seedQuarantinedListFixture(db, now = Date.now()) {
 test('save -> list -> session start inject works and records session diagnostics', async () => {
   const db = openDb();
   const saved = await cmdSave(db, { cwd: process.cwd(), content: 'Prefer concise answers', scope: 'global' });
-  const rows = await cmdList(db, { query: null, limit: 10 });
+  const { rows } = await cmdList(db, { query: null, limit: 10 });
   assert.equal(rows.length, 1);
 
   const result = await handleSessionStart({ cwd: process.cwd(), session_id: 's-start' });
@@ -155,8 +155,8 @@ test('cmdList excludes quarantined memories by default and returns them with rea
   resetSaveListTables(db);
   await seedQuarantinedListFixture(db);
 
-  const visibleRows = await cmdList(db, { limit: 10 });
-  const quarantinedRows = await cmdList(db, { limit: 10, quarantined: true });
+  const { rows: visibleRows } = await cmdList(db, { limit: 10 });
+  const { rows: quarantinedRows } = await cmdList(db, { limit: 10, quarantined: true });
 
   assert.equal(visibleRows.some((row) => row.content === 'Visible list memory'), true);
   assert.equal(visibleRows.some((row) => row.content === 'Quarantined list memory'), false);
@@ -177,7 +177,7 @@ test('cmdList returns never-injected active memories when requested', async () =
      VALUES ('s-used', 1, 'user_prompt_submit', ?, ?)`
   ).run(JSON.stringify([injected.id]), Date.now());
 
-  const rows = await cmdList(db, { neverInjected: true, days: 30, limit: 10 });
+  const { rows } = await cmdList(db, { neverInjected: true, days: 30, limit: 10 });
 
   assert.equal(rows.some((row) => row.id === never.id), true);
   assert.equal(rows.some((row) => row.id === injected.id), false);
@@ -218,7 +218,7 @@ test('cli list --quarantined prints quarantined memories with reason', async () 
     encoding: 'utf8'
   });
 
-  assert.match(output, /^\[m\d+\] fact \| project \| user_explicit trust=0\.20 quarantined=\d+d ago reason=tier3_auto\n$/);
+  assert.match(output, /^\[m\d+\] fact \| project \| user_explicit trust=0\.20 quarantined=\d+d ago reason=tier3_auto\nccmem: 1-1 of 1\n$/);
   assert.doesNotMatch(output, /Visible list memory/);
 });
 

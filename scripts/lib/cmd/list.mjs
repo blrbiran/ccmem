@@ -1,11 +1,10 @@
 import { loadConfig } from '../config.mjs';
 import { resolveProjectKey } from '../project-key.mjs';
-import { listNeverInjected } from '../recent-injections.mjs';
+import { countNeverInjected, listNeverInjected } from '../recent-injections.mjs';
 import { rankMemories, scoreOf } from '../retrieval.mjs';
-import { maybeRunTier15 } from '../tier15.mjs';
 
 const READ_COLUMNS = `id, scope, project_key, type, content, pinned, source,
-                      trust_score, tags, created_at, updated_at`;
+                      trust_score, tags, created_at, updated_at, origin_agent`;
 
 /** Same visibility as `export`: archived, quarantined and deleted rows are not readable. */
 const VISIBLE = `status = 'active' AND decay_status IN ('active', 'probation')`;
@@ -15,23 +14,7 @@ function listVisibility(scope, projectKey) {
   return { where: VISIBLE, params: [] };
 }
 
-function listPage(db, columns, { where, params }, limit, offset) {
-  return db.prepare(`SELECT ${columns} FROM memories WHERE ${where}
-     ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ? OFFSET ?`).all(...params, limit, offset);
-}
-
-function readPayload({ query, scope, projectKey, total, rows }) {
-  return {
-    version: 1,
-    query,
-    scope,
-    project_key: projectKey,
-    total,
-    memories: rows
-  };
-}
-
-/** The ranked page with the export columns a JSON consumer also wants. */
+/** The ranked page with the columns a list prints. */
 function hydrateScoreRows(db, rows) {
   const byId = new Map(
     db.prepare(
@@ -53,66 +36,45 @@ async function searchPage(db, { query, projectKey, limit, offset }) {
   return { rows: hydrateScoreRows(db, rows.slice(offset, offset + limit)), total: rows.length };
 }
 
-/**
- * Issue #418: the read query the Orca panel uses instead of two full exports. One JSON object, one
- * process. `scope` selects visibility: `project` (default) is the retrieval scope — global rows plus
- * this repository's — while `global` and `all` exist for diagnosis. Scores are null on a plain list;
- * they are present whenever retrieval ran, and only the caller's requested page is returned.
- */
-export async function cmdListJson(db, {
-  limit = 20,
-  offset = 0,
-  query = null,
-  cwd = process.cwd(),
-  scope = 'project'
-} = {}) {
-  // Read-only: unlike `list`, this path must not run tier15's opportunistic maintenance
-  // (it writes leases, audits and pruned rows) — the Orca panel is not a ccmem writer.
-  const projectKey = resolveProjectKey(cwd);
-  if (query && scope !== 'project') throw new RangeError('a list query supports only --scope project');
+const QUARANTINED = `FROM memories m WHERE m.decay_status = 'quarantine'`;
 
-  if (query) {
-    const page = await searchPage(db, { query, projectKey, limit, offset });
-    return readPayload({ query, scope, projectKey, ...page });
-  }
-
-  const visibility = listVisibility(scope, projectKey);
-  const total = db.prepare(`SELECT COUNT(*) AS n FROM memories WHERE ${visibility.where}`).get(...visibility.params).n;
-  const rows = listPage(db, READ_COLUMNS, visibility, limit, offset).map((row) => ({ ...row, score: null }));
-  return readPayload({ query: null, scope, projectKey, total, rows });
+function quarantinedPage(db, limit) {
+  const rows = db.prepare(
+    `SELECT m.id, m.scope, m.project_key, m.type, m.content, m.pinned, m.source,
+            m.trust_score, m.quarantined_at,
+            (
+              SELECT json_extract(a.details, '$.reason')
+              FROM audit_log a
+              JOIN audit_log_targets t ON t.audit_id = a.id
+              WHERE t.mem_id = m.id AND a.action = 'security_quarantine_in'
+              ORDER BY a.ts DESC, a.id DESC
+              LIMIT 1
+            ) AS reason
+     ${QUARANTINED}
+     ORDER BY m.quarantined_at DESC, m.id DESC
+     LIMIT ?`
+  ).all(limit);
+  return { rows, total: db.prepare(`SELECT COUNT(*) AS n ${QUARANTINED}`).get().n };
 }
 
+/**
+ * `ccmem list`: one page and how many rows match, for the text and the JSON rendering alike (cli/commands/read.mjs; the
+ * Orca panel reads the JSON, #418). `scope` selects visibility: `project` (default) is the retrieval scope -- global rows
+ * plus this repository's -- while `global` and `all` exist for diagnosis. `score` is null unless a query ran. It only
+ * reads: maintenance belongs to the daemon and to the commands that write.
+ */
 export async function cmdList(db, { limit = 20, offset = 0, scope = 'project', quarantined = false, neverInjected = false, days = 30, query = null, cwd = process.cwd() } = {}) {
   if (query && scope !== 'project') throw new RangeError('a list query supports only --scope project');
-  try {
-    maybeRunTier15(db);
-  } catch {}
-
-  if (quarantined) {
-    return db.prepare(
-      `SELECT m.id, m.scope, m.project_key, m.type, m.content, m.pinned, m.source,
-              m.trust_score, m.quarantined_at,
-              (
-                SELECT json_extract(a.details, '$.reason')
-                FROM audit_log a
-                JOIN audit_log_targets t ON t.audit_id = a.id
-                WHERE t.mem_id = m.id AND a.action = 'security_quarantine_in'
-                ORDER BY a.ts DESC, a.id DESC
-                LIMIT 1
-              ) AS reason
-       FROM memories m
-       WHERE m.decay_status = 'quarantine'
-       ORDER BY m.quarantined_at DESC, m.id DESC
-       LIMIT ?`
-    ).all(limit);
-  }
-
-  if (neverInjected) {
-    return listNeverInjected(db, { days, limit });
-  }
+  if (quarantined) return quarantinedPage(db, limit);
+  if (neverInjected) return { rows: listNeverInjected(db, { days, limit }), total: countNeverInjected(db, days) };
 
   const projectKey = resolveProjectKey(cwd);
-  if (query) return (await searchPage(db, { query, projectKey, limit, offset })).rows;
-  return listPage(db, 'id, scope, project_key, type, content, pinned, decay_status, origin_agent',
-    listVisibility(scope, projectKey), limit, offset);
+  if (query) return { projectKey, ...await searchPage(db, { query, projectKey, limit, offset }) };
+  const { where, params } = listVisibility(scope, projectKey);
+  return {
+    projectKey,
+    total: db.prepare(`SELECT COUNT(*) AS n FROM memories WHERE ${where}`).get(...params).n,
+    rows: db.prepare(`SELECT ${READ_COLUMNS} FROM memories WHERE ${where}
+       ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ? OFFSET ?`).all(...params, limit, offset).map((row) => ({ ...row, score: null }))
+  };
 }

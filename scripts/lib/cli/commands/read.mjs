@@ -1,5 +1,5 @@
 import { cmdAuditList, cmdAuditShow } from '../../cmd/audit.mjs';
-import { cmdList, cmdListJson } from '../../cmd/list.mjs';
+import { cmdList } from '../../cmd/list.mjs';
 import { cmdMode } from '../../cmd/mode.mjs';
 import { cmdShow } from '../../cmd/show.mjs';
 import { CliError } from '../../cli-intent.mjs';
@@ -7,12 +7,16 @@ import { resolveProjectKey } from '../../project-key.mjs';
 import { formatAgeDays, formatLocalTimestamp } from '../text.mjs';
 
 export async function list({ query, limit = 20, offset = 0, days = 30, scope = 'project', json, score, quarantined, 'never-injected': neverInjected }, { openStore }) {
+  query ||= null;
+  const { rows, total, projectKey } = await cmdList(openStore(), { cwd: process.cwd(), limit, offset, scope, quarantined, neverInjected, days, query });
   if (json) {
-    const payload = await cmdListJson(openStore(), { cwd: process.cwd(), limit, offset, query: query || null, scope });
-    process.stdout.write(`${JSON.stringify(payload)}\n`);
+    process.stdout.write(`${JSON.stringify({ version: 1, query, scope, project_key: projectKey, total, memories: rows.map(pickReadRow) })}\n`);
     return;
   }
-  const rows = await cmdList(openStore(), { cwd: process.cwd(), limit, offset, scope, quarantined, neverInjected, days, query: query || null });
+  if (total && !rows.length) {
+    process.stdout.write(`ccmem: no memories from ${offset + 1} on (${total} in all)\n`);
+    return;
+  }
   if (!rows.length) {
     process.stdout.write(
       quarantined
@@ -39,6 +43,7 @@ export async function list({ query, limit = 20, offset = 0, days = 30, scope = '
       process.stdout.write(`[m${row.id}] ${row.type} | ${row.scope} ${row.content}${neverSuffix}${scoreSuffix}${originSuffix}\n`);
     }
   }
+  if (rows.length) process.stdout.write(`ccmem: ${offset + 1}-${offset + rows.length} of ${total}\n`);
 }
 
 export async function show({ id, json }, { openStore }) {
@@ -62,7 +67,7 @@ export async function show({ id, json }, { openStore }) {
   }
 }
 
-/** Read-only: not through cmdShow, whose tier 1.5 maintenance writes to the database. */
+/** What this project may read; the text form shows any row, for diagnosis. */
 function showJson(id, db) {
   const projectKey = resolveProjectKey(process.cwd());
   const row = db.prepare(
@@ -96,7 +101,7 @@ function pickReadRow(row) {
     tags: row.tags,
     created_at: row.created_at,
     updated_at: row.updated_at,
-    score: null
+    score: row.score ?? null
   };
 }
 

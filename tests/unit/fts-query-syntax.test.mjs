@@ -35,7 +35,7 @@ test('a prompt with FTS operators retrieves instead of throwing', async () => {
 
   // The list command takes the same path; it must not throw on either prompt.
   const listed = await cmdList(db, { query: 'C++', limit: 5, cwd: process.cwd() });
-  assert.equal(listed.length, 1);
+  assert.equal(listed.rows.length, 1);
   db.close();
 });
 

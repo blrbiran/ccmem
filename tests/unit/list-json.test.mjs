@@ -16,7 +16,8 @@ process.env.CCMEM_DATA_ROOT = dataRoot;
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { cmdSave, insertMemory } = await import('../../scripts/lib/cmd/save.mjs');
-const { cmdListJson } = await import('../../scripts/lib/cmd/list.mjs');
+const { cmdList } = await import('../../scripts/lib/cmd/list.mjs');
+const { cmdShow } = await import('../../scripts/lib/cmd/show.mjs');
 
 const CLI = path.join(ROOT, 'scripts/cli.mjs');
 const env = { ...process.env, CCMEM_TEST_MODE: '1', CCMEM_DATA_ROOT: dataRoot };
@@ -89,15 +90,6 @@ test('--limit and --offset page the same order, with total reported before the p
   assert.equal(query.memories.length, 1);
 });
 
-test('cmdListJson returns the same contract in-process', async () => {
-  const db = openDb();
-  const payload = await cmdListJson(db, { cwd: ROOT, query: 'C++', limit: 5, offset: 0 });
-  db.close();
-  assert.equal(payload.version, 1);
-  assert.equal(payload.query, 'C++');
-  assert.equal(payload.memories.length, 1);
-});
-
 test('show --json returns a visible memory and hides another project\'s row', () => {
   const db = openDb();
   const otherId = db.prepare('SELECT id FROM memories WHERE content = ?').get('another project secret').id;
@@ -118,9 +110,32 @@ test('show --json returns a visible memory and hides another project\'s row', ()
   }
 });
 
-test('the default text output is unchanged', () => {
-  const out = runCli(['list']);
-  assert.equal(out.status, 0, out.stderr);
-  assert.match(out.stdout, /^\[m\d+\] fact \| global text default memory$/m);
-  assert.doesNotMatch(out.stdout, /^\{/);
+test('text says which part of how many it shows', () => {
+  const text = (...args) => {
+    const out = runCli(['list', ...args]);
+    assert.equal(out.status, 0, out.stderr);
+    return out.stdout;
+  };
+  const all = text();
+  assert.match(all, /^\[m\d+\] fact \| global text default memory$/m);
+  // mutation: count the rows of the page instead of the matches -> "of 2" below, red
+  assert.match(all, /\nccmem: 1-4 of 4\n$/);
+  assert.match(text('--limit', '2', '--offset', '1'), /\nccmem: 2-3 of 4\n$/);
+  assert.match(text('C++'), /\nccmem: 1-1 of 1\n$/);
+  assert.equal(text('--offset', '9'), 'ccmem: no memories from 10 on (4 in all)\n');
+});
+
+test('a read writes nothing', async () => {
+  const db = openDb();
+  try {
+    db.exec('DELETE FROM task_runs'); // today's maintenance is due
+    const changes = () => db.prepare('SELECT total_changes() AS n').get().n;
+    const before = changes();
+    // mutation: run tier 1.5 maintenance in either command -> a lease row is written, red
+    for (const view of [{}, { query: 'C++' }, { quarantined: true }, { neverInjected: true }]) await cmdList(db, { cwd: ROOT, ...view });
+    await cmdShow(db, { id: 1 });
+    assert.equal(changes(), before);
+  } finally {
+    db.close();
+  }
 });

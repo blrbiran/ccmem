@@ -68,7 +68,17 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 >
 > **#761 周综合仍待真验**（2026-12-21，会话 `cccf6387`）：`fix(synthesis): keep weekly verdict writes within a cluster (#761)`。周综合不是已退役的周矛盾审计。严格旧库只让 `consolidated` 存 `parent_ids`；`rule`／降级输出在审计保留来源并据此判断 `origin_agent`。模型、改写和 embedding 在事务外；单簇去重、写入、成功审计和受影响的注入缓存同事务提交，失败的簇不留下半写，周汇总记部分失败且不结清失败租约。原 schema、生产库和已提交历史不改；精确同租约重放仍缺有界簇清单／回执。低并发触发入口 126/126、串行全门 2,022/2,022、合后周综合夹具 11/11；前两次并发门的 hook／failover 时序失败不计通过。未运行真实周任务、未主动重启 daemon；先读回下一次真实周任务。#686 仍待测试者安装读回和 Codex `/hooks`；#698/#742/#743 等 12-26 后 S1，#743 判据 9 已由 #754 交付。
 
-### 1.最新 2026-12-23 夜（Orca 会话 `df795fb6`）—— 任务结果落成一列（迁移 027）；所有命令走一张表；`stats` 从两分钟降到不到一秒
+### 1.最新 2026-12-24（Orca 会话 `9204b9d7`）—— 记忆直接进对话、每条只送一次、只有一个分数；过期判定可撤销
+
+- **投递**（#701 #796；spec `docs/superpowers/specs/2026-12-24-session-scoped-recall-design.md`，主题行 `feat(recall): deliver each memory once…`）：不再写 `.ccmem/context-*.md`，也不再请模型去读。开局送稳定规则；每条 prompt 送它该得的记忆；压缩之后重送稳定规则加最近送过的几条。`recent_injections` 就是账本：`prompt_idx` 0 的 `window_start` 行开一个窗口，之后每条 prompt 一行（没送也写 `[]`），最近 20 条 prompt 内送过的不再送。`injection.*` 开关全部删除。
+- **排序**（#795 #798）：一个分数＝余弦＋0.24×词面份额−0.014×ln(1+天数)。下限与「同一事实」阈值按 embedding 签名放在 `retrieval.calibration`，换模型要重新标定，没有记录的模型不设下限。没有 embedding 时按词面份额排、不设下限。FTS/Jaccard 融合、LIKE 回退、AND/OR、shadow OR、exact-cue、replacement 及其开关都删了；FTS5 只剩写入去重与 `export --current-for-run` 在用。**本文更早各节关于这些开关的说法一律作废。**
+- **依据**：真会话 A/B（sonnet，每臂 5 场、每场 10 题）答对：文件投递 21/50、旧 `inline_bounded` 40/50、新 45/50；均价 0.218／0.184／0.178 美元。检索在留出的一半 prompt 上：有 embedding 时浪费条数 −27%、有用条数不变；没有时有用 +14%、浪费 −17%。标签是模型打的，没有人复核。私有数据在 `~/.claude/ccmem-eval/history-20261223/`，不得进仓库。
+- **过期判定**（#799；主题行 `git log --grep="#799"`）：标记过期与 14 天后的归档各写一条带批次的审计行，`ccmem revert --batch <审计号>` 可整批撤回，撤回的记忆不再被自动标记。2026-12-20 标记的 35 行早于这条记录，不能整批撤。#795 里那条从不触发的半衰期规则也在这一轮删了。
+- **没做到／没证明**：没有 embedding 时检索的 CPU p95 从 53 ms 升到 77 ms（p50 持平），接受；没用最终代码重放整份历史，只对冻结库做了只读核对；Claude Code 回退（rewind）之后稳定规则要等下次压缩才重送。
+- **复现旧实验**：论文 `ccmem_paper` 用的臂在 ccmem 提交 `0bbb546`；`eval-corpus` 的旧臂最后存在于 `1f91e5b`。
+- `context_snapshots`／`context_write_log` 两张表与 `injection_cache.rendered_text` 列不再写，留着不删（删要不可逆迁移），每日维护会把旧行清空。
+
+### 1.上一轮 2026-12-23 夜（Orca 会话 `df795fb6`）—— 任务结果落成一列（迁移 027）；所有命令走一张表；`stats` 从两分钟降到不到一秒
 
 - ⚠️ **合入 main 就等于上线**：开发机 `current` 指本仓主检出，CLI 与 hook 立刻用新代码，daemon 会自己重启并跑待迁移。带迁移或改 CLI 契约的改动，先在库的副本上验完再合。027 就是这样在 22:34 被 daemon 自动应用的（备份 `global.db.bak.1798036479361`；核对：完整性 ok、记忆条数前后一致）。
 - **`tasks.outcome`**（设计 `docs/superpowers/specs/2026-12-23-cli-command-table-and-task-outcome-design.md` Part B）：任务怎么结束由结算它的那个进程写一次（`scripts/lib/task-outcome.mjs`），健康、cron、日汇总都读这一列，不再从 `error_excerpt` 的文字猜；`task-failure-classification.mjs` 已删。后端没回答且已排好重试的记 `backend_retry`，不计失败（#782，daemon status 有 `backend_retry_24h`）；重试与结算在同一事务。旧行按旧规则回填，与旧分类器在真库副本 19,326 行上 0 差异。**回滚步骤写在 `027_task_outcome.sql` 文件头**，不要用迁移前的备份整库还原（会丢之后存的记忆）。
@@ -348,38 +358,13 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 - **id 严格解析**（主题行 `fix(cli): parse memory ids strictly and refuse malformed ones with exit 64`）：共用 `scripts/lib/memory-id.mjs` 的 `parseMemoryId`（只收 `123`／`m123`），替换 forget／pin／show／promote 四处 `parseInt`；CLI 在开库前拒坏 id、exit 64（原来 `forget 1abc` 会忘掉 #1）。
 - 判据：`tests/integration/forget-pin-command.test.mjs` 两条改写（带 Ruling 行，人一揽子授权「这次批准改写所有必要的判据」）＋新增 5 条；变异 M1–M6 均红；全量 `npm test` **968/968**。只动 CLI 入口与 CLI-only 模块 ⇒ 钩子、daemon 都不需要重启。
 
-### 1.0000 2026-10-26（Orca 会话 `ffec7b28` 收尾）—— 已被 1.00000 接手
+### 1.0 2026-10-18 → 10-26 四轮仍成立的结论（2026-12-24 Orca 会话 `9204b9d7` 压缩；删的是计数、变异清单和已了结的 daemon 事故过程，原文取本次提交的父提交）
 
-- **已修：`forget`／`pin` 两个 verb 从未接线**（主题行 `fix(cli): wire the forget and pin verbs`，已在 main 并已推）：`scripts/lib/cmd/{forget,pin}.mjs` 与 `commands/{forget,pin}.md` 本来就有，但 `scripts/cli.mjs` 没 import、没进 verb 白名单、没 dispatch ⇒ 两条命令都只打帮助并以 64 退出。现在接线并补帮助行；两个模块接受其余 CLI 打印的 `m<id>`；记忆不存在时返回 not-found（CLI 报 `ccmem: memory not found`、exit 2），不再对缺行 `row.content` 崩（原实现会）。
-- 判据：新增 `tests/integration/forget-pin-command.test.mjs` 7 条（模块层与 CLI 层、trash 副本、缺 id）；全量 `scripts/run-tests.sh` 963/963。**没改既有判据。**
-- **生效面**：只动 CLI 入口与两个 CLI-only 模块（`grep` 现测只有 `scripts/cli.mjs` 引它们）⇒ 钩子与 daemon 都**不需要**重启；`~/.claude/plugins/ccmem` 仍是本工作树的软链。
-- README 以英文重写并已推（主题行 `docs(readme): cover the config file, semantic search and maintenance`），只动文档；三仓 main 均已推（`ls-remote` 现测）。下面 §1.000 及更早的结论仍成立。
-
-### 1.000 2026-10-21（Orca 会话 `9ec98639`）—— 先读 §1.0000 之后再看这节
-
-- **已在 main（`--ff-only`，未推——以 `ls-remote` 现测）**，按主题行 `git log --grep` 取：
-  - `fix(daemon): a locked database no longer kills the daemon`：新 `isDatabaseBusy`（`scripts/lib/db.mjs`，只看 `error.errcode` 5／261／517）；`runTask` 开头那条 `UPDATE … status='running'` 撞锁 ⇒ 任务留 `queued`、attempt 不变、下一轮再来；tick 的 `scheduleCronTasks` 与到期任务 `SELECT` 同样护住，忙的一轮后停 1 s。其它错误行为不变。
-  - `fix(cli): restart/start check what launchd actually manages`：launchctl 启动后跑 `launchctl print gui/<uid>/com.ccmem.daemon`；没有 job 或 job 的 pid ≠ 锁持有者 ⇒ `start` 报 `started_unmanaged`（exit 1）、`restart` 以 phase=start 失败，都指向 `ccmem admin daemon install`；bootout 失败且无 job 时如实说没有 job。⚠️ `launchctl print` 的 pid 解析只对 fake 跑过。
-  - `fix(daemon): …SIGTERM handler before the lock`（**超出人裁，待人审**）：原来先拿锁、后装 SIGTERM 处理，`stop` 落在间隙里 daemon 带着锁行死、`stop` 等满预算报 `stop_timeout`。探针：main 上 25/40 留锁行，修后 0/40；它让生命周期测试时红时绿。
-  - **Orca 纠正导入**（spec `docs/superpowers/specs/2026-10-21-orca-correction-import-design.md`）：新 CLI `ccmem orca-correction upsert|withdraw`（cwd＝目标仓、stdin 一个 JSON v1、stdout 一个 JSON；退出码 0 完成／64 输入被拒不要重试／1 其它稍后重试）；幂等键＝项目＋tag `orca:correction:<id>`（一个 `BEGIN IMMEDIATE` 事务内判定），同内容 ⇒ `unchanged`，内容变 ⇒ 旧行归档（audit `orca_correction_superseded`）再插新行，撤回 ⇒ 归档（`orca_correction_withdrawn`），**从不删**。行：`source='external'`、`type='rule'`、trust 0.8、tags `orca-correction`／`orca:correction:<id>`／`retrieval_only`。**无 schema 迁移；export v0.7 不变**（Orca 读取端不用改）。`retrieval_only` 行不进注入缓存（会话开局稳定段的唯一来源，全局与项目都排除）、周汇总批次、跨项目提升输入；每次 prompt 的检索照常能取到（人裁「只在文档相关内容时才被检索出来」）。
-  - npm test 最后一次 956/956；没改既有判据；变异 M1–M14（导入）、M1–M9（daemon，M3 挂死被 300 s 闹钟杀、没红在它自己的断言上）。
-- ⚠️ **daemon 侧要重启才生效**（锁冲突护栏、SIGTERM 次序、`retrieval_only` 在 daemon 自己的缓存重建与汇总里被排除）。在人自己的终端：`cd /Users/biran/code/skills/orca/ccmem && /usr/local/bin/node --no-warnings --experimental-sqlite scripts/cli.mjs admin daemon restart`；判别：输出的 `daemon restarted pid=N` 与 `launchctl print gui/$(id -u)/com.ccmem.daemon` 的 pid 一致，`daemon_lock.acquired_at` 晚于重启。**Orca 那边开「纠正写回」必须在这次重启之后**（Orca 侧默认关）。CLI 与钩子路径已即时生效。
-- **残余（登记未修）**：派活之后那几笔写入（标记 completed／failed）仍没护锁冲突，撞锁仍可能让 daemon 崩、行留 `running` 到下次启动回收；`scheduleCronTasks` 拿到租约后插入时库忙会丢这一期（main 上原来就如此）；两个并发 upsert 的事务保护没有测试；`contradiction-audit` 仍读这些行；有人手动 `promote` 一行的话，它照样不进稳定段；10-20 沙箱里 `restart` 打印「restarted」的确切原因仍未证成（新检查只盖住了症状）。
-- `$TMPDIR` 存量 `ccmem-*` 2026-10-21 现数 753（删法见 §4）。
-
-### 1.00 2026-10-20／21（Orca 会话 `308b874c`）—— 已被 1.000 接手
-
-- **已在 main**（人已推）：`fix(daemon): keep the installed CCMEM_CLAUDE_P_COMMAND on plist rewrite`——调用方没显式设 `CCMEM_CLAUDE_P_COMMAND` 时，install／restart 重写 plist 沿用已装的值（cmux 终端里 `which claude` 是会话级 shim，曾把它写进 plist、终端一关 daemon 的 `claude -p` 就断）。走 CLI 路径，不需要重启 daemon。npm test 936/936。
-- **生产 daemon（2026-10-20 现状）**：死键处置已生效（daemon 已重启）。过程：agent 在 Claude Code 沙箱里跑 `admin daemon restart` 报 `restarted pid=53925`，但 launchd 里已没有 job（agent 没核 `launchctl`——教训）；该进程 2 分钟后在 `scripts/daemon/loop.mjs:371` `runTask` 抛未捕获的 `database is locked` 退出，无人拉起；人随后在自己终端跑 `admin daemon install`（`restart` 因 job 不在而 `Boot-out failed: 5`）⇒ launchd 托管、心跳正常。plist 的 PATH 已去掉过期的 cmux 临时目录。重启前备份：`global.db.bak.1792499094655`（integrity ok）、`com.ccmem.daemon.plist.bak.20261020`。
-- **人裁「要修」——已在会话 `9ec98639` 修完（§1.000）**；原文：① `runTask` 那条 `UPDATE … status='running'` 在 try 外，锁冲突让整个 daemon 崩（判别只用 `error.errcode` 5／261／517）；② 沙箱里 `restart` 拿不到 launchd 时退回分离进程仍报 `restarted`，job 不在时只报 I/O error——要如实报、并指向 `admin daemon install`。登记（只建议、未批）：plist PATH 也照抄调用方 PATH（含 cmux shim 目录），可类似地保留已装值或滤掉非持久目录。
-- ⚠️ **在 Claude Code 沙箱里**：`ps`／`pgrep`／`launchctl` 看不全；判活看 `daemon_lock` 的心跳；要真 `launchctl` 的操作交人在自己终端跑。`daemon.err.log` 因 embedding 429 的 `vec_backfill` 刷屏已约 220 MB。
-
-### 1.0 2026-10-18（Orca 会话 `a3b2a7a7`）—— 已合、仍成立
-
-- **已在 main**（人已合推）：`fix(cli): name the keys behind an in_sync plist that still differs`（§5.2）；`fix(test): point TMPDIR under the suite's data root`（每跑漏 16 → 0，925/925）；handoff 两笔（含死键与 v0.15 的裁定）。
-- **人的裁定**（原话「同意你上面所有的建议」，2026-10-18）：死键处置见 §2.3 第 1 条（**已实施**，2026-10-20）；v0.15 范围见 §5.1 第 5 条（**未实施**）。
-- **付费对照 A**（人批「先跑 claude 和 omp」）：报告 `~/ccmem-compare-20261018.md`（五列等人填）。Claude 那份转录：claude 5 条、工具报 `$0.519852`；omp 10 条、in 3439／out 2964 token。Codex 那份 `short_session`、OMP 那份 `empty_after_clean` ⇒ **Codex／OMP 转录的整理质量仍未测**，要等有实质内容的会话（本机 10-12 有 2–17 MB 的 Codex 转录）。
-- Orca 侧本会话的设计与本仓的关系：Codex 阶段派活**关掉 hooks**（含 ccmem 的），所以 Orca 派出去的 codex 阶段**不会**写 ccmem；Orca 的纠正写回 ccmem 是以后单独的一件（§6.2）。
+- 库忙（`error.errcode` 5／261／517，`isDatabaseBusy`）不再让 daemon 退出：任务留 `queued`，下一轮再来。`start`／`restart` 以 `launchctl print` 里的 pid 是否等于锁持有者为准，不一致就报 `started_unmanaged`。
+- **Orca 纠正导入**：`ccmem orca-correction upsert|withdraw`（spec `2026-10-21-orca-correction-import-design.md`）幂等，内容变就归档旧行，从不删；行带 `retrieval_only`，不进稳定段，只在检索时出现。
+- 重写 plist 时沿用已装的 `CCMEM_CLAUDE_P_COMMAND`（cmux 的 `claude` 是会话级 shim）。
+- Claude Code 沙箱里 `ps`／`launchctl` 看不全：判活看 `daemon_lock` 的心跳，真 `launchctl` 操作交人在自己终端跑。
+- Codex／OMP 转录的整理质量仍未测（付费对照 A 里两份都太短）。Orca 派出的 codex 阶段关掉了 hooks，不会写 ccmem。
 
 ### 1.1 Codex／OMP 适配（Orca 会话 `d0843ec0` 实施，2026-10-17 合推、已装）
 
@@ -545,8 +530,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 ### 5.1 ccmem 自己的
 
 1. ~~daemon 重启后的行为复验~~ **已做**（Orca 会话 `6b7843ec`，2026-10-13，只读 `daemon-cost.jsonl`；重启时刻取备份文件名的毫秒 epoch 1791853763689）：重启后 `summarize_pending` 11 次，10 次 `exit_code=0`、1 次 1 ⇒ daemon 的 `claude -p` 已恢复。
-2. **embedding 通道：坏在账号额度**（同一会话现测）：`daemon.err.log` 里的 403／`Connection error.` 全部**早于重启**（plist 的 StandardErrorPath 就是它，mtime 2026-09-08，重启后零新行）；
-   但 `metrics.jsonl` 里重启后 9 次 `prompt_submit` 全是 `B-fail`／`B-circuit`，`retrieval_embed_error` 为 `429 You have no credits remaining` ×3、`Request timed out.` ×3 ⇒ **语义检索当前不可用，要人给 embedding 账号充值或换 key**（agent 不改凭据）。
+2. ~~embedding 账号无额度~~ 已不相关：本机用原生 ollama `bge-m3`。
 3. **迁移备份新代码在真实库上**：代码已就绪且全量门过，但真实库**不作**修复后的迁移判据；下一次真实升级前仍须：先备份、只在副本演练、写清回退。
 4. **7 个死键处置**：已实施并生效（§2.3 第 1 条、§1.00）。 5. **v0.15 范围**：人 2026-10-18 同意控制器建议（同上原话）——**先做 `summarize_pending` 超时**（32–47% 会话没被整理＝记忆在丢）**和 L2.5 引用检测**（trust 正反馈主来源、命中 0.1%；v0.13 spec §0.5）；`credential_assignment`、revalidation 排水往后；记忆膨胀（4,251 条活跃全局）与 L2.5 一起看。`$TMPDIR` 存量见 §4。
 6. **hook embed 冷启动（B 线）**：~220ms TLS 握手，只剩"走常驻 daemon"或"不做"两条路（TLS 会话恢复已排除）；spec `docs/superpowers/specs/2026-08-10-hook-embed-cold-start.md`；设计改动，需人裁决。
@@ -558,7 +542,6 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 - ✅ **「漂移检测误报」不是检测 bug**（2026-10-18）：spec `2026-08-02-finding10-plist-drift-design.md` §五 把 `status` 定义为**报警轴**——自由变 key（`PATH`、`CCMEM_CLAUDE_P_COMMAND` 等）与模板（`ProgramArguments`）的差异按设计判 `in_sync`、只单列在 `benign_changed`／`template_changed`。真缺口是 CLI 不打这两个列表，已修（`fix(cli): name the keys behind an in_sync plist that still differs`，在 main：stderr 打 key 名、不打值）。注意 `renderPlist()` 用**调用者 shell 的环境**，换个 shell 列表会变。
 - ✅ Qoder `post-commit`／`post-checkout` 钩子已备份后删除（2026-10-15，人授权；Qoder 应用再启动可能重写）；`core.hooksPath` 已 unset（现用默认 `.git/hooks`）。
 - 🔴 **`UserPromptSubmit` 钩子 5 s 超时**（人 2026-10-15 在两个 Claude Code 窗口里看到 `timed out after 5s — output discarded`）。Orca 会话 `026d10e3` 只读 `~/.claude/ccmem/metrics.jsonl` 量过：本仓代码 2026-10-12 后无改动（只有 handoff 提交），不是代码回归。`B-circuit` 路径（不调 embedding）中位耗时 10-06～10-12 为 68 ms、10-13 起 328 ms，最大 4301 ms；`B-fail` 路径（embedding 回 `429 You have no credits remaining`）中位 1232 → 1457 ms、p90 2812、最大 4821 ms；被杀的调用不留行 ⇒ 尾部被低估。成因：embedding 账号无额度（每次熔断关着就多一次被拒的 embed 调用）＋本机负载（42 users、load 18–44）。建议的临时办法 `embedding.enabled=false`（走 `B-off`，历史 27 ms，n＝1）**人决定先不改**，在处理额度／换 key。
-- ⚠️ 已过期（2026-12-02 会话 `69b03fab` 注：本机 embedding 已切原生 ollama `bge-m3`，见 §1.A；openai 键无额度只影响回滚）：**embedding 账号无额度**（§5.1 第 2 条，2026-10-13 现测）：hook 语义检索全落 `B-fail`／`B-circuit`，要人充值或换 key；agent 不碰凭据。
 - 仓库外刻意保留的残留：`~/.ccmem-inspect-reminder.log`（"通知有没有送达"的唯一证据）与改名为 `.disabled-20260826` 的巡检提醒 plist。别当垃圾删。
 
 ### 5.3 Codex／OMP 适配（已合并、已安装，付费验收只跑了 A 的 claude＋omp）
@@ -582,7 +565,9 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-23，Orca 会话 `e9fcad69`：本仓改了后台摘要的失败记账（见 §1.最新）和一处测试残留 daemon（见 §4）；export 接口、schema、hook 都没动。Orca 侧的改动、等人的事与推送情况看 Orca handoff §3.最新／§八首条。
+- 2026-12-24，Orca 会话 `9204b9d7`：`list --json` 的 `score` 由四项变成 `fused/semantic/lexical`；Orca 先行改为只读 `fused`，**面板要先换到含这一改动的制品，再更新 ccmem**。`export`、`orca-outcome`、`orca-correction` 与 schema 没动。其余看 Orca handoff §3.最新／§八首条。
+
+---
 
 ## 6.5 用 magpie 测 ccmem 的 context 占用与 cache 影响（方法论；2026-11-10，Orca 会话 `3153bf70` 起草）
 
@@ -603,6 +588,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 - `cache`：同一会话（含子 agent）相邻两次**已存档**请求的公共前缀长度、第一个不同点（`append`／`changed <tools[i]|system[i]|messages[m].content[j]>`／`shrunk`）、该块里有没有 ccmem 标记、`cache_control` 断点位置（比较前先剥掉 `cache_control`）。
 - `summary`：按 agent × model × 有无 ccmem 标记汇总：条数、in 中位、prompt 中位与 p90、平均命中率、ccmem token 中位与占比。
 
+（2026-12-24 起每条 prompt 的记忆以 `ccmem: notes from earlier sessions.` 开头；下列其余标记只用于读旧存档。）
 **ccmem 怎么被认出来**：靠 ccmem 自己输出的文本标记（程序里的 `CCMEM_MARKERS`，只认行首）：`## ccmem context`、`=== ccmem: retrieved for current prompt ===`、`=== ccmem: stable context ===`、`<!-- content-hash: `、`<!-- ccmem: no relevant memories -->`；另外被 Read 读进来的 `.ccmem/context-*.md` 在 magpie 分段里按路径单列。估算用 magpie 同款粗规则（约 4 个 ASCII 字符／token、非 ASCII 每字 1 token），再按服务商报的 prompt 总数等比缩放。
 
 **实验配方**

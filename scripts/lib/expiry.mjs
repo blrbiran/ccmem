@@ -1,5 +1,5 @@
-import { writeAudit } from './audit.mjs';
 import { loadConfig } from './config.mjs';
+import { changeDecayStatusInTxn } from './lifecycle.mjs';
 
 const DAY_MS = 86400000;
 
@@ -21,18 +21,18 @@ function restoreIfExpired(db, id, now) {
     previous = JSON.parse(latest.details ?? '{}').previous_decay_status ?? null;
   } catch {}
   const restoredTo = typeof previous === 'string' && previous !== 'archived' ? previous : 'active';
-  const updated = db.prepare(
-    `UPDATE memories SET decay_status = ? WHERE id = ? AND decay_status = 'archived'`
-  ).run(restoredTo, id);
-  if (updated.changes === 0) {
-    return false;
-  }
-  writeAudit(db, 'memory_expiry_reverted', id, { previous_decay_status: 'archived', restored_decay_status: restoredTo, at: now });
-  return true;
+  return changeDecayStatusInTxn(db, {
+    ids: [id],
+    from: ['archived'],
+    to: restoredTo,
+    action: 'memory_expiry_reverted',
+    details: { previous_decay_status: 'archived', restored_decay_status: restoredTo, at: now },
+    now
+  }).auditId !== null;
 }
 
 /**
- * #568: the daily dating pass (spec 2026-12-02 §3.3), one transaction, never writing updated_at:
+ * #568: the daily dating pass (spec 2026-12-02 §3.3), one transaction; dates never touch updated_at, a restored status does:
  *   1. a pinned time-bound row loses a default/model date and is marked `kept` (restored if expiry archived it);
  *   2. TTL 0 switches the default off: every `default_ttl` row is undated (same restore rule); TTL > 0 dates every
  *      undated, reason-less, unpinned time-bound row at created_at + TTL (`default_ttl`).

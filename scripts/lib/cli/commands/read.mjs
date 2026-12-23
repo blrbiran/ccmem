@@ -1,10 +1,10 @@
-import { cmdAuditShow } from '../../cmd/audit.mjs';
+import { cmdAuditList, cmdAuditShow } from '../../cmd/audit.mjs';
 import { cmdList, cmdListJson } from '../../cmd/list.mjs';
 import { cmdMode } from '../../cmd/mode.mjs';
 import { cmdShow } from '../../cmd/show.mjs';
 import { CliError } from '../../cli-intent.mjs';
 import { resolveProjectKey } from '../../project-key.mjs';
-import { formatAgeDays } from '../text.mjs';
+import { formatAgeDays, formatLocalTimestamp } from '../text.mjs';
 
 export async function list({ query, limit = 20, offset = 0, days = 30, scope = 'project', json, score, quarantined, 'never-injected': neverInjected }, { openStore }) {
   if (json) {
@@ -109,4 +109,18 @@ export async function auditShow({ id }, { openStore }) {
   const row = await cmdAuditShow(openStore(), { id });
   if (row === null) throw new CliError(`audit row ${id} not found`, { exitCode: 2, status: 'not_found', id });
   process.stdout.write(`${JSON.stringify(row)}\n`);
+}
+
+export function auditList({ action, limit, json }, { openStore }) {
+  const rows = cmdAuditList(openStore(), { action, limit });
+  if (json) {
+    process.stdout.write(`${JSON.stringify(rows)}\n`);
+  } else if (!rows.length) {
+    process.stdout.write('ccmem: no audit rows\n');
+  } else {
+    for (const row of rows) {
+      const count = JSON.parse(row.affected_ids ?? '[]').length;
+      process.stdout.write(`${row.id}  ${formatLocalTimestamp(row.ts)}  ${row.action}  ${count} ${count === 1 ? 'memory' : 'memories'}  ${String(row.details ?? '').slice(0, 160)}\n`);
+    }
+  }
 }

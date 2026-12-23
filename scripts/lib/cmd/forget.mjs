@@ -1,5 +1,5 @@
-import { writeAudit } from '../audit.mjs';
 import { rebuildInjectionCache } from '../injection-cache.mjs';
+import { ANY_DECAY_STATUS, changeDecayStatus } from '../lifecycle.mjs';
 import { maybeRunTier15 } from '../tier15.mjs';
 import { parseMemoryId } from '../memory-id.mjs';
 
@@ -23,16 +23,12 @@ export async function cmdForget(db, { id }) {
     return null;
   }
 
-  db.prepare(
-    `UPDATE memories
-     SET decay_status = 'archived', updated_at = ?
-     WHERE id = ?`
-  ).run(Date.now(), row.id);
-  const auditId = writeAudit(db, 'forget', row.id, {
-    user_action: 'forget',
-    scope: row.scope,
-    type: row.type,
-    previous_decay_status: row.decay_status
+  const { auditId } = changeDecayStatus(db, {
+    ids: [row.id],
+    from: ANY_DECAY_STATUS,
+    to: 'archived',
+    action: 'forget',
+    details: { user_action: 'forget', scope: row.scope, type: row.type, previous_decay_status: row.decay_status }
   });
   rebuildInjectionCache(db, row.project_key ?? null);
 

@@ -15,6 +15,7 @@ export async function resurrect(intent, { openStore }) {
   const result = await cmdResurrect(openStore(), {
     cwd: process.cwd(),
     limit: intent.limit,
+    days: intent.days,
     quarantined: intent.quarantined,
     alerts: intent.alerts,
     revalidation: intent.revalidation,

@@ -1,5 +1,5 @@
-import { writeAudit } from '../audit.mjs';
 import { loadConfig } from '../config.mjs';
+import { changeDecayStatusInTxn, UNARCHIVED } from '../lifecycle.mjs';
 import { resolveProjectKey } from '../project-key.mjs';
 import { RETRIEVAL_ONLY_TAG } from '../retrieval-only.mjs';
 import { insertMemory } from './save.mjs';
@@ -65,11 +65,8 @@ function currentRows(db, projectKey, ref) {
 }
 
 function archive(db, ids, action, ref) {
-  const now = Date.now();
-  const stmt = db.prepare(`UPDATE memories SET decay_status = 'archived', updated_at = ? WHERE id = ?`);
   for (const id of ids) {
-    stmt.run(now, id);
-    writeAudit(db, action, id, { external_ref: ref });
+    changeDecayStatusInTxn(db, { ids: [id], from: UNARCHIVED, to: 'archived', action, details: { external_ref: ref } });
   }
 }
 

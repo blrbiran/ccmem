@@ -1,6 +1,7 @@
-import { writeAudit } from './audit.mjs';
+import { writeAudit, writeAuditMany } from './audit.mjs';
 import { loadConfig } from './config.mjs';
 import { rebuildInjectionCache } from './injection-cache.mjs';
+import { changeDecayStatusInTxn } from './lifecycle.mjs';
 import { evaluateTier2, secretScan, tier1Scan } from './threat-scan.mjs';
 
 function maybeWriteAudit(db, suppressAudit, action, memId, details) {
@@ -74,16 +75,11 @@ export function revalidationAuditCore(db, { trigger, suppressAudit = false } = {
      SET last_scanned_patterns_version = ?, updated_at = ?
      WHERE id = ?`
   );
-  const quarantineStmt = db.prepare(
-    `UPDATE memories
-     SET decay_status = 'quarantine', quarantined_at = ?, updated_at = ?
-     WHERE id = ? AND decay_status != 'quarantine'`
-  );
 
   const touchedProjects = new Set();
   let touchedGlobal = false;
-  let quarantined = 0;
-  let flagged = 0;
+  const quarantined = [];
+  const flagged = [];
 
   // IMMEDIATE 与这里的 deferred 等价（事务内第一条语句就是写），显式写出来是为了不必再推一遍。
   db.exec('BEGIN IMMEDIATE');
@@ -106,20 +102,27 @@ export function revalidationAuditCore(db, { trigger, suppressAudit = false } = {
         const shouldQuarantine = Number(memory.trust_score ?? 0) < flagTrustThreshold && Number(memory.pinned ?? 0) === 0;
 
         if (shouldQuarantine) {
-          const updated = quarantineStmt.run(now, now, memory.id);
-          if (updated.changes > 0) {
-            maybeWriteAudit(db, suppressAudit, 'revalidation_quarantine_in', memory.id, {
+          // Audited in shadow mode too: a changed row always says who changed it.
+          const { rows } = changeDecayStatusInTxn(db, {
+            ids: [memory.id],
+            from: ['active', 'probation'],
+            to: 'quarantine',
+            action: 'revalidation_quarantine_in',
+            details: {
               trigger_pattern: triggerPattern,
               prev_trust: Number(memory.trust_score ?? 0),
               prev_decay_status: memory.decay_status,
               pattern_version: scanVersion
-            });
+            },
+            now
+          });
+          if (rows.length > 0) {
             if (memory.scope === 'global') {
               touchedGlobal = true;
             } else if (memory.project_key) {
               touchedProjects.add(memory.project_key);
             }
-            quarantined += 1;
+            quarantined.push(memory.id);
           }
         } else {
           maybeWriteAudit(db, suppressAudit, 'revalidation_flagged', memory.id, {
@@ -128,13 +131,24 @@ export function revalidationAuditCore(db, { trigger, suppressAudit = false } = {
             prev_trust: Number(memory.trust_score ?? 0),
             pattern_version: scanVersion
           });
-          flagged += 1;
+          flagged.push(memory.id);
         }
       }
 
       stampStmt.run(scanVersion, now, memory.id);
     }
 
+    if (!suppressAudit) {
+      writeAuditMany(db, 'revalidation_audit_run', [...quarantined, ...flagged], {
+        trigger,
+        scanned: candidates.length,
+        quarantined: quarantined.length,
+        flagged: flagged.length,
+        duration_ms: Date.now() - startedAt,
+        pattern_version: scanVersion,
+        fast_skip: false
+      });
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
@@ -148,20 +162,10 @@ export function revalidationAuditCore(db, { trigger, suppressAudit = false } = {
     rebuildInjectionCache(db, projectKey);
   }
 
-  maybeWriteAudit(db, suppressAudit, 'revalidation_audit_run', null, {
-    trigger,
-    scanned: candidates.length,
-    quarantined,
-    flagged,
-    duration_ms: Date.now() - startedAt,
-    pattern_version: scanVersion,
-    fast_skip: false
-  });
-
   return {
     scanned: candidates.length,
-    quarantined,
-    flagged,
+    quarantined: quarantined.length,
+    flagged: flagged.length,
     fast_skip: false
   };
 }

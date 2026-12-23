@@ -2,7 +2,7 @@ import { cmdAdminAlias } from '../../admin/alias.mjs';
 import { cmdForget } from '../../cmd/forget.mjs';
 import { cmdPin } from '../../cmd/pin.mjs';
 import { cmdPromote } from '../../cmd/promote.mjs';
-import { cmdRevert } from '../../cmd/revert.mjs';
+import { cmdRevert, cmdRevertBatch } from '../../cmd/revert.mjs';
 import { CliError } from '../../cli-intent.mjs';
 import { createStdinLineReader } from '../text.mjs';
 
@@ -24,6 +24,17 @@ export function revert({ id }, { openStore }) {
   } else {
     process.stdout.write(`ccmem: reverted merge #m${result.id}; restored ${result.restoredIds.length} source memories\n`);
   }
+}
+
+export function revertBatch({ batch }, { openStore }) {
+  const result = cmdRevertBatch(openStore(), { batchId: batch });
+  if (result === null) throw new CliError(`audit row ${batch} not found`, { exitCode: 2, status: 'not_found', id: batch });
+  if (result.refused) {
+    throw new CliError(`cannot revert: ${result.refused}; \`ccmem audit list --action lifecycle_flagged\` lists them`, { exitCode: 64, status: 'refused', id: batch });
+  }
+  process.stdout.write(`ccmem: restored ${result.rows.length} of ${result.rows.length + result.skipped.length} memories of batch ${batch}\n`);
+  for (const row of result.rows) process.stdout.write(`  #m${row.id} ${row.decay_status} -> ${row.restored_to}\n`);
+  for (const { id, reason } of result.skipped) process.stdout.write(`  #m${id} skipped: ${reason}\n`);
 }
 
 export async function pin({ id, remove }, { openStore }) {

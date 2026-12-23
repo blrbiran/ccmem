@@ -2,7 +2,8 @@ import { loadConfig } from '../../lib/config.mjs';
 import { writeAudit } from '../../lib/audit.mjs';
 import { writeMetricsDailyRollup } from '../../lib/metrics-rollup.mjs';
 import { revalidationAuditCore } from '../../lib/revalidation.mjs';
-import { optimizeFts, pruneMigrationBackups } from '../../lib/db.mjs';
+import { optimizeFts, pruneMigrationBackups, runInTransaction } from '../../lib/db.mjs';
+import { archiveFlaggedInTxn, changeDecayStatus, changeDecayStatusInTxn, flagForExpiryInTxn, UNARCHIVED } from '../../lib/lifecycle.mjs';
 import { runRetention } from '../../lib/retention.mjs';
 import { runTrustExpiryRepairOnce } from '../../lib/repair-trust-expiry.mjs';
 import { rederiveTrust } from '../../lib/trust.mjs';
@@ -66,29 +67,23 @@ export async function runDailyMaintenance(db, task) {
     // archives too). The read paths already drop the row; this records why, once. The reason set when the date was set
     // (default_ttl / model) is kept; an explicit date (NULL reason) is marked 'explicit' here. previous_decay_status
     // lets pin / TTL 0 put the row back where it was. One transaction.
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const archiveExpired = db.prepare(
-        `UPDATE memories SET decay_status = 'archived', expire_reason = COALESCE(expire_reason, 'explicit'), updated_at = ?
-         WHERE id = ? AND decay_status != 'archived'`
-      );
+    runInTransaction(db, () => {
+      const setReason = db.prepare(`UPDATE memories SET expire_reason = COALESCE(expire_reason, 'explicit') WHERE id = ?`);
       for (const row of db.prepare(
         `SELECT id, expires_at, decay_status FROM memories
          WHERE expires_at IS NOT NULL AND expires_at <= ? AND decay_status != 'archived'`
       ).all(now)) {
-        if (archiveExpired.run(now, row.id).changes > 0) {
-          writeAudit(db, 'memory_expired', row.id, {
-            expires_at: row.expires_at,
-            expired_at: now,
-            previous_decay_status: row.decay_status
-          });
-        }
+        setReason.run(row.id);
+        changeDecayStatusInTxn(db, {
+          ids: [row.id],
+          from: UNARCHIVED,
+          to: 'archived',
+          action: 'memory_expired',
+          details: { expires_at: row.expires_at, expired_at: now, previous_decay_status: row.decay_status },
+          now
+        });
       }
-      db.exec('COMMIT');
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
+    });
 
     db.prepare(
       `DELETE FROM recent_injections
@@ -115,19 +110,18 @@ export async function runDailyMaintenance(db, task) {
     ).all(sunsetCutoff);
 
     for (const row of sunsetRows) {
-      const updated = db.prepare(
-        `UPDATE memories
-         SET decay_status = 'archived', updated_at = ?
-         WHERE id = ? AND decay_status = 'quarantine'`
-      ).run(now, row.id);
-
-      if (updated.changes > 0) {
-        writeAudit(db, 'security_quarantine_sunset', row.id, {
+      changeDecayStatus(db, {
+        ids: [row.id],
+        from: ['quarantine'],
+        to: 'archived',
+        action: 'security_quarantine_sunset',
+        details: {
           quarantined_at: row.quarantined_at,
           sunset_at: now,
           duration_days: Math.floor((now - row.quarantined_at) / 86400000)
-        });
-      }
+        },
+        now
+      });
     }
 
     db.prepare(
@@ -140,28 +134,31 @@ export async function runDailyMaintenance(db, task) {
        WHERE detected_at < ?`
     ).run(now - (Number(cfg.contradiction?.alert_retention_days ?? 60) * 86400000));
 
-    db.prepare(
-      `UPDATE memories
-       SET decay_status = 'archived', updated_at = ?
-       WHERE decay_status = 'candidate_expire'
-         AND ((? - updated_at) / 86400000.0) > ?`
-    ).run(now, now, Number(cfg.adaptive_decay?.candidate_expire_archive_days ?? 30));
+    const archiveDays = Number(cfg.adaptive_decay?.candidate_expire_archive_days ?? 30);
+    runInTransaction(db, () => archiveFlaggedInTxn(db, {
+      ids: db.prepare(
+        `SELECT id FROM memories
+         WHERE decay_status = 'candidate_expire'
+           AND ((? - updated_at) / 86400000.0) > ?`
+      ).all(now, archiveDays).map((row) => row.id),
+      details: { cause: 'candidate_expire_wait', task_id: task?.id ?? null, wait_days: archiveDays },
+      now
+    }));
 
-    db.prepare(
-      `UPDATE memories
-       SET decay_status = 'candidate_expire', updated_at = ?
-       WHERE type = 'consolidated'
-         AND decay_status = 'active'
-         AND pinned = 0
-         AND helpful_count = 0
-         AND consolidation_depth <= ?
-         AND ((? - created_at) / 86400000.0) > ?`
-    ).run(
-      now,
-      Number(cfg.adaptive_decay?.consolidated_max_depth_for_expire ?? 1),
-      now,
-      Number(cfg.adaptive_decay?.consolidated_fast_expire_days ?? 60)
-    );
+    const expireDays = Number(cfg.adaptive_decay?.consolidated_fast_expire_days ?? 60);
+    runInTransaction(db, () => flagForExpiryInTxn(db, {
+      ids: db.prepare(
+        `SELECT id FROM memories
+         WHERE type = 'consolidated'
+           AND decay_status = 'active'
+           AND pinned = 0
+           AND helpful_count = 0
+           AND consolidation_depth <= ?
+           AND ((? - created_at) / 86400000.0) > ?`
+      ).all(Number(cfg.adaptive_decay?.consolidated_max_depth_for_expire ?? 1), now, expireDays).map((row) => row.id),
+      details: { cause: 'consolidated_age', task_id: task?.id ?? null, max_age_days: expireDays },
+      now
+    }));
 
     db.prepare(
       `DELETE FROM promote_candidates

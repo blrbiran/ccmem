@@ -1,6 +1,7 @@
 import { writeAudit } from './audit.mjs';
 import { createMigrationBackup, getDbPath } from './db.mjs';
 import { rebuildInjectionCache } from './injection-cache.mjs';
+import { changeDecayStatusInTxn } from './lifecycle.mjs';
 import { evaluateTier2, secretScan, tier1Scan } from './threat-scan.mjs';
 
 // #570: the one-time repair of what the regex-fed trust accumulator removed. It runs once per store, behind this
@@ -20,7 +21,9 @@ const HARMLESS_AUDIT_ACTIONS = [
   'contradiction_detected',
   'cross_project_detected',
   'security_alert_emitted',
-  'revalidation_flagged'
+  'revalidation_flagged',
+  // Names what one scan flagged or quarantined; a quarantine has its own row.
+  'revalidation_audit_run'
 ];
 
 const CLUSTER_REASON = 'tier1_5_heuristic_cluster';
@@ -130,20 +133,13 @@ export function runTrustExpiryRepairOnce(db, { dbPath = getDbPath() } = {}) {
   let summary;
   db.exec('BEGIN IMMEDIATE');
   try {
-    const restore = db.prepare(
-      `UPDATE memories SET decay_status = 'active', updated_at = ? WHERE id = ? AND decay_status = 'archived'`
-    );
+    const activate = (id, from, action, details) => changeDecayStatusInTxn(db, { ids: [id], from: [from], to: 'active', action, details, now });
     const restored = [];
     for (const row of floorArchivedRows(db)) {
-      if (restore.run(now, row.id).changes > 0) {
-        writeAudit(db, 'trust_floor_archive_reverted', row.id, { previous_decay_status: 'archived' });
-        restored.push(row.id);
-      }
+      activate(row.id, 'archived', 'trust_floor_archive_reverted', { previous_decay_status: 'archived' });
+      restored.push(row.id);
     }
 
-    const release = db.prepare(
-      `UPDATE memories SET decay_status = 'active', quarantined_at = NULL, updated_at = ? WHERE id = ?`
-    );
     const released = [];
     const keptQuarantined = [];
     for (const row of clusterQuarantinedRows(db)) {
@@ -152,11 +148,7 @@ export function runTrustExpiryRepairOnce(db, { dbPath = getDbPath() } = {}) {
         keptQuarantined.push({ id: row.id, pattern });
         continue;
       }
-      release.run(now, row.id);
-      writeAudit(db, 'security_quarantine_released', row.id, {
-        reason: 'premise_removed',
-        previous_decay_status: row.decay_status
-      });
+      activate(row.id, row.decay_status, 'security_quarantine_released', { reason: 'premise_removed', previous_decay_status: row.decay_status });
       released.push(row.id);
     }
 

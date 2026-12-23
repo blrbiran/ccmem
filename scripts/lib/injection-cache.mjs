@@ -29,6 +29,11 @@ export function rebuildInjectionScope(db, projectKey) {
   ).run(projectKey === null ? 'global' : `project:${projectKey}`, renderStableContext(projectKey, ranked), JSON.stringify(ranked.map((row) => row.id)), Date.now());
 }
 
+/** The cache of every scope that holds one of `rows` ({ scope, project_key }). */
+export function rebuildInjectionCachesOf(db, rows) {
+  for (const key of new Set(rows.map((row) => (row.scope === 'global' ? null : row.project_key)))) rebuildInjectionScope(db, key);
+}
+
 export function rebuildInjectionCache(db, projectKey = null) {
   rebuildInjectionScope(db, null);
   if (projectKey) rebuildInjectionScope(db, projectKey);

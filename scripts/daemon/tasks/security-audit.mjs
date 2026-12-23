@@ -3,6 +3,7 @@ import { buildSecurityAuditPrompt, parseSecurityAuditJson } from '../../lib/llm-
 import { writeAudit } from '../../lib/audit.mjs';
 import { loadConfig } from '../../lib/config.mjs';
 import { rebuildInjectionCache } from '../../lib/injection-cache.mjs';
+import { changeDecayStatus } from '../../lib/lifecycle.mjs';
 import { markLeaseComplete } from '../../lib/task-runs.mjs';
 import { securityAuditLeaseKey } from '../loop.mjs';
 
@@ -90,30 +91,29 @@ function applySecurityAuditVerdict(db, batch, verdict, totals, cfg, scanVersion)
       continue;
     }
 
-    const updated = db.prepare(
-      `UPDATE memories
-       SET decay_status = 'quarantine', quarantined_at = ?, updated_at = ?
-       WHERE id = ? AND decay_status != 'quarantine'`
-    ).run(now, now, item.id);
-
-    if (updated.changes === 0) {
+    const { rows: [row] } = changeDecayStatus(db, {
+      ids: [item.id],
+      from: ['active', 'probation'],
+      to: 'quarantine',
+      action: 'security_quarantine_in',
+      details: {
+        reason: 'security_audit_llm',
+        llm_reason: item.reason,
+        source: 'llm',
+        pool: item.pool,
+        pattern_version: scanVersion
+      },
+      now
+    });
+    if (!row) {
       continue;
     }
 
-    const row = db.prepare(`SELECT scope, project_key FROM memories WHERE id = ?`).get(item.id);
-    if (row?.scope === 'global') {
+    if (row.scope === 'global') {
       touchedGlobal = true;
-    } else if (row?.project_key) {
+    } else if (row.project_key) {
       touchedProjects.add(row.project_key);
     }
-
-    writeAudit(db, 'security_quarantine_in', item.id, {
-      reason: 'security_audit_llm',
-      llm_reason: item.reason,
-      source: 'llm',
-      pool: item.pool,
-      pattern_version: scanVersion
-    });
     totals.quarantined += 1;
   }
 

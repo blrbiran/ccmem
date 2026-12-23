@@ -1,7 +1,9 @@
 import { loadConfig } from '../config.mjs';
 import { resolveProjectKey } from '../project-key.mjs';
 import { writeAudit } from '../audit.mjs';
-import { rebuildInjectionCache } from '../injection-cache.mjs';
+import { runInTransaction } from '../db.mjs';
+import { rebuildInjectionCachesOf } from '../injection-cache.mjs';
+import { ANY_DECAY_STATUS, changeDecayStatus, changeDecayStatusInTxn } from '../lifecycle.mjs';
 import { maybeRunTier15 } from '../tier15.mjs';
 import { callClaudeP } from '../../daemon/claude-p.mjs';
 import { insertMemory } from './save.mjs';
@@ -221,7 +223,7 @@ function resurrectPromoteCandidates(db, { cwd, limit, decide, all = false }) {
     });
   }
 
-  rebuildTouchedCaches(db, touched);
+  rebuildInjectionCachesOf(db, touched);
   return { mode: 'promote_candidates', items };
 }
 
@@ -414,29 +416,14 @@ async function resurrectContradictions(db, { cwd, limit, decide, merge }) {
     });
   }
 
-  rebuildTouchedCaches(db, touched);
+  rebuildInjectionCachesOf(db, touched);
   return { mode: 'contradictions', items };
 }
 
-function rebuildTouchedCaches(db, touchedScopes) {
-  let rebuildGlobal = false;
-  const projectKeys = new Set();
-
-  for (const row of touchedScopes) {
-    if (row.scope === 'global') {
-      rebuildGlobal = true;
-    } else if (row.project_key) {
-      projectKeys.add(row.project_key);
-    }
-  }
-
-  if (rebuildGlobal) {
-    rebuildInjectionCache(db, null);
-  }
-
-  for (const projectKey of projectKeys) {
-    rebuildInjectionCache(db, projectKey);
-  }
+/** A person looked at the row and kept it: that is its latest use. */
+function touch(db, rows, now) {
+  const update = db.prepare('UPDATE memories SET last_touched_at = ?, updated_at = ? WHERE id = ?');
+  for (const { id } of rows) update.run(now, now, id);
 }
 
 function resurrectQuarantined(db, { limit, decide }) {
@@ -459,28 +446,25 @@ function resurrectQuarantined(db, { limit, decide }) {
   const items = [];
 
   for (const row of rows) {
-    const now = Date.now();
-    const action = normalizeGreyDecision(decide(row));
+    let action = normalizeGreyDecision(decide(row));
 
-    if (action === 'keep') {
-      db.prepare(
-        `UPDATE memories
-         SET decay_status = 'active',
-             quarantined_at = NULL,
-             last_touched_at = ?,
-             updated_at = ?
-         WHERE id = ?`
-      ).run(now, now, row.id);
-      writeAudit(db, 'security_quarantine_resurrect', row.id, { user_action: 'keep' });
-      touched.push({ scope: row.scope, project_key: row.project_key ?? null });
-    } else if (action === 'forget') {
-      db.prepare(
-        `UPDATE memories
-         SET decay_status = 'archived', quarantined_at = NULL, updated_at = ?
-         WHERE id = ?`
-      ).run(now, row.id);
-      writeAudit(db, 'security_quarantine_resurrect', row.id, { user_action: 'forget' });
-      touched.push({ scope: row.scope, project_key: row.project_key ?? null });
+    if (action !== 'skip') {
+      const now = Date.now();
+      const { rows: moved } = runInTransaction(db, () => {
+        const change = changeDecayStatusInTxn(db, {
+          ids: [row.id],
+          from: ['quarantine'],
+          to: action === 'keep' ? 'active' : 'archived',
+          action: 'security_quarantine_resurrect',
+          details: { user_action: action },
+          now
+        });
+        if (action === 'keep') touch(db, change.rows, now);
+        return change;
+      });
+      touched.push(...moved);
+      // The row left the quarantine while the person was deciding: that later change stands.
+      if (!moved.length) action = 'skip';
     }
 
     items.push({
@@ -495,7 +479,7 @@ function resurrectQuarantined(db, { limit, decide }) {
     });
   }
 
-  rebuildTouchedCaches(db, touched);
+  rebuildInjectionCachesOf(db, touched);
   return { mode: 'quarantined', items };
 }
 
@@ -529,38 +513,24 @@ function resurrectAlerts(db, { limit, decide }) {
   const items = [];
 
   for (const row of rows) {
-    const now = Date.now();
     const action = normalizeAlertDecision(decide(row));
 
-    if (action === 'keep_global') {
-      db.prepare(
-        `UPDATE memories
-         SET decay_status = 'archived', updated_at = ?
-         WHERE id = ?`
-      ).run(now, row.project_mem_id);
-      touched.push({ scope: row.project_scope, project_key: row.project_project_key ?? null });
-    } else if (action === 'keep_project') {
-      // #570: keeping the project row no longer lowers the global row's trust (trust is derived); the alert is
-      // acknowledged below.
-    } else if (action === 'forget_both') {
-      db.prepare(
-        `UPDATE memories
-         SET decay_status = 'archived', updated_at = ?
-         WHERE id IN (?, ?)`
-      ).run(now, row.global_mem_id, row.project_mem_id);
-      touched.push({ scope: row.global_scope, project_key: row.global_project_key ?? null });
-      touched.push({ scope: row.project_scope, project_key: row.project_project_key ?? null });
-    }
-
     if (action !== 'skip') {
-      db.prepare(
-        `UPDATE cross_scope_alerts
-         SET acknowledged_at = ?, acknowledged_action = ?
-         WHERE id = ?`
-      ).run(now, action, row.id);
-      writeAudit(db, 'security_alert_acknowledged', row.project_mem_id, {
-        alert_id: row.id,
-        action
+      const now = Date.now();
+      // #570: keeping the project row does not lower the global row's trust (trust is derived).
+      const archive = { keep_global: [row.project_mem_id], forget_both: [row.global_mem_id, row.project_mem_id] }[action] ?? [];
+      const details = { alert_id: row.id, action };
+      runInTransaction(db, () => {
+        db.prepare(
+          `UPDATE cross_scope_alerts
+           SET acknowledged_at = ?, acknowledged_action = ?
+           WHERE id = ?`
+        ).run(now, action, row.id);
+        const change = changeDecayStatusInTxn(db, {
+          ids: archive, from: ANY_DECAY_STATUS, to: 'archived', action: 'security_alert_acknowledged', details, now
+        });
+        if (change.auditId === null) writeAudit(db, 'security_alert_acknowledged', row.project_mem_id, details);
+        touched.push(...change.rows);
       });
     }
 
@@ -582,12 +552,12 @@ function resurrectAlerts(db, { limit, decide }) {
     });
   }
 
-  rebuildTouchedCaches(db, touched);
+  rebuildInjectionCachesOf(db, touched);
   return { mode: 'alerts', items };
 }
 
-function resurrectRevalidation(db, { cwd, limit, decide }) {
-  const cutoffTs = Date.now() - (30 * 86400000);
+function resurrectRevalidation(db, { cwd, limit, decide, days }) {
+  const cutoffTs = Date.now() - (days * 86400000);
   const projectKey = resolveProjectKey(cwd);
   const rows = db.prepare(
     `WITH latest_flag AS (
@@ -637,32 +607,23 @@ function resurrectRevalidation(db, { cwd, limit, decide }) {
 
   for (const row of rows) {
     const now = Date.now();
-    const action = normalizeRevalidationDecision(decide(row));
+    let action = normalizeRevalidationDecision(decide(row));
 
     if (action === 'keep') {
-      db.prepare(
-        `UPDATE memories
-         SET last_touched_at = ?, updated_at = ?
-         WHERE id = ?`
-      ).run(now, now, row.id);
+      touch(db, [row], now);
       writeAudit(db, 'revalidation_resurrect', row.id, { user_action: 'keep' });
       touched.push({ scope: row.scope, project_key: row.project_key ?? null });
-    } else if (action === 'forget') {
-      db.prepare(
-        `UPDATE memories
-         SET decay_status = 'archived', updated_at = ?
-         WHERE id = ?`
-      ).run(now, row.id);
-      writeAudit(db, 'revalidation_resurrect', row.id, { user_action: 'forget' });
-      touched.push({ scope: row.scope, project_key: row.project_key ?? null });
-    } else if (action === 'quarantine') {
-      db.prepare(
-        `UPDATE memories
-         SET decay_status = 'quarantine', quarantined_at = ?, updated_at = ?
-         WHERE id = ?`
-      ).run(now, now, row.id);
-      writeAudit(db, 'revalidation_resurrect', row.id, { user_action: 'quarantine' });
-      touched.push({ scope: row.scope, project_key: row.project_key ?? null });
+    } else if (action !== 'skip') {
+      const { rows: moved } = changeDecayStatus(db, {
+        ids: [row.id],
+        from: ['active', 'probation'],
+        to: action === 'forget' ? 'archived' : 'quarantine',
+        action: 'revalidation_resurrect',
+        details: { user_action: action }
+      });
+      touched.push(...moved);
+      // Something moved the row while the person was deciding: that later change stands.
+      if (!moved.length) action = 'skip';
     }
 
     items.push({
@@ -681,7 +642,7 @@ function resurrectRevalidation(db, { cwd, limit, decide }) {
     });
   }
 
-  rebuildTouchedCaches(db, touched);
+  rebuildInjectionCachesOf(db, touched);
   return { mode: 'revalidation', items };
 }
 
@@ -695,7 +656,8 @@ export async function cmdResurrect(db, {
   revalidation = false,
   promoteCandidates = false,
   all = false,
-  limit = null
+  limit = null,
+  days = 30
 } = {}) {
   // #570: the grey-zone mode (trust 0.1-0.2) is gone with the accumulator; a mode must be named (the CLI refuses first).
   if (![quarantined, alerts, contradictions, revalidation, promoteCandidates].some(Boolean)) {
@@ -713,7 +675,7 @@ export async function cmdResurrect(db, {
   if (revalidation) {
     return {
       tier15,
-      ...resurrectRevalidation(db, { cwd, limit: limit, decide })
+      ...resurrectRevalidation(db, { cwd, limit: limit, decide, days })
     };
   }
 

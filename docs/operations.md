@@ -83,11 +83,38 @@ ccmem promote 12
 ccmem promote 12 --global
 ccmem resurrect --quarantined   # a mode is required
 ccmem revert 42                 # undo a current weekly synthesis merge
+ccmem revert --batch 3107       # undo one automatic stale or archive batch
 ```
 
 `resurrect` also accepts `--alerts`, `--revalidation`, `--contradictions` or `--promote-candidates`.
+`--revalidation` looks at the flags of the last 30 days; `--days N` changes that window.
 
 `revert` restores a current merged version's source memories and audits the action. It refuses a version that has a successor; merges made before schema 22 cannot be reconstructed.
+
+#### Undo an automatic archive
+
+A memory leaves the live pool automatically in two steps: a judgement marks it `candidate_expire` (hidden at once), and
+the daily job archives it 30 days later (`adaptive_decay.candidate_expire_archive_days`). Each batch writes one audit row
+that names every memory, the status each had and the cause:
+
+| Action | Causes |
+|---|---|
+| `lifecycle_flagged` | `stale_check` (weekly model verdict, with its reason per memory), `consolidated_age` (daily) |
+| `lifecycle_archived` | `candidate_expire_wait` (daily) |
+
+`weekly_synthesis_run` points at its batches in `stale_batches`. Find a batch, read it, undo it:
+
+```bash
+ccmem audit list --action lifecycle_flagged   # id, time, how many memories, cause; --limit N (default 20), --json
+ccmem audit show 3107
+ccmem revert --batch 3107
+```
+
+The undo returns each memory to the status the batch took it from, also when the daily job has archived it since. A memory
+that something else has decided about in the meantime (`forget`, an expiry date, a quarantine, an earlier undo of the
+batch) is skipped and named with that audit, so running the command twice changes nothing. A restored memory is not
+flagged by these automatic judgements again. Undoing a `lifecycle_archived` batch only restarts its wait; undo the
+`lifecycle_flagged` batch to bring the memories back. Changes made before this record existed cannot be undone this way.
 
 ### Export, import and audit
 
@@ -96,6 +123,7 @@ ccmem export --json --scope global > memories.json   # --scope all|global|projec
 ccmem import memories.json          # skips rows already present (same scope, same text up to case/whitespace); counts near-duplicates
 ccmem audit show 42                 # one positive safe-integer audit row
 ccmem audit show 42 --json          # same JSON row
+ccmem audit list --limit 50         # the newest audit rows; --action <action>, --json
 ccmem admin alias old-key new-key   # move every memory between project keys; type ALIAS to confirm
 ccmem list "retrieval" --json       # the rows export writes, with a fused score, for a program
 ccmem show 42 --json

@@ -1,5 +1,6 @@
 import { writeAudit, writeAuditMany } from '../audit.mjs';
-import { rebuildInjectionCache } from '../injection-cache.mjs';
+import { rebuildInjectionCache, rebuildInjectionCachesOf } from '../injection-cache.mjs';
+import { revertBatch } from '../lifecycle.mjs';
 import { parseMemoryId } from '../memory-id.mjs';
 
 function refuse(reason) {
@@ -41,6 +42,13 @@ function revertReplacement(db, target) {
   rebuildInjectionCache(db, target.scope === 'global' ? null : (target.project_key ?? null));
   // Expiry archives by decay_status regardless of status, so a restored row may still not be injected: say so.
   return { status: 'restored', id: Number(target.id), replacementId, decayStatus: target.decay_status };
+}
+
+/** `revert --batch`: the undo of one automatic lifecycle batch (lifecycle.mjs), then the caches of the scopes it touched. */
+export function cmdRevertBatch(db, { batchId }) {
+  const result = revertBatch(db, batchId);
+  if (result?.rows) rebuildInjectionCachesOf(db, result.rows);
+  return result;
 }
 
 export function cmdRevert(db, { id }) {

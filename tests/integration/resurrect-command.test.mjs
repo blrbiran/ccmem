@@ -366,6 +366,52 @@ test('cli resurrect --revalidation applies keep and quarantine decisions', async
   assert.equal(JSON.parse(audit.details).user_action, 'quarantine');
 });
 
+test('settling an alert names every row it archived, and still names the project row when it archives none', async () => {
+  const { cmdResurrect } = await import('../../scripts/lib/cmd/resurrect.mjs');
+  const db = openDb();
+  try {
+    for (const [answer, archived] of [['x', 2], ['b', 0]]) {
+      resetResurrectTables(db);
+      const { globalMemId, projectMemId } = await seedCrossScopeAlert(db);
+      await cmdResurrect(db, { alerts: true, decide: () => answer });
+      const named = db.prepare("SELECT affected_ids FROM audit_log WHERE action = 'security_alert_acknowledged'").all().map((row) => JSON.parse(row.affected_ids));
+      assert.deepEqual(named, [archived ? [globalMemId, projectMemId] : [projectMemId]]);
+      assert.equal(db.prepare("SELECT count(*) AS n FROM memories WHERE decay_status = 'archived'").get().n, archived);
+    }
+  } finally { db.close(); }
+});
+
+test('cli resurrect --revalidation looks back 30 days unless --days says otherwise (#799)', async () => {
+  const db = openDb();
+  resetResurrectTables(db);
+  await seedRevalidationFlaggedMemory(db);
+  db.prepare("UPDATE audit_log SET ts = ? WHERE action = 'revalidation_flagged'").run(Date.now() - 40 * 86400000);
+  db.close();
+  const review = (...args) => execFileSync(NODE, [CLI, 'resurrect', '--revalidation', ...args], { cwd: REPO_ROOT, env, encoding: 'utf8', input: 's\n' });
+
+  assert.equal(review(), 'ccmem: no revalidation flags pending\n');
+  assert.match(review('--days', '60'), /skipped=1/);
+  assert.throws(() => execFileSync(NODE, [CLI, 'resurrect', '--quarantined', '--days', '60'], { cwd: REPO_ROOT, env, encoding: 'utf8', stdio: 'pipe' }),
+    (error) => error.status === 64 && /--days needs --revalidation/.test(error.stderr));
+});
+
+test('a row that changed while the person was deciding keeps that later change', async () => {
+  const { cmdResurrect } = await import('../../scripts/lib/cmd/resurrect.mjs');
+  const db = openDb();
+  try {
+    resetResurrectTables(db);
+    const flagged = await seedRevalidationFlaggedMemory(db);
+    const quarantined = await cmdSave(db, { cwd: REPO_ROOT, content: 'left the quarantine meanwhile', scope: 'project', type: 'fact' });
+    const set = (id, state) => db.prepare('UPDATE memories SET decay_status = ? WHERE id = ?').run(state, id);
+    const state = (id) => db.prepare('SELECT decay_status FROM memories WHERE id = ?').get(id).decay_status;
+    set(quarantined.id, 'quarantine');
+    const kept = await cmdResurrect(db, { cwd: REPO_ROOT, quarantined: true, decide: () => { set(quarantined.id, 'archived'); return 'k'; } });
+    assert.deepEqual([kept.items[0].action, state(quarantined.id)], ['skip', 'archived']);
+    const moved = await cmdResurrect(db, { cwd: REPO_ROOT, revalidation: true, decide: () => { set(flagged, 'archived'); return 'q'; } });
+    assert.deepEqual([moved.items[0].action, state(flagged)], ['skip', 'archived']);
+  } finally { db.close(); }
+});
+
 test('cli resurrect --revalidation prints no pending flags when empty', () => {
   const db = openDb();
   resetResurrectTables(db);

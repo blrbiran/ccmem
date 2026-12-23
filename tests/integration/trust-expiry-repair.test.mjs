@@ -54,6 +54,7 @@ const runMaintenance = (label) => runDailyMaintenance(db, { payload: JSON.string
 const restorable = seed({ content: 'floor archived, harmless audits only' });
 audit('summarize_skip_duplicate', restorable);
 audit('synthesis_dedup_merged', restorable);
+audit('revalidation_audit_run', restorable);
 const forgotten = seed({ content: 'floor archived, then forgotten by a person' });
 audit('summarize_skip_duplicate', forgotten);
 audit('forget', forgotten, { reason: 'person' });
@@ -120,7 +121,7 @@ test('A3: a floor-archived row with only harmless audits comes back; forget, ack
     `SELECT t.mem_id, a.details FROM audit_log a JOIN audit_log_targets t ON t.audit_id = a.id
      WHERE a.action = 'trust_floor_archive_reverted'`
   ).all();
-  assert.deepEqual(reverted.map((r) => [r.mem_id, JSON.parse(r.details)]), [[restorable, { previous_decay_status: 'archived' }]]);
+  assert.deepEqual(reverted.map((r) => [r.mem_id, JSON.parse(r.details)]), [[restorable, { previous_decay_status: 'archived', lifecycle: { from: { archived: [restorable] }, to: 'active' } }]]);
 });
 
 test('A5: cluster quarantines are released after a clean re-scan; a hit and a later human resurrect are left alone (#570)', () => {

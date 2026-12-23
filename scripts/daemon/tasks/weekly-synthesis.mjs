@@ -8,6 +8,7 @@ import { runInTransaction } from '../../lib/db.mjs';
 import { blobToVec, cosineSimilarity, vecToBlob } from '../../lib/embedding/cosine.mjs';
 import { getProvider } from '../../lib/embedding/provider.mjs';
 import { rebuildInjectionScope } from '../../lib/injection-cache.mjs';
+import { flagForExpiryInTxn } from '../../lib/lifecycle.mjs';
 import { injectableWhere } from '../../lib/injectable.mjs';
 import { notRetrievalOnlySql } from '../../lib/retrieval-only.mjs';
 import { parseRawLlmOutput } from '../../lib/llm-parse.mjs';
@@ -461,7 +462,7 @@ async function prepareSynthesized(db, scope, cluster, clusterIds, synthesized, e
   return { proposed, outputs, rejected, firstOutputType };
 }
 
-async function runScopeSynthesis(db, scope, payload, cfg, provider) {
+async function runScopeSynthesis(db, scope, payload, cfg, provider, taskId) {
   const batch = selectBatch(db, scope, Number(cfg.consolidation?.weeklyMaxBatch ?? 50));
   if (!batch.length) {
     return {
@@ -471,6 +472,7 @@ async function runScopeSynthesis(db, scope, payload, cfg, provider) {
       synthRejected: 0,
       dedupMerged: 0,
       staleFlagged: 0,
+      staleBatch: null,
       firstOutputType: null,
       hadClusterWork: false, failures: []
     };
@@ -484,6 +486,7 @@ async function runScopeSynthesis(db, scope, payload, cfg, provider) {
   let synthRejected = 0;
   let dedupMerged = 0;
   let staleFlagged = 0;
+  let staleBatch = null;
   let firstOutputType = null;
   let mockConsumed = false;
   const failures = [];
@@ -572,18 +575,24 @@ async function runScopeSynthesis(db, scope, payload, cfg, provider) {
       const verdict = parseStaleVerdict(raw);
       const failedIds = new Set(failures.flatMap(({ ids }) => ids));
       const eligible = new Map(batch.filter((memory) => !failedIds.has(memory.id)).map((memory) => [memory.id, memory]));
-      staleFlagged = runInTransaction(db, () => {
-        const update = db.prepare(`UPDATE memories SET decay_status = 'candidate_expire', updated_at = ?
+      const flagged = runInTransaction(db, () => {
+        const unchanged = db.prepare(`SELECT 1 FROM memories
           WHERE id = ? AND status = 'active' AND decay_status = 'active' AND content = ? AND last_touched_at = ?
           AND ${scope === 'global' ? "scope = 'global'" : `scope = 'project' AND project_key = ? AND ${notRetrievalOnlySql()}`}`);
-        let count = 0;
-        for (const candidate of verdict.stale_candidates) {
-          const source = eligible.get(candidate.id);
-          if (source) count += Number(update.run(Date.now(), source.id, source.content, source.last_touched_at, ...(scope === 'global' ? [] : [scope])).changes);
+        const reasons = {};
+        for (const { id, reason } of verdict.stale_candidates) {
+          const source = eligible.get(id);
+          if (source && unchanged.get(id, source.content, source.last_touched_at, ...(scope === 'global' ? [] : [scope]))) reasons[id] = reason ?? null;
         }
-        if (count) rebuildInjectionScope(db, scope === 'global' ? null : scope);
-        return count;
+        const batch = flagForExpiryInTxn(db, {
+          ids: Object.keys(reasons).map(Number),
+          details: { cause: 'stale_check', task_id: taskId ?? null, scope, reasons }
+        });
+        if (batch.rows.length) rebuildInjectionScope(db, scope === 'global' ? null : scope);
+        return batch;
       });
+      staleFlagged = flagged.rows.length;
+      staleBatch = flagged.auditId;
     } catch (error) {
       writeAudit(db, 'weekly_synthesis_stale_check_failed', null, { scope, error: String(error?.message ?? error).slice(0, 200) });
     }
@@ -596,6 +605,7 @@ async function runScopeSynthesis(db, scope, payload, cfg, provider) {
     synthRejected,
     dedupMerged,
     staleFlagged,
+    staleBatch,
     firstOutputType,
     hadClusterWork, failures
   };
@@ -624,18 +634,20 @@ export async function runWeeklySynthesis(db, task) {
   let synthRejected = 0;
   let dedupMerged = 0;
   let staleFlagged = 0;
+  const staleBatches = [];
   let firstOutputType = null;
   let hadClusterWork = false;
 
   const failures = [];
   for (const scope of ['global', ...projectScopes(db)]) {
-    const result = await runScopeSynthesis(db, scope, payload, cfg, provider?.isLoaded?.() ? provider : null);
+    const result = await runScopeSynthesis(db, scope, payload, cfg, provider?.isLoaded?.() ? provider : null, task.id);
     llmCalls += result.llmCalls;
     synthProposed += result.synthProposed;
     synthAccepted += result.synthAccepted;
     synthRejected += result.synthRejected;
     dedupMerged += result.dedupMerged;
     staleFlagged += result.staleFlagged;
+    if (result.staleBatch !== null) staleBatches.push(result.staleBatch);
     hadClusterWork = hadClusterWork || result.hadClusterWork;
     failures.push(...result.failures);
     if (!firstOutputType && result.firstOutputType) {
@@ -669,6 +681,7 @@ export async function runWeeklySynthesis(db, task) {
     synth_rejected: synthRejected,
     dedup_merged: dedupMerged,
     stale_flagged: staleFlagged,
+    stale_batches: staleBatches,
     ...(failures.length === 0 ? {} : { failed_clusters: failures.length })
   });
   if (failures.length > 0) throw failures[0].error;

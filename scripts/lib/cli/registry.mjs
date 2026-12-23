@@ -136,6 +136,14 @@ export const COMMANDS = [
   },
   {
     path: ['revert'],
+    when: ['--batch'],
+    summary: 'undo one automatic stale or archive batch; rows changed since are skipped and named',
+    options: { batch: { type: 'string', value: '<audit-id>', required: true, parse: positiveInteger, help: 'from `ccmem audit list --action lifecycle_flagged` (or lifecycle_archived)' } },
+    store: 'write',
+    run: ['memory', 'revertBatch']
+  },
+  {
+    path: ['revert'],
     summary: 'undo a replacement or a current weekly synthesis merge and restore its source memories',
     positionals: [memoryId],
     store: 'write',
@@ -163,12 +171,14 @@ export const COMMANDS = [
     options: {
       ...flags(RESURRECT_MODES),
       all: { type: 'boolean', help: 'with --promote-candidates: candidates of every project' },
+      ...days('with --revalidation: flagged in the last N days; default 30'),
       limit: { type: 'string', value: 'N', parse: positiveInteger, help: 'default 10' }
     },
     check(intent) {
       // #570: the bare grey-zone mode is gone; a mode must be named.
       const modes = Object.keys(RESURRECT_MODES);
       if (!modes.some((mode) => intent[mode])) throw new CliUsageError(`resurrect needs a mode: ${modes.map((mode) => `--${mode}`).join(' | ')}`);
+      if (intent.days !== undefined && !intent.revalidation) throw new CliUsageError('--days needs --revalidation');
     },
     store: 'write',
     run: ['resurrect', 'resurrect']
@@ -210,6 +220,17 @@ export const COMMANDS = [
     options: JSON_FLAG,
     store: 'existing-read',
     run: ['read', 'auditShow']
+  },
+  {
+    path: ['audit', 'list'],
+    summary: 'the newest audit rows: id, time, action and how many memories each names',
+    options: {
+      action: { type: 'string', value: '<action>', help: 'only this one, e.g. lifecycle_flagged' },
+      limit: { type: 'string', value: 'N', parse: positiveInteger, help: 'default 20' },
+      ...JSON_FLAG
+    },
+    store: 'existing-read',
+    run: ['read', 'auditList']
   },
   { path: ['orca-correction', 'upsert'], summary: 'record a correction (JSON on stdin; cwd = the target repository)', options: JSON_FLAG, store: 'write', run: ['orca', 'correction'] },
   { path: ['orca-correction', 'withdraw'], summary: 'withdraw a correction (JSON on stdin; cwd = the target repository)', options: JSON_FLAG, store: 'write', run: ['orca', 'correction'] },

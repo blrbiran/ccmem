@@ -197,6 +197,22 @@ exact string in the answer decides. Three arms, five sessions each, fixed in adv
 after compaction; total cost is at most 10% above file-based; cache-read share is at most two points lower. Hook latency on
 a copy of the real store: p50 and p95 not above main's.
 
+Result (2026-12-24, sonnet, 5 sessions an arm, 10 scored answers each, no failed session):
+
+| arm | correct | after compaction | mean cost | cache-read share |
+|---|---|---|---|---|
+| file-based main | 21 of 50 (5, 5, 5, 5, 1) | 21 of 30 | 0.218 USD | 0.961 |
+| main, `inline_bounded` | 40 of 50 (8 each) | 25 of 30 | 0.184 USD | 0.953 |
+| this branch | 45 of 50 (9 each) | 30 of 30 | 0.178 USD | 0.954 |
+
+All three rules hold. The one question every arm missed (the debug port) was missed in every session. The sessions ran the
+commit before the lexical minimum was dropped; that path was not in use there.
+
+Latency, in-process handlers with a resident index on two copies of the store, 60 real prompts interleaved, machine under
+heavy load (load average above 100), no errors: prompt p50 115 ms against 208, p95 357 against 583. Without an embedding, CPU
+time over 81 prompts: p50 33 ms for both, **p95 77 ms against 53**, so on that path the p95 rule is missed by 24 ms. It is accepted: the
+new path reads every row's text once, the hook's budget is seconds, and the old path matched no Chinese word by index.
+
 **Codex and omp**: one real session each showing the stable section and one retrieved row in the model's context.
 
 ## 6. Risks

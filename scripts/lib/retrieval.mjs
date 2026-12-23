@@ -103,12 +103,14 @@ export function tokenize(text) {
   return [...new Set(tokens)].slice(0, 200);
 }
 
+/** Which of `tokens` a row holds. */
+function tokensHeld(row, tokens) {
+  const text = String(row.content ?? '').toLowerCase();
+  return tokens.map((token) => text.includes(token));
+}
+
 /** Each row's score for `tokens` over the pool it was read with. A row is `{ id, content, created_at, cosine }`. */
-export function scoreRows(rows, tokens, now) {
-  const held = rows.map((row) => {
-    const text = String(row.content ?? '').toLowerCase();
-    return tokens.map((token) => text.includes(token));
-  });
+export function scoreRows(rows, tokens, now, held = rows.map((row) => tokensHeld(row, tokens))) {
   // The +2 keeps every weight above zero, so a word that every row holds still counts and no share is 0/0.
   const weights = tokens.map((_, t) => Math.log((rows.length + 2) / (held.reduce((n, has) => n + (has[t] ? 1 : 0), 0) + 1)));
   const total = weights.reduce((sum, weight) => sum + weight, 0);
@@ -132,11 +134,14 @@ function readRows(db, ids, scope) {
 
 /** Every visible row that holds at least one token. */
 function lexicalPool(db, tokens, scope) {
-  return db.prepare(`SELECT ${ROW_COLUMNS} FROM memories WHERE 1 ${RETRIEVABLE_WHERE} ${scope.sql}`).all(...scope.params)
-    .filter((row) => {
-      const text = String(row.content ?? '').toLowerCase();
-      return tokens.some((token) => text.includes(token));
-    });
+  const pool = { rows: [], held: [] };
+  for (const row of db.prepare(`SELECT ${ROW_COLUMNS} FROM memories WHERE 1 ${RETRIEVABLE_WHERE} ${scope.sql}`).iterate(...scope.params)) {
+    const held = tokensHeld(row, tokens);
+    if (!held.includes(true)) continue;
+    pool.rows.push({ ...row, cosine: 0 });
+    pool.held.push(held);
+  }
+  return pool;
 }
 
 function toFloat32Vec(vec) {
@@ -345,11 +350,12 @@ export async function rankMemories(db, prompt, projectKey, config, options = {})
   const { sig, vec, path, embedMs, error } = options.forceLexical
     ? { sig: null, vec: null, path: 'B-lexical-only' }
     : await promptVector(db, text, config, options, ahead);
-  const order = (rows) => scoreRows(rows, tokens, now).sort((a, b) => (b.score - a.score) || (b.id - a.id));
+  const order = (rows, held) => scoreRows(rows, tokens, now, held).sort((a, b) => (b.score - a.score) || (b.id - a.id));
 
   if (!vec) {
+    const pool = lexicalPool(db, tokens, scope);
     return {
-      rows: order(lexicalPool(db, tokens, scope).map((row) => ({ ...row, cosine: 0 }))),
+      rows: order(pool.rows, pool.held),
       minimum: null, // every minimum tried on labelled prompts lost more useful rows than it may
       sameCosine: null,
       sig,
@@ -364,7 +370,7 @@ export async function rankMemories(db, prompt, projectKey, config, options = {})
     ...target(sig), queryVec: vec, k: POOL_SIZE, ...(listing ? { prepared: replayAhead(listing) } : {})
   });
   const staleVecs = stale ? replayAhead(stale) : countStaleVecs(db, sig);
-  const ids = options.union ? [...new Set([...topIds, ...lexicalPool(db, tokens, scope).map((row) => row.id)])] : topIds;
+  const ids = options.union ? [...new Set([...topIds, ...lexicalPool(db, tokens, scope).rows.map((row) => row.id)])] : topIds;
   const rows = order(readRows(db, ids, scope).map((row) => ({ ...row, cosine: cosineScores.get(row.id) ?? 0 })));
   const calibration = config?.retrieval?.calibration?.[sig];
   return {

@@ -10,13 +10,13 @@ import { getProvider } from '../../lib/embedding/provider.mjs';
 import { cleanTranscript } from '../../lib/transcript-cleaner.mjs';
 import { checkQuality } from '../../lib/quality-gate.mjs';
 import { parseLlmJson, parseRawLlmOutput } from '../../lib/llm-parse.mjs';
-import { insertMemory } from '../../lib/cmd/save.mjs';
+import { insertMemory, prepareMemory } from '../../lib/cmd/save.mjs';
 import { fingerprintBefore, readTranscriptRange } from '../../lib/transcript.mjs';
 import { conversationText } from '../../lib/transcripts/conversation.mjs';
 import { loadConfig } from '../../lib/config.mjs';
 import { isDatabaseBusy } from '../../lib/db.mjs';
 import { refineContentToLimit } from '../../lib/content-refiner.mjs';
-import { classifyOp, convergeMode, readShownSet, restateInShadow, writeShadowAudit } from '../../lib/converge.mjs';
+import { classifyOp, convergeMode, readShownSet, recordRestatement, replaceTarget, writeShadowAudit } from '../../lib/converge.mjs';
 import { currentEmbeddingSig } from '../../lib/embedding/signature.mjs';
 import { TASK_OUTCOME } from '../../lib/task-outcome.mjs';
 import { ensureSummarizeQueued } from './summarize-queue.mjs';
@@ -310,7 +310,7 @@ function moveCursor(db, sessionId, { to, path, tail }) {
   ).run(to, fingerprintBefore(path, to), tail, sessionId);
 }
 
-// `converge` (shadow mode, non-empty shown set only): { sessionEntries } -- this session's own rows, listed in full.
+// `converge` (any mode but off, non-empty shown set only): { sessionEntries } -- this session's own rows, listed in full.
 function convergeSection(converge) {
   if (!converge) {
     return [];
@@ -584,10 +584,10 @@ export async function runSummarizePending(db, task, {
     const nextTail = chunk.text.slice(-CONTEXT_TAIL_MAX);
     {
       const usedCandidates = readUsedCandidates(db, sessionId, snapshotAt);
-      // Write-time convergence (§3.1/§3.4). `off` leaves this task exactly as it was; so does shadow with nothing shown.
+      // Write-time convergence (§3.1/§3.4). `off` leaves this task exactly as it was; so does any mode with nothing shown.
       const converge = convergeMode(cfg);
       let shownSet = { shown: new Map(), sessionEntries: [] };
-      if (converge.mode === 'shadow') {
+      if (converge.mode !== 'off') {
         try {
           shownSet = readShown(db, { sessionId, usedCandidates, cfg });
         } catch {
@@ -719,13 +719,13 @@ export async function runSummarizePending(db, task, {
     const insertedIds = [];
     let skippedCount = 0;
     let restatedCount = 0;
-    const shadow = converge.mode === 'shadow';
-    const sig = shadow && provider?.isLoaded() ? currentEmbeddingSig(provider, cfg) : null;
-    const snapshotObservedAt = snapshotAt;
+    let replacedCount = 0;
+    const converging = converge.mode !== 'off';
+    const sig = converging && provider?.isLoaded() ? currentEmbeddingSig(provider, cfg) : null;
     // §3.4: one converge_shadow audit per item that reaches this loop, naming its op, the checks and its one outcome.
     // `nearest` is the best same-scope neighbour from dedup's own scan (Q5's histogram); null when there was none.
     const recordShadow = (item, decision, outcome, { nearest = null, insertedId = null } = {}) => {
-      if (!shadow) {
+      if (!converging) {
         return;
       }
       const { digest: _digest, ...op } = decision;
@@ -759,20 +759,21 @@ export async function runSummarizePending(db, task, {
       const scope = item.scope === 'global' ? 'global' : 'project';
       const projectKey = scope === 'global' ? null : (ctx?.project_key ?? null);
       let decision = { op: 'add', valid: true };
-      if (shadow) {
+      if (converging) {
         try {
-          decision = classify(db, item, { shown: shownSet.shown, contentVec, sig, cfg, scope, projectKey, snapshotObservedAt, processedAt: nowMs });
+          decision = classify(db, item, { shown: shownSet.shown, contentVec, sig, cfg, scope, projectKey, sessionId, processedAt: nowMs });
         } catch {
           // C7: a classification fault puts the item on today's path; the shadow audit names it.
           decision = { op: 'add', valid: false, reason: 'classify_error' };
         }
         if (decision.op === 'same' && decision.valid) {
-          // §3.4: a validated restatement is audit-only in shadow -- the new prompt asks the model to return restatements
-          // it may have omitted before, so inserting them would make shadow write more rows than off.
-          const refused = restateInShadow(db, {
+          // §3.4: a validated restatement is audit-only -- the prompt asks the model to return restatements it may have
+          // omitted before, so inserting them would write more rows than off.
+          const refused = recordRestatement(db, {
             targetId: decision.target_id,
             digest: decision.digest,
             item: { ...item, scope },
+            mode: converge.mode,
             provenance: {
               task_id: task.id,
               session_id: sessionId,
@@ -788,6 +789,44 @@ export async function runSummarizePending(db, task, {
           decision = { ...decision, valid: false, reason: refused };
         }
       }
+      const memory = {
+        cwd: process.cwd(),
+        content: item.content,
+        scope,
+        type: item.type,
+        source: 'auto_inferred',
+        projectKey,
+        tags: uniqueTags(item.tags),
+        embedSync: false,
+        embeddingBlob,
+        summaryMeta: buildSummaryMeta(item),
+        temporalType: item.temporal_type ?? null,
+        // #568: the model's day count dates a time-bound row only; for any other type it means nothing.
+        ...(item.temporal_type === 'time-bound' && item.expires_in_days != null ? { expiresInDays: item.expires_in_days } : {}),
+        originAgent,
+        // Tester #446: the row names the session and transcript it came from, so a later calibration
+        // task can check it against what was actually said (and say so when the transcript is gone).
+        provenance: { sessionId, transcriptPath }
+      };
+      if (converge.mode === 'apply' && decision.op === 'replace' && decision.valid && decision.gate === 'pass') {
+        // The later statement of this session wins (spec 2026-12-24 §4). Not through dedup: the item's nearest neighbour
+        // is the row it corrects. A rule stays a rule: the item's type is a guess, and a fact leaves the stable section.
+        let result;
+        try {
+          result = replaceTarget(db, prepareMemory({ ...memory, type: decision.target_type === 'rule' ? 'rule' : item.type }), {
+            targetId: decision.target_id, digest: decision.digest
+          });
+        } catch {
+          result = { refused: 'replace_error' }; // a save gate said no; today's path records which
+        }
+        if (result.inserted) {
+          insertedIds.push(result.inserted.id);
+          replacedCount += 1;
+          recordShadow(item, decision, 'replaced', { insertedId: result.inserted.id });
+          continue;
+        }
+        decision = { ...decision, gate: result.refused };
+      }
       const duplicate = dedupCheck(db, {
         content: item.content,
         scope,
@@ -802,25 +841,7 @@ export async function runSummarizePending(db, task, {
       }
 
       try {
-        const inserted = await insert(db, {
-          cwd: process.cwd(),
-          content: item.content,
-          scope,
-          type: item.type,
-          source: 'auto_inferred',
-          projectKey,
-          tags: uniqueTags(item.tags),
-          embedSync: false,
-          embeddingBlob,
-          summaryMeta: buildSummaryMeta(item),
-          temporalType: item.temporal_type ?? null,
-          // #568: the model's day count dates a time-bound row only; for any other type it means nothing.
-          ...(item.temporal_type === 'time-bound' && item.expires_in_days != null ? { expiresInDays: item.expires_in_days } : {}),
-          originAgent,
-          // Tester #446: the row names the session and transcript it came from, so a later calibration
-          // task can check it against what was actually said (and say so when the transcript is gone).
-          provenance: { sessionId, transcriptPath }
-        });
+        const inserted = await insert(db, memory);
         insertedIds.push(inserted.id);
         recordShadow(item, decision, 'inserted', { nearest: duplicate.nearest, insertedId: inserted.id });
       } catch (error) {
@@ -899,7 +920,7 @@ export async function runSummarizePending(db, task, {
       inserted_count: insertedIds.length,
       skipped_count: skippedCount,
       // Only when convergence ran: an `off` task writes today's fields exactly.
-      ...(shadow ? { restated_count: restatedCount } : {})
+      ...(converging ? { restated_count: restatedCount, replaced_count: replacedCount } : {})
     };
   }
 }

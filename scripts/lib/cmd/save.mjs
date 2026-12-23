@@ -220,12 +220,12 @@ export function checkReplacementTarget(db, id, replacement) {
   }
 }
 
-export function writePreparedMemory(db, { row, quarantineAudit }, replaces = null, { refreshCache = true, originParents = row.parent_ids } = {}) {
+export function writePreparedMemory(db, { row, quarantineAudit }, replaces = null, { refreshCache = true, originParents = row.parent_ids, by = 'user' } = {}) {
   const id = writeMemoryRow(db, row, originParents);
   let affectedScope = row;
   if (replaces !== null) {
     try {
-      affectedScope = supersedeInTxn(db, { oldId: replaces, newId: id, by: 'user' });
+      affectedScope = supersedeInTxn(db, { oldId: replaces, newId: id, by });
     } catch (error) {
       if (error?.code === 'CCMEM_REPLACES_REFUSED' && error.reason === 'replacement_not_injectable') {
         refuseReplacement(replaces, 'replacement is not an injectable memory');

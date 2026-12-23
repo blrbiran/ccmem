@@ -5,24 +5,24 @@ import { trigramJaccard } from './dedup.mjs';
 import { blobToVec, cosineSimilarity } from './embedding/cosine.mjs';
 import { INJECTABLE_WHERE } from './injectable.mjs';
 import { scopeAllows } from './supersede.mjs';
-import { timeBoundExpiry } from './cmd/save.mjs';
+import { timeBoundExpiry, writePreparedMemory } from './cmd/save.mjs';
 
 // Write-time convergence, slice S1 (spec docs/superpowers/specs/2026-12-18-write-time-convergence-design.md §3.1,
 // §3.4; plan docs/superpowers/plans/2026-12-18-converge-s1-shadow.md). The summarize task shows the model the memories
 // it already knows about (this session's own rows, and the rows injected into the session), the model may answer
-// `same_as` / `replaces` per item, and this module decides what such an answer is worth. In shadow nothing here retires
-// or edits a memory: a validated `same_as` becomes a keyed `memory_restated` audit instead of a new row, and every
-// other decision is only recorded.
+// `same_as` / `replaces` per item, and this module decides what such an answer is worth. A validated `same_as` becomes a
+// keyed `memory_restated` audit instead of a new row. A `replaces` that passes the gate retires a row this session
+// extracted in favour of the item (`apply`, spec 2026-12-24 §4) or is only recorded (`shadow`).
 
 // C4a's trigram lane, the dedup Jaccard bar.
 const OP_JACCARD_FLOOR = 0.3;
 const SESSION_CANDIDATES_DEFAULT = 30;
 const OP_FLOOR_DEFAULT = 0.75;
 
-/** `off` is the pre-convergence path (the Q4 instruction-file strip applies in every mode). S1 has no `apply`: any other value runs shadow, and says which it was asked. */
+/** `off` is the pre-convergence path (the Q4 instruction-file strip applies in every mode). A value that is no mode runs shadow, and says which it was asked. */
 export function convergeMode(cfg) {
-  const requested = cfg?.converge?.mode ?? 'shadow';
-  return { mode: requested === 'off' ? 'off' : 'shadow', requested };
+  const requested = cfg?.converge?.mode ?? 'apply';
+  return { mode: ['off', 'apply'].includes(requested) ? requested : 'shadow', requested };
 }
 
 export function contentDigest(text) {
@@ -91,28 +91,39 @@ function tagList(tags) {
 
 function readTarget(db, id) {
   return db.prepare(
-    `SELECT id, content, type, scope, project_key, pinned, source, tags, created_at, expires_at, embedding, embedding_sig,
+    `SELECT id, content, type, temporal_type, scope, project_key, session_id, pinned, source, tags, created_at, expires_at, embedding, embedding_sig,
        (1 ${INJECTABLE_WHERE}) AS injectable
      FROM memories WHERE id = ?`
   ).get(id);
 }
 
+/** The date an item of this kind would stop being true, or null when it has none. */
+function itemExpiry(item, cfg) {
+  return item.temporal_type === 'time-bound' ? timeBoundExpiry(cfg, item.expires_in_days, Date.now()) : null;
+}
+
+/** A row may only give way to one that lasts as long: retiring a standing rule for a dated note loses it at that date. */
+function outlivedBy(target, item, cfg) {
+  const at = itemExpiry(item, cfg)?.at;
+  if (at !== undefined) return target.expires_at != null && Number(target.expires_at) <= at;
+  return item.temporal_type !== 'temporary' || target.temporal_type === 'temporary' || target.expires_at != null;
+}
+
 /**
- * The would-be result of `replace` under C4/C5/C6 (S2 enforces it; S1 only records it). The first failing check names
- * the result; `pass` means S2 would retire the target.
+ * Whether the item may retire the target (C4/C5/C6 and spec 2026-12-24 §4). The first failing check names the result.
+ * Only a row this session extracted: its earlier chunk wrote it, so cursor order makes this chunk the later statement, and
+ * the two are compared by processing time (transcript cursor R3.5).
  */
-function replaceGate(entry, target, { scope, projectKey, snapshotObservedAt, processedAt }) {
-  // Transcript cursor R3.5: a target this session's earlier chunk inserted was written at processing time, after a
-  // backlog's later chunk was spoken; cursor order already guarantees that chunk is newer, so it is compared by
-  // processing time. Any other target keeps content time.
-  const at = entry.lane === 'session' && Number.isFinite(processedAt) ? processedAt : snapshotObservedAt;
+function replaceGate(entry, target, item, { sessionId, scope, projectKey, processedAt, cfg }) {
   if (!entry.full) return 'truncated_target';
   if (Number(target.pinned) === 1) return 'pinned';
-  if (target.source === 'user_explicit') return 'user_explicit';
+  if (target.source !== 'auto_inferred') return target.source === 'user_explicit' ? 'user_explicit' : 'source';
   if (tagList(target.tags).includes('orca-correction')) return 'orca_correction';
+  if (!sessionId || target.session_id !== sessionId) return 'other_session';
   if (!scopeAllows(target, { scope, project_key: projectKey })) return 'scope';
-  if (target.type === 'episode' || target.type === 'consolidated') return 'type';
-  if (!(Number.isFinite(at) && at > Number(target.created_at))) return 'chronology';
+  if (target.type === 'episode' || target.type === 'consolidated' || item.type === 'episode') return 'type';
+  if (!outlivedBy(target, item, cfg)) return 'lifetime';
+  if (!(processedAt > Number(target.created_at))) return 'chronology';
   if (!target.injectable || contentDigest(target.content) !== entry.digest) return 'target_changed';
   return 'pass';
 }
@@ -130,8 +141,8 @@ function coverGap(target, item, { scope, projectKey, cfg }) {
     || (target.scope === 'project' && scope === 'project' && (target.project_key ?? null) === (projectKey ?? null));
   if (!scopeCovers) return 'scope';
   if (target.expires_at != null) {
-    const itemExpiry = item.temporal_type === 'time-bound' ? timeBoundExpiry(cfg, item.expires_in_days, Date.now()) : null;
-    if (!itemExpiry || Number(target.expires_at) < itemExpiry.at) return 'lifetime';
+    const expiry = itemExpiry(item, cfg);
+    if (!expiry || Number(target.expires_at) < expiry.at) return 'lifetime';
   }
   if (target.type === 'episode' || target.type === 'consolidated') return 'type';
   return null;
@@ -152,9 +163,9 @@ function dedupLevel(target, { scope, projectKey }, cosine, jaccard, cfg) {
 /**
  * The model's op for one item, checked against the shown set (C4) and the similarity floor (C4a). `valid` is true only
  * for an op that names a shown id near the item. A `same` must also be covered by its target (B1), and one naming an
- * injected memory must be a dedup-level match (S2). For `replace` the would-be gate is attached as well.
+ * injected memory must be a dedup-level match (S2). For `replace` the gate's answer is attached as well.
  */
-export function classifyOp(db, item, { shown, contentVec, sig, cfg, scope, projectKey, snapshotObservedAt, processedAt }) {
+export function classifyOp(db, item, { shown, contentVec, sig, cfg, scope, projectKey, sessionId, processedAt }) {
   const hasSame = item.same_as != null;
   const hasReplaces = item.replaces != null;
   if (!hasSame && !hasReplaces) {
@@ -195,19 +206,20 @@ export function classifyOp(db, item, { shown, contentVec, sig, cfg, scope, proje
     }
   }
   if (op === 'replace') {
-    decision.gate = replaceGate(entry, target, { scope, projectKey, snapshotObservedAt, processedAt });
+    decision.gate = replaceGate(entry, target, item, { sessionId, scope, projectKey, processedAt, cfg });
+    decision.target_type = target.type;
   }
   return { ...decision, valid: true, digest: entry.digest };
 }
 
 /**
- * Shadow's one write for a validated `same_as` (§3.2 step 1 without the `updated_at` touch, §3.4): inside one
+ * The one write for a validated `same_as` (§3.2 step 1 without the `updated_at` touch, §3.4): inside one
  * IMMEDIATE transaction the target is re-read and must still be injectable with the digest captured when it was shown
  * (C4); then a `memory_restated` audit carrying the full item and its provenance, written once per (target, session,
  * item digest) so a replayed task adds no second one (C8). Returns null when it restated, else the reason the item goes
  * on today's path. Any error is that reason too: convergence never fails an item (C7).
  */
-export function restateInShadow(db, { targetId, digest, item, provenance }) {
+export function recordRestatement(db, { targetId, digest, item, mode, provenance }) {
   try {
     return runInTransaction(db, () => {
       const row = db.prepare(`SELECT content FROM memories WHERE id = ? ${INJECTABLE_WHERE}`).get(targetId);
@@ -229,7 +241,7 @@ export function restateInShadow(db, { targetId, digest, item, provenance }) {
           type: item.type,
           scope: item.scope,
           lane: 'model',
-          mode: 'shadow'
+          mode
         });
       }
       return null;
@@ -239,7 +251,24 @@ export function restateInShadow(db, { targetId, digest, item, provenance }) {
   }
 }
 
-/** One `converge_shadow` audit per item. It names no memory (affected_ids stays null) and never fails the task (C7). */
+/**
+ * The one write for a `replaces` that passed the gate: the target is read again (C4), the new row written and the old one
+ * retired in one transaction. Returns { inserted } or { refused } -- then nothing was written and the item goes on
+ * today's path (C7). `ccmem revert <old id>` undoes it.
+ */
+export function replaceTarget(db, prepared, { targetId, digest }) {
+  try {
+    return runInTransaction(db, () => {
+      const row = db.prepare(`SELECT content FROM memories WHERE id = ? ${INJECTABLE_WHERE}`).get(targetId);
+      if (!row || contentDigest(row.content) !== digest) return { refused: 'target_changed' };
+      return { inserted: writePreparedMemory(db, prepared, targetId, { by: 'converge' }) };
+    });
+  } catch {
+    return { refused: 'replace_error' };
+  }
+}
+
+/** One `converge_shadow` audit per item, in every mode but off. It names no memory (affected_ids stays null) and never fails the task (C7). */
 export function writeShadowAudit(db, details) {
   try {
     writeAudit(db, 'converge_shadow', null, details);

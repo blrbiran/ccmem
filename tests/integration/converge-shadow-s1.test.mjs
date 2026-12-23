@@ -51,11 +51,12 @@ test.after(() => ollama.close());
 const OLLAMA_URL = `http://127.0.0.1:${ollama.address().port}`;
 
 function writeConfig(converge) {
+  converge ??= { mode: 'shadow' }; // what most of this file is about; the default, `apply`, has its own tests at the end
   writeFileSync(path.join(dataRoot, 'config.json'), JSON.stringify({
     embedding: { enabled: true, provider: 'ollama', ollama_base_url: OLLAMA_URL, ollama_model: 'fake', ollama_dim: 4 },
     summarize: { min_transcript_after_clean: 1, quality_gate: { enabled: false }, content_refiner: { enabled: false } },
     llm: { backend: 'claude', backend_order: ['claude'], failover_on_unhealthy: false, commands: { codex: '/usr/bin/false', omp: '/usr/bin/false' } },
-    ...(converge ? { converge } : {})
+    converge
   }));
 }
 writeConfig(null);
@@ -158,7 +159,6 @@ const sessionRows = (sessionId) => db.prepare('SELECT id, content FROM memories 
 const applied = (taskId) => audits('summarize_pending_applied', taskId)[0].details;
 
 test('S1 shadow: a restated session-own memory is shown in full, comes back same_as, and is not inserted again', async () => {
-  writeConfig(null); // the default mode is shadow
   session('s-same');
   const target = mem(T_TEXT, { sessionId: 's-same' });
   const { id, seen } = await extract('s-same', { items: [item(R_TEXT, { same_as: target })] });
@@ -270,14 +270,13 @@ test('S1 replaces is recorded with its would-be gate, never written', async () =
   assert.equal(ok.details.cross_type, true, 'rule replacing a fact is recorded as cross-type (Q2)');
   assert.equal(db.prepare('SELECT status FROM memories WHERE id = ?').get(fact).status, 'active', 'shadow never supersedes');
 
-  // C6: a snapshot older than the target can never retire it (mutation: drop the chronology check -> 'pass'). The target
-  // is another session's memory shown by injection: transcript cursor R3.5 keeps content time for every target but one
-  // this session's earlier chunk inserted (that one is compared by processing time; summarize-cursor criterion 10).
+  // Another session's row is never this session's to retire, even shown in full by injection.
   session('s-rep3');
-  const fresh = mem(T_TEXT, { projectKey: 'p-s-rep3', createdAt: Date.now() });
-  inject('s-rep3', [fresh], Date.now() - 7200000);
-  const stale = await extract('s-rep3', { items: [item(R_TEXT, { replaces: fresh })], snapshotAt: Date.now() - 3600000 });
-  assert.equal(audits('converge_shadow', stale.id)[0].details.gate, 'chronology');
+  const foreign = mem(T_TEXT, { projectKey: 'p-s-rep3', createdAt: Date.now() - 60000 });
+  inject('s-rep3', [foreign], Date.now() - 30000);
+  mem(U_TEXT, { sessionId: 's-rep3' });
+  const other = await extract('s-rep3', { items: [item(R_TEXT, { replaces: foreign })] });
+  assert.equal(audits('converge_shadow', other.id)[0].details.gate, 'other_session');
 });
 
 test('S1 every item has exactly one outcome and one shadow audit; shadow inserts no more than off; neighbours are recorded', async () => {
@@ -339,15 +338,15 @@ test('S1 a failing shadow audit write fails neither the task nor its items (C7)'
   }
 });
 
-test('S1 a mode this slice does not implement runs shadow and says so', async (t) => {
-  writeConfig({ mode: 'apply' });
+test('a mode that does not exist runs shadow and says so', async (t) => {
+  writeConfig({ mode: 'aply' });
   t.after(() => writeConfig(null));
-  session('s-apply');
-  const target = mem(T_TEXT, { sessionId: 's-apply' });
-  const { id } = await extract('s-apply', { items: [item(N_TEXT)] });
+  session('s-typo');
+  const target = mem(T_TEXT, { sessionId: 's-typo' });
+  const { id } = await extract('s-typo', { items: [item(R_TEXT, { replaces: target })] });
   const [shadow] = audits('converge_shadow', id);
   assert.equal(shadow.details.mode, 'shadow');
-  assert.equal(shadow.details.requested_mode, 'apply');
+  assert.equal(shadow.details.requested_mode, 'aply');
   assert.equal(db.prepare('SELECT status FROM memories WHERE id = ?').get(target).status, 'active');
 });
 
@@ -476,4 +475,108 @@ test('N5: admin cron shows restated= for a shadow summarize run, and not for an 
   session('s-cron-off');
   await extract('s-cron-off', { items: [item(N_TEXT)] });
   assert.match(await summary(), /inserted=1 skipped=0"/);
+});
+
+// --- apply (spec 2026-12-24-batched-extraction-design.md §4): in one session the later statement wins ---
+
+const row = (id) => db.prepare('SELECT status, superseded_by, type, content, decay_status FROM memories WHERE id = ?').get(id);
+
+test('apply: a correction retires the row it corrects, even when dedup would call the two the same; revert restores it', async (t) => {
+  const { cmdRevert } = await import('../../scripts/lib/cmd/revert.mjs');
+  const { DEFAULT_CONFIG } = await import('../../scripts/lib/config.mjs');
+  assert.equal(DEFAULT_CONFIG.converge.mode, 'apply');
+  writeConfig({ mode: 'apply' });
+  t.after(() => writeConfig(null));
+  session('a-one');
+  const old = mem(T_TEXT, { sessionId: 'a-one' });
+  // Near enough that dedup drops it: this is the case that lost the correction before.
+  const corrected = T_TEXT.replace('reporting', 'reporting success');
+  const { id } = await extract('a-one', { items: [item(corrected, { replaces: old, kind: 'contradict', type: 'fact' })] });
+
+  const [audit] = audits('converge_shadow', id);
+  assert.equal(audit.details.outcome, 'replaced');
+  assert.equal(audit.details.mode, 'apply');
+  const fresh = audit.details.inserted_id;
+  // mutation: send a passed replace through dedup -> skipped_duplicate, the old row stays, red
+  assert.deepEqual([row(old).status, row(old).superseded_by], ['superseded', fresh]);
+  // mutation: keep the item's own type -> fact, red
+  assert.deepEqual({ ...row(fresh) }, { status: 'active', superseded_by: null, type: 'rule', content: corrected, decay_status: 'active' });
+  assert.deepEqual([applied(id).inserted_count, applied(id).skipped_count, applied(id).replaced_count], [1, 0, 1]);
+  const replaced = db.prepare("SELECT details FROM audit_log WHERE action = 'memory_replaced' ORDER BY id DESC LIMIT 1").get();
+  assert.equal(JSON.parse(replaced.details).by, 'converge');
+
+  assert.equal(cmdRevert(db, { id: old }).status, 'restored');
+  assert.equal(row(old).status, 'active');
+});
+
+test('apply: every refusal leaves the old row active and sends the item on today\'s path', async (t) => {
+  writeConfig({ mode: 'apply' });
+  t.after(() => writeConfig(null));
+  const DAY = 86_400_000;
+  const cases = [
+    ['pinned', { pinned: 1 }, {}],
+    ['user_explicit', { source: 'user_explicit' }, {}],
+    ['source', { source: 'cron_consolidated' }, {}],
+    ['orca_correction', { tags: '["orca-correction"]' }, {}],
+    ['scope', { scope: 'global' }, {}],
+    ['type', { type: 'episode' }, {}],
+    ['type', {}, { type: 'episode' }],
+    ['lifetime', {}, { temporal_type: 'time-bound', expires_in_days: 300 }],
+    ['lifetime', {}, { temporal_type: 'temporary' }],
+    ['lifetime', { expiresAt: Date.now() + 90 * DAY }, { temporal_type: 'time-bound', expires_in_days: 7 }],
+    ['chronology', { createdAt: Date.now() + DAY }, {}]
+  ];
+  for (const [n, [gate, target, extra]] of cases.entries()) {
+    const s = `a-refuse-${n}`;
+    session(s);
+    const old = mem(T_TEXT, { sessionId: s, ...target });
+    const { id } = await extract(s, { items: [item(R_TEXT, { replaces: old, ...extra })] });
+    const [audit] = audits('converge_shadow', id);
+    // mutation: drop the check that names this gate -> 'pass' and the old row is superseded, red
+    assert.equal(audit.details.gate, gate, `case ${n}`);
+    assert.equal(audit.details.outcome, 'inserted', `case ${n}`);
+    assert.equal(row(old).status, 'active', `case ${n}`);
+  }
+  // A dated row may give way to one that lasts longer.
+  session('a-longer');
+  const dated = mem(T_TEXT, { sessionId: 'a-longer', expiresAt: Date.now() + 7 * DAY });
+  await extract('a-longer', { items: [item(R_TEXT, { replaces: dated })] });
+  assert.equal(row(dated).status, 'superseded');
+});
+
+test('apply: a target edited while the model ran, and a write that fails half way, change nothing', async (t) => {
+  writeConfig({ mode: 'apply' });
+  t.after(() => writeConfig(null));
+  session('a-edited');
+  const edited = mem(T_TEXT, { sessionId: 'a-edited' });
+  const run = await extract('a-edited', {
+    items: [item(R_TEXT, { replaces: edited })], sql: `UPDATE memories SET content = content || ' (edited)' WHERE id = ${edited}`
+  });
+  assert.equal(audits('converge_shadow', run.id)[0].details.gate, 'target_changed');
+  assert.equal(row(edited).status, 'active');
+
+  session('a-fault');
+  const old = mem(T_TEXT, { sessionId: 'a-fault' });
+  db.exec(`CREATE TEMP TRIGGER replace_fails BEFORE INSERT ON audit_log
+           WHEN NEW.action = 'memory_replaced' BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+  try {
+    const { id } = await extract('a-fault', { items: [item(R_TEXT, { replaces: old })] });
+    const [audit] = audits('converge_shadow', id);
+    // mutation: write outside one transaction -> two rows beside the old one, or an old row retired for nothing, red
+    assert.deepEqual([audit.details.gate, audit.details.outcome], ['replace_error', 'inserted']);
+    assert.equal(row(old).status, 'active');
+    assert.equal(sessionRows('a-fault').length, 2, 'the old row and today\'s insert');
+  } finally {
+    db.exec('DROP TRIGGER replace_fails');
+  }
+});
+
+test('apply: of two items that name one row the first wins; the second is written as today', async (t) => {
+  writeConfig({ mode: 'apply' });
+  t.after(() => writeConfig(null));
+  session('a-two');
+  const old = mem(T_TEXT, { sessionId: 'a-two' });
+  const { id } = await extract('a-two', { items: [item(R_TEXT, { replaces: old }), item(`${T_TEXT} Then name the file in the answer.`, { replaces: old })] });
+  assert.deepEqual(audits('converge_shadow', id).map((a) => a.details.outcome), ['replaced', 'inserted']);
+  assert.equal(audits('converge_shadow', id)[1].details.gate, 'target_changed');
 });

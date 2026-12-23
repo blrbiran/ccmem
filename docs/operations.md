@@ -149,6 +149,12 @@ ccmem admin recall-report
 (`summarize_pending`) reports its last run from the task rows themselves, not from an empty lease table. An unknown
 subcommand is refused with exit 64 and a usage line rather than exiting 0 in silence.
 
+Each settled task row stores what happened to it in `tasks.outcome`: `success`, `skip`, `deferred`, `chunk_retry`,
+`observation_gap`, `reclaimed`, `backend_retry` or `failure`. `failed_24h` counts `failure`, `chunk_retry` and
+`observation_gap`. A run that got no answer from the backend (not started, timed out, exhausted) and is queued again is a
+`backend_retry`: nothing is lost, so it is not a failure, but `cron list --issues` lists it as `backend_retry_24h` and
+`daemon status` prints `backend_retry_24h=N last_backend_error=…`, so a backend that is down all day shows.
+
 The weekly `contradiction_audit` and its fact-supersession resolver were retired on 2026-12-19 (#698): 2,735 alerts in
 five weeks, none confirmed by a person, about 100 USD a week of model calls. Write-time convergence (`converge.mjs`)
 replaces them. Alerts already stored stay readable with `resurrect --contradictions` and leave by
@@ -192,7 +198,7 @@ writes); `--json` prints the whole result.
 |---|---|---|
 | No memories are injected | `ccmem admin diagnose` | the mode (`off`/`shadow` inject nothing), hook reach per agent, `migration pending` |
 | Memory is read-only or off after an update | `ccmem admin diagnose`, `ccmem admin daemon status` | `migration pending` or `schema STALE`. See [Database upgrades](#database-upgrades) for when hooks can still inject and how to finish the upgrade. |
-| New memories stop appearing | `ccmem admin daemon status` | `memory extraction last_success`, `failed_24h`, `last_error`, `newest extracted memory` |
+| New memories stop appearing | `ccmem admin daemon status` | `memory extraction last_success`, `failed_24h`, `last_error`, `backend_retry_24h` with `last_backend_error`, `newest extracted memory` |
 | Saving a memory reports an error involving `memories_fts`, the full-text search index | `ccmem admin diagnose` | `FTS triggers: repair-needed` means the triggers that keep the index in sync need attention. See [Database upgrades](#database-upgrades) for how to stop the daemon and run `ccmem admin migrate` to repair recognized FTS artifacts. Ask a maintainer if the diagnosis lists unrecognized triggers. |
 | SQLite reports a `CHECK constraint failed` error on `memory_feedback.injection_source` or `tasks.status` | `ccmem admin diagnose --migrations` | A `known_legacy` verdict identifies a candidate for [legacy schema repair](#repair-known-legacy-check-constraints). For a `mismatch` verdict, ask a maintainer. If a migration is pending, run the shape check again after upgrading. |
 | The daemon runs old code | `ccmem admin daemon status` | `code/schema STALE: code-changed` → `ccmem admin daemon restart` |

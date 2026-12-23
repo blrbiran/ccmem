@@ -185,3 +185,32 @@ in the plan and is the compatibility reference for Part A.
   `unavailable`, as `timeouts_24h` does. No other reader checks.
 - **R20 measurement.** On a copy of the real store (19,313 rows) the backfill agreed with `classifyTaskRow` on every row in 5 of 5
   runs; the UPDATE took 41 to 76 ms. `last_error` has no 24-hour bound, so B5 (1) holds for a store without an older failure.
+
+# Corrections from implementing Part B (2026-12-23, branch `feat/1223-task-outcome`)
+
+Each names the sentence it corrects; the rest of Part B and R9 to R20 was built as written.
+
+- **C-B1 (R9).** The new shape also makes `010_v08_backlog.sql` additive: its UPDATEs fill only the `duration_ms` columns it adds.
+  This decides nothing (a store below 15 always has the non-additive 015 pending). The check refuses every subquery, not
+  only one that writes, and any quoted or bracketed identifier. It does not see triggers a store already has; no shipped trigger
+  is on `tasks`.
+- **C-B2 (R12).** "A queued retry" is a row that was written: a summarize row naming no session queues nothing and is a `failure`.
+- **C-B3 (R18).** The frozen legacy shape is replaced, not joined, by the one with `outcome`. Shapes are compared only at the current
+  schema version, so a store at 27 without the column is damaged, and calling it `known_legacy` would promise a rebuild that the
+  repair's layout check refuses.
+- **C-B4 (R15).** The guard that prefixed `error: ` to a real error worded like a legacy skip is deleted with the classifier: the
+  outcome says it is a failure, whatever the text.
+- **C-B5 (B3 readouts).** The backend counts are the last items of the existing line: `ccmem: memory extraction recovery ...
+  backend_retry_24h=N last_backend_error=<text>`, printed when N > 0. `last_backend_error` is of the same 24 hours as the count.
+- **C-B6 (R17).** `diagnose` now counts calls that timed out, retries included, so its line reads
+  `N memory extraction calls timed out in the last 24 h`. The count no longer depends on the `tasks` shape; it is null only when the
+  cost log cannot be read.
+- **C-B7 (B4, an older release on schema 27).** It opens the store and runs: it has no pending migration and ignores the column.
+  Rows it settles have no outcome, and migrating again does not fill them while the version stays 27. That is why R10 drops
+  the column before going back: the next upgrade then fills every row again (a `backend_retry` comes back as `failure`).
+- **C-B8 (B4, measurement).** Read-only `.backup` copy of the live store, 370,577,408 bytes, 19,326 task rows, base classifier from
+  `47a7cba`: 0 rows disagree, and no other column of `tasks` changed. Outcomes: success 16,803, skip 543, failure 171, deferred 78,
+  chunk_retry 11, reclaimed 8, observation_gap 2, null 1,710 (1,708 superseded, 1 queued, 1 running). The UPDATE took 38.9 to 204.6 ms
+  in 5 runs on a loaded machine; the whole `openDb({ migrate: true })`, backup included, 4.8 s once. The 24-hour counts were the
+  same before and after (failed 12, skipped 20, reclaimed 2, chunk_retry 8, observation_gap 2). The rollback SQL took 89 ms on that
+  copy, and the base release's `daemon status` answered on it both at 27 and after the rollback.

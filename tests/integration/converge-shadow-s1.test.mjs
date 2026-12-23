@@ -580,3 +580,18 @@ test('apply: of two items that name one row the first wins; the second is writte
   assert.deepEqual(audits('converge_shadow', id).map((a) => a.details.outcome), ['replaced', 'inserted']);
   assert.equal(audits('converge_shadow', id)[1].details.gate, 'target_changed');
 });
+
+test('apply: the write reads the target again, so an edit by another process after the gate is not overwritten', async () => {
+  const { replaceTarget, contentDigest } = await import('../../scripts/lib/converge.mjs');
+  const { prepareMemory } = await import('../../scripts/lib/cmd/save.mjs');
+  session('a-race');
+  const old = mem(T_TEXT, { sessionId: 'a-race' });
+  const prepared = () => prepareMemory({
+    cwd: process.cwd(), content: R_TEXT, scope: 'project', type: 'rule', source: 'auto_inferred', projectKey: 'p-a-race', embedSync: false
+  });
+  // mutation: drop the digest compare inside the transaction -> the edited row is retired, red
+  assert.deepEqual(replaceTarget(db, prepared(), { targetId: old, digest: contentDigest('what the model was shown') }), { refused: 'target_changed' });
+  assert.equal(row(old).status, 'active');
+  assert.ok(replaceTarget(db, prepared(), { targetId: old, digest: contentDigest(T_TEXT) }).inserted.id);
+  assert.equal(row(old).status, 'superseded');
+});

@@ -134,3 +134,24 @@ One reviewer, read-only, before implementation: 1 blocker, 5 major, 7 minor. Tak
 dropped; lane is not the session; the 30-row limit stated; failure attribution by start time; `<command-name>` anchored
 (B3). `revert <new id>` never worked and is no longer claimed. The flush-flag findings fell with the flag. Two items naming
 one row: stated as a limit, not handled.
+
+## 10. Correction, 2026-12-24: B1 did not pass, B2 ships alone
+
+Replay of four real conversation segments (27 production calls, 6-7 per segment), private outputs in
+`~/.claude/ccmem-eval/2026-12-24-batch-replay/`. A blind model judged, for every memory of one arm, whether another arm
+states the claim in full, in part or not at all. One judgment per segment; the segments are few, so these are directions.
+
+- Noise, two runs of the present way: 7-13 % of the memories have no counterpart in the other run; 3-5 % of the
+  important ones.
+- **B1 as specified (16,000 characters, 60 minutes): 18-25 % have none, 7-8 % of the important ones, 30 % of the useful
+  ones.** The model writes about as many memories per call however long the text is. This is beyond the noise: B1 is not
+  merged. It stays on `work/2026-12-24-batch-extraction`.
+- Two variants were tried after seeing that result, on the same segments, so they are leads and no acceptance. A
+  6,000-character chunk: 17 % none, 0 % of the important ones, a third cheaper. The full chunk with an instruction to
+  return every claim: 8 % none, 2 % of the important ones, 44 % cheaper, and 1.7 times as many memories.
+- **B2 on the present per-turn chunks: 33 replacements, all read against the row they retired.** Every correction and
+  addition is in the new row; three rewordings dropped a minor detail; no standing rule was lost. B2 ships without B1.
+- Cost, from the tool: 10.82 USD, 0.82 over the 10 USD budget. The later arms were started without checking the balance.
+
+Sections 3 and 5-8 describe B1 where they speak of the window, the wake file and `batch_window_ms`; none of that is in main.
+Reopening B1 needs new segments, the variant chosen beforehand, and a new budget.

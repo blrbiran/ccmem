@@ -194,7 +194,9 @@ Each settled task row stores what happened to it in `tasks.outcome`: `success`, 
 
 The weekly `contradiction_audit` and its fact-supersession resolver were retired on 2026-12-19 (#698): 2,735 alerts in
 five weeks, none confirmed by a person, about 100 USD a week of model calls. Write-time convergence (`converge.mjs`)
-replaces them. Alerts already stored stay readable with `resurrect --contradictions` and leave by
+replaces them: with `converge.mode: apply` (the default since 2026-12-24) an extracted item that corrects a memory of the
+same session retires it. `ccmem audit list --action memory_replaced` lists the replacements (`by: converge`), `ccmem
+revert <old id>` undoes one, and `converge.mode: shadow` in `config.json` stops them. Alerts already stored stay readable with `resurrect --contradictions` and leave by
 `contradiction.alert_retention_days` (60); a `contradiction_audit` row an older daemon queued settles as skipped.
 A `contradiction.audit` or `contradiction.auto_resolve` key left in `config.json` is no longer read.
 

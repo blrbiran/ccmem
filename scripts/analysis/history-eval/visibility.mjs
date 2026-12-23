@@ -59,6 +59,7 @@ export function deriveFacts({ rows, audits, deliveries, frozenAt, archiveWaitMs 
   }
 
   const agedAt = new Map();
+  const archivedAt = new Map(); // archived without a record of when it was marked: that was `archiveWaitMs` earlier, or later
   const age = (id, ts) => agedAt.set(id, Math.min(agedAt.get(id) ?? Infinity, ts));
   for (const [id, row] of byId) {
     if (row.expires_at != null) {
@@ -67,7 +68,7 @@ export function deriveFacts({ rows, audits, deliveries, frozenAt, archiveWaitMs 
     }
     if (row.decay_status === 'candidate_expire') age(id, Number(row.updated_at));
     if (row.decay_status === 'archived' && !expiredAudit.has(id) && !quarantine.has(id)) {
-      age(id, Number(row.updated_at) - archiveWaitMs);
+      archivedAt.set(id, { likely: Number(row.updated_at) - archiveWaitMs, latest: Number(row.updated_at) });
       approximate.add(id);
     }
   }
@@ -81,11 +82,14 @@ export function deriveFacts({ rows, audits, deliveries, frozenAt, archiveWaitMs 
     if (leaves.every(isAbstract)) abstract.add(id);
     else if (products.has(id) && leaves.some(isAbstract)) mixedProducts += 1;
   }
-  return { byId, supersededAt, products, quarantine, gaps, agedAt, abstract, approximate, staleBeforeExpiry, mixedProducts, leavesOf, expiryLiveAt };
+  return { byId, supersededAt, products, quarantine, gaps, agedAt, archivedAt, abstract, approximate, staleBeforeExpiry, mixedProducts, leavesOf, expiryLiveAt };
 }
 
-/** `population`: `{ merge, abstract, aging }`, each true (the stage happened) unless set to false. */
-export function intervalsFor(facts, { merge = true, abstract = true, aging = true } = {}) {
+/**
+ * `population`: `{ merge, abstract, aging }`, each true (the stage happened) unless set to false. `latest` moves every
+ * approximated exit to the last moment it can have happened, to show how much the approximation can matter.
+ */
+export function intervalsFor(facts, { merge = true, abstract = true, aging = true, latest = false } = {}) {
   const out = new Map();
   for (const [id, row] of facts.byId) {
     if (!merge && facts.products.has(id)) continue;
@@ -94,8 +98,9 @@ export function intervalsFor(facts, { merge = true, abstract = true, aging = tru
     const superseded = facts.supersededAt.get(id);
     if (superseded && (merge || !superseded.versioned)) end = Math.min(end, superseded.ts);
     if (aging && facts.agedAt.has(id)) end = Math.min(end, facts.agedAt.get(id));
+    if (aging && facts.archivedAt.has(id)) end = Math.min(end, facts.archivedAt.get(id)[latest ? 'latest' : 'likely']);
     let spans = [{ from: Number(row.created_at), to: end }];
-    for (const gap of [...(facts.quarantine.get(id) ?? []), ...(facts.gaps.has(id) ? [facts.gaps.get(id)] : [])]) {
+    for (const gap of [...(facts.quarantine.get(id) ?? []), ...(facts.gaps.has(id) && !latest ? [facts.gaps.get(id)] : [])]) {
       spans = spans.flatMap((span) => [{ from: span.from, to: Math.min(span.to, gap.from) }, { from: Math.max(span.from, gap.to), to: span.to }]);
     }
     spans = spans.filter((span) => span.from < span.to);

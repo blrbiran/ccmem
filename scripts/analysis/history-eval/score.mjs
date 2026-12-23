@@ -4,11 +4,17 @@ import { mulberry32 } from '../eval-corpus/cases.mjs';
 export const MARGIN = 0.1;
 export const STAGE_ARMS = Object.freeze(['no-merge', 'no-abstract', 'no-aging', 'no-floor', 'no-scope', 'no-trust']);
 
-/** One arm's delivered list under one seed's labels: duplicates count only against rows this list itself delivers. */
-export function scoreList(ids, labels) {
+/** id -> representative of its duplicate group. */
+function groupOf(labels) {
   const parent = new Map(Object.keys(labels).map((id) => [Number(id), Number(id)]));
   const root = (id) => { while (parent.get(id) !== id) id = parent.get(id); return id; };
   for (const [id, { duplicateOf }] of Object.entries(labels)) if (duplicateOf != null) parent.set(root(Number(id)), root(duplicateOf));
+  return root;
+}
+
+/** One arm's delivered list under one seed's labels: duplicates count only against rows this list itself delivers. */
+export function scoreList(ids, labels) {
+  const root = groupOf(labels);
   const facts = new Set();
   const out = { useful: 0, wasted: 0, uncertain: 0, irrelevant: 0, outdated: 0, duplicate: 0 };
   for (const id of ids) {
@@ -27,6 +33,24 @@ export function scoreList(ids, labels) {
 }
 
 const quantile = (sorted, q) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.floor(q * sorted.length)))];
+
+/** Cohen's kappa of two raters over a 2x2 table: table[a][b] counts items rated a by one and b by the other. */
+export function kappa([[nn, ny], [yn, yy]]) {
+  const n = nn + ny + yn + yy;
+  const expected = ((nn + ny) * (nn + yn) + (yn + yy) * (ny + yy)) / (n * n);
+  return ((nn + yy) / n - expected) / (1 - expected);
+}
+
+/** Every pair of rows both raters called relevant: did each of them say the two state the same fact? */
+export function sameFactTable(pairs) {
+  const table = [[0, 0], [0, 0]];
+  for (const [a, b] of pairs) {
+    const [ga, gb] = [groupOf(a), groupOf(b)];
+    const ids = Object.keys(a).map(Number).filter((id) => a[id].label === 'relevant' && b[id]?.label === 'relevant');
+    ids.forEach((x, i) => ids.slice(i + 1).forEach((y) => { table[Number(ga(x) === ga(y))][Number(gb(x) === gb(y))] += 1; }));
+  }
+  return table;
+}
 
 /** Mean of `values` ({ cluster, value }) with whole clusters resampled: a session's prompts are not independent. */
 export function clusterBootstrap(values, { seed, draws = 10_000 } = {}) {

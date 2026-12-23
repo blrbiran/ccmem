@@ -103,3 +103,10 @@ test('no-abstract removes synthesised rows and products made only of them, keeps
   assert.equal(seen(f, 6, 15, { abstract: false }), true);
   assert.equal(f.mixedProducts, 1);
 });
+
+test('the latest bound keeps an approximated exit visible until the row was archived', () => {
+  const f = facts([row(1, { decay_status: 'archived', updated_at: 80 * DAY })]);
+  const latest = intervalsFor(f, { latest: true });
+  assert.equal(seen(f, 1, 60), false);
+  assert.deepEqual([60, 81].map((day) => visibleAt(latest, 1, day * DAY)), [true, false]);
+});

@@ -11,7 +11,7 @@ import { assertIsolatedRoot } from '../eval-corpus/replay.mjs';
 import { deriveFacts, intervalsFor } from './visibility.mjs';
 
 const ALL_OFF = { merge: false, abstract: false, aging: false };
-/** `touched` is not an arm of the comparison: it shows how much the one frozen column (last_touched_at) can matter. */
+/** `touched` and `latest` are not compared: they show how much a frozen column and the approximated exits can matter. */
 export const ARMS = Object.freeze({
   full: {},
   'no-merge': { population: { merge: false } },
@@ -20,9 +20,11 @@ export const ARMS = Object.freeze({
   'no-floor': { floor: false },
   'no-scope': { scope: false },
   'no-trust': { trust: false },
+  'no-maintenance': { population: ALL_OFF },
   naive: { population: ALL_OFF, floor: false, scope: false, trust: false },
   recent: { recent: true },
-  touched: { touched: true }
+  touched: { touched: true },
+  latest: { population: { latest: true } }
 });
 
 const AUDIT_ACTIONS = ['synthesis_dedup_merged', 'memory_expired', 'security_quarantine_in', 'revalidation_quarantine_in',
@@ -54,7 +56,7 @@ export async function replayArm({ bundleDir, manifest, cases, arm, dataRoot }) {
   delete process.env.CCMEM_CONFIG_PATH;
   const { openDb } = await import('../../lib/db.mjs');
   const { loadConfig } = await import('../../lib/config.mjs');
-  const { retrieveMemories } = await import('../../lib/retrieval.mjs');
+  const { ftsSearch, retrievalQueryText, retrieveMemories, sanitizeFtsQuery } = await import('../../lib/retrieval.mjs');
   const { createVectorIndex } = await import('../../lib/vector-index.mjs');
 
   const frozen = loadConfig();
@@ -93,9 +95,12 @@ export async function replayArm({ bundleDir, manifest, cases, arm, dataRoot }) {
         : await retrieveMemories(db, testCase.prompt, testCase.projectKey, config, {
           limit: k, relevanceFloor: spec.floor !== false, queryVec: new Float32Array(testCase.vector), queryVecSig: manifest.signature, vectorIndex
         });
+      // How many rows full-text search itself offers; below three, retrieval adds rows that contain any query term.
+      const ftsQuery = sanitizeFtsQuery(retrievalQueryText(testCase.prompt));
+      const fts = ftsQuery ? ftsSearch(db, ftsQuery, testCase.projectKey, k, spec.scope === false).length : 0;
       show(own, 'active');
       const rows = outcome.rows.slice(0, k);
-      out.push({ id: testCase.id, ids: rows.map((row) => Number(row.id)), chars: rows.reduce((sum, row) => sum + row.content.length, 0), path: outcome.retrievalPath ?? null });
+      out.push({ id: testCase.id, ids: rows.map((row) => Number(row.id)), chars: rows.reduce((sum, row) => sum + row.content.length, 0), path: outcome.retrievalPath ?? null, fts });
     }
     return out;
   } finally {

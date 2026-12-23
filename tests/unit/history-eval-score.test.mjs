@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { clusterBootstrap, holm, scoreList, verdict } from '../../scripts/analysis/history-eval/score.mjs';
+import { kappa, sameFactTable, clusterBootstrap, holm, scoreList, verdict } from '../../scripts/analysis/history-eval/score.mjs';
 
 const L = (label, duplicateOf = null, outdated = false) => ({ label, duplicateOf, outdated });
 
@@ -46,4 +46,13 @@ test('every verdict, including the two that must not be confused', () => {
   assert.equal(verdict({ useful: m(0.02, 0.8), wasted: m(0, 1) }), 'no measurable difference');
   assert.equal(verdict({ useful: m(0.02, 0.8, 0.3), wasted: m(0, 1) }), 'insufficient evidence');
   assert.equal(verdict({ useful: m(-0.06, 0.001, 0.02), wasted: m(0, 1) }), 'no measurable difference', 'significant but below the margin is not a benefit');
+});
+
+test('agreement on duplicates compares which rows go together, not which copy was named first', () => {
+  const row = (label, duplicateOf = null) => ({ label, duplicateOf });
+  const a = { 1: row('relevant'), 2: row('relevant', 1), 3: row('relevant'), 4: row('irrelevant') };
+  const b = { 1: row('relevant', 2), 2: row('relevant'), 3: row('relevant'), 4: row('irrelevant') };
+  assert.deepEqual(sameFactTable([[a, b]]), [[2, 0], [0, 1]]);
+  assert.equal(kappa([[2, 0], [0, 1]]), 1);
+  assert.equal(kappa([[1, 1], [1, 1]]), 0);
 });

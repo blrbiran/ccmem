@@ -27,13 +27,15 @@ import { ensurePrivateDir, resolveCaseProject, stripSecrets, writePrivate } from
 import { fieldReport } from './history-eval/field.mjs';
 import { judgeSets, readJudgments, RUBRIC_SHA256, setHash } from './history-eval/judge.mjs';
 import { ARMS, readFacts, replayArm } from './history-eval/replay.mjs';
-import { clusterBootstrap, holm, MARGIN, scoreList, STAGE_ARMS, verdict } from './history-eval/score.mjs';
+import { clusterBootstrap, holm, kappa, MARGIN, sameFactTable, scoreList, STAGE_ARMS, verdict } from './history-eval/score.mjs';
 import { samplePairs, sheetHtml } from './history-eval/sheet.mjs';
 import { intervalsFor, visibleAt } from './history-eval/visibility.mjs';
 
 const [command, ...argv] = process.argv.slice(2);
 const opt = (name, fallback) => (argv.includes(`--${name}`) ? argv[argv.indexOf(`--${name}`) + 1] : fallback);
 const DAY = 86_400_000;
+/** Prompts a project needs before its own direction is reported. */
+const LARGE_PROJECT = 20;
 const SEEDS = [20261202, 20261203];
 const name = opt('name');
 if (!name || !/^[A-Za-z0-9._-]+$/.test(name)) throw new Error('usage: history-eval.mjs <freeze|build|replay|selfcheck|field|judge|sheet|report> --name <bundle>');
@@ -44,7 +46,7 @@ const jsonl = (rows) => rows.map((row) => `${JSON.stringify(row)}\n`).join('');
 const readJson = (entry) => JSON.parse(readFileSync(file(entry), 'utf8'));
 const out = (value) => process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 const round = (value, digits = 3) => Number(value.toFixed(digits));
-const COMPARED = Object.keys(ARMS).filter((arm) => arm !== 'touched');
+const COMPARED = Object.keys(ARMS).filter((arm) => arm !== 'touched' && arm !== 'latest');
 
 function freeze() {
   ensurePrivateDir(dir);
@@ -246,9 +248,7 @@ function agreement(pairs) {
     n += 1; if (a[id].label === b[id].label) same += 1;
     table[a[id].label === 'relevant' ? 1 : 0][b[id].label === 'relevant' ? 1 : 0] += 1;
   }
-  const po = (table[0][0] + table[1][1]) / n;
-  const pe = ((table[0][0] + table[0][1]) * (table[0][0] + table[1][0]) + (table[1][0] + table[1][1]) * (table[0][1] + table[1][1])) / (n * n);
-  return { items: n, sameLabel: round(same / n), kappaRelevant: round((po - pe) / (1 - pe)) };
+  return { items: n, sameLabel: round(same / n), kappaRelevant: round(kappa(table)), kappaSameFact: round(kappa(sameFactTable(pairs))) };
 }
 
 function report() {
@@ -272,13 +272,21 @@ function report() {
   for (const entry of COMPARED.slice(1)) {
     raw[entry] = Object.fromEntries(['useful', 'wasted'].map((key) => [key, clusterBootstrap(cases.map((row) => ({ cluster: row.sessionId ?? row.id, value: table[entry].get(row.id)[key] - table.full.get(row.id)[key] })), { seed: SEEDS[0] })]));
   }
+  // Only prompts asked once the stage had acted at least once can differ; the whole set dilutes them.
+  const facts = (() => { const db = new DatabaseSync(file('source.db'), { readOnly: true }); try { return readFacts(db, manifest); } finally { db.close(); } })();
+  const exposedFrom = { 'no-merge': Math.min(...[...facts.products.keys()].map((id) => facts.byId.get(id).created_at)), 'no-aging': facts.expiryLiveAt };
+  const largeProjects = [...Map.groupBy(cases, (row) => row.projectKey).values()].filter((rows) => rows.length >= LARGE_PROJECT);
+  const compare = (entry, rows) => ({ prompts: rows.length, ...Object.fromEntries(['useful', 'wasted'].map((key) => {
+    const { mean: diff, ci95, ci90 } = clusterBootstrap(rows.map((row) => ({ cluster: row.sessionId ?? row.id, value: table[entry].get(row.id)[key] - table.full.get(row.id)[key] })), { seed: SEEDS[0] });
+    return [key, { diff: round(diff), ci95: ci95.map((v) => round(v)), ci90: ci90.map((v) => round(v)) }];
+  })) });
   const adjusted = holm(STAGE_ARMS.flatMap((entry) => ['useful', 'wasted'].map((key) => ({ key: `${entry}|${key}`, p: raw[entry][key].p }))));
   const results = {};
   for (const entry of COMPARED) {
     const rows = cases.map((row) => table[entry].get(row.id));
     results[entry] = {
       perPrompt: Object.fromEntries(keys.slice(0, -1).map((key) => [key, round(mean(rows.map((row) => row[key])))])),
-      delivered: changed[entry].delivered, chars: changed[entry].chars, changedShare: changed[entry].changed, noUsefulShare: round(mean(rows.map((row) => row.nothingUseful)))
+      delivered: changed[entry].delivered, chars: changed[entry].chars, changedShare: changed[entry].changed, emptyShare: changed[entry].empty, noUsefulShare: round(mean(rows.map((row) => row.nothingUseful)))
     };
     if (entry === 'full') continue;
     const touched = cases.filter((row) => { const a = arms[entry].get(row.id).ids; const b = new Set(arms.full.get(row.id).ids); return a.length !== b.size || a.some((id) => !b.has(id)); });
@@ -288,6 +296,11 @@ function report() {
         amongChanged: round(mean(touched.map((row) => table[entry].get(row.id)[key] - table.full.get(row.id)[key]))) }];
     }));
     results[entry].versusFull = { ...stats, changedPrompts: touched.length };
+    if (exposedFrom[entry]) results[entry].exposed = compare(entry, cases.filter((row) => row.askedAt >= exposedFrom[entry]));
+    if (entry === 'no-floor' || entry === 'no-scope') {
+      const parts = largeProjects.map((rows) => compare(entry, rows));
+      results[entry].byProject = { projects: parts.length, usefulSameSign: parts.filter((part) => part.useful.diff * stats.useful.diff > 0).length, wastedSameSign: parts.filter((part) => part.wasted.diff * stats.wasted.diff > 0).length };
+    }
     if (STAGE_ARMS.includes(entry)) results[entry].verdict = verdict(Object.fromEntries(['useful', 'wasted'].map((key) => [key, { ...raw[entry][key], pHolm: adjusted.get(`${entry}|${key}`) }])));
   }
   const seedPairs = cases.filter((row) => !nothing(row.id)).map((row) => SEEDS.map((seed) => labels.get(`${row.id}|${seed}`).labels));
@@ -300,7 +313,9 @@ function report() {
       models: [...new Set(spent.map((row) => row.model).filter(Boolean))], costUsd: round(spent.reduce((sum, row) => sum + (row.costUsd ?? 0), 0), 2), rubricSha256: RUBRIC_SHA256, humanReviewed: human.length },
     agreement: { betweenSeeds: agreement(seedPairs), ...(other ? { betweenModels: agreement([...other].filter(([key]) => labels.has(key)).map(([key, row]) => [labels.get(key).labels, row.labels])) } : {}),
       ...(human.length ? { withPerson: SEEDS.map((seed) => agreement(human.filter((row) => labels.has(`${row.caseId}|${seed}`)).map((row) => [labels.get(`${row.caseId}|${seed}`).labels, { [row.memoryId]: row }]))) } : {}) },
-    lastTouchedSensitivity: changed.touched.changed, arms: results
+    lastTouchedSensitivity: changed.touched.changed, latestExitSensitivity: changed.latest.changed, belowLimitShare: round(mean(cases.map((row) => Number(arms.full.get(row.id).ids.length < manifest.k)))),
+    fullText: { noHit: cases.filter((row) => arms.full.get(row.id).fts === 0).length, belowThree: cases.filter((row) => arms.full.get(row.id).fts < 3).length },
+    largeProjects: { atLeast: LARGE_PROJECT, projects: largeProjects.length, prompts: largeProjects.flat().length }, arms: results
   });
 }
 

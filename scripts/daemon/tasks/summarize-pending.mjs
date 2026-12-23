@@ -469,7 +469,9 @@ export async function runSummarizePending(db, task, {
   } catch (error) {
     // The backend's state and a busy store are the loop's to retry (R3.1); everything else is this range's failure,
     // counted -- including one before the chunk is known (an unreadable file, a failed seed), so nothing retries forever.
-    if (isBackendState(error) || isDatabaseBusy(error)) throw error;
+    // A call that gave no answer (a timeout, a non-zero exit) blames the range only when the backend answered another one
+    // while this one waited; until then it is the backend's state too, and the cursor stays where it is (Rev8).
+    if (isBackendState(error) || isDatabaseBusy(error) || (error?.callFailed === true && !backendAnsweredSince(task.enqueued_at))) throw error;
     return countFailure(error);
   }
 
@@ -631,7 +633,15 @@ export async function runSummarizePending(db, task, {
     }
   }
 
-  // R5.2/R5.2a/R5.2b: a failure that is the range's own (a timeout, a bad answer, a fault while reading or applying) is
+  // Rev8: a retry is queued when its last attempt failed, so an extraction that succeeded after `since` ran in between.
+  function backendAnsweredSince(since) {
+    return db.prepare(
+      `SELECT 1 FROM tasks WHERE type = 'summarize_pending' AND status = 'success' AND finished_at > ? LIMIT 1`
+    ).get(Number(since) || 0) !== undefined;
+  }
+
+  // R5.2/R5.2a/R5.2b: a failure that is the range's own (a bad answer, a fault while reading or applying, a call that
+  // failed while the backend was answering others) is
   // counted at this cursor. Below the limit the session is queued again with a backoff mark; at the limit the range
   // becomes a recorded gap and the session moves on. Never rethrown, so the loop adds no retry of its own.
   function countFailure(error) {

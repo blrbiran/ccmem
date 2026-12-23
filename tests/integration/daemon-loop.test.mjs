@@ -684,10 +684,9 @@ test('dispatchTask counts a non-zero bridge exit against the chunk and keeps the
      WHERE source = 'auto_inferred'`
   ).get();
 
-  // Transcript cursor R5.2b: a failure that is the chunk's own is counted by the task, which re-queues the session; the
-  // row settles 'skipped' with the error, and the health read counts it as a failure.
-  assert.equal(task.status, 'skipped');
-  assert.match(task.error_excerpt, /^skipped: chunk_retry: claude -p exit 9: task bridge failed/);
+  // Transcript cursor Rev8: a call that failed with no sign the backend works is the loop's to retry, never the chunk's.
+  assert.equal(task.status, 'failed');
+  assert.match(task.error_excerpt, /^claude -p exit 9: task bridge failed/);
   assert.equal(memory.n, 0);
   db.close();
 });
@@ -749,12 +748,12 @@ const RETRY_KINDS = [
   ['too many requests', "process.stderr.write('too many requests');process.exit(29);", 60_000],
   ['a second-based retry-after', "process.stderr.write('429 rate limit; retry-after: 2s');process.exit(29);", 2_000],
   ['a minute-based retry-after', "process.stderr.write('429 rate limit; retry-after: 2m');process.exit(29);", 120_000],
-  // R5.2: these are the chunk's own failures -- counted by the task, which queues its own retry (60 s x 2^(n-1)).
-  ['a backend that exits non-zero', "process.stderr.write('task bridge failed');process.exit(9);", 60_000, { counted: true }],
-  ['a timeout', 'process.stdin.resume();setTimeout(() => {}, 1000);', 60_000, { timeoutMs: 100, counted: true }]
+  // Rev8: no other extraction succeeded meanwhile, so these are the backend's state and the loop retries them.
+  ['a backend that exits non-zero', "process.stderr.write('task bridge failed');process.exit(9);", 60_000],
+  ['a timeout', 'process.stdin.resume();setTimeout(() => {}, 1000);', 60_000, { timeoutMs: 100 }]
 ];
 
-for (const [kind, failing, delay, { timeoutMs, counted = false } = {}] of RETRY_KINDS) {
+for (const [kind, failing, delay, { timeoutMs } = {}] of RETRY_KINDS) {
   test(`summarize_pending after ${kind}: one queued retry, a Stop never shortens it, the retry applies the newer text once`, async () => {
     const db = openDb();
     resetRuntimeTables(db);
@@ -777,13 +776,12 @@ for (const [kind, failing, delay, { timeoutMs, counted = false } = {}] of RETRY_
     }
 
     const [failed, retry] = summarizeRows(db, sessionId);
-    assert.equal(failed.status, counted ? 'skipped' : 'failed');
-    if (counted) assert.match(failed.error_excerpt, /^skipped: chunk_retry: /);
+    assert.equal(failed.status, 'failed');
     assert.equal(retry.status, 'queued');
     assert.deepEqual(JSON.parse(retry.payload), { session_id: sessionId });
     assert.equal(retry.scheduled_for - retry.enqueued_at, delay);
     // mutation: insert the retry without a backoff mark -> the Stop below pulls it forward, red
-    assert.match(retry.error_excerpt, counted ? /^chunk_retry:1: / : /^retry: /);
+    assert.match(retry.error_excerpt, /^retry: /);
 
     // A Stop while the retry waits: more text and a later target, the same row, the same backoff.
     appendFileSync(transcript, LINE('user', 'and this follow-up too'));
@@ -801,7 +799,7 @@ process.stdout.write(JSON.stringify([{ content: 'retry result for ${slug}', type
       resetClaudeBridgeEnv();
     }
 
-    assert.deepEqual(summarizeRows(db, sessionId).map((row) => row.status), [counted ? 'skipped' : 'failed', 'success']);
+    assert.deepEqual(summarizeRows(db, sessionId).map((row) => row.status), ['failed', 'success']);
     assert.match(readFileSync(record, 'utf8'), /and this follow-up too/, 'the retry read the newer target');
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM memories WHERE content = ?').get(`retry result for ${slug}`).n, 1);
     assert.equal(db.prepare(

@@ -203,6 +203,42 @@ test('criterion 5: a chunk that keeps failing becomes one recorded gap after thr
   assert.ok(health.failed_24h >= 3, 'chunk failures are failures to the health read');
 });
 
+test('Rev8: calls that time out lose nothing while the backend answers nobody; once it answers others they count and the chunk ends', async () => {
+  const { sessionId } = await newSession(line('user', filler('SLOW', 400)));
+  const before = cursor(sessionId).observed_byte;
+  let recovered = false;
+  const slow = async () => {
+    if (recovered) return JSON.stringify(memory('A slow backend never costs a memory in this repo.'));
+    throw Object.assign(new Error('claude -p timeout after 180000ms'), { timedOut: true, callFailed: true });
+  };
+  // Earlier tests' successes are older than this session's queued row, so they are no evidence.
+  db.prepare("UPDATE tasks SET finished_at = 1 WHERE status = 'success'").run();
+  // mutation: count every timeout -> the third attempt records a gap and moves the cursor, red
+  for (let i = 0; i < 5; i += 1) {
+    const task = await runQueued(sessionId, { callModel: slow });
+    assert.equal(task.status, 'failed');
+    assert.equal(cursor(sessionId).observed_byte, before);
+    assert.equal(cursor(sessionId).observed_failures, 0);
+    assert.ok(queued(sessionId).scheduled_for - queued(sessionId).enqueued_at <= 3_600_000);
+  }
+  assert.equal(audits('observation_gap', sessionId).length, 0);
+
+  // The same failure while another session is extracted: now the chunk is the difference.
+  const poison = await newSession(line('user', filler('POISON-SLOW', 400)));
+  for (let i = 0; i < 3; i += 1) {
+    const healthy = await newSession(line('user', filler(`OTHER-${i}`, 400)));
+    db.prepare('UPDATE tasks SET enqueued_at = enqueued_at - 1000 WHERE id = ?').run(queued(poison.sessionId).id);
+    await runQueued(healthy.sessionId, { callModel: recorder().callModel });
+    // mutation: never count a failed call -> no gap is ever recorded, red
+    await runQueued(poison.sessionId, { callModel: slow });
+  }
+  assert.equal(audits('observation_gap', poison.sessionId)[0]?.failures, 3);
+
+  recovered = true;
+  await runQueued(sessionId, { callModel: slow });
+  assert.equal(audits('summarize_pending_applied', sessionId)[0].from_byte, before);
+});
+
 test('criterion 6: a rewritten file resets the cursor; an identical copy at a new inode keeps it', async () => {
   const { sessionId, transcript } = await newSession(line('user', filler('ORIGINAL', 400)));
   await drain(sessionId, { callModel: recorder().callModel });

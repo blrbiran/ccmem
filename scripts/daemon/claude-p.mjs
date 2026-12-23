@@ -258,6 +258,7 @@ function runClaudeP(prompt, opts, queuedAt) {
       const error = new Error(`${backend.label} timeout after ${timeoutMs}ms`);
       // loop.mjs retries on this flag, whichever backend timed out.
       error.timedOut = true;
+      error.callFailed = true;
       finish(reject, error, { exitCode: null, timedOut: true });
     }, timeoutMs);
 
@@ -303,6 +304,8 @@ function runClaudeP(prompt, opts, queuedAt) {
       // raw JSON line. Shared with the exhaustion record below so both name one cause.
       const excerpt = failureExcerpt({ stderr, stdout });
       const error = new Error(`${backend.label} exit ${code}: ${excerpt}`);
+      // The call gave no answer at all: by itself that says nothing about the prompt (summarize-pending.mjs reads this).
+      error.callFailed = true;
       const exhaustion = backend.classifyExhaustion({ stderr, stdout, exitCode: code });
       if (exhaustion.exhausted) {
         error.exhaustion = { backend: backend.id, resetAt: exhaustion.resetAt };

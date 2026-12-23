@@ -1012,10 +1012,9 @@ test('stop hook wake keeps the error when the configured claude bridge exits non
   const audit = getLatestAudit(db, 'summarize_pending_applied');
 
   assert.equal(existsSync(wakePath), true);
-  // Transcript cursor R5.2b: the chunk's own failure is counted by the task (which re-queues the session), so the row
-  // settles 'skipped' with the error kept.
-  assert.equal(task.status, 'skipped');
-  assert.match(task.error_excerpt, /^skipped: chunk_retry: claude -p exit 12: stop bridge failed/);
+  // Transcript cursor Rev8: nothing shows the backend works, so the failed call is the loop's to retry, with the error kept.
+  assert.equal(task.status, 'failed');
+  assert.match(task.error_excerpt, /^claude -p exit 12: stop bridge failed/);
   assert.equal(memory.n, 0);
   assert.equal(audit, undefined);
 

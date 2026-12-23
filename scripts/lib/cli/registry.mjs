@@ -20,6 +20,7 @@ import { MODES } from '../mode.mjs';
 
 const JSON_FLAG = { json: { type: 'boolean', help: 'print one JSON document, errors included' } };
 const days = (help) => ({ days: { type: 'string', value: 'N', parse: positiveInteger, help } });
+const RELEASE_SWITCH = { restart: { type: 'boolean', help: 'restart the daemon and wait until it runs the release' }, ...JSON_FLAG };
 const scope = (help) => ({ scope: { type: 'string', choices: ['project', 'global', 'all'], help } });
 
 const memoryId = {
@@ -403,14 +404,14 @@ export const COMMANDS = [
     path: ['admin', 'release', 'use'],
     summary: 'point <data root>/current at a release; every install follows it',
     positionals: [{ name: 'id', required: true }],
-    options: { restart: { type: 'boolean', help: 'restart the daemon and wait until it runs the release' } },
+    options: RELEASE_SWITCH,
     store: 'none',
     run: ['release', 'use']
   },
   {
     path: ['admin', 'release', 'rollback'],
     summary: 'swap <data root>/current and previous',
-    options: { restart: { type: 'boolean', help: 'restart the daemon and wait until it runs the release' } },
+    options: RELEASE_SWITCH,
     store: 'none',
     run: ['release', 'rollback']
   },

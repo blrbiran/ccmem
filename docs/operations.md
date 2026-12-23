@@ -287,14 +287,15 @@ switch print `run: ccmem install` for those places. To run a fixed snapshot inst
 ccmem admin release build [--label <name>]   # text-only; snapshot into <data root>/releases/<id>
 ccmem admin release list [--json]
 ccmem admin release show <id> [--verify] [--json]
-ccmem admin release use <id> [--restart]     # text-only; move current to it; previous keeps the old target
-ccmem admin release rollback [--restart]     # text-only; swap current and previous (a second rollback returns)
+ccmem admin release use <id> [--restart] [--json]   # move current to it; previous keeps the old target
+ccmem admin release rollback [--restart] [--json]   # swap current and previous (a second rollback returns)
 ccmem admin release status [--json]          # current/previous, how each install routes, what the daemon loaded
 ```
 
 Each release verb parses its exact arguments before building or switching anything; unknown flags, missing values,
-extra positionals and `--json` on `build`/`use`/`rollback` exit 64 with no release directory or link change. `list`,
-`show` and `status` keep JSON success output and return JSON error objects on stdout for invalid input or load failures.
+extra positionals and `--json` on `build` exit 64 with no release directory or link change. Under `--json` the other
+verbs print one JSON result, or a JSON error object on stdout for invalid input or a failure (`use` and `rollback`
+include `current`, `previous`, `restarted`, `pid` and `migrationPending`).
 `show <id> --verify --json` with file mismatches prints its normal verification report on stdout and exits 1; only an
 input or load failure uses the error object.
 

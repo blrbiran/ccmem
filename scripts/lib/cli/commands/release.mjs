@@ -36,18 +36,24 @@ export async function status({ json }) {
   process.stdout.write(json ? `${JSON.stringify(report, null, 2)}\n` : formatReleaseStatus(report));
 }
 
-export async function use({ id, restart }) {
+export async function use({ id, restart, json }) {
   assertReleaseId('use', id);
   const result = await cmdAdminReleaseUse(id, { restart });
+  if (json) return printJson(result);
   process.stdout.write(result.alreadySelected ? `ccmem: release ${result.id} is already current; rollback edge unchanged\n`
     : `ccmem: ${result.current} -> release ${result.id} (rollback returns to ${result.previous})\n`);
   printWhatLoaded(result);
 }
 
-export async function rollback({ restart }) {
+export async function rollback({ restart, json }) {
   const result = await cmdAdminReleaseRollback({ restart });
+  if (json) return printJson(result);
   process.stdout.write(`ccmem: ${getCurrentLink()} -> ${result.restored} (rollback again returns to ${result.previous})\n`);
   printWhatLoaded(result);
+}
+
+function printJson(result) {
+  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 }
 
 function printWhatLoaded(result) {

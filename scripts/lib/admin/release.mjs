@@ -472,7 +472,7 @@ export async function cmdAdminReleaseUse(id, { restart = false } = {}) {
     const pid = restart ? await reloadAndVerify(toRoot, { before: readStore(), swappedAt: Date.now() }) : null;
     return { id, dir, current: getCurrentLink(), alreadySelected: true, restarted: restart, pid, migrationPending: 0 };
   }
-  return { id, dir, current: getCurrentLink(), previous: fromRoot, ...(await switchTo(fromRoot, toRoot, { restart, rollback: false })) };
+  return { id, dir, current: getCurrentLink(), alreadySelected: false, previous: fromRoot, ...(await switchTo(fromRoot, toRoot, { restart, rollback: false })) };
 }
 
 /** `release rollback`: swap `current` and `previous` (a toggle: a second rollback returns). */
@@ -482,7 +482,7 @@ export async function cmdAdminReleaseRollback({ restart = false } = {}) {
   const toRoot = resolved(previousLink);
   if (toRoot === null || toRoot === fromRoot) throw new Error('release-no-previous');
   await assertRunnableTree(toRoot);
-  return { restored: toRoot, previous: fromRoot, ...(await switchTo(fromRoot, toRoot, { restart, rollback: true })) };
+  return { restored: toRoot, current: getCurrentLink(), previous: fromRoot, ...(await switchTo(fromRoot, toRoot, { restart, rollback: true })) };
 }
 
 function describeTree(root) {

@@ -490,10 +490,8 @@ test('invalid release use and rollback arguments leave both links and launchctl 
   const links = [readlinkSync(w.current), readlinkSync(w.previous)];
   for (const [args, name] of [
     [['use', b.id, '--unknown'], /--unknown/],
-    [['use', b.id, '--json'], /--json/],
     [['use', b.id, 'surplus'], /surplus/],
-    [['rollback', 'surplus'], /surplus/],
-    [['rollback', '--restart', '--json'], /--json/]
+    [['rollback', 'surplus'], /surplus/]
   ]) {
     const out = w.run(...args);
     assert.equal(out.status, 64, out.stderr);
@@ -502,4 +500,28 @@ test('invalid release use and rollback arguments leave both links and launchctl 
     assert.deepEqual([readlinkSync(w.current), readlinkSync(w.previous)], links);
     assert.deepEqual(launchctlLines(w), []);
   }
+});
+
+// Tester #774: a script that moves the code route needs the same answer shape as `release show/list/status --json`.
+test('release use and rollback answer --json with one document, failures included', async () => {
+  const w = world();
+  const a = await w.build('A');
+  const use = w.run('use', a.id, '--json');
+  assert.equal(use.status, 0, use.stderr);
+  const used = JSON.parse(use.stdout);
+  assert.deepEqual([used.id, used.alreadySelected, used.restarted, used.migrationPending, used.previous], [a.id, false, false, 0, realpathSync(w.checkout)]);
+  assert.equal(JSON.parse(w.run('use', a.id, '--json').stdout).alreadySelected, true);
+
+  const back = JSON.parse(w.run('rollback', '--json').stdout);
+  assert.deepEqual([back.restored, back.current, back.previous], [realpathSync(w.checkout), w.current, realpathSync(a.dir)]);
+
+  const missing = w.run('use', '20200101T000000000Z-none', '--json');
+  assert.equal(missing.status, 1);
+  const { status, error } = JSON.parse(missing.stdout);
+  assert.equal(status, 'failed');
+  assert.ok(missing.stderr.includes(error));
+  unlinkSync(w.previous);
+  const none = w.run('rollback', '--json');
+  assert.equal(none.status, 1);
+  assert.deepEqual(JSON.parse(none.stdout), { status: 'failed', error: 'release-no-previous' });
 });

@@ -23,7 +23,6 @@ import { LAUNCHD_LABEL, launchAgentPath, readSurfaces, remedyLine, surfacesOutsi
  * The artifact is a tree snapshot plus the dependency identity (`package-lock.json` hash); node_modules is not bundled
  * because ccmem's core runs on node built-ins and its optional embedding providers are not the daemon's critical path.
  */
-export const RELEASE_USAGE = 'ccmem admin release <build [--label <name>]|list [--json]|show <id> [--verify] [--json]|use <id> [--restart]|rollback [--restart]|status [--json]>';
 
 /** A public release ID: the shape `build` accepts and `list`/`show` can look up (staging names excluded). */
 export function isCanonicalReleaseId(id) {

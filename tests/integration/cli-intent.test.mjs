@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { findCommand } from '../../scripts/lib/cli/registry.mjs';
 import { dbBytes, frozenStore, isolatedEnv } from '../helpers/frozen-store.mjs';
 
 const CLI = fileURLToPath(new URL('../../scripts/cli.mjs', import.meta.url));
@@ -22,7 +23,14 @@ function assertRefused(root, argv, name) {
   const out = run(root, argv);
   assert.equal(out.status, 64, `${argv.join(' ')}\n${out.stdout}${out.stderr}`);
   assert.match(out.stderr, name);
-  assert.equal(out.stdout, '');
+  // Spec 2026-12-23 A-I4: with --json, a command that has a JSON form answers a bad call in JSON too.
+  if (argv.includes('--json') && findCommand(argv).options.json) {
+    const report = JSON.parse(out.stdout);
+    assert.equal(report.status, 'invalid_arguments');
+    assert.match(report.error, name);
+  } else {
+    assert.equal(out.stdout, '');
+  }
 }
 
 const cases = [

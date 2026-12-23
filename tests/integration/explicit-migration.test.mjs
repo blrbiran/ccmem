@@ -149,7 +149,7 @@ test('admin migrate --dry-run previews the pending upgrade and changes nothing (
   for (const args of [['--json'], ['--dry-run', '--bogus'], ['--dry-run', '--dry-run']]) {
     const refused = cli('admin', 'migrate', ...args);
     assert.equal(refused.status, 64, `${args.join(' ')} is a usage error`);
-    assert.match(refused.stderr, /Usage: ccmem admin migrate \[--dry-run \[--json\]\]/);
+    assert.match(refused.stderr, /usage: ccmem admin migrate \[--dry-run\] \[--json\]/);
   }
 });
 

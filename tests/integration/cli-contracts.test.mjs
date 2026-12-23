@@ -111,6 +111,21 @@ test('the JSON reads Orca parses: export --scope, list and show', () => {
   assert.equal(shown.version, 1);
   assert.equal(shown.memory.id, Number(memoryId));
   assert.equal(run(['show', '99999999']).status, 2);
+  // Spec R4, R5: Orca reads exactly exit 2 as "no such memory"; exit 1 would be a 502 there.
+  const absent = run(['show', '99999999', '--json']);
+  assert.equal(absent.status, 2);
+  const { status, error, id } = JSON.parse(absent.stdout);
+  assert.deepEqual([status, id], ['not_found', 99999999]);
+  assert.match(error, /may be archived or belong to another project/);
+  assert.equal(absent.stderr, `ccmem: ${error}\n`);
+});
+
+test('an optional value and `--` read as documented (R2)', () => {
+  const bare = JSON.parse(ok(['admin', 'diagnose', '--embedding-circuit', '--json']));
+  assert.deepEqual(bare, JSON.parse(ok(['admin', 'diagnose', '--embedding-circuit', 'status', '--json'])));
+  assert.equal(run(['admin', 'diagnose', '--embedding-circuit', 'half']).status, 64);
+  assert.match(ok(['save', '--', '--help']), /saved memory/);
+  assert.match(ok(['list']), /\| project --help$/m);
 });
 
 test('eval hands its arguments to the implementation, whose usage exit is 2 (R3)', () => {

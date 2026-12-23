@@ -63,10 +63,10 @@ test('db-stats writes nothing: the database and its WAL read the same after it r
 test('db-stats --help prints the usage and runs nothing; an unknown argument is a usage error (#507)', () => {
   const help = run('--help');
   assert.equal(help.status, 0);
-  assert.match(help.stdout, /^ {2}admin db-stats \[--json\] {3}rows and size per table/m);
+  assert.match(help.stdout, /^Usage: ccmem admin db-stats \[--json\]\n\nrows and size per table/);
   assert.doesNotMatch(help.stdout, /^database /m, 'the report did not run');
   const bad = run('--bogus');
-  // mutation: drop the argument check -> the report runs, exit 0, red
+  // mutation: accept an undeclared option in parseIntent -> the report runs, exit 0, red
   assert.equal(bad.status, 64);
-  assert.match(bad.stderr, /unknown argument: --bogus/);
+  assert.match(bad.stderr, /Unknown option '--bogus'/);
 });

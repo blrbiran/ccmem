@@ -35,14 +35,14 @@ test('an unknown admin cron subcommand is rejected with a usage line and exit 64
   }
   assert.ok(failed, 'the CLI must not exit 0');
   assert.equal(failed.status, 64);
-  assert.match(String(failed.stderr), /unknown admin cron subcommand: bogus/);
+  assert.match(String(failed.stderr), /unknown admin cron verb: bogus/);
   assert.match(String(failed.stderr), /admin cron <list\|run>/);
 });
 
 // Tester #447: `--issues`/`--history`/`--task`/`--verbose` are parsed but the help
 // block named only `<list|run>`, so nobody could find them.
-test('admin cron --help names every flag it accepts', () => {
-  const help = runCli(['cron', '--help']);
+test('admin cron list --help names every flag it accepts', () => {
+  const help = runCli(['cron', 'list', '--help']);
   for (const flag of ['--issues', '--history', '--task', '--verbose']) {
     assert.match(help, new RegExp(flag.replace('-', '\\-')), `help names ${flag}`);
   }

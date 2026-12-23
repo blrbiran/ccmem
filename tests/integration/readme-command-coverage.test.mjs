@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { findCommand } from '../../scripts/lib/cli/registry.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const README = readFileSync(path.join(ROOT, 'README.md'), 'utf8');
@@ -15,10 +16,9 @@ const README = readFileSync(path.join(ROOT, 'README.md'), 'utf8');
  * default config) rather than restating it, so the two cannot drift apart again silently.
  */
 test('README names every embedding provider the CLI accepts (#436)', () => {
-  const cli = readFileSync(path.join(ROOT, 'scripts/cli.mjs'), 'utf8');
-  const listed = /admin semantic <on\|off\|status> \[--provider <([^>]+)>\]/.exec(cli);
-  assert.ok(listed, 'the CLI still prints its --provider list');
-  for (const provider of listed[1].split('|')) {
+  const { choices } = findCommand(['admin', 'semantic', 'on']).options.provider;
+  assert.ok(choices.includes('ollama'), 'the command table still names the providers');
+  for (const provider of choices) {
     assert.match(README, new RegExp(`--provider [^\\n]*\\b${provider}\\b`), `README names the ${provider} provider`);
   }
 });

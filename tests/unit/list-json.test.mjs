@@ -109,8 +109,13 @@ test('show --json returns a visible memory and hides another project\'s row', ()
   assert.equal(own.memory.content, 'text default memory');
   assert.equal(own.memory.score, null);
 
-  assert.equal(runJson(['show', String(otherId), '--json']).memory, null);
-  assert.equal(runJson(['show', '999999', '--json']).memory, null);
+  // Spec 2026-12-23 R4: both answers are the same, so a hidden row is not confirmed to exist. Orca maps exit 2 to null.
+  for (const id of [otherId, 999999]) {
+    const hidden = runCli(['show', String(id), '--json']);
+    assert.equal(hidden.status, 2, hidden.stderr);
+    assert.equal(JSON.parse(hidden.stdout).status, 'not_found');
+    assert.doesNotMatch(hidden.stdout, /another project secret/);
+  }
 });
 
 test('the default text output is unchanged', () => {

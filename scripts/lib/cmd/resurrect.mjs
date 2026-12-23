@@ -697,8 +697,9 @@ export async function cmdResurrect(db, {
   all = false,
   limit = null
 } = {}) {
+  // #570: the grey-zone mode (trust 0.1-0.2) is gone with the accumulator; a mode must be named (the CLI refuses first).
   if (![quarantined, alerts, contradictions, revalidation, promoteCandidates].some(Boolean)) {
-    throw resurrectModeRequired();
+    throw new Error('resurrect needs a mode');
   }
   const tier15 = alerts ? { ran: false, skipped: 'alerts_mode' } : maybeRunTier15(db);
 
@@ -730,19 +731,8 @@ export async function cmdResurrect(db, {
     };
   }
 
-  if (promoteCandidates) {
-    return {
-      tier15,
-      ...resurrectPromoteCandidates(db, { cwd, limit: limit, decide, all })
-    };
-  }
-
-  throw resurrectModeRequired();
+  return {
+    tier15,
+    ...resurrectPromoteCandidates(db, { cwd, limit: limit, decide, all })
+  };
 }
-
-// #570: the grey-zone mode (trust 0.1-0.2) is gone with the accumulator; a mode must be named.
-export function resurrectModeRequired() {
-  return Object.assign(new Error(`ccmem: resurrect needs a mode: ${RESURRECT_MODES.join(' | ')}`), { exitCode: 64 });
-}
-
-export const RESURRECT_MODES = ['--quarantined', '--alerts', '--revalidation', '--contradictions', '--promote-candidates'];

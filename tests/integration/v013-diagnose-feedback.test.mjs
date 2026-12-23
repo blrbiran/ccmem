@@ -279,7 +279,7 @@ test('feedback JSON does not open SQLite and propagates non-ENOENT file errors',
   assert.equal(badProbe.status, 1, badProbe.stderr);
   assert.equal(JSON.parse(badProbe.stdout).status, 'failed');
   assert.match(JSON.parse(badProbe.stdout).error, /EISDIR/);
-  assert.equal(badProbe.stderr, '');
+  assert.match(badProbe.stderr, /^ccmem: EISDIR/, 'the message is on stderr too');
   rmSync(path.join(dir, 'l25-probe.jsonl'), { recursive: true });
 
   writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ metrics: { decision_data: { enabled: false } } }));

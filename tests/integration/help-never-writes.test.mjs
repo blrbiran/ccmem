@@ -6,6 +6,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:f
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { findCommand } from '../../scripts/lib/cli/registry.mjs';
 
 /**
  * Tester #615: `ccmem install pi --help` installed the extension into the user's agent directory, because only some
@@ -74,9 +75,10 @@ for (const args of CASES) {
   test(`#615: ccmem ${args.join(' ')} prints the usage and writes nothing`, () => {
     const before = snapshot(home);
     const result = cli(...args);
-    // mutation: drop the generic help guard in scripts/cli.mjs -> install pi writes pi-agent/, red
+    // mutation: drop the help branch of main() in scripts/cli.mjs -> install pi writes pi-agent/, red
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /^Usage: ccmem <command> \[options\]/);
+    const path = findCommand(args).path.join(' ');
+    assert.ok(result.stdout.startsWith(`Usage: ccmem ${path}`), result.stdout);
     assert.deepEqual(snapshot(home), before);
   });
 }

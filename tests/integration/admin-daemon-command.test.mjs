@@ -1947,11 +1947,12 @@ test('#525 an unknown admin daemon verb prints the usage and exits 64, not a sta
 
 // #525: `admin daemon status bogus` ignored the extra word and ran status with exit 0, so a typo looked like an answer.
 test('#525 an argument a daemon verb does not take is a usage error (64), and nothing runs', () => {
-  for (const extra of [['status', 'bogus'], ['stop', 'now'], ['rotate-log', '--keep']]) {
+  for (const [extra, reason] of [[['status', 'bogus'], 'unexpected argument "bogus"'], [['stop', 'now'], 'unexpected argument "now"'],
+    [['rotate-log', '--keep'], "Unknown option '--keep'"]]) {
     const result = spawnSync(NODE, [CLI, 'admin', 'daemon', ...extra], { cwd: ROOT, env, encoding: 'utf8' });
-    // mutation: drop the per-verb argument check in cli.mjs -> status runs and exits 0, red
+    // mutation: drop the surplus-positional check in parseIntent -> status runs and exits 0, red
     assert.equal(result.status, 64, `${extra.join(' ')}: ${result.stdout}${result.stderr}`);
-    assert.match(result.stderr, new RegExp(`ccmem: admin daemon ${extra[0]} does not take: ${extra.slice(1).join(' ')}`));
+    assert.ok(result.stderr.startsWith(`ccmem: admin daemon ${extra[0]}: ${reason}\n`), result.stderr);
     assert.equal(result.stdout, '', 'nothing ran');
   }
 });

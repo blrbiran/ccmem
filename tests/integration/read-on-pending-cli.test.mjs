@@ -5,7 +5,7 @@ import test from 'node:test';
 import { assertDbUnchanged, dbBytes, frozenStore, isolatedEnv, latestShippedVersion, scriptsCopy } from '../helpers/frozen-store.mjs';
 
 /**
- * #593 follow-up: the CLI's read-only verbs (`isReadOnlyVerb` in cli.mjs) open a store the code is ahead of and print a
+ * #593 follow-up: the CLI's read-only verbs (`store: 'read'` in the command table) open a store the code is ahead of and print a
  * "read-only view" banner. That view used to be a read-WRITE connection, and some of those verbs wrote anyway: `stats`
  * and six `admin diagnose` flags ran tier-1.5 maintenance (a lease INSERT in task_runs, DELETEs on recent_injections),
  * `list` and `show` tried to. A "read-only view" that writes to the old schema is the very thing the migration gate

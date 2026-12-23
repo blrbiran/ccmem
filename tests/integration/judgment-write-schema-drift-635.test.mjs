@@ -232,7 +232,7 @@ test('#635 migration diagnosis refuses JSON retrieval before it can open the cur
   assert.deepEqual(readFileSync(getDbPath()), before, 'retrieval’s provider lookup must not switch the store to WAL');
   assert.equal(mixed.status, 64, mixed.stderr);
   assert.match(mixed.stderr, /run `ccmem admin diagnose --migrations` and `ccmem admin diagnose --retrieval` separately/);
-  assert.equal(mixed.stdout, '');
+  assert.equal(JSON.parse(mixed.stdout).status, 'invalid_arguments');
   const plain = run('--retrieval', '--json');
   assert.equal(plain.status, 0, plain.stderr);
   assert.ok(JSON.parse(plain.stdout).retrieval);

@@ -12,8 +12,6 @@ import { getDbPath, isMigrationBackupName } from '../db.mjs';
 // opens a backup (no integrity check, no repair), never prunes, and never follows a symlink. Retention already
 // integrity-checks and ranks backups, so this makes no "prunable" claim; it only reports what is there.
 
-export const DB_STATS_USAGE = 'ccmem admin db-stats [--json]';
-
 const fileBytes = (file) => (existsSync(file) ? statSync(file).size : null);
 
 // A sidecar is a naming observation even when no matching backup remains.

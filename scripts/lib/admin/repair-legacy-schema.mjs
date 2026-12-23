@@ -24,42 +24,6 @@ function usage(message) {
   throw Object.assign(new Error(message), { exitCode: 64 });
 }
 
-export function parseRepairLegacySchemaArgs(args) {
-  const options = { tables: [], apply: false, confirm: null, json: false, help: false };
-  if (args.length === 1 && args[0] === '--help') return { ...options, help: true };
-
-  const seen = new Set();
-  for (let i = 0; i < args.length; i += 1) {
-    const flag = args[i];
-    if (flag !== '--table' && seen.has(flag)) usage(`Repeated option ${flag}`);
-    seen.add(flag);
-    switch (flag) {
-      case '--table': {
-        const table = args[++i];
-        if (!TARGETS.includes(table)) usage('--table requires memory_feedback or tasks');
-        if (options.tables.includes(table)) usage(`Repeated table ${table}`);
-        options.tables.push(table);
-        break;
-      }
-      case '--confirm': {
-        const token = args[++i];
-        if (!token || token.startsWith('-')) usage('--confirm requires a plan ID');
-        options.confirm = token;
-        break;
-      }
-      case '--apply': options.apply = true; break;
-      case '--json': options.json = true; break;
-      case '--dry-run': break;
-      default: usage(`Unexpected argument ${flag}`);
-    }
-  }
-  if (options.tables.length === 0) usage('Select at least one --table');
-  if (options.apply && seen.has('--dry-run')) usage('--apply and --dry-run are incompatible');
-  if (options.apply && !options.confirm) usage('--apply requires --confirm');
-  if (!options.apply && options.confirm) usage('--confirm requires --apply');
-  return options;
-}
-
 function refusal(reason, message, verdicts = {}, cause) {
   const error = new Error(message, { cause });
   error.report = { status: 'refused', phase: 'preflight', reason, ...verdicts };

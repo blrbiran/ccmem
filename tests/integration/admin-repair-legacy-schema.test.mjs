@@ -15,8 +15,10 @@ import { createMigrationBackup, ensureSchema, latestMigrationVersion, listMigrat
 // The repair follows the shipped schema version; the cases are stated relative to it, so a new migration needs no edit.
 const V = latestMigrationVersion();
 import * as repair from '../../scripts/lib/admin/repair-legacy-schema.mjs';
+import { parseIntent } from '../../scripts/lib/cli-intent.mjs';
+import { findCommand } from '../../scripts/lib/cli/registry.mjs';
 
-const { parseRepairLegacySchemaArgs, previewLegacySchemaRepair } = repair;
+const { previewLegacySchemaRepair } = repair;
 const CLI = fileURLToPath(new URL('../../scripts/cli.mjs', import.meta.url));
 const REPAIR_MODULE = new URL('../../scripts/lib/admin/repair-legacy-schema.mjs', import.meta.url).href;
 
@@ -252,18 +254,19 @@ test('diagnosis uses a supplied reference and leaves its connection open', (t) =
 });
 
 test('help_and_usage_are_pure', () => {
-  assert.deepEqual(parseRepairLegacySchemaArgs(['--table', 'tasks']), {
-    tables: ['tasks'], apply: false, confirm: null, json: false, help: false
+  const entry = findCommand(['admin', 'repair-legacy-schema']);
+  const read = (args) => {
+    const intent = parseIntent(entry, args);
+    entry.check(intent);
+    return intent;
+  };
+  assert.deepEqual(read(['--table', 'tasks']), { table: ['tasks'] });
+  assert.deepEqual(read(['--table', 'tasks', '--table', 'memory_feedback', '--dry-run', '--json']), {
+    table: ['tasks', 'memory_feedback'], 'dry-run': true, json: true
   });
-  assert.deepEqual(parseRepairLegacySchemaArgs(['--table', 'tasks', '--dry-run', '--json']), {
-    tables: ['tasks'], apply: false, confirm: null, json: true, help: false
-  });
-  assert.deepEqual(parseRepairLegacySchemaArgs(['--table', 'tasks', '--apply', '--confirm', 'token']), {
-    tables: ['tasks'], apply: true, confirm: 'token', json: false, help: false
-  });
-  assert.equal(parseRepairLegacySchemaArgs(['--help']).help, true);
+  assert.deepEqual(read(['--table', 'tasks', '--apply', '--confirm', 'token']), { table: ['tasks'], apply: true, confirm: 'token' });
   for (const args of [
-    [], ['--table'], ['--table', '--json'], ['--table', 'other'], ['--help', '--json'], ['--help', '--help'],
+    [], ['--table'], ['--table', '--json'], ['--table', 'other'],
     ...[
       ['--table', 'tasks'], ['--unknown'], ['positional'], ['--json', '--json'], ['--dry-run', '--dry-run'],
       ['--apply'], ['--apply', '--confirm'], ['--apply', '--confirm', '--json'], ['--confirm', 'token'],
@@ -271,7 +274,7 @@ test('help_and_usage_are_pure', () => {
       ['--apply', '--dry-run', '--confirm', 'token']
     ].map((extra) => ['--table', 'tasks', ...extra])
   ]) {
-    assert.throws(() => parseRepairLegacySchemaArgs(args), (error) => error.exitCode === 64, JSON.stringify(args));
+    assert.throws(() => read(args), (error) => error.exitCode === 64, JSON.stringify(args));
   }
 });
 

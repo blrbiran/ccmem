@@ -5,8 +5,6 @@ import { INJECTABLE_WHERE } from '../injectable.mjs';
 // that join over the tables that already exist (recent_injections, memory_feedback, orca_run_outcomes). Read-only: only
 // SELECT statements, no LLM, no writes (tests/integration/recall-report.test.mjs pins that).
 
-export const RECALL_REPORT_USAGE = 'ccmem admin recall-report [--days N] [--top N] [--by-agent] [--json]';
-
 const DAY_MS = 86400000;
 
 // json_each throws on malformed JSON; one bad row must not hide the whole report.

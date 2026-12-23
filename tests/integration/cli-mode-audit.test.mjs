@@ -44,7 +44,7 @@ test('mode query and an audit miss on a missing root create nothing', () => {
   const audit = run(root, 'audit', 'show', '1', '--json');
   assert.equal(audit.status, 2, audit.stderr);
   assert.match(audit.stderr, /audit.*1.*not found/);
-  assert.equal(audit.stdout, '');
+  assert.deepEqual(JSON.parse(audit.stdout), { status: 'not_found', error: 'audit row 1 not found', id: 1 });
   assert.equal(existsSync(root), false);
 });
 
@@ -63,7 +63,8 @@ test('audit show preserves its row JSON and reports unknown IDs in both modes wi
     const absent = run(root, 'audit', 'show', '999999', ...flags);
     assert.equal(absent.status, 2, absent.stderr);
     assert.match(absent.stderr, /audit.*999999.*not found/);
-    assert.equal(absent.stdout, '');
+    if (flags.length) assert.equal(JSON.parse(absent.stdout).status, 'not_found');
+    else assert.equal(absent.stdout, '');
     assert.deepEqual(dbBytes(root), before);
   }
 });

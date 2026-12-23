@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { writeAudit } from '../audit.mjs';
+import { CliError } from '../cli-intent.mjs';
 import { loadConfig } from '../config.mjs';
 import { findNearDuplicate } from '../dedup.mjs';
 import { resolveProjectKey } from '../project-key.mjs';
@@ -28,10 +29,9 @@ function parseTags(tags) {
   return [];
 }
 
-export class ImportDocumentError extends Error {
+export class ImportDocumentError extends CliError {
   constructor(message) {
-    super(message);
-    this.exitCode = 64;
+    super(message, { exitCode: 64, status: 'refused' });
   }
 }
 

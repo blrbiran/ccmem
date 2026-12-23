@@ -43,7 +43,7 @@ for (const verb of ['open', 'close']) {
     const { cli, hash, circuitRows } = staleStore(t);
     const before = hash();
     const out = cli('admin', 'diagnose', '--embedding-circuit', verb);
-    // mutation: drop the circuit line from isReadOnlyVerb -> exit 0 and (for open) a config_kv row on the old schema, red
+    // mutation: drop the circuit line from diagnoseStore -> exit 0 and (for open) a config_kv row on the old schema, red
     assert.equal(out.status, 1, `must be refused; stdout: ${out.stdout}`);
     assert.match(out.stderr, /schema migration required.*the ccmem daemon applies it when it moves onto the new code \(`ccmem admin daemon restart` does it now/);
     assert.equal(circuitRows(), 0);

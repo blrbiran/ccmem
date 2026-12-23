@@ -62,16 +62,6 @@ export async function runDailyMaintenance(db, task) {
       for (const projectKey of dating.touched) rebuildInjectionCache(db, projectKey);
     }
 
-    db.prepare(
-      `UPDATE memories
-       SET decay_status = 'candidate_expire', updated_at = ?
-       WHERE decay_status = 'active'
-         AND pinned = 0
-         AND helpful_count = 0
-         AND half_life_days IS NOT NULL
-         AND ((? - last_touched_at) / 86400000.0) > (half_life_days * 2)`
-    ).run(now, now);
-
     // #568: a passed date archives the row -- never a hard delete (`forget` is the only destructive verb, and it
     // archives too). The read paths already drop the row; this records why, once. The reason set when the date was set
     // (default_ttl / model) is kept; an explicit date (NULL reason) is marked 'explicit' here. previous_decay_status

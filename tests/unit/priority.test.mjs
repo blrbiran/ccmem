@@ -7,7 +7,6 @@ test('computePriority increases with pinned high-trust recent memories', () => {
     type: 'rule',
     consolidation_depth: 0,
     last_touched_at: Date.now(),
-    half_life_days: 60,
     helpful_count: 2,
     unhelpful_count: 0,
     trust_score: 0.9
@@ -22,7 +21,6 @@ test('permanent temporal_type does not decay', () => {
     trust_score: 0.9,
     helpful_count: 0,
     unhelpful_count: 0,
-    half_life_days: 7,
     temporal_type: 'permanent',
     last_touched_at: Date.now() - (200 * 86400000),
     consolidation_depth: 0,
@@ -39,9 +37,15 @@ test('computePriority ignores the frozen unhelpful/helpful counters (#570)', () 
     type: 'fact',
     trust_score: 0.5,
     helpful_count: 0,
-    half_life_days: 60,
     last_touched_at: Date.now() - (3 * 86400000),
     consolidation_depth: 0
   };
   assert.equal(computePriority({ ...row, unhelpful_count: 7 }), computePriority({ ...row, unhelpful_count: 0 }));
+});
+
+// The half-life column has had no writer since migration 002; a store that still holds its values follows the same constant.
+test('priority halves every 60 days, whatever half_life_days holds', () => {
+  const at = (days, over) => computePriority({ type: 'fact', trust_score: 0.5, last_touched_at: Date.now() - days * 86400000, ...over });
+  assert.ok(Math.abs(at(60) / at(0) - 0.5) < 1e-6);
+  assert.ok(Math.abs(at(60, { half_life_days: 7 }) / at(0) - 0.5) < 1e-6);
 });

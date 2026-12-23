@@ -238,7 +238,7 @@ CREATE TABLE memories (
   -- v0.2 预留(v0.1 默认值,无逻辑使用)— T-6 已扩充
   trust_score          REAL    NOT NULL DEFAULT 1.0,
   consolidation_depth  INTEGER NOT NULL DEFAULT 0,
-  half_life_days       INTEGER,                              -- v0.2 默认从 type 填(rule=60/fact=30/episode=7/consolidated=90)
+  half_life_days       INTEGER,                              -- v0.2 默认从 type 填(rule=60/fact=30/episode=7/consolidated=90);2026-12-24 起无代码读写,衰减固定 60 天(priority.mjs)
   helpful_count        INTEGER NOT NULL DEFAULT 0,           -- v0.2 L1/L2.5/L4 反馈累加(T-3)
   unhelpful_count      INTEGER NOT NULL DEFAULT 0,           -- v0.2 同上
 

@@ -13,7 +13,7 @@ function rankRows(rows) {
 export function rebuildInjectionScope(db, projectKey) {
   const rows = db.prepare(
     `SELECT id, scope, content, pinned, type, trust_score, helpful_count, unhelpful_count,
-            half_life_days, last_touched_at, consolidation_depth, temporal_type
+            last_touched_at, consolidation_depth, temporal_type
      FROM memories
      WHERE ${projectKey === null ? "scope = 'global'" : "scope = 'project' AND project_key = ?"}
        ${injectableWhere()}`

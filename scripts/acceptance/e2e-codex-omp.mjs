@@ -285,10 +285,12 @@ async function main() {
   check(Buffer.byteLength(startText, 'utf8') <= 8192, 'its text stays below the host limit', `${Buffer.byteLength(startText, 'utf8')} bytes`);
   check(!existsSync(path.join(cwd, '.ccmem')), 'no context file is written');
 
+  // Saved after the start, so only retrieval can bring it.
+  runCli(['save', 'e2e late fact: the pnpm store lives in tools/cache'], cwd);
   const prompt = runCodexHook('UserPromptSubmit', { turn_id: 'turn-1', prompt: 'Switch the build to pnpm' });
   check(noHookFailure(prompt), 'codex UserPromptSubmit hook succeeds', hookStatus(prompt));
   const promptOut = JSON.parse(prompt.stdout || '{}').hookSpecificOutput ?? {};
-  check(promptOut.hookEventName === 'UserPromptSubmit' && promptOut.additionalContext.includes('pnpm') && !promptOut.additionalContext.includes('e2e seed rule'), 'prompt-submit adds the retrieved pnpm fact, and not the stable rule again');
+  check(promptOut.hookEventName === 'UserPromptSubmit' && promptOut.additionalContext?.includes('e2e late fact') && !/e2e (seed rule|project fact)/.test(promptOut.additionalContext), 'prompt-submit adds the retrieved fact, and nothing the start already sent');
 
   const stop = runCodexHook('Stop', { turn_id: 'turn-1', stop_hook_active: false, last_assistant_message: 'Noted: pnpm from now on.' });
   check(noHookFailure(stop) && stop.stdout === '{}', 'codex Stop hook succeeds and prints {}', hookStatus(stop));
@@ -386,7 +388,7 @@ process.stdout.write(JSON.stringify(out));
   } catch {
     check(false, 'the drive script printed its JSON', driven.stdout.slice(0, 200));
   }
-  check(JSON.stringify(out.registered) === JSON.stringify(['agent_start', 'before_agent_start', 'context', 'session_start', 'session_stop', 'session_switch']), 'the extension registers exactly its six events', JSON.stringify(out.registered));
+  check(JSON.stringify(out.registered) === JSON.stringify(['agent_start', 'before_agent_start', 'context', 'session_clear', 'session_compact', 'session_start', 'session_stop', 'session_switch']), 'the extension registers exactly its events', JSON.stringify(out.registered));
   const first = out.messages?.[0];
   check(out.afterStart === 1 && first?.message?.customType === 'ccmem' && first?.message?.display === false && first?.options?.deliverAs === 'nextTurn', 'session_start sends one hidden next-turn message');
   check(first?.message?.content?.includes('e2e seed rule'), 'it carries the stable rules');

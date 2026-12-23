@@ -126,7 +126,8 @@ try {
   assert.deepEqual(readFileSync(fixtureDb),frozenDb);
   // Legacy differences are measured, not assumed away by filtering inputs or outputs.
   for (const r of report) for (const cell of ['hook','orcaDefault','orcaRanked']) {
-    assert(r[cell].ids.every(id => [1,3,7].includes(id)), JSON.stringify({case:r.id,cell,result:r[cell]}));
+    // The hook does not look at a row's creation time, so it may return the future-dated row 5; an export may not.
+    assert(r[cell].ids.every(id => [1,3,7,...(cell === 'hook' ? [5] : [])].includes(id)), JSON.stringify({case:r.id,cell,result:r[cell]}));
   }
   assert.deepEqual(report[0].orcaRanked.ids,[1]);
   assert.deepEqual(report[2].orcaRanked,{ids:[],unavailable:false});

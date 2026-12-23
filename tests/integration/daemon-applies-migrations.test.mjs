@@ -210,15 +210,15 @@ test('C5: a fresh lock row holding the starting process pid is not another daemo
 
 // Deployment finding (2026-12-20, development machine): the remedy names `ccmem admin daemon restart`, but the CLI
 // opened the store for it through the migration gate and refused with that same remedy -- a loop with no exit.
-test('admin daemon start and restart are not refused by the pending migration they are the remedy for', (t) => {
+for (const verb of ['start', 'restart']) test(`admin daemon ${verb} is not refused by the pending migration it is the remedy for`, (t) => {
   const f = fixture(t);
   const holder = () => f.read((ro) => ro.prepare('SELECT holder_pid FROM daemon_lock WHERE id = 1').get()?.holder_pid ?? null);
   let pid = null;
   // Stopped here, not in t.after: those hooks run in registration order, so the fixture would remove the store first and
   // the stop would find no daemon to signal. Every full run used to leave one behind.
   try {
-    const start = f.cli('admin', 'daemon', 'start');
-    // mutation: give start or restart `store: write` in the command table -> "schema migration required", red
+    const start = f.cli('admin', 'daemon', verb);
+    // mutation: give this verb `store: 'write'` in the command table -> "schema migration required", red
     assert.doesNotMatch(`${start.stdout}${start.stderr}`, /schema migration required/);
     assert.equal(start.status, 0, start.stdout + start.stderr);
     // The daemon it started applied the migration before it reported alive.

@@ -71,7 +71,7 @@ export function fieldReport({ db, facts, frozenAt, costRows, metricRows }) {
       superseded: count("SELECT COUNT(*) AS n FROM memories WHERE status = 'superseded'"),
       createdLast30Days: count('SELECT COUNT(*) AS n FROM memories WHERE created_at > ?', frozenAt - 30 * DAY)
     },
-    events: { mergesReversible: facts.products.size, mergesTotal: audited('synthesis_dedup_merged'), expired: audited('memory_expired'), quarantined: audited('security_quarantine_in'), duplicatesRefused: audited('summarize_skip_duplicate'), qualityRefused: audited('quality_gate_reject') },
+    events: { approximateRows: facts.approximate.size, exitTimeLost: facts.staleBeforeExpiry.size, withHalfLife: count('SELECT COUNT(*) AS n FROM memories WHERE half_life_days IS NOT NULL'), mergesReversible: facts.products.size, mergesTotal: audited('synthesis_dedup_merged'), expired: audited('memory_expired'), quarantined: audited('security_quarantine_in'), duplicatesRefused: audited('summarize_skip_duplicate'), qualityRefused: audited('quality_gate_reject') },
     use: useByAge(judgments, memories),
     cost: { from: date(Math.min(...costRows.map((row) => row.ts))), to: date(Math.max(...costRows.map((row) => row.ts))), byTask: cost, totalUsd: round(Object.values(cost).reduce((sum, row) => sum + row.costUsd, 0), 2) },
     hookMs: Object.fromEntries([...groupBy(metricRows.filter((row) => row.agent === 'claude-code' && Number.isFinite(row.ms_total)), (row) => row.hook)].map(([hook, rows]) => [hook, { n: rows.length, p50: percentile(rows.map((row) => row.ms_total), 0.5), p95: percentile(rows.map((row) => row.ms_total), 0.95) }])),

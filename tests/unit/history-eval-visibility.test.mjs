@@ -33,13 +33,19 @@ test('expiry hides at the date, but never before expiry existed as a feature', (
   assert.equal(seen(f, 3, 99), true, 'a future date hides nothing yet');
 });
 
-test('idle decay hides when the row became candidate_expire, about the archive wait before it was archived', () => {
+test('a row judged stale is hidden from that moment, about the archive wait before it was archived', () => {
   const f = facts([row(1, { decay_status: 'archived', updated_at: 80 * DAY }), row(2, { decay_status: 'candidate_expire', updated_at: 70 * DAY })]);
   assert.equal(seen(f, 1, 49), true);
   assert.equal(seen(f, 1, 51), false);
   assert.equal(seen(f, 2, 69), true);
   assert.equal(seen(f, 2, 71), false);
   assert.ok(f.approximate.has(1));
+});
+
+test('a row judged stale before it expired has lost that time; it is counted, not guessed', () => {
+  const f = facts([row(1, { decay_status: 'archived', expires_at: 80 * DAY })], [audit('memory_expired', 80 * DAY, [1], { previous_decay_status: 'candidate_expire' })]);
+  assert.equal(seen(f, 1, 79), true);
+  assert.deepEqual([...f.staleBeforeExpiry], [1]);
 });
 
 test('the earliest applicable exit wins', () => {

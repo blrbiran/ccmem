@@ -15,6 +15,8 @@ export function deriveFacts({ rows, audits, deliveries, frozenAt, archiveWaitMs 
   const supersededAt = new Map(); // id -> { ts, product, versioned }
   const products = new Map(); // versioned merge product -> its source ids
   const expiredAudit = new Set();
+  // Judged stale before they expired: expiry overwrote the earlier time, so they stay visible until their date.
+  const staleBeforeExpiry = new Set();
   const quarantine = new Map(); // id -> [{ from, to }]
   const reverted = new Map();
   let expiryLiveAt = Infinity;
@@ -29,7 +31,8 @@ export function deriveFacts({ rows, audits, deliveries, frozenAt, archiveWaitMs 
       for (const id of sources) supersededAt.set(id, { ts: audit.ts, versioned });
     } else if (audit.action === 'memory_expired') {
       expiryLiveAt = Math.min(expiryLiveAt, audit.ts);
-      for (const id of ids) expiredAudit.add(id);
+      const stale = parse(audit.details, {}).previous_decay_status === 'candidate_expire';
+      for (const id of ids) { expiredAudit.add(id); if (stale) staleBeforeExpiry.add(id); }
     } else if (QUARANTINE_IN.has(audit.action)) {
       for (const id of ids) {
         const spans = quarantine.get(id) ?? [];
@@ -78,7 +81,7 @@ export function deriveFacts({ rows, audits, deliveries, frozenAt, archiveWaitMs 
     if (leaves.every(isAbstract)) abstract.add(id);
     else if (products.has(id) && leaves.some(isAbstract)) mixedProducts += 1;
   }
-  return { byId, supersededAt, products, quarantine, gaps, agedAt, abstract, approximate, mixedProducts, leavesOf, expiryLiveAt };
+  return { byId, supersededAt, products, quarantine, gaps, agedAt, abstract, approximate, staleBeforeExpiry, mixedProducts, leavesOf, expiryLiveAt };
 }
 
 /** `population`: `{ merge, abstract, aging }`, each true (the stage happened) unless set to false. */

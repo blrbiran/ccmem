@@ -25,7 +25,7 @@ import { defaultDataRoot, getEvalDir } from '../lib/paths.mjs';
 import { dedupe, readCandidates, shuffled } from './eval-corpus/cases.mjs';
 import { ensurePrivateDir, resolveCaseProject, stripSecrets, writePrivate } from './eval-corpus/snapshot.mjs';
 import { fieldReport } from './history-eval/field.mjs';
-import { judgeSets, readJudgments, RUBRIC_SHA256 } from './history-eval/judge.mjs';
+import { judgeSets, readJudgments, RUBRIC_SHA256, setHash } from './history-eval/judge.mjs';
 import { ARMS, readFacts, replayArm } from './history-eval/replay.mjs';
 import { clusterBootstrap, holm, MARGIN, scoreList, STAGE_ARMS, verdict } from './history-eval/score.mjs';
 import { samplePairs, sheetHtml } from './history-eval/sheet.mjs';
@@ -111,7 +111,7 @@ async function build() {
 
     writePrivate(file('cases.jsonl'), jsonl(cases));
     const counts = { candidates: candidates.length, exact, near, deduped: kept.length, cases: cases.length, sessions: new Set(cases.map((row) => row.sessionId)).size,
-      projects: new Set(cases.map((row) => row.projectKey)).size, reembedded: missing.length, mixedProducts: facts.mixedProducts, approximateRows: facts.approximate.size };
+      projects: new Set(cases.map((row) => row.projectKey)).size, reembedded: missing.length, mixedProducts: facts.mixedProducts };
     writePrivate(file('manifest.json'), `${JSON.stringify({ frozenAt, archiveWaitMs, signature, expiryLiveAt: facts.expiryLiveAt, k: Number(config.inject?.max_per_prompt ?? 6), counts }, null, 2)}\n`);
     out(counts);
   } finally {
@@ -147,10 +147,10 @@ async function replay() {
 }
 
 const loadArms = () => Object.fromEntries(Object.keys(ARMS).map((entry) => [entry, new Map(readJsonl(`replay.${entry}.jsonl`).map((row) => [row.id, row]))]));
-function changes() {
-  const arms = loadArms();
+function changes(cases, arms = loadArms()) {
+  const wanted = cases && new Set(cases.map((row) => row.id));
   return Object.fromEntries(Object.entries(arms).map(([entry, rows]) => {
-    const all = [...rows.values()];
+    const all = [...rows.values()].filter((row) => !wanted || wanted.has(row.id));
     const differs = all.filter((row) => { const base = new Set(arms.full.get(row.id).ids); return base.size !== row.ids.length || row.ids.some((id) => !base.has(id)); });
     return [entry, { prompts: all.length, changed: round(differs.length / all.length), delivered: round(all.reduce((sum, row) => sum + row.ids.length, 0) / all.length), chars: Math.round(all.reduce((sum, row) => sum + row.chars, 0) / all.length), empty: round(all.filter((row) => row.ids.length === 0).length / all.length) }];
   }));
@@ -167,7 +167,8 @@ function selfcheck() {
     const ownSession = db.prepare('SELECT session_id FROM memories WHERE id = ?');
     const byDay = {};
     for (const testCase of readJsonl('cases.jsonl')) {
-      const hit = logged.find((row) => row.session_id === testCase.sessionId && Math.abs(row.created_at - testCase.askedAt) < 60_000);
+      const gap = (row) => Math.abs(row.created_at - testCase.askedAt);
+      const [hit] = logged.filter((row) => row.session_id === testCase.sessionId && gap(row) < 60_000).sort((a, b) => gap(a) - gap(b));
       if (!hit) continue;
       const ids = hit.ids.filter((id) => ownSession.get(id)?.session_id !== testCase.sessionId);
       const found = new Set(full.get(testCase.id).ids);
@@ -224,9 +225,17 @@ function sheet() {
   out({ pairs: pairs.length, page: file('human-sheet.html'), next: `put the exported human.jsonl in the bundle, then: report --human human.jsonl` });
 }
 
-const labelsBy = (entry) => {
+/** Labels of the candidate sets as they are now: a set changed by a later replay is judged again, never half-matched. */
+const labelsBy = (entry, arms) => {
   const found = new Map();
-  for (const row of readJudgments(file(entry))) if (row.labels && row.rubricSha256 === RUBRIC_SHA256) found.set(`${row.caseId}|${row.seed}`, row);
+  const models = new Set();
+  for (const row of readJudgments(file(entry))) {
+    const current = arms.full.has(row.caseId) && setHash(new Set(COMPARED.flatMap((arm) => arms[arm].get(row.caseId).ids)));
+    if (!row.labels || row.rubricSha256 !== RUBRIC_SHA256 || row.setHash !== current) continue;
+    models.add(row.requested);
+    found.set(`${row.caseId}|${row.seed}`, row);
+  }
+  if (models.size > 1) throw new Error(`${entry} mixes judges: ${[...models].join(', ')}`);
   return found;
 };
 /** Share of equal labels and Cohen's kappa over relevant/not, for two maps of comparable judgments. */
@@ -245,20 +254,20 @@ function agreement(pairs) {
 function report() {
   const manifest = readJson('manifest.json');
   const arms = loadArms();
-  const labels = labelsBy(opt('judge', 'judge.jsonl'));
+  const labels = labelsBy(opt('judge', 'judge.jsonl'), arms);
   const all = readJsonl('cases.jsonl');
   // A prompt for which no arm delivered anything needs no judge: every arm scores zero.
   const nothing = (id) => COMPARED.every((entry) => arms[entry].get(id).ids.length === 0);
   const cases = all.filter((row) => nothing(row.id) || SEEDS.every((seed) => labels.has(`${row.id}|${seed}`)));
-  const keys = ['useful', 'wasted', 'uncertain', 'irrelevant', 'outdated', 'duplicate'];
+  const keys = ['useful', 'wasted', 'uncertain', 'irrelevant', 'outdated', 'duplicate', 'nothingUseful'];
   const score = (entry, id) => {
     const { ids } = arms[entry].get(id);
-    const scores = SEEDS.map((seed) => scoreList(ids, labels.get(`${id}|${seed}`)?.labels ?? {}));
+    const scores = SEEDS.map((seed) => scoreList(ids, labels.get(`${id}|${seed}`)?.labels ?? {})).map((row) => ({ ...row, nothingUseful: Number(row.useful === 0) }));
     return Object.fromEntries(keys.map((key) => [key, scores.reduce((sum, row) => sum + row[key], 0) / scores.length]));
   };
   const table = Object.fromEntries(COMPARED.map((entry) => [entry, new Map(cases.map((row) => [row.id, score(entry, row.id)]))]));
   const mean = (list) => list.reduce((sum, value) => sum + value, 0) / Math.max(1, list.length);
-  const changed = changes();
+  const changed = changes(cases, arms);
   const raw = {};
   for (const entry of COMPARED.slice(1)) {
     raw[entry] = Object.fromEntries(['useful', 'wasted'].map((key) => [key, clusterBootstrap(cases.map((row) => ({ cluster: row.sessionId ?? row.id, value: table[entry].get(row.id)[key] - table.full.get(row.id)[key] })), { seed: SEEDS[0] })]));
@@ -268,8 +277,8 @@ function report() {
   for (const entry of COMPARED) {
     const rows = cases.map((row) => table[entry].get(row.id));
     results[entry] = {
-      perPrompt: Object.fromEntries(keys.map((key) => [key, round(mean(rows.map((row) => row[key])))])),
-      delivered: changed[entry].delivered, chars: changed[entry].chars, changedShare: changed[entry].changed, noUsefulShare: round(mean(rows.map((row) => Number(row.useful === 0))))
+      perPrompt: Object.fromEntries(keys.slice(0, -1).map((key) => [key, round(mean(rows.map((row) => row[key])))])),
+      delivered: changed[entry].delivered, chars: changed[entry].chars, changedShare: changed[entry].changed, noUsefulShare: round(mean(rows.map((row) => row.nothingUseful)))
     };
     if (entry === 'full') continue;
     const touched = cases.filter((row) => { const a = arms[entry].get(row.id).ids; const b = new Set(arms.full.get(row.id).ids); return a.length !== b.size || a.some((id) => !b.has(id)); });
@@ -282,7 +291,7 @@ function report() {
     if (STAGE_ARMS.includes(entry)) results[entry].verdict = verdict(Object.fromEntries(['useful', 'wasted'].map((key) => [key, { ...raw[entry][key], pHolm: adjusted.get(`${entry}|${key}`) }])));
   }
   const seedPairs = cases.filter((row) => !nothing(row.id)).map((row) => SEEDS.map((seed) => labels.get(`${row.id}|${seed}`).labels));
-  const other = opt('compare') ? labelsBy(opt('compare')) : null;
+  const other = opt('compare') ? labelsBy(opt('compare'), arms) : null;
   const human = opt('human') ? readJsonl(opt('human')) : [];
   const spent = readJudgments(file(opt('judge', 'judge.jsonl')));
   out({
@@ -290,7 +299,7 @@ function report() {
     judged: { prompts: cases.length, sessions: new Set(cases.map((row) => row.sessionId)).size, nothingDelivered: cases.filter((row) => nothing(row.id)).length, beforeExpiryShipped: cases.filter((row) => row.askedAt < manifest.expiryLiveAt).length,
       models: [...new Set(spent.map((row) => row.model).filter(Boolean))], costUsd: round(spent.reduce((sum, row) => sum + (row.costUsd ?? 0), 0), 2), rubricSha256: RUBRIC_SHA256, humanReviewed: human.length },
     agreement: { betweenSeeds: agreement(seedPairs), ...(other ? { betweenModels: agreement([...other].filter(([key]) => labels.has(key)).map(([key, row]) => [labels.get(key).labels, row.labels])) } : {}),
-      ...(human.length ? { withPerson: agreement(SEEDS.flatMap((seed) => human.filter((row) => labels.has(`${row.caseId}|${seed}`)).map((row) => [labels.get(`${row.caseId}|${seed}`).labels, { [row.memoryId]: row }]))) } : {}) },
+      ...(human.length ? { withPerson: SEEDS.map((seed) => agreement(human.filter((row) => labels.has(`${row.caseId}|${seed}`)).map((row) => [labels.get(`${row.caseId}|${seed}`).labels, { [row.memoryId]: row }]))) } : {}) },
     lastTouchedSensitivity: changed.touched.changed, arms: results
   });
 }

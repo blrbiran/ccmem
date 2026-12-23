@@ -51,7 +51,7 @@ const SCHEMA = {
 };
 export const RUBRIC_SHA256 = createHash('sha256').update(`${RUBRIC}\n${JSON.stringify(SCHEMA)}`).digest('hex');
 
-const setHash = (rows) => createHash('sha256').update(rows.map((row) => row.memoryId).sort((a, b) => a - b).join(',')).digest('hex').slice(0, 16);
+export const setHash = (ids) => createHash('sha256').update([...ids].sort((a, b) => a - b).join(',')).digest('hex').slice(0, 16);
 const keyOf = (row) => [row.caseId, row.setHash, row.rubricSha256, row.seed, row.requested].join('|');
 
 export function readJudgments(file) {
@@ -90,7 +90,7 @@ export async function judgeSets({ work, seeds, file, model, maxCostUsd, concurre
   const jobs = [];
   for (const seed of seeds) {
     for (const item of work) {
-      const head = { caseId: item.caseId, setHash: setHash(item.rows), rubricSha256: RUBRIC_SHA256, seed, requested: model };
+      const head = { caseId: item.caseId, setHash: setHash(item.rows.map((row) => row.memoryId)), rubricSha256: RUBRIC_SHA256, seed, requested: model };
       if (done.has(keyOf(head))) { stats.cached += 1; continue; }
       const order = (seed ^ Number.parseInt(createHash('sha256').update(item.caseId).digest('hex').slice(0, 8), 16)) >>> 0;
       jobs.push({ head, prompt: item.prompt, rows: shuffled([...item.rows].sort((a, b) => a.memoryId - b.memoryId), order) });

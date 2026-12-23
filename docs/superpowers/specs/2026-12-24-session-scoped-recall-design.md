@@ -118,7 +118,7 @@ score(row) = cosine(row) + 0.24·lex(row) − 0.014·ln(1 + days since created_a
 
 - Pool with an embedding: the 60 highest cosines among eligible rows (from the resident index, as today).
 - Pool without one (embedding off, failed, or circuit open): every eligible row holding at least one token, `cosine` 0, same
-  formula, kept when `lex` reaches a minimum share. One read of the visible rows and a substring count: 22 ms p50, 45 ms
+  formula and no minimum (§5). One read of the visible rows and a substring count: 22 ms p50, 45 ms
   p95 over 12,378 rows (40 real prompts).
 - `search`/`list --query` use the same function over the union of both pools with no minimum, so an identifier or an exact
   phrase that cosine ranks low is still found.
@@ -174,8 +174,21 @@ primary clause and a bound on the difference; `useful − wasted` is reported fo
 been seen and decides nothing. Five of the new ranking's half-B rows had no label and were left out; counted as wasted, the
 difference is +0.51 [0.32, 0.74]. The labels are a model's; no person has checked them.
 
-The path without an embedding is judged separately against today's
-lexical path by the same rule, on at least 150 prompts. The finished code's replay must reproduce the evaluated lists.
+**The path without an embedding**, judged on 340 other prompts (170 per half, 124 sessions; two paid batches, 7.59 USD) by
+the same rule. On half A every minimum share from 0.05 up lost more useful rows than the rule allows (lower bound −0.237 at
+0.05, worse above) and 0 to 0.04 bought little, so there is no minimum and no setting. The grid was widened below 0.1 after
+half A had been seen; half B was scored once, with no minimum:
+
+| half B, per prompt | shipped | new | difference [95%] |
+|---|---|---|---|
+| useful | 1.612 | 1.841 | +0.23 [0.06, 0.40] |
+| wasted | 3.106 | 2.571 | −0.54 [−0.72, −0.34] |
+
+Precision 0.271 → 0.331. 63 of the new rows (0.37 a prompt) had no label and are left out; if all were wasted, wasted would
+still be below the shipped 3.106. This path stays much noisier than the one with an embedding.
+
+The finished code was checked read-only on the frozen store against the labels (same half-B differences to 0.01). A full
+replay through `history-eval` with the finished code was not run.
 
 **Delivery (live sessions, paid).** Real `claude` processes, an isolated data root, a small synthetic store with planted
 facts and distractors, 17 turns with a compaction. Tasks have a plausible default answer and the memory has another, so an

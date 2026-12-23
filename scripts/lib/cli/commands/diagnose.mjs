@@ -273,9 +273,9 @@ function printRetrieval(result) {
     process.stdout.write(` until ${formatLocalTimestamp(retrieval.circuit_open_until)}`);
   }
   process.stdout.write('\n');
-  process.stdout.write(retrieval.embedding_enabled
-    ? `Minimum score: ${retrieval.min_score ?? 'none'} (retrieval.calibration["${retrieval.embedding_sig}"])\n`
-    : `Minimum word share: ${retrieval.min_lexical_share} (retrieval.min_lexical_share)\n`);
+  if (retrieval.embedding_enabled) {
+    process.stdout.write(`Minimum score: ${retrieval.min_score ?? 'none'} (retrieval.calibration["${retrieval.embedding_sig}"])\n`);
+  }
   if (retrieval.candidate_ratio) {
     process.stdout.write(`${candidateLine(retrieval.candidate_ratio)}\n`);
   }

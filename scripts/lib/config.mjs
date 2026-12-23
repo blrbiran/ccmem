@@ -76,9 +76,7 @@ export const DEFAULT_CONFIG = {
     // without a record gets the same ranking and neither bound. Calibrated 2026-12-24 on 614 labelled prompts.
     calibration: {
       'ollama:bge-m3:1024': { min_score: 0.6, same_cosine: 0.88 }
-    },
-    // Without an embedding: the least weighted share of the prompt's words a row must hold.
-    min_lexical_share: 0.3
+    }
   },
   feedback: {
     // `enabled` here gates EXISTENCE (false = no probe rows are produced at

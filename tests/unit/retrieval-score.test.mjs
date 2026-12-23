@@ -22,7 +22,7 @@ const KEY = 'example/score';
 const config = {
   ...DEFAULT_CONFIG,
   embedding: { enabled: true, provider: 'ollama', ollama_model: 'bge-m3', ollama_dim: 4 },
-  retrieval: { calibration: { [SIG]: { min_score: 0.6, same_cosine: 0.88 } }, min_lexical_share: 0.3 }
+  retrieval: { calibration: { [SIG]: { min_score: 0.6, same_cosine: 0.88 } } }
 };
 const at = (cos) => Float32Array.from([cos, Math.sqrt(1 - cos * cos), 0, 0]);
 const QUERY = { queryVec: Float32Array.from([1, 0, 0, 0]), queryVecSig: SIG, now: NOW };
@@ -71,7 +71,7 @@ test('with an embedding: down to the calibrated minimum, never padded to the lim
   assert.ok(words.rows.some((row) => row.id === ids[2]), 'a held word lifts a row over the minimum');
 });
 
-test('without an embedding: rows holding enough of the words, case-insensitively and literally', async (t) => {
+test('without an embedding: rows holding a word of the prompt, case-insensitively and literally, most of the words first', async (t) => {
   const { db, ids } = store([
     { content: 'Rotate the ZEBRA_KEY 100% of the time' }, { content: 'zebraXkey is something else' }, { content: 'nothing here' }
   ]);
@@ -79,8 +79,8 @@ test('without an embedding: rows holding enough of the words, case-insensitively
   const result = await retrieveMemories(db, 'zebra_key', KEY, config, { forceLexical: true, now: NOW });
   assert.deepEqual(result.rows.map((row) => row.id), [ids[0]]);
   assert.equal(result.retrievalPath, 'B-lexical-only');
-  const thin = await retrieveMemories(db, 'time apples oranges pears plums', KEY, config, { forceLexical: true, now: NOW });
-  assert.deepEqual([thin.rows.length, thin.candidates], [0, 1], 'one word of five is below the minimum share');
+  const two = await retrieveMemories(db, 'time zebraXkey something', KEY, config, { forceLexical: true, now: NOW });
+  assert.deepEqual(two.rows.map((row) => row.id), [ids[1], ids[0]]);
   const none = await retrieveMemories(db, '!!! ??', KEY, config, { forceLexical: true, now: NOW });
   assert.deepEqual(none.rows, []);
 });

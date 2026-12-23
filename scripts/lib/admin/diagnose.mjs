@@ -88,7 +88,6 @@ function getRetrievalDiagnostics(db, cfg = loadConfig(), { days = 14 } = {}) {
     stale_vectors: staleVectors,
     embedding_sig: sig,
     min_score: cfg?.retrieval?.calibration?.[sig]?.min_score ?? null,
-    min_lexical_share: cfg?.retrieval?.min_lexical_share ?? 0,
     candidate_ratio: summarizeCandidates(readMetricsLines(days).filter((row) => row.hook === 'prompt_submit')),
     metrics
   };

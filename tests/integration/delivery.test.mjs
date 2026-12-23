@@ -86,6 +86,7 @@ test('a delivery counts for WINDOW_PROMPTS prompts, empty ones included', async 
   for (let i = 0; i < WINDOW_PROMPTS - 1; i += 1) assert.equal(await ask(s, 'nothing matches qqqq'), '');
   assert.equal(await ask(s, 'walrus port'), '', 'still within the bound');
   assert.match(await ask(s, 'walrus port'), /7311/);
+  assert.match(await ask(s, 'linter'), /run the linter first/, 'the start row ages out the same way');
 });
 
 test('an answer given after the budget ended is not recorded', async () => {

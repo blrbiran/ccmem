@@ -55,11 +55,10 @@
     "op_floor": 0.75
   },
   "retrieval": {
-    "_comment": "calibration is per embedding signature: a row scoring below min_score is not sent, nor one whose cosine to a row already sent reaches same_cosine. min_lexical_share applies when there is no embedding: the least weighted share of the prompt's words a row must hold.",
+    "_comment": "calibration is per embedding signature: a row scoring below min_score is not sent, nor one whose cosine to a row already sent reaches same_cosine.",
     "calibration": {
       "ollama:bge-m3:1024": { "min_score": 0.6, "same_cosine": 0.88 }
-    },
-    "min_lexical_share": 0.3
+    }
   },
   "feedback": {
     "l25_probe": {

@@ -820,7 +820,7 @@ test('cli admin diagnose --retrieval reports the candidate denominator (#584)', 
     encoding: 'utf8'
   });
 
-  assert.match(output, /Minimum word share: [\d.]+ \(retrieval\.min_lexical_share\)/);
+  assert.doesNotMatch(output, /Minimum score/, 'embedding is off');
   // Candidate denominator is the recorded set size, named, not left to be derived.
   assert.match(output, /candidates: 30 of 30/);
   assert.match(output, /rows scored, of the vectors held/);

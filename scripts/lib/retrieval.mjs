@@ -350,7 +350,7 @@ export async function rankMemories(db, prompt, projectKey, config, options = {})
   if (!vec) {
     return {
       rows: order(lexicalPool(db, tokens, scope).map((row) => ({ ...row, cosine: 0 }))),
-      minimum: { lexical: Number(config?.retrieval?.min_lexical_share ?? 0) },
+      minimum: null, // every minimum tried on labelled prompts lost more useful rows than it may
       sameCosine: null,
       sig,
       queryVec: null,
@@ -369,7 +369,7 @@ export async function rankMemories(db, prompt, projectKey, config, options = {})
   const calibration = config?.retrieval?.calibration?.[sig];
   return {
     rows,
-    minimum: Number.isFinite(calibration?.min_score) ? { score: calibration.min_score } : null,
+    minimum: Number.isFinite(calibration?.min_score) ? calibration.min_score : null,
     sameCosine: Number.isFinite(calibration?.same_cosine) ? calibration.same_cosine : null,
     sig,
     queryVec: vec,
@@ -399,8 +399,7 @@ export const scoreOf = (row) => ({ fused: row.score, semantic: row.cosine, lexic
  */
 export function selectRanked(db, ranking, { limit, delivered = new Map() }) {
   const { minimum, sameCosine, sig } = ranking;
-  const relevant = ranking.rows.filter((row) => (minimum?.score === undefined || row.score >= minimum.score)
-    && (minimum?.lexical === undefined || row.lexical >= minimum.lexical));
+  const relevant = ranking.rows.filter((row) => minimum === null || row.score >= minimum);
   const candidates = relevant.filter((row) => !delivered.has(row.id));
   const vectors = sameCosine === null || !candidates.length ? null
     : vectorsOf(db, [...candidates.map((row) => row.id), ...delivered.keys()], sig);

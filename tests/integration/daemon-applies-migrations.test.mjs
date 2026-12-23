@@ -211,13 +211,24 @@ test('C5: a fresh lock row holding the starting process pid is not another daemo
 // opened the store for it through the migration gate and refused with that same remedy -- a loop with no exit.
 test('admin daemon start and restart are not refused by the pending migration they are the remedy for', (t) => {
   const f = fixture(t);
-  t.after(() => f.cli('admin', 'daemon', 'stop'));
-  const start = f.cli('admin', 'daemon', 'start');
-  // mutation: leave start/restart out of forDaemonStop in cli.mjs -> "schema migration required", red
-  assert.doesNotMatch(`${start.stdout}${start.stderr}`, /schema migration required/);
-  assert.equal(start.status, 0, start.stdout + start.stderr);
-  // The daemon it started applied the migration before it reported alive.
-  assert.equal(f.version(), 26);
-  const restart = f.cli('admin', 'daemon', 'restart');
-  assert.equal(restart.status, 0, restart.stdout + restart.stderr);
+  const holder = () => f.read((ro) => ro.prepare('SELECT holder_pid FROM daemon_lock WHERE id = 1').get()?.holder_pid ?? null);
+  let pid = null;
+  // Stopped here, not in t.after: those hooks run in registration order, so the fixture would remove the store first and
+  // the stop would find no daemon to signal. Every full run used to leave one behind.
+  try {
+    const start = f.cli('admin', 'daemon', 'start');
+    // mutation: leave start/restart out of forDaemonStop in cli.mjs -> "schema migration required", red
+    assert.doesNotMatch(`${start.stdout}${start.stderr}`, /schema migration required/);
+    assert.equal(start.status, 0, start.stdout + start.stderr);
+    // The daemon it started applied the migration before it reported alive.
+    assert.equal(f.version(), 26);
+    const restart = f.cli('admin', 'daemon', 'restart');
+    assert.equal(restart.status, 0, restart.stdout + restart.stderr);
+    pid = holder();
+    assert.equal(typeof pid, 'number');
+  } finally {
+    f.cli('admin', 'daemon', 'stop');
+  }
+  // mutation: move the stop back into t.after -> the daemon outlives the test, red
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
 });

@@ -76,6 +76,7 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 - **过期判定**（#799；主题行 `git log --grep="#799"`）：标记过期与 14 天后的归档各写一条带批次的审计行，`ccmem revert --batch <审计号>` 可整批撤回，撤回的记忆不再被自动标记。2026-12-20 标记的 35 行早于这条记录，不能整批撤。#795 里那条从不触发的半衰期规则也在这一轮删了。
 - **没做到／没证明**：没有 embedding 时检索的 CPU p95 从 53 ms 升到 77 ms（p50 持平），接受；没用最终代码重放整份历史，只对冻结库做了只读核对；Claude Code 回退（rewind）之后稳定规则要等下次压缩才重送。
 - **复现旧实验**：论文 `ccmem_paper` 用的臂在 ccmem 提交 `0bbb546`；`eval-corpus` 的旧臂最后存在于 `1f91e5b`。
+- **已上线并在真会话读回**（2026-12-24 凌晨）：Claude、Codex、omp（RPC 模式）的会话里都有稳定段和当条 prompt 的记忆，账本各有 `window_start` 与 prompt 行。`omp -p`、不带 `--plugin-dir` 的 `claude` 不加载 ccmem，这不是故障。没在真会话里走到：Codex、omp、pi 的压缩后重送（Claude 的在 A/B 里走到了，隔离库）。上线前备份 `global.db.bak.1798048158278`；没有迁移，`git revert` 即可退回。
 - `context_snapshots`／`context_write_log` 两张表与 `injection_cache.rendered_text` 列不再写，留着不删（删要不可逆迁移），每日维护会把旧行清空。
 
 ### 1.上一轮 2026-12-23 夜（Orca 会话 `df795fb6`）—— 任务结果落成一列（迁移 027）；所有命令走一张表；`stats` 从两分钟降到不到一秒

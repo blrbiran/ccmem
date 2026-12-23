@@ -122,3 +122,66 @@ ignores it if it opens a newer schema. State what an older release does with sch
 2. The same plus one real failure: `failed_24h` 1 and `last_error` names it.
 3. `cron list --issues` and the daily rollup agree with (1) and (2).
 4. A migrated store gives the same counts for its old rows as the base code gave.
+
+# Revision 1 (independent review, 2026-12-23)
+
+An independent reviewer ran about 110 CLI probes and a prototype migration on a copy of the real store. Where this section and
+an earlier one disagree, this section wins. The reviewer's inventory of every command (arguments, exits, store use, `--json`) is
+in the plan and is the compatibility reference for Part A.
+
+## Part A
+
+- **R1 store modes.** Five: `none` (the command opens its own connection, or none: `migrate`, `repair-legacy-schema`,
+  `tasks-prune`, `db-stats`, `release`, `install`, `eval`, `diagnose --migrations`, `export --current-for-run`), `existing-read` (an
+  existing store or null, never created: `mode` without an argument, `audit show`), `read`, `write`, `daemon-control`. A function
+  of the intent is allowed where the mode depends on it (`mode`, `diagnose`, `export`).
+- **R2 parsing.** `parseIntent` honours `multiple: true` (`repair-legacy-schema --table` twice is valid). An option may declare
+  `optionalValue: <default>`: `--embedding-circuit` alone means `status`, `cron list --history` alone means 10, also before another flag.
+  `--` ends options, so `save -- --help` saves. Missing required arguments are usage errors like unknown ones: 64 with the usage
+  line, for every command and group that exits 0 today without them (`show forget pin promote revert`, `admin alias`,
+  `admin cron run`, `audit`, `admin` and its groups).
+- **R3 exemptions, by name.** `eval` is handed to its implementation untouched, usage exit included. An entry may set
+  `usageExit: 2` with its fixed error text: only `export --current-for-run`. The registry walk reads both from the entry; it has no
+  other list. The literal verb `unknown` is deleted.
+- **R4 `show <id> --json` with nothing to show exits 2**, as text mode does, and prints `{ "status": "not_found", "error": ... }`;
+  the message says the memory is not available here (it may be archived or belong to another project). Orca maps exactly
+  exit 2 to "no such memory" (`Orca/src/memory/ccmem.ts`); exit 1 becomes a 502 there. This replaces A4's sentence on `show`.
+- **R5 one error shape.** `{ "status", "error" }`, plus `code` or `id` where useful: the shape `release`, `diagnose` and
+  `repair` print already. The message also goes to stderr, where Orca reads it.
+- **R6 the probe.** Orca runs top-level `ccmem --help` and looks for `orca-outcome`. Pinned: exit 0, contains that text. The top-level
+  page therefore lists commands, not only groups.
+- **R7** `integer: {min}` is not added; `parseInteger` in `run` or `check` is enough.
+- **R8 tests tied to the old form**: `help-never-writes` (usage line of a subcommand's help), `readme-command-coverage` (reads
+  `cli.mjs` source; it should read the registry).
+
+## Part B
+
+- **R9 the migration must not switch memory off.** While a non-additive migration is pending, hooks inject nothing.
+  `isAdditiveMigration` learns one more shape: an `UPDATE` whose SET list names only columns the same file adds. Negative
+  tests: a SET of any older column, a column added by another file, a subquery that writes, a second statement hidden after it. The
+  backfill has `WHERE outcome IS NULL`.
+- **R10 rollback.** `release rollback` refuses a store newer than the target release. Steps, written in the migration's header and here:
+  1. `ccmem admin daemon stop`; do not start the new code again.
+  2. `ccmem admin store backup`.
+  3. On `global.db`: `BEGIN IMMEDIATE; ALTER TABLE tasks DROP COLUMN outcome; DELETE FROM schema_migrations WHERE to_version = 27;
+     UPDATE schema_meta SET version = 26; COMMIT;`
+  4. `ccmem admin release rollback --restart`.
+  The SQL and the switch were run by the reviewer on a synthetic store. Restoring the backup instead would lose memories.
+- **R11 one transaction.** `runTask` schedules the retry and settles the row in one transaction, so `backend_retry` is written exactly
+  when the retry exists. A busy database leaves the row `running` for reclaim, never `failed` with no retry.
+- **R12 which errors.** `backend_retry` needs `backendUnavailable`, `callFailed` or an exhaustion on the error, and a queued retry.
+  Any other retried error (a busy database, a bad answer) is `failure`.
+- **R13 the failure set** is one exported constant: `failure`, `chunk_retry`, `observation_gap`, as today.
+- **R14 null** means not settled, or `superseded` (1,708 rows on the real store). The backfill leaves both null.
+- **R15 wording that stays a signal**: the marks on queued retry rows (`UNAVAILABLE_RETRY_MARK`, `EXHAUSTED_RETRY_MARK`,
+  `retry: `, `chunk_retry:<n>:`). B-I1 is about settled rows. The legacy CHECK fallback (`failed` plus the suffix) stays as the stored
+  status.
+- **R16 rollup.** A backend retry still counts in `llm_calls` as every run does today, and not in failures. The rollup gets
+  no new column; the live counts are in `daemon status` and `cron list --issues`.
+- **R17 `diagnose`** counts extraction timeouts from the cost log through the daemon's `countExtractionTimeouts`, not from wording.
+- **R18 shapes.** There is no canonical `tasks` DDL; `feedback-schema.mjs` freezes known legacy shapes. It gains the shape a legacy
+  store has after 027, so `known_legacy` stays recognised.
+- **R19 unmigrated store.** Only `admin daemon status` can meet one. It returns null for the outcome counts and prints
+  `unavailable`, as `timeouts_24h` does. No other reader checks.
+- **R20 measurement.** On a copy of the real store (19,313 rows) the backfill agreed with `classifyTaskRow` on every row in 5 of 5
+  runs; the UPDATE took 41 to 76 ms. `last_error` has no 24-hour bound, so B5 (1) holds for a store without an older failure.

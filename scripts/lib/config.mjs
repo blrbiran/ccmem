@@ -24,7 +24,8 @@ export const DEFAULT_CONFIG = {
   // #701: inline_stable / inline_retrieved switch the two inline channels independently; null follows inline_bounded.
   injection: { file_based: true, inline_bounded: false, inline_stable: null, inline_retrieved: null },
   eval: {
-    disable_scope_isolation: false
+    disable_scope_isolation: false,
+    record_rejected: false
   },
   embedding: {
     enabled: false,

@@ -4,6 +4,7 @@ import { storableAgent } from '../../lib/agents.mjs';
 import { callClaudeP } from '../claude-p.mjs';
 import { writeAudit } from '../../lib/audit.mjs';
 import { dedupCheck } from '../../lib/dedup.mjs';
+import { recordRejected } from '../../lib/eval-rejected.mjs';
 import { vecToBlob } from '../../lib/embedding/cosine.mjs';
 import { getProvider } from '../../lib/embedding/provider.mjs';
 import { cleanTranscript } from '../../lib/transcript-cleaner.mjs';
@@ -711,6 +712,7 @@ export async function runSummarizePending(db, task, {
           reason: verdict.reason,
           content_excerpt: String(normalizedItem.content ?? '').slice(0, 80)
         });
+        recordRejected(cfg, { reason: `quality:${verdict.reason}`, session_id: sessionId, type: normalizedItem.type, scope: normalizedItem.scope, content: normalizedItem.content });
         continue;
       }
 
@@ -805,6 +807,7 @@ export async function runSummarizePending(db, task, {
       if (duplicate.duplicate) {
         skippedCount += 1;
         recordShadow(item, decision, 'skipped_duplicate', { nearest: duplicate.nearest });
+        recordRejected(cfg, { reason: 'duplicate', duplicate_of: duplicate.existingId, session_id: sessionId, type: item.type, scope, content: item.content });
         continue;
       }
 

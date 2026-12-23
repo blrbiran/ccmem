@@ -24,7 +24,7 @@ export class EvalError extends Error {
 }
 
 /** The production store, or anything that is not a dedicated directory, is refused by name. */
-function assertIsolatedRoot(root) {
+export function assertIsolatedRoot(root) {
   const production = defaultDataRoot();
   if (!root || path.resolve(root) === path.resolve(homedir()) || path.resolve(root) === production || path.resolve(root) === defaultDataRoot(path.dirname(path.dirname(path.resolve(root))))) {
     throw new EvalError('E_EVAL_DATA_ROOT', 'CCMEM_DATA_ROOT must name an isolated directory, never the production store');

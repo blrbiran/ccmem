@@ -14,7 +14,9 @@
   },
   "eval": {
     "_comment": "评测专用。true 会关掉跨项目 scope 隔离，让本机所有项目的记忆互相可见。默认 false，不要在真实数据目录上打开。",
-    "disable_scope_isolation": false
+    "disable_scope_isolation": false,
+    "_record_rejected_comment": "true 时把抽取阶段拒收的记忆全文追加到 <dataRoot>/eval-rejected.jsonl（0600），供事后评估拒收是否正确。含私有文本，默认关闭。",
+    "record_rejected": false
   },
   "embedding": {
     "enabled": false,

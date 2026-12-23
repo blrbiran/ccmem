@@ -55,7 +55,7 @@ const LABEL_SCHEMA = {
 export const RUBRIC_SHA256 = createHash('sha256').update(`${RUBRIC}\n${JSON.stringify(LABEL_SCHEMA)}`).digest('hex');
 // The daemon's own isolated argv (one list, backends/claude.mjs), spelled out so neither CCMEM_CLAUDE_P_ARGS_JSON nor
 // configured per-task extra args can change what the judge runs; the model is the judge's own, never inherited.
-const JUDGE_ARGS = ['-p', ...ISOLATION_ARGS, '--model'];
+export const JUDGE_ARGS = ['-p', ...ISOLATION_ARGS, '--model'];
 const BATCH_MAX = 20;
 
 export const cacheKey = (row) => `${row.caseId}|${row.memoryId}|${row.rubricSha256}|${row.seed}`;
@@ -99,7 +99,7 @@ function parseJudgeResult(stdout, refs) {
   return { ...base, labels: byRef };
 }
 
-function spawnCall(invocation, cwd, timeoutMs) {
+export function spawnCall(invocation, cwd, timeoutMs) {
   return new Promise((resolve) => {
     const child = spawn(invocation.command, invocation.args, { cwd, env: invocation.env, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';

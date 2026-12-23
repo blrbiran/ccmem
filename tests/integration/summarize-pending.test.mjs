@@ -110,8 +110,8 @@ test('a bad-payload summarize task still writes its audit row (#496)', async () 
 
 // A database built from the v0.1 spec carries `tasks.status CHECK (…, 'success', …)`
 // and cannot store the new terminal value (that is the #444 history in loop.mjs).
-// A skip there must not crash the loop or look like a success. The reserved
-// reason makes its on-disk 'failed' status unambiguous to extraction health.
+// A skip there must not crash the loop or look like a success; its stored outcome
+// is what extraction health reads.
 test('a skip on a store whose tasks.status CHECK predates it is recorded failed, not success (#496)', async () => {
   const { DatabaseSync } = await import('node:sqlite');
   const legacy = new DatabaseSync(':memory:');
@@ -128,6 +128,7 @@ test('a skip on a store whose tasks.status CHECK predates it is recorded failed,
       attempts INTEGER NOT NULL DEFAULT 0,
       error_excerpt TEXT,
       duration_ms INTEGER NOT NULL DEFAULT 0,
+      outcome TEXT,
       CHECK (status IN ('queued', 'running', 'success', 'failed', 'superseded'))
     );
   `);
@@ -139,13 +140,14 @@ test('a skip on a store whose tasks.status CHECK predates it is recorded failed,
 
   await runTask(legacy, task, async () => ({ skipped: 'no-transcript' }));
 
-  const settled = legacy.prepare('SELECT status, error_excerpt FROM tasks WHERE id = ?').get(id);
+  const settled = legacy.prepare('SELECT status, error_excerpt, outcome FROM tasks WHERE id = ?').get(id);
   assert.equal(settled.status, 'failed');
+  assert.equal(settled.outcome, 'skip');
   assert.equal(settled.error_excerpt, "skipped: no-transcript (this tasks.status CHECK cannot store 'skipped')");
   legacy.close();
 });
 
-test('a real extraction exception cannot write the reserved legacy skip marker (#661)', async (t) => {
+test('a real extraction exception worded like a legacy skip is still a failure (#661)', async (t) => {
   const db = openDb();
   t.after(() => db.close());
   reset(db);
@@ -156,7 +158,7 @@ test('a real extraction exception cannot write the reserved legacy skip marker (
 
   const health = describeExtractionHealth(db);
   assert.equal(statusOf(db, id), 'failed');
-  assert.equal(health.last_error, `error: ${marker}`);
+  assert.equal(health.last_error, marker);
   assert.equal(health.failed_24h, 1);
   assert.equal(health.skipped_24h, 0);
 });

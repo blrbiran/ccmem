@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getDataRoot } from './db.mjs';
-import { taskClassificationSql } from './task-failure-classification.mjs';
+import { TASK_FAILURE_SQL, TASK_OUTCOME } from './task-outcome.mjs';
 import { loadConfig } from './config.mjs';
 import { countNeverInjected, parseInjectionScores } from './recent-injections.mjs';
 import { writeAudit } from './audit.mjs';
@@ -86,20 +86,18 @@ function aggregateHookLatencies(startMs, endMs) {
 
 // This rollup uses settled generative task rows as a proxy for calls. Embedding,
 // probes, and heuristic maintenance have their own metrics and audit actions.
-// Skips and deferred work are not calls; reused/reclaimed rows remain attempts, and
-// chunk retries/gaps are real failed attempts under the shared classification.
-function llmCallTaskSql(classification) {
-  return `type IN ('summarize_pending', 'weekly_synthesis', 'monthly_meta_synthesis',
+// Skips and deferred work are not calls; reclaimed rows and backend retries remain
+// attempts, and chunk retries/gaps are failed attempts. A row that is not settled has
+// no outcome, so it is not a call.
+const LLM_CALL_TASK_SQL = `type IN ('summarize_pending', 'weekly_synthesis', 'monthly_meta_synthesis',
     'security_audit', 'contradiction_audit')
-    AND status NOT IN ('queued', 'running', 'superseded')
-    AND NOT ${classification.SKIP_SQL} AND NOT ${classification.DEFERRED_SQL}`;
-}
+    AND outcome NOT IN ('${TASK_OUTCOME.SKIP}', '${TASK_OUTCOME.DEFERRED}')`;
 
-function detectLLMDeadLetters(db, startMs, endMs, classification) {
+function detectLLMDeadLetters(db, startMs, endMs) {
   const rows = db.prepare(
     `SELECT type, COUNT(*) AS n
      FROM tasks
-     WHERE ${llmCallTaskSql(classification)} AND ${classification.TASK_FAILURE_SQL}
+     WHERE ${LLM_CALL_TASK_SQL} AND ${TASK_FAILURE_SQL}
        AND attempts >= 3
        AND finished_at >= ?
        AND finished_at < ?
@@ -159,20 +157,18 @@ function aggregateRetrievalPaths(startMs, endMs) {
 
 export function writeMetricsDailyRollup(db) {
   const { dayKey, dayStartMs, dayEndMs } = yesterdayWindow();
-  const classification = taskClassificationSql(db);
-  const llmCallTask = llmCallTaskSql(classification);
   const hookStats = aggregateHookLatencies(dayStartMs, dayEndMs);
   const retrievalStats = aggregateRetrievalPaths(dayStartMs, dayEndMs);
   const llm = db.prepare(
     `SELECT COUNT(*) AS calls,
-            COUNT(*) FILTER (WHERE ${classification.TASK_FAILURE_SQL}) AS failures,
+            COUNT(*) FILTER (WHERE ${TASK_FAILURE_SQL}) AS failures,
             COALESCE(SUM(CASE
-              WHEN NOT ${classification.RECLAIMED_SQL} THEN finished_at - started_at
+              WHEN outcome <> '${TASK_OUTCOME.RECLAIMED}' THEN finished_at - started_at
             END), 0) AS duration
      FROM tasks
-     WHERE ${llmCallTask} AND finished_at >= ? AND finished_at < ?`
+     WHERE ${LLM_CALL_TASK_SQL} AND finished_at >= ? AND finished_at < ?`
   ).get(dayStartMs, dayEndMs);
-  const llmDeadLetters = detectLLMDeadLetters(db, dayStartMs, dayEndMs, classification);
+  const llmDeadLetters = detectLLMDeadLetters(db, dayStartMs, dayEndMs);
 
   const secStats = db.prepare(
     `SELECT

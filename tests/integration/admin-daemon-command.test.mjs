@@ -781,10 +781,10 @@ test('cli admin daemon status shows when memory extraction last succeeded and re
   resetAdminTables(db);
   seedAliveDaemon(db, now);
   const insert = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt)
-     VALUES (?, '{}', ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt, outcome)
+     VALUES (?, '{}', ?, ?, ?, ?, ?, ?, ?)`
   );
-  const row = (type, finishedAt, status, error = null) => insert.run(type, finishedAt, finishedAt, finishedAt, finishedAt, status, error);
+  const row = (type, finishedAt, status, error = null) => insert.run(type, finishedAt, finishedAt, finishedAt, finishedAt, status, error, error === null ? 'success' : 'failure');
   row('summarize_pending', now - 30 * hour, 'success');
   row('summarize_pending', now - 20 * hour, 'completed');
   row('summarize_pending', now - 26 * hour, 'failed', 'too old for the 24h count');
@@ -813,14 +813,14 @@ test('cli admin daemon status shows reclaimed, retry and gap counts separately f
   resetAdminTables(db);
   seedAliveDaemon(db, now);
   const insert = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt, reclaimed_ms)
+    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt, outcome)
      VALUES ('summarize_pending', '{}', ?, ?, ?, ?, ?, ?, ?)`
   );
-  const row = (at, status, error, reclaimedMs = null) => insert.run(at, at, at, at, status, error, reclaimedMs);
-  row(now - 4 * hour, 'failed', 'provider exit 2');
-  row(now - 3 * hour, 'skipped', 'skipped: chunk_retry: exit 9');
-  row(now - 2 * hour, 'skipped', 'skipped: chunk_failed: exhausted');
-  row(now - hour, 'failed', 'daemon exited while this task was running');
+  const row = (at, status, error, outcome) => insert.run(at, at, at, at, status, error, outcome);
+  row(now - 4 * hour, 'failed', 'provider exit 2', 'failure');
+  row(now - 3 * hour, 'skipped', 'skipped: chunk_retry: exit 9', 'chunk_retry');
+  row(now - 2 * hour, 'skipped', 'skipped: chunk_failed: exhausted', 'observation_gap');
+  row(now - hour, 'failed', 'daemon exited while this task was running', 'reclaimed');
   db.close();
 
   const output = execFileSync(NODE, [CLI, 'admin', '--', 'daemon', 'status'], { cwd: REPO_ROOT, env, encoding: 'utf8' });
@@ -850,8 +850,8 @@ test('cli admin daemon status warns when a summarize task had no transcript', ()
   resetAdminTables(db);
   seedAliveDaemon(db, now);
   db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt)
-     VALUES ('summarize_pending', '{}', ?, ?, ?, ?, 'skipped', 'skipped: no-transcript')`
+    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt, outcome)
+     VALUES ('summarize_pending', '{}', ?, ?, ?, ?, 'skipped', 'skipped: no-transcript', 'skip')`
   ).run(now - 2000, now - 2000, now - 1000, now - 1000);
   db.prepare(
     `INSERT INTO audit_log (ts, action, affected_ids, details) VALUES (?, 'summarize_pending_bad_payload', NULL, '{"reason":"no-transcript"}')`
@@ -894,8 +894,8 @@ test('cli admin daemon status counts a non-payload skip without claiming a succe
   resetAdminTables(db);
   seedAliveDaemon(db, now);
   db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt)
-     VALUES ('summarize_pending', '{}', ?, ?, ?, ?, 'skipped', 'skipped: incomplete-snapshot')`
+    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt, outcome)
+     VALUES ('summarize_pending', '{}', ?, ?, ?, ?, 'skipped', 'skipped: incomplete-snapshot', 'skip')`
   ).run(now - 2000, now - 2000, now - 1000, now - 1000);
   db.close();
 
@@ -955,12 +955,12 @@ test('extraction health reads only the newest tasks and names the window when no
   const db = openDb();
   resetAdminTables(db);
   const insert = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt)
-     VALUES (?, '{}', ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt, outcome)
+     VALUES (?, '{}', ?, ?, ?, ?, ?, ?, ?)`
   );
-  insert.run('summarize_pending', now - 5000, now - 5000, now - 5000, now - 5000, 'success', null);
-  insert.run('vec_backfill', now - 2000, now - 2000, now - 2000, now - 2000, 'failed', '429');
-  insert.run('summarize_pending', now - 1000, now - 1000, now - 1000, now - 1000, 'failed', 'exit 1');
+  insert.run('summarize_pending', now - 5000, now - 5000, now - 5000, now - 5000, 'success', null, 'success');
+  insert.run('vec_backfill', now - 2000, now - 2000, now - 2000, now - 2000, 'failed', '429', 'failure');
+  insert.run('summarize_pending', now - 1000, now - 1000, now - 1000, now - 1000, 'failed', 'exit 1', 'failure');
   try {
     // Ruling: tester #496 — describeExtractionHealth now also counts what it used to
     // call a success: a summarize task with no transcript is 'skipped', and the
@@ -971,6 +971,7 @@ test('extraction health reads only the newest tasks and names the window when no
     // newest extracted memory's time; this fixture holds none, so it is null, asserted rather than dropped.
     // Transcript cursor Rev6 adds the lost-Stop sweep count; this fixture swept nothing, so it is 0.
     // #767 adds the resumable-outcome counts beside failures; this fixture has no reclaim, retry or gap rows.
+    // Spec 2026-12-23 B3 adds the backend retries and their newest error; none here either.
     assert.deepEqual(describeExtractionHealth(db, now, 2), {
       last_success_at: null,
       newest_memory_at: null,
@@ -978,11 +979,13 @@ test('extraction health reads only the newest tasks and names the window when no
       timeouts_24h: 0,
       skipped_24h: 0,
       reclaimed_24h: 0,
+      backend_retry_24h: 0,
       chunk_retry_24h: 0,
       observation_gap_24h: 0,
       bad_payload_24h: 0,
       stop_swept_24h: 0,
       last_error: 'exit 1',
+      last_backend_error: null,
       scanned_rows: 2
     });
     assert.equal(describeExtractionHealth(db, now, 10).last_success_at, now - 5000);

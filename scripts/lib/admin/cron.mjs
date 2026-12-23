@@ -2,7 +2,7 @@ import { ensureSummarizeQueued } from '../../daemon/tasks/summarize-queue.mjs';
 import { isDaemonAlive } from '../../daemon/lock.mjs';
 import { dayKey, weeklyLeaseKey } from '../../daemon/loop.mjs';
 import { loadConfig } from '../config.mjs';
-import { TASK_OUTCOME, classifyTaskRow, isTaskFailureOutcome, taskClassificationSql } from '../task-failure-classification.mjs';
+import { FAILURE_OUTCOMES, TASK_FAILURE_SQL, TASK_OUTCOME } from '../task-outcome.mjs';
 import { RAN_BY, tryClaimLease } from '../task-runs.mjs';
 import { touchWakeFile } from '../../daemon/wake.mjs';
 
@@ -45,15 +45,14 @@ function normalizeTaskStatus(status) {
  * answers, the task rows do: one row per tracked type, the newest by start then id,
  * shaped like a lease row so callers read one shape.
  */
-function loadLatestTaskRows(db, classification, leaseKeysByType = new Map()) {
+function loadLatestTaskRows(db, leaseKeysByType = new Map()) {
   // Only a row that started is a run: a queued task is the queued count's business,
   // not a last result (the shape `last=none` still means "nothing has run yet").
-  const reclaimedColumn = classification.hasReclaimedMs ? ', reclaimed_ms' : '';
   const leaseKeyColumn = leaseKeysByType.size > 0
     ? `, CASE WHEN json_valid(payload) THEN json_extract(payload, '$.lease_key') END AS lease_key`
     : '';
   const rows = db.prepare(
-    `SELECT id, type, started_at, finished_at, status, duration_ms, error_excerpt${reclaimedColumn}${leaseKeyColumn}
+    `SELECT id, type, started_at, finished_at, status, duration_ms, outcome${leaseKeyColumn}
      FROM tasks
      WHERE started_at IS NOT NULL
      ORDER BY type ASC, started_at DESC, id DESC`
@@ -71,13 +70,13 @@ function loadLatestTaskRows(db, classification, leaseKeysByType = new Map()) {
         status: normalizeTaskStatus(row.status),
         ran_by: RAN_BY.DAEMON,
         duration_ms: row.duration_ms,
-        outcome: classifyTaskRow(row)
+        outcome: row.outcome
       });
     }
     if (leaseKeysByType.has(row.type)
       && row.lease_key === leaseKeysByType.get(row.type)
       && !leaseOutcomes.has(row.type)) {
-      leaseOutcomes.set(row.type, classifyTaskRow(row));
+      leaseOutcomes.set(row.type, row.outcome);
     }
   }
   return { latestByType, leaseOutcomes };
@@ -170,7 +169,7 @@ function loadQueuedStats(db) {
   }]));
 }
 
-function loadLatestRuns(db, classification) {
+function loadLatestRuns(db) {
   const latestRunRows = db.prepare(
     `SELECT id, type, date_key, started_at, completed_at, status, ran_by, duration_ms
      FROM task_runs
@@ -198,7 +197,7 @@ function loadLatestRuns(db, classification) {
     if (row.status === 'failed') failedLeaseKeys.set(type, row.date_key);
   }
   // Tester #447: a type that never takes a lease still ran; its task rows answer.
-  const taskRows = loadLatestTaskRows(db, classification, failedLeaseKeys);
+  const taskRows = loadLatestTaskRows(db, failedLeaseKeys);
   for (const [type, outcome] of taskRows.leaseOutcomes) {
     if (latestByType.has(type)) latestByType.get(type).outcome = outcome;
   }
@@ -217,8 +216,7 @@ function publicRun(row) {
 
 function listCronState(db) {
   const queuedByType = loadQueuedStats(db);
-  const classification = taskClassificationSql(db);
-  const latestByType = loadLatestRuns(db, classification);
+  const latestByType = loadLatestRuns(db);
 
   return {
     daemon_alive: isDaemonAlive(db),
@@ -235,38 +233,30 @@ function listCronState(db) {
 // issue of their own, with the newest error.
 const FAILED_WINDOW_MS = 24 * 60 * 60 * 1000;
 
-function loadRecentTaskOutcomes(db, now, classification) {
+// Runs that only waited for a backend are reported beside them under their own name: nothing failed, but a backend that has
+// been down all day must show (spec 2026-12-23 B-I2).
+function loadRecentTaskOutcomes(db, now) {
   const rows = db.prepare(
     `SELECT type,
-            COALESCE(SUM(CASE WHEN ${classification.TASK_FAILURE_SQL} THEN 1 ELSE 0 END), 0) AS failed,
-            MAX(CASE WHEN ${classification.TASK_FAILURE_SQL} THEN finished_at END) AS last_failed_at,
-            COALESCE(SUM(CASE WHEN ${classification.RECLAIMED_SQL} THEN 1 ELSE 0 END), 0) AS reclaimed,
-            MAX(CASE WHEN ${classification.RECLAIMED_SQL} THEN finished_at END) AS last_reclaimed_at
+            CASE WHEN ${TASK_FAILURE_SQL} THEN 'failed' ELSE outcome END AS kind,
+            COUNT(*) AS n,
+            MAX(finished_at) AS last_at
      FROM tasks
-     WHERE finished_at >= ? AND (${classification.TASK_FAILURE_SQL} OR ${classification.RECLAIMED_SQL})
-     GROUP BY type`
+     WHERE finished_at >= ?
+       AND (${TASK_FAILURE_SQL} OR outcome IN ('${TASK_OUTCOME.RECLAIMED}', '${TASK_OUTCOME.BACKEND_RETRY}'))
+     GROUP BY type, kind`
   ).all(now - FAILED_WINDOW_MS);
   const byType = new Map();
-  for (const row of rows) {
-    const failed = Number(row.failed ?? 0);
-    let lastError = null;
-    if (failed > 0) {
-      const last = db.prepare(
+  for (const { type, kind, n, last_at: lastAt } of rows) {
+    const recent = { [kind]: Number(n), last_at: Number(lastAt) };
+    if (kind !== TASK_OUTCOME.RECLAIMED) {
+      recent.last_error = db.prepare(
         `SELECT error_excerpt FROM tasks
-         WHERE type = ? AND ${classification.TASK_FAILURE_SQL} AND finished_at = ?
+         WHERE type = ? AND ${kind === 'failed' ? TASK_FAILURE_SQL : `outcome = '${kind}'`} AND finished_at = ?
          ORDER BY id DESC LIMIT 1`
-      ).get(row.type, row.last_failed_at);
-      lastError = last?.error_excerpt ?? null;
+      ).get(type, lastAt)?.error_excerpt ?? null;
     }
-    const reclaimed = Number(row.reclaimed ?? 0);
-    byType.set(row.type, {
-      failed: failed > 0
-        ? { failed, last_at: Number(row.last_failed_at), last_error: lastError }
-        : null,
-      reclaimed: reclaimed > 0
-        ? { reclaimed, last_at: Number(row.last_reclaimed_at) }
-        : null
-    });
+    byType.set(type, { ...byType.get(type), [kind]: recent });
   }
   return byType;
 }
@@ -275,16 +265,15 @@ function latestIssueKind(latest) {
   if (!latest) return null;
   if (latest.outcome === undefined) return latest.status === 'failed' ? 'failed' : null;
   if (latest.outcome === TASK_OUTCOME.RECLAIMED) return 'reclaimed';
-  return isTaskFailureOutcome(latest.outcome) ? 'failed' : null;
+  return FAILURE_OUTCOMES.includes(latest.outcome) ? 'failed' : null;
 }
 
 function listCronIssues(db) {
   const daemonAlive = isDaemonAlive(db);
   const queuedByType = loadQueuedStats(db);
-  const classification = taskClassificationSql(db);
-  const latestByType = loadLatestRuns(db, classification);
+  const latestByType = loadLatestRuns(db);
   const now = Date.now();
-  const recentOutcomes = loadRecentTaskOutcomes(db, now, classification);
+  const recentOutcomes = loadRecentTaskOutcomes(db, now);
   const issues = [];
 
   for (const type of TRACKED_TYPES) {
@@ -323,6 +312,9 @@ function listCronIssues(db) {
     }
     if (recent?.reclaimed) {
       issues.push({ type, kind: 'reclaimed_24h', reclaimed: recent.reclaimed.reclaimed, last_at: recent.reclaimed.last_at });
+    }
+    if (recent?.backend_retry) {
+      issues.push({ type, kind: 'backend_retry_24h', backend_retry: recent.backend_retry.backend_retry, last_at: recent.backend_retry.last_at, last_error: recent.backend_retry.last_error });
     }
 
     if (queued.queued > 0 && queued.oldest_scheduled_for !== null && now - queued.oldest_scheduled_for >= QUEUE_OVERDUE_MS) {

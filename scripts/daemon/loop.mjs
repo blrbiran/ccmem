@@ -1,10 +1,10 @@
 import { loadConfig } from '../lib/config.mjs';
-import { isDatabaseBusy } from '../lib/db.mjs';
+import { isDatabaseBusy, runInTransaction } from '../lib/db.mjs';
 import { writeAudit } from '../lib/audit.mjs';
 import { getMode } from '../lib/mode.mjs';
+import { TASK_OUTCOME } from '../lib/task-outcome.mjs';
 import {
-  LEGACY_SKIP_SUFFIX, RAN_BY, SKIP_PREFIX, failLeaseOfTask, isLegacySkip,
-  reclaimOrphanedLeases, tryClaimLease
+  LEGACY_SKIP_SUFFIX, RAN_BY, SKIP_PREFIX, failLeaseOfTask, reclaimOrphanedLeases, tryClaimLease
 } from '../lib/task-runs.mjs';
 import { idleSleep, wakeRecently } from './wake.mjs';
 import { EXHAUSTED_RETRY_MARK, UNAVAILABLE_RETRY_MARK } from './backend-state.mjs';
@@ -328,6 +328,11 @@ function isRetryableTaskError(error) {
   return /claude -p timeout after \d+ms/.test(errorMessage(error));
 }
 
+/** Spec 2026-12-23 R12: the backend gave no answer (not started, timed out, exited non-zero, or exhausted). */
+function backendGaveNoAnswer(error) {
+  return error?.backendUnavailable != null || error?.callFailed === true || error?.exhaustion != null;
+}
+
 function resolveRetryDelayMs(task, error, currentAttempt) {
   const retryAfter = Number(error?.retryAfter);
   if (Number.isFinite(retryAfter) && retryAfter > 0) {
@@ -337,23 +342,25 @@ function resolveRetryDelayMs(task, error, currentAttempt) {
   return Math.pow(2, currentAttempt - 1) * RETRY_DELAY_BASE_MS;
 }
 
+/** Returns whether a retry is queued: a summarize row that names no session has nothing to queue. */
 function insertRetryTask(db, task, enqueuedAt, delayMs, currentAttempt, mark) {
   if (task.type === 'summarize_pending') {
     // Transcript cursor R3.1: the session's one queued row, merged as a backoff. Only payload.session_id is read; what
     // to extract lives on session_context, so the retry can never look newer or older than it is.
     const sessionId = JSON.parse(task.payload ?? '{}').session_id;
-    if (typeof sessionId === 'string' && sessionId !== '') {
-      ensureSummarizeQueued(db, sessionId, { scheduledFor: enqueuedAt + delayMs, attempts: currentAttempt, mark: mark ?? RETRY_MARK, now: enqueuedAt });
-    }
-    return;
+    if (typeof sessionId !== 'string' || sessionId === '') return false;
+    ensureSummarizeQueued(db, sessionId, { scheduledFor: enqueuedAt + delayMs, attempts: currentAttempt, mark: mark ?? RETRY_MARK, now: enqueuedAt });
+    return true;
   }
 
   db.prepare(
     `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status, attempts, error_excerpt)
      VALUES (?, ?, ?, ?, 'queued', ?, ?)`
   ).run(task.type, task.payload ?? null, enqueuedAt + delayMs, enqueuedAt, currentAttempt, mark);
+  return true;
 }
 
+/** Queues the retry a failed run gets, if it gets one. Returns whether it did. */
 function scheduleRetry(db, task, error, currentAttempt) {
   // An exhausted backend (claude-p.mjs sets error.exhaustion) is not the
   // task's fault: it waits for the reset or the human's approval however many
@@ -373,8 +380,7 @@ function scheduleRetry(db, task, error, currentAttempt) {
   if (error?.backendUnavailable != null) {
     const waits = unavailableWaitsSoFar(task) + 1;
     const mark = `${UNAVAILABLE_RETRY_MARK}${waits}: ${errorMessage(error)}`.slice(0, ERROR_EXCERPT_MAX);
-    insertRetryTask(db, task, enqueuedAt, unavailableRetryDelayMs(waits), currentAttempt - 1, mark);
-    return true;
+    return insertRetryTask(db, task, enqueuedAt, unavailableRetryDelayMs(waits), currentAttempt - 1, mark);
   }
   // A summarize retry never ends (above), so its backoff is capped like a backend wait: at most one row an hour.
   const delayMs = summarize
@@ -386,8 +392,7 @@ function scheduleRetry(db, task, error, currentAttempt) {
   const mark = backend
     ? `${EXHAUSTED_RETRY_MARK}${backend}: ${errorMessage(error)}`.slice(0, ERROR_EXCERPT_MAX)
     : null;
-  insertRetryTask(db, task, enqueuedAt, delayMs, currentAttempt, mark);
-  return true;
+  return insertRetryTask(db, task, enqueuedAt, delayMs, currentAttempt, mark);
 }
 
 /**
@@ -411,9 +416,10 @@ export function reclaimOrphanedTasks(db) {
            WHEN started_at IS NOT NULL AND ? >= started_at THEN ? - started_at
            ELSE NULL
          END,
-         error_excerpt = 'daemon exited while this task was running'
+         error_excerpt = 'daemon exited while this task was running',
+         outcome = ?
      WHERE status = 'running'`
-  ).run(finishedAt, finishedAt, finishedAt);
+  ).run(finishedAt, finishedAt, finishedAt, TASK_OUTCOME.RECLAIMED);
   // Tester #613: the leases those tasks held, and any daemon lease left 'running' with no task at all.
   reclaimOrphanedLeases(db, { now: finishedAt });
 
@@ -427,20 +433,21 @@ const SETTLE_SKIPPED_SQL = `UPDATE tasks
          WHEN started_at IS NOT NULL AND ? >= started_at THEN ? - started_at
          ELSE 0
        END,
-       error_excerpt = ?
+       error_excerpt = ?,
+       outcome = ?
    WHERE id = ? AND status = 'running'`;
 
 /**
  * Tester #750: the one settlement of a skipped dispatch, for every task type. A legacy tasks.status CHECK cannot store
- * 'skipped' (see #444 in runTask); that store keeps the compatible 'failed' with the reserved suffix, which every reader
- * of failures excludes (task-runs.mjs LEGACY_SKIP_SQL).
+ * 'skipped' (see #444 in runTask); that store keeps the compatible 'failed' with a suffix that says so. Either way the
+ * outcome is the one the dispatch named beside its reason (`{ skipped, outcome }`), a plain skip when it named none.
  */
-function settleSkipped(db, id, reason, finishedAt) {
+function settleSkipped(db, id, reason, outcome, finishedAt) {
   try {
-    db.prepare(SETTLE_SKIPPED_SQL).run('skipped', finishedAt, finishedAt, finishedAt, `${SKIP_PREFIX}${reason}`, id);
+    db.prepare(SETTLE_SKIPPED_SQL).run('skipped', finishedAt, finishedAt, finishedAt, `${SKIP_PREFIX}${reason}`, outcome, id);
   } catch (error) {
     if (!/CHECK constraint failed/.test(String(error?.message))) throw error;
-    db.prepare(SETTLE_SKIPPED_SQL).run('failed', finishedAt, finishedAt, finishedAt, `${SKIP_PREFIX}${reason}${LEGACY_SKIP_SUFFIX}`, id);
+    db.prepare(SETTLE_SKIPPED_SQL).run('failed', finishedAt, finishedAt, finishedAt, `${SKIP_PREFIX}${reason}${LEGACY_SKIP_SUFFIX}`, outcome, id);
   }
 }
 
@@ -481,7 +488,7 @@ export async function runTask(db, task, dispatch, { afterTask } = {}) {
       // probe, below threshold), so it must not count as the success health reads and the LLM rollup treat as work done.
       const skippedReason = dispatchResult?.skipped;
       if (typeof skippedReason === 'string' && skippedReason) {
-        settleSkipped(db, task.id, skippedReason, finishedAt);
+        settleSkipped(db, task.id, skippedReason, dispatchResult.outcome ?? TASK_OUTCOME.SKIP, finishedAt);
         return true;
       }
 
@@ -499,35 +506,36 @@ export async function runTask(db, task, dispatch, { afterTask } = {}) {
                WHEN started_at IS NOT NULL AND ? >= started_at THEN ? - started_at
                ELSE 0
              END,
-             error_excerpt = NULL
+             error_excerpt = NULL,
+             outcome = ?
          WHERE id = ? AND status = 'running'`
-      ).run(finishedAt, finishedAt, finishedAt, task.id);
+      ).run(finishedAt, finishedAt, finishedAt, TASK_OUTCOME.SUCCESS, task.id);
       return true;
     }
 
-    let message = errorMessage(dispatchError).slice(0, ERROR_EXCERPT_MAX);
-    // Check the stored excerpt, not the full error: truncation can produce a collision too.
-    if (isLegacySkip(message)) {
-      message = `error: ${message}`.slice(0, ERROR_EXCERPT_MAX);
-    }
+    const message = errorMessage(dispatchError).slice(0, ERROR_EXCERPT_MAX);
     const currentAttempt = Number(task.attempts ?? 0) + 1;
-    db.prepare(
-      `UPDATE tasks
-       SET status = 'failed',
-           finished_at = ?,
-           duration_ms = CASE
-             WHEN started_at IS NOT NULL AND ? >= started_at THEN ? - started_at
-             ELSE 0
-           END,
-           error_excerpt = ?
-       WHERE id = ?`
-    ).run(finishedAt, finishedAt, finishedAt, message, task.id);
-
-    // Tester #613: with no retry queued the task is over for this period; its lease must not stay 'running', or the
-    // period would never be claimed again.
-    if (!scheduleRetry(db, { ...task, status: 'running' }, dispatchError, currentAttempt)) {
-      failLeaseOfTask(db, task, { now: finishedAt });
-    }
+    // Spec 2026-12-23 R11: the row and its retry are written together, so 'backend_retry' always has a retry behind it and a
+    // busy database can leave the row 'running' for the reclaim but never 'failed' with its retry lost.
+    runInTransaction(db, () => {
+      const retried = scheduleRetry(db, { ...task, status: 'running' }, dispatchError, currentAttempt);
+      const outcome = retried && backendGaveNoAnswer(dispatchError) ? TASK_OUTCOME.BACKEND_RETRY : TASK_OUTCOME.FAILURE;
+      db.prepare(
+        `UPDATE tasks
+         SET status = 'failed',
+             finished_at = ?,
+             duration_ms = CASE
+               WHEN started_at IS NOT NULL AND ? >= started_at THEN ? - started_at
+               ELSE 0
+             END,
+             error_excerpt = ?,
+             outcome = ?
+         WHERE id = ?`
+      ).run(finishedAt, finishedAt, finishedAt, message, outcome, task.id);
+      // Tester #613: with no retry queued the task is over for this period; its lease must not stay 'running', or the
+      // period would never be claimed again.
+      if (!retried) failLeaseOfTask(db, task, { now: finishedAt });
+    });
     return true;
   } catch (error) {
     // A settle that lost the write lock leaves the row 'running'; startup reclaim

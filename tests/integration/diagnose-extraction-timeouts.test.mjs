@@ -6,10 +6,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// Tester #496 criterion 7: extraction that times out loses a session's memories, and `admin diagnose` -- the first thing
-// a person runs when memory looks thin -- did not say so. It now states one line with the number of summarize_pending
-// tasks that ended failed on a timeout in the last 24 h (a task that timed out and then succeeded on retry did finish,
-// and is not counted), and says nothing when there were none.
+// Tester #496 criterion 7: extraction that keeps timing out costs a session its memories, and `admin diagnose` -- the first
+// thing a person runs when memory looks thin -- did not say so. It states one line with the number of summarize_pending
+// calls their timeout killed in the last 24 h, retries included, and says nothing when there were none. The count is the
+// daemon's own (the cost log), not a reading of error texts (spec 2026-12-23 R17).
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const CLI = path.join(ROOT, 'scripts/cli.mjs');
 const NODE = process.execPath;
@@ -34,37 +34,32 @@ process.env.CCMEM_DATA_ROOT = dataRoot;
 test.after(() => rmSync(base, { recursive: true, force: true }));
 
 const { openDb } = await import('../../scripts/lib/db.mjs');
+const { daemonCostFile } = await import('../../scripts/lib/metrics.mjs');
+openDb().close();
 
 const HOUR = 3600000;
-function task(db, { status, error = null, ago = HOUR, type = 'summarize_pending', seq }) {
-  const at = Date.now() - ago;
-  db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, error_excerpt)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 3, ?)`
-  ).run(type, JSON.stringify({ session_id: 's', last_message_seq: seq }), at, at, at, at, status, error);
-}
+const calls = (...rows) => writeFileSync(daemonCostFile(), rows.map(({ ago = HOUR, type = 'summarize_pending', timedOut = true }) =>
+  `${JSON.stringify({ ts: Date.now() - ago, task_type: type, timed_out: timedOut })}\n`).join(''));
 
 const diagnose = () => spawnSync(NODE, ['--no-warnings', '--experimental-sqlite', CLI, 'admin', 'diagnose'], { cwd: base, env, encoding: 'utf8' });
-const LINE = /summarize_pending tasks did not finish because of timeouts in the last 24 h/;
+const LINE = /memory extraction calls timed out in the last 24 h/;
 
 test('#496 criterion 7: diagnose says nothing about timeouts when no extraction timed out', () => {
-  const db = openDb();
-  task(db, { status: 'success', seq: 1 });
-  task(db, { status: 'failed', error: 'spawn claude ENOENT', seq: 2 });
-  db.close();
+  calls({ timedOut: false });
   const result = diagnose();
   assert.equal(result.stderr.includes('Error'), false, result.stderr);
   assert.doesNotMatch(result.stdout, LINE);
 });
 
-test('#496 criterion 7: diagnose states how many extractions failed on a timeout in the last 24 h', () => {
+test('#496 criterion 7: diagnose states how many extraction calls timed out in the last 24 h', () => {
+  calls({}, {}, { ago: 30 * HOUR }, { type: 'contradiction_audit' }, { timedOut: false });
+  // A task text that mentions a timeout is not a call that timed out.
   const db = openDb();
-  task(db, { status: 'failed', error: 'claude -p timeout after 120000ms', seq: 3 });
-  task(db, { status: 'failed', error: 'codex timeout after 180000ms', seq: 4 });
-  task(db, { status: 'failed', error: 'claude -p timeout after 120000ms', ago: 30 * HOUR, seq: 5 }); // outside 24 h
-  task(db, { status: 'failed', error: 'claude -p timeout after 120000ms', type: 'contradiction_audit', seq: 6 }); // not extraction
+  const now = Date.now();
+  db.prepare(`INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt, outcome)
+    VALUES ('summarize_pending', '{}', ?, ?, ?, ?, 'failed', 'codex timeout after 180000ms', 'failure')`).run(now, now, now, now);
   db.close();
   const result = diagnose();
-  // mutation: drop the line -> red; count every failed task (or every type, or no 24 h bound) -> "3"/"4", red
-  assert.match(result.stdout, /^ccmem: 2 summarize_pending tasks did not finish because of timeouts in the last 24 h$/m, result.stdout);
+  // mutation: drop the line -> red; count every call, every type or no 24 h bound, or read task texts -> not 2, red
+  assert.match(result.stdout, /^ccmem: 2 memory extraction calls timed out in the last 24 h$/m, result.stdout);
 });

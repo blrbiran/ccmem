@@ -1491,12 +1491,14 @@ function insertCronTask(db, {
   status = 'failed',
   attempts = 1,
   error = null,
-  reclaimedMs = null
+  reclaimedMs = null,
+  // What the settling process stores (loop.mjs); a scenario that is not a plain failure or success names it.
+  outcome = status === 'success' ? 'success' : 'failure'
 }) {
   return db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, error_excerpt, reclaimed_ms)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(type, payload, startedAt, startedAt, startedAt, finishedAt, status, attempts, error, reclaimedMs);
+    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, error_excerpt, reclaimed_ms, outcome)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(type, payload, startedAt, startedAt, startedAt, finishedAt, status, attempts, error, reclaimedMs, outcome);
 }
 
 test('cron issues name a reclaimed latest task instead of failed and preserve recent real failures', async () => {
@@ -1506,7 +1508,7 @@ test('cron issues name a reclaimed latest task instead of failed and preserve re
   const realAt = now - 2 * INSTANT;
   const reclaimedAt = now - INSTANT;
   insertCronTask(db, { now, startedAt: realAt, status: 'failed', attempts: 3, error: 'provider exit 2' });
-  insertCronTask(db, { now, startedAt: reclaimedAt, status: 'failed', attempts: 3, error: 'daemon exited while this task was running' });
+  insertCronTask(db, { now, startedAt: reclaimedAt, status: 'failed', attempts: 3, error: 'daemon exited while this task was running', outcome: 'reclaimed' });
 
   try {
     const result = await cmdAdminCron(db, { verb: 'list', issues: true });
@@ -1533,11 +1535,11 @@ test('cron issues name a reclaimed latest task instead of failed and preserve re
   }
 });
 
-test('cron issues treat reclaimed_ms=0 as a reclaim marker, not a failure', async () => {
+test('cron issues read a stored reclaim as one whatever its text says', async () => {
   const db = openDb();
   const now = Date.now();
   resetCronTables(db);
-  insertCronTask(db, { now, startedAt: now - INSTANT, status: 'failed', error: 'interrupted', reclaimedMs: 0 });
+  insertCronTask(db, { now, startedAt: now - INSTANT, status: 'failed', error: 'interrupted', reclaimedMs: 0, outcome: 'reclaimed' });
 
   try {
     const result = await cmdAdminCron(db, { verb: 'list', issues: true });
@@ -1556,7 +1558,7 @@ test('cron issues report a newer real failure after an older reclaim', async () 
   resetCronTables(db);
   const reclaimedAt = now - 2 * INSTANT;
   const realAt = now - INSTANT;
-  insertCronTask(db, { now, startedAt: reclaimedAt, status: 'failed', error: 'daemon exited while this task was running' });
+  insertCronTask(db, { now, startedAt: reclaimedAt, status: 'failed', error: 'daemon exited while this task was running', outcome: 'reclaimed' });
   insertCronTask(db, { now, startedAt: realAt, status: 'failed', attempts: 3, error: 'later provider failure' });
 
   try {
@@ -1570,20 +1572,20 @@ test('cron issues report a newer real failure after an older reclaim', async () 
   }
 });
 
-test('cron recent failures share the task classification for chunk retry, gap, deferred, skip and retry success', async () => {
+test('cron recent failures count the stored outcome of chunk retry, gap, deferred, skip and retry success', async () => {
   const db = openDb();
   const now = Date.now();
   resetCronTables(db);
   const legacy = (reason) => `skipped: ${reason} (this tasks.status CHECK cannot store 'skipped')`;
-  const nearMatch = legacy('near-match').replace('CHECK', 'check');
-  insertCronTask(db, { now, startedAt: now - 6 * INSTANT, status: 'skipped', error: 'skipped: chunk_retry: exit 9' });
-  insertCronTask(db, { now, startedAt: now - 5.5 * INSTANT, status: 'failed', error: legacy('chunk_retry: legacy exit 9') });
-  insertCronTask(db, { now, startedAt: now - 5 * INSTANT, status: 'skipped', error: 'skipped: chunk_failed: exhausted' });
-  insertCronTask(db, { now, startedAt: now - 4.5 * INSTANT, status: 'failed', attempts: 3, error: legacy('chunk_failed: legacy gap') });
-  insertCronTask(db, { now, startedAt: now - 4 * INSTANT, status: 'skipped', error: 'skipped: deferred:short_chunk' });
-  insertCronTask(db, { now, startedAt: now - 3.5 * INSTANT, status: 'failed', error: legacy('deferred:short_chunk') });
-  insertCronTask(db, { now, startedAt: now - 3 * INSTANT, status: 'failed', error: legacy('no-transcript') });
-  insertCronTask(db, { now, startedAt: now - 2 * INSTANT, status: 'failed', error: nearMatch });
+  const lookalike = legacy('a real error worded like a skip');
+  insertCronTask(db, { now, startedAt: now - 6 * INSTANT, status: 'skipped', error: 'skipped: chunk_retry: exit 9', outcome: 'chunk_retry' });
+  insertCronTask(db, { now, startedAt: now - 5.5 * INSTANT, status: 'failed', error: legacy('chunk_retry: legacy exit 9'), outcome: 'chunk_retry' });
+  insertCronTask(db, { now, startedAt: now - 5 * INSTANT, status: 'skipped', error: 'skipped: chunk_failed: exhausted', outcome: 'observation_gap' });
+  insertCronTask(db, { now, startedAt: now - 4.5 * INSTANT, status: 'failed', attempts: 3, error: legacy('chunk_failed: legacy gap'), outcome: 'observation_gap' });
+  insertCronTask(db, { now, startedAt: now - 4 * INSTANT, status: 'skipped', error: 'skipped: deferred:short_chunk', outcome: 'deferred' });
+  insertCronTask(db, { now, startedAt: now - 3.5 * INSTANT, status: 'failed', error: legacy('deferred:short_chunk'), outcome: 'deferred' });
+  insertCronTask(db, { now, startedAt: now - 3 * INSTANT, status: 'failed', error: legacy('no-transcript'), outcome: 'skip' });
+  insertCronTask(db, { now, startedAt: now - 2 * INSTANT, status: 'failed', error: lookalike });
   insertCronTask(db, { now, startedAt: now - INSTANT, status: 'success' });
 
   try {
@@ -1592,7 +1594,7 @@ test('cron recent failures share the task classification for chunk retry, gap, d
     assert.deepEqual(issues.filter((issue) => issue.kind === 'failed'), []);
     const failed = issues.find((issue) => issue.kind === 'failed_24h');
     assert.equal(failed.failed, 5);
-    assert.equal(failed.last_error, nearMatch);
+    assert.equal(failed.last_error, lookalike);
     assert.equal(failed.last_at, now - 2 * INSTANT);
   } finally {
     db.close();
@@ -1615,7 +1617,8 @@ test('cron lease-backed reclamation derives its classification from the matching
     startedAt: now - 2 * INSTANT,
     finishedAt: now - INSTANT,
     status: 'failed',
-    error: 'daemon exited while this task was running'
+    error: 'daemon exited while this task was running',
+    outcome: 'reclaimed'
   });
   // A newer task for another lease must not answer for the failed lease.
   insertCronTask(db, {
@@ -1669,34 +1672,34 @@ test('cron lease-backed real failure still reports failed', async () => {
   }
 });
 
-test('cron latest issues use shared outcomes for native and legacy chunk forms', async () => {
+test('cron latest issues follow the stored outcome for native and legacy chunk forms', async () => {
   const db = openDb();
   const now = Date.now();
   const legacy = (reason) => `skipped: ${reason} (this tasks.status CHECK cannot store 'skipped')`;
   const failureScenarios = [
-    ['native retry', 'skipped', 'skipped: chunk_retry: exit 9'],
-    ['legacy retry', 'failed', legacy('chunk_retry: exit 9')],
-    ['native gap', 'skipped', 'skipped: chunk_failed: exhausted'],
-    ['legacy gap', 'failed', legacy('chunk_failed: exhausted')]
+    ['native retry', 'skipped', 'skipped: chunk_retry: exit 9', 'chunk_retry'],
+    ['legacy retry', 'failed', legacy('chunk_retry: exit 9'), 'chunk_retry'],
+    ['native gap', 'skipped', 'skipped: chunk_failed: exhausted', 'observation_gap'],
+    ['legacy gap', 'failed', legacy('chunk_failed: exhausted'), 'observation_gap']
   ];
   const nonFailureScenarios = [
-    ['native deferred', 'skipped', 'skipped: deferred:short_chunk'],
-    ['legacy deferred', 'failed', legacy('deferred:short_chunk')],
-    ['native skip', 'skipped', 'skipped: no-transcript'],
-    ['legacy skip', 'failed', legacy('no-transcript')]
+    ['native deferred', 'skipped', 'skipped: deferred:short_chunk', 'deferred'],
+    ['legacy deferred', 'failed', legacy('deferred:short_chunk'), 'deferred'],
+    ['native skip', 'skipped', 'skipped: no-transcript', 'skip'],
+    ['legacy skip', 'failed', legacy('no-transcript'), 'skip']
   ];
   try {
-    for (const [label, status, error] of failureScenarios) {
+    for (const [label, status, error, outcome] of failureScenarios) {
       resetCronTables(db);
-      insertCronTask(db, { now, status, error });
+      insertCronTask(db, { now, status, error, outcome });
       const result = await cmdAdminCron(db, { verb: 'list', issues: true });
       const issues = result.issues.filter((issue) => issue.type === 'summarize_pending');
       assert.ok(issues.some((issue) => issue.kind === 'failed'), `${label}: latest failure issue`);
       assert.equal(issues.find((issue) => issue.kind === 'failed_24h')?.failed, 1, `${label}: recent failure`);
     }
-    for (const [label, status, error] of nonFailureScenarios) {
+    for (const [label, status, error, outcome] of nonFailureScenarios) {
       resetCronTables(db);
-      insertCronTask(db, { now, status, error });
+      insertCronTask(db, { now, status, error, outcome });
       const result = await cmdAdminCron(db, { verb: 'list', issues: true });
       const issues = result.issues.filter((issue) => issue.type === 'summarize_pending');
       assert.deepEqual(issues.filter((issue) => issue.kind === 'failed' || issue.kind === 'failed_24h'), [], label);
@@ -1710,7 +1713,7 @@ test('cli admin cron list --issues reports a native skipped chunk retry latest t
   const db = openDb();
   const now = Date.now();
   resetCronTables(db);
-  insertCronTask(db, { now, status: 'skipped', error: 'skipped: chunk_failed: exhausted' });
+  insertCronTask(db, { now, status: 'skipped', error: 'skipped: chunk_failed: exhausted', outcome: 'observation_gap' });
   db.close();
 
   const output = execFileSync(NODE, [CLI, 'admin', '--', 'cron', 'list', '--issues'], { cwd: REPO_ROOT, env, encoding: 'utf8' });
@@ -1724,7 +1727,7 @@ test('cli admin cron list --issues prints reclaim issues under their own names',
   const now = Date.now();
   resetCronTables(db);
   insertCronTask(db, { now, startedAt: now - 2 * INSTANT, status: 'failed', attempts: 3, error: 'provider exit 2' });
-  insertCronTask(db, { now, startedAt: now - INSTANT, status: 'failed', attempts: 3, error: 'daemon exited while this task was running' });
+  insertCronTask(db, { now, startedAt: now - INSTANT, status: 'failed', attempts: 3, error: 'daemon exited while this task was running', outcome: 'reclaimed' });
   db.close();
 
   const output = execFileSync(NODE, [CLI, 'admin', '--', 'cron', 'list', '--issues'], { cwd: REPO_ROOT, env, encoding: 'utf8' });
@@ -1741,13 +1744,13 @@ test('#496 criterion 6: failed tasks of the last 24 h are an issue even when a l
   resetCronTables(db);
   const now = Date.now();
   const insert = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, error_excerpt)
-     VALUES ('summarize_pending', '{}', ?, ?, ?, ?, ?, 1, ?)`
+    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, error_excerpt, outcome)
+     VALUES ('summarize_pending', '{}', ?, ?, ?, ?, ?, 1, ?, ?)`
   );
-  for (let i = 0; i < 3; i += 1) insert.run(now - 3_600_000, now - 3_600_000, now - 3_600_000 + i, now - 3_600_000 + i, 'failed', `spawn /x/claude EACCES ${i}`);
-  insert.run(now - 60_000, now - 60_000, now - 60_000, now - 60_000, 'success', null);
+  for (let i = 0; i < 3; i += 1) insert.run(now - 3_600_000, now - 3_600_000, now - 3_600_000 + i, now - 3_600_000 + i, 'failed', `spawn /x/claude EACCES ${i}`, 'failure');
+  insert.run(now - 60_000, now - 60_000, now - 60_000, now - 60_000, 'success', null, 'success');
   // Older than 24 h: not counted.
-  insert.run(now - 30 * 3_600_000, now - 30 * 3_600_000, now - 30 * 3_600_000, now - 30 * 3_600_000, 'failed', 'old');
+  insert.run(now - 30 * 3_600_000, now - 30 * 3_600_000, now - 30 * 3_600_000, now - 30 * 3_600_000, 'failed', 'old', 'failure');
   db.close();
 
   const output = execFileSync(NODE, [CLI, 'admin', 'cron', 'list', '--issues'], { cwd: REPO_ROOT, env, encoding: 'utf8' });

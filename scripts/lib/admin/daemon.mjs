@@ -9,7 +9,7 @@ import { clearMigrationMarker, liveRunningMigration, readMigrationMarker, waitFo
 import { daemonLockCredential, isLockRowAlive, readDaemonLock, releaseObservedDaemonLock } from '../../daemon/lock.mjs';
 import { ConfigError, DEFAULT_CONFIG, loadConfig } from '../config.mjs';
 import { daemonCostFile } from '../metrics.mjs';
-import { taskClassificationSql } from '../task-failure-classification.mjs';
+import { TASK_FAILURE_SQL, TASK_OUTCOME } from '../task-outcome.mjs';
 import { QUEUE_OVERDUE_MS } from './cron.mjs';
 import { lastWakeAt } from '../../daemon/wake.mjs';
 import { DB_BUSY_TIMEOUT_MS, getDataRoot, latestMigrationVersion } from '../db.mjs';
@@ -1721,7 +1721,7 @@ function describePlistDrift() {
 
 // Count actual extraction calls killed by their timeout, including retries.
 // Cost telemetry records the typed outcome even if task settlement fails.
-function countExtractionTimeouts(since, now) {
+export function countExtractionTimeouts(since, now) {
   const file = daemonCostFile();
   let count = 0;
   // The logger retains the active file and one rotated generation.
@@ -1755,10 +1755,12 @@ function countExtractionTimeouts(since, now) {
 // same answers); when the table is larger than that, `scanned_rows` says how far the answer reaches.
 const EXTRACTION_SCAN_ROWS = 200000;
 
-// One classification owns extraction outcomes: reclaimed rows are interruptions, chunk retries/gaps remain
-// failures with their own counts, generic skips are separate, and deferred work is waiting for more text.
+// The stored outcome says what each run was (task-outcome.mjs): reclaimed rows are interruptions, chunk retries/gaps are
+// failures with their own counts, generic skips are separate, deferred work is waiting for more text, and a backend retry
+// is waiting for the backend. This is the one reader that can meet a store without the column (status answers while
+// migration 027 is pending, #593): what it cannot know is null there, never zero (spec 2026-12-23 R19).
 export function describeExtractionHealth(db, now = Date.now(), scanRows = EXTRACTION_SCAN_ROWS) {
-  const sql = taskClassificationSql(db);
+  const known = db.prepare('PRAGMA table_info(tasks)').all().some((column) => column.name === 'outcome');
   const since = now - 24 * 60 * 60 * 1000;
   const floor = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS n FROM tasks').get().n) - scanRows;
   const lastSuccess = db.prepare(
@@ -1766,21 +1768,25 @@ export function describeExtractionHealth(db, now = Date.now(), scanRows = EXTRAC
      WHERE id > ? AND type = 'summarize_pending' AND status IN ('success', 'completed')
      ORDER BY id DESC LIMIT 1`
   ).get(floor);
-  const counts = db.prepare(
-    `SELECT
-       COALESCE(SUM(CASE WHEN ${sql.TASK_FAILURE_SQL} THEN 1 ELSE 0 END), 0) AS failed,
-       COALESCE(SUM(CASE WHEN ${sql.SKIP_SQL} THEN 1 ELSE 0 END), 0) AS skipped,
-       COALESCE(SUM(CASE WHEN ${sql.RECLAIMED_SQL} THEN 1 ELSE 0 END), 0) AS reclaimed,
-       COALESCE(SUM(CASE WHEN ${sql.CHUNK_RETRY_SQL} THEN 1 ELSE 0 END), 0) AS chunk_retry,
-       COALESCE(SUM(CASE WHEN ${sql.OBSERVATION_GAP_SQL} THEN 1 ELSE 0 END), 0) AS observation_gap
+  const counts = known ? db.prepare(
+    `SELECT COUNT(*) FILTER (WHERE ${TASK_FAILURE_SQL}) AS failed,
+            COUNT(*) FILTER (WHERE outcome = '${TASK_OUTCOME.SKIP}') AS skipped,
+            COUNT(*) FILTER (WHERE outcome = '${TASK_OUTCOME.RECLAIMED}') AS reclaimed,
+            COUNT(*) FILTER (WHERE outcome = '${TASK_OUTCOME.CHUNK_RETRY}') AS chunk_retry,
+            COUNT(*) FILTER (WHERE outcome = '${TASK_OUTCOME.OBSERVATION_GAP}') AS observation_gap,
+            COUNT(*) FILTER (WHERE outcome = '${TASK_OUTCOME.BACKEND_RETRY}') AS backend_retry
      FROM tasks
      WHERE id > ? AND type = 'summarize_pending' AND finished_at >= ?`
-  ).get(floor, since);
-  const lastFailed = db.prepare(
-    `SELECT error_excerpt FROM tasks
-     WHERE id > ? AND type = 'summarize_pending' AND ${sql.TASK_FAILURE_SQL}
-     ORDER BY id DESC LIMIT 1`
-  ).get(floor);
+  ).get(floor, since) : null;
+  const count = (name) => (known ? Number(counts[name]) : null);
+  const newestError = (where, ...params) => {
+    const row = known ? db.prepare(
+      `SELECT error_excerpt FROM tasks
+       WHERE id > ? AND type = 'summarize_pending' AND ${where}
+       ORDER BY id DESC LIMIT 1`
+    ).get(floor, ...params) : null;
+    return row ? String(row.error_excerpt ?? '').replace(/\s+/g, ' ').trim().slice(0, 120) : null;
+  };
   // The audit also covers bad payloads that older builds recorded as successes.
   const badPayload24h = db.prepare(
     `SELECT COUNT(*) AS n FROM audit_log
@@ -1797,15 +1803,17 @@ export function describeExtractionHealth(db, now = Date.now(), scanRows = EXTRAC
   return {
     last_success_at: lastSuccess?.at ?? null,
     newest_memory_at: newest?.at == null ? null : Number(newest.at),
-    failed_24h: Number(counts?.failed ?? 0),
+    failed_24h: count('failed'),
     timeouts_24h: countExtractionTimeouts(since, now),
-    skipped_24h: Number(counts?.skipped ?? 0),
-    reclaimed_24h: Number(counts?.reclaimed ?? 0),
-    chunk_retry_24h: Number(counts?.chunk_retry ?? 0),
-    observation_gap_24h: Number(counts?.observation_gap ?? 0),
+    skipped_24h: count('skipped'),
+    reclaimed_24h: count('reclaimed'),
+    backend_retry_24h: count('backend_retry'),
+    chunk_retry_24h: count('chunk_retry'),
+    observation_gap_24h: count('observation_gap'),
     bad_payload_24h: Number(badPayload24h?.n ?? 0),
     stop_swept_24h: Number(stopSwept24h?.n ?? 0),
-    last_error: lastFailed ? String(lastFailed.error_excerpt ?? '').replace(/\s+/g, ' ').trim().slice(0, 120) : null,
+    last_error: newestError(TASK_FAILURE_SQL),
+    last_backend_error: newestError(`outcome = '${TASK_OUTCOME.BACKEND_RETRY}' AND finished_at >= ?`, since),
     scanned_rows: floor > 0 ? scanRows : null
   };
 }

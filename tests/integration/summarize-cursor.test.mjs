@@ -151,6 +151,7 @@ test('criterion 4: a fault after the model call leaves the cursor; the retry cov
   const failed = await runQueued(sessionId, { callModel: model.callModel, insert: broken });
   assert.equal(failed.status, 'skipped');
   assert.match(failed.error_excerpt, /^skipped: chunk_retry: /);
+  assert.equal(failed.outcome, 'chunk_retry');
   assert.equal(cursor(sessionId).observed_byte, before);
   assert.equal(cursor(sessionId).observed_failures, 1);
   // A daemon that dies mid-run: the reclaim marks the row failed and the startup sweep queues the session again.
@@ -190,6 +191,7 @@ test('criterion 5: a chunk that keeps failing becomes one recorded gap after thr
   await stop(sessionId, transcript);
   task = await runQueued(sessionId, { callModel: failing });
   assert.match(task.error_excerpt, /^skipped: chunk_failed: /);
+  assert.equal(task.outcome, 'observation_gap');
   const [gap] = audits('observation_gap', sessionId);
   assert.equal(gap.reason, 'chunk_failed');
   assert.equal(gap.failures, 3);

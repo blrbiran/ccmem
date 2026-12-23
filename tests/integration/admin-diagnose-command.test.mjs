@@ -597,12 +597,12 @@ test('the latency probe does not contaminate the daily LLM rollup', () => {
   const dayEnd = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
   const dayStart = dayEnd - 86400000;
   const insert = db.prepare(
-    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status, started_at, finished_at)
-     VALUES (?, '{}', ?, ?, ?, ?, ?)`
+    `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status, started_at, finished_at, outcome)
+     VALUES (?, '{}', ?, ?, ?, ?, ?, ?)`
   );
-  insert.run('summarize_pending', dayStart, dayStart, 'success', dayStart + 1000, dayStart + 3000);
-  insert.run('embed_latency_probe', dayStart, dayStart, 'done', dayStart + 4000, dayStart + 4700);
-  insert.run('embed_latency_probe', dayStart, dayStart, 'failed', dayStart + 5000, dayStart + 15000);
+  insert.run('summarize_pending', dayStart, dayStart, 'success', dayStart + 1000, dayStart + 3000, 'success');
+  insert.run('embed_latency_probe', dayStart, dayStart, 'success', dayStart + 4000, dayStart + 4700, 'success');
+  insert.run('embed_latency_probe', dayStart, dayStart, 'failed', dayStart + 5000, dayStart + 15000, 'failure');
   writeMetricsDailyRollup(db);
 
   const row = db.prepare(
@@ -624,16 +624,16 @@ test('daily LLM rollup excludes a 41,218-row backfill burst and other non-LLM wo
     const now = new Date();
     const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1);
     db.prepare(`WITH RECURSIVE burst(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM burst WHERE n < 41218)
-      INSERT INTO tasks (type, scheduled_for, enqueued_at, started_at, finished_at, status, attempts)
-      SELECT 'vec_backfill', ?, ?, ?, ?, 'failed', 3 FROM burst`).run(start, start, start, start + 17_000);
-    const insert = db.prepare(`INSERT INTO tasks (type, scheduled_for, enqueued_at, started_at, finished_at, status, attempts)
-      VALUES (?, ?, ?, ?, ?, ?, 3)`);
+      INSERT INTO tasks (type, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, outcome)
+      SELECT 'vec_backfill', ?, ?, ?, ?, 'failed', 3, 'failure' FROM burst`).run(start, start, start, start + 17_000);
+    const insert = db.prepare(`INSERT INTO tasks (type, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, outcome)
+      VALUES (?, ?, ?, ?, ?, ?, 3, ?)`);
     for (const type of ['embed_fixture', 'daily_maintenance', 'revalidation_audit', 'cross_project_patterns']) {
-      insert.run(type, start, start, start, start + 250, 'failed');
+      insert.run(type, start, start, start, start + 250, 'failed', 'failure');
     }
-    insert.run('summarize_pending', start, start, start, start + 2_000, 'success');
-    for (const status of ['skipped', 'superseded']) {
-      insert.run('summarize_pending', start, start, start, start + 250, status);
+    insert.run('summarize_pending', start, start, start, start + 2_000, 'success', 'success');
+    for (const [status, outcome] of [['skipped', 'skip'], ['superseded', null]]) {
+      insert.run('summarize_pending', start, start, start, start + 250, status, outcome);
     }
     writeMetricsDailyRollup(db);
     const row = db.prepare('SELECT * FROM metrics_daily_rollup').get();
@@ -653,8 +653,8 @@ test('a historical reclaimed task contributes no wall time to the LLM rollup (#5
     const now = new Date();
     const yesterday = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1) + 1_000;
     const age = 7359 * 3_600_000;
-    db.prepare(`INSERT INTO tasks (type, scheduled_for, enqueued_at, started_at, finished_at, status, duration_ms, error_excerpt)
-      VALUES ('summarize_pending', ?, ?, ?, ?, 'failed', ?, 'daemon exited while this task was running')`)
+    db.prepare(`INSERT INTO tasks (type, scheduled_for, enqueued_at, started_at, finished_at, status, duration_ms, error_excerpt, outcome)
+      VALUES ('summarize_pending', ?, ?, ?, ?, 'failed', ?, 'daemon exited while this task was running', 'reclaimed')`)
       .run(yesterday - age, yesterday - age, yesterday - age, yesterday, age);
     writeMetricsDailyRollup(db);
     assert.equal(db.prepare('SELECT llm_total_duration_ms FROM metrics_daily_rollup').get().llm_total_duration_ms, 0,
@@ -664,7 +664,7 @@ test('a historical reclaimed task contributes no wall time to the LLM rollup (#5
   }
 });
 
-test('daily LLM rollup uses the shared task classification for failures, calls, duration and dead letters', () => {
+test('daily LLM rollup reads the stored outcome for failures, calls, duration and dead letters', () => {
   const db = openDb();
   try {
     resetDiagnoseTables(db);
@@ -672,31 +672,31 @@ test('daily LLM rollup uses the shared task classification for failures, calls, 
     const dayEnd = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
     const dayStart = dayEnd - 86400000;
     const insert = db.prepare(
-      `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, duration_ms, error_excerpt, reclaimed_ms)
+      `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, duration_ms, error_excerpt, outcome)
        VALUES (?, '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     let offset = 1000;
-    const add = ({ type = 'summarize_pending', status, attempts = 1, error = null, reclaimedMs = null, duration = 500 }) => {
+    const add = ({ type = 'summarize_pending', status, attempts = 1, error = null, outcome, duration = 500 }) => {
       const start = dayStart + offset;
       offset += 10000;
-      insert.run(type, start, start, start, start + duration, status, attempts, duration, error, reclaimedMs);
+      insert.run(type, start, start, start, start + duration, status, attempts, duration, error, outcome);
     };
     const legacy = (reason) => `skipped: ${reason} (this tasks.status CHECK cannot store 'skipped')`;
 
-    add({ status: 'success', duration: 2000 });
-    add({ status: 'failed', attempts: 3, error: 'provider exit 2', duration: 3000 });
-    add({ status: 'failed', attempts: 3, error: 'daemon exited while this task was running', duration: 4000 });
-    add({ status: 'failed', attempts: 3, error: 'interrupted later', reclaimedMs: 0, duration: 1000 });
-    add({ status: 'skipped', error: 'skipped: chunk_retry: exit 9' });
-    add({ status: 'failed', attempts: 3, error: legacy('chunk_retry: legacy exit 9') });
-    add({ status: 'skipped', attempts: 3, error: 'skipped: chunk_failed: exhausted' });
-    add({ status: 'failed', attempts: 3, error: legacy('chunk_failed: legacy gap') });
-    add({ status: 'skipped', attempts: 3, error: 'skipped: deferred:short_chunk' });
-    add({ status: 'failed', attempts: 3, error: legacy('deferred:short_chunk') });
-    add({ status: 'skipped', attempts: 3, error: 'skipped: no-transcript' });
-    add({ status: 'failed', attempts: 3, error: legacy('no-transcript') });
-    add({ status: 'failed', attempts: 3, error: legacy('near-match').replace('CHECK', 'check') });
-    add({ type: 'vec_backfill', status: 'failed', attempts: 3, error: 'unrelated task type', duration: 900 });
+    add({ status: 'success', outcome: 'success', duration: 2000 });
+    add({ status: 'failed', attempts: 3, error: 'provider exit 2', outcome: 'failure', duration: 3000 });
+    add({ status: 'failed', attempts: 3, error: 'daemon exited while this task was running', outcome: 'reclaimed', duration: 4000 });
+    add({ status: 'failed', attempts: 3, error: 'interrupted later', outcome: 'reclaimed', duration: 1000 });
+    add({ status: 'skipped', error: 'skipped: chunk_retry: exit 9', outcome: 'chunk_retry' });
+    add({ status: 'failed', attempts: 3, error: legacy('chunk_retry: legacy exit 9'), outcome: 'chunk_retry' });
+    add({ status: 'skipped', attempts: 3, error: 'skipped: chunk_failed: exhausted', outcome: 'observation_gap' });
+    add({ status: 'failed', attempts: 3, error: legacy('chunk_failed: legacy gap'), outcome: 'observation_gap' });
+    add({ status: 'skipped', attempts: 3, error: 'skipped: deferred:short_chunk', outcome: 'deferred' });
+    add({ status: 'failed', attempts: 3, error: legacy('deferred:short_chunk'), outcome: 'deferred' });
+    add({ status: 'skipped', attempts: 3, error: 'skipped: no-transcript', outcome: 'skip' });
+    add({ status: 'failed', attempts: 3, error: legacy('no-transcript'), outcome: 'skip' });
+    add({ status: 'failed', attempts: 3, error: legacy('a real error worded like a skip'), outcome: 'failure' });
+    add({ type: 'vec_backfill', status: 'failed', attempts: 3, error: 'unrelated task type', outcome: 'failure', duration: 900 });
 
     writeMetricsDailyRollup(db);
     const row = db.prepare(
@@ -729,13 +729,13 @@ test('daily rollup leaves prior day aggregates and source task rows untouched', 
        VALUES (?, 77, 66, 55, ?)`
     ).run(priorDay, dayStart - 1000);
     const insert = db.prepare(
-      `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, duration_ms, error_excerpt, reclaimed_ms)
+      `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, duration_ms, error_excerpt, outcome)
        VALUES ('summarize_pending', '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
-    insert.run(dayStart + 1000, dayStart + 1000, dayStart + 1000, dayStart + 2000, 'success', 1, 1000, null, null);
-    insert.run(dayStart + 3000, dayStart + 3000, dayStart + 3000, dayStart + 5000, 'failed', 3, 2000, 'provider exit 2', null);
-    insert.run(dayStart + 6000, dayStart + 6000, dayStart + 6000, dayStart + 9000, 'failed', 3, 3000, 'daemon exited while this task was running', null);
-    const taskSql = `SELECT id, type, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, duration_ms, error_excerpt, reclaimed_ms
+    insert.run(dayStart + 1000, dayStart + 1000, dayStart + 1000, dayStart + 2000, 'success', 1, 1000, null, 'success');
+    insert.run(dayStart + 3000, dayStart + 3000, dayStart + 3000, dayStart + 5000, 'failed', 3, 2000, 'provider exit 2', 'failure');
+    insert.run(dayStart + 6000, dayStart + 6000, dayStart + 6000, dayStart + 9000, 'failed', 3, 3000, 'daemon exited while this task was running', 'reclaimed');
+    const taskSql = `SELECT id, type, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, duration_ms, error_excerpt, reclaimed_ms, outcome
                      FROM tasks ORDER BY id`;
     const tasksBefore = db.prepare(taskSql).all();
     const priorBefore = db.prepare(`SELECT * FROM metrics_daily_rollup WHERE day_key = ?`).get(priorDay);

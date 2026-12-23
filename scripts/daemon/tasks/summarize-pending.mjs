@@ -18,6 +18,7 @@ import { isDatabaseBusy } from '../../lib/db.mjs';
 import { refineContentToLimit } from '../../lib/content-refiner.mjs';
 import { classifyOp, convergeMode, readShownSet, restateInShadow, writeShadowAudit } from '../../lib/converge.mjs';
 import { currentEmbeddingSig } from '../../lib/embedding/signature.mjs';
+import { TASK_OUTCOME } from '../../lib/task-outcome.mjs';
 import { ensureSummarizeQueued } from './summarize-queue.mjs';
 
 // Transcript cursor spec (2026-12-18, rev1 as amended by Rev2-Rev5): the sizes every decision below is made in.
@@ -581,12 +582,12 @@ export async function runSummarizePending(db, task, {
     const lastHookAt = Number(ctx.updated_at) || 0;
     if (cleanedResult.cleaned.length < minimum && !chunk.full && nowMs - lastHookAt < QUIET_FLUSH_MS) {
       // R2.4/R3.2: a short turn waits for more text; once the session has been quiet for 10 minutes it is extracted as it
-      // is, so a one-line preference is never lost. Settled 'deferred:...', which the health read does not count.
+      // is, so a one-line preference is never lost. Settled 'deferred', which the health read does not count.
       ensureSummarizeQueued(db, sessionId, { scheduledFor: lastHookAt + QUIET_FLUSH_MS, now: nowMs });
       writeAudit(db, 'summarize_pending_deferred', null, {
         task_id: task.id, session_id: sessionId, reason: 'short_chunk', ...range, chars: cleanedResult.cleaned.length
       });
-      return { skipped: 'deferred:short_chunk' };
+      return { skipped: 'deferred:short_chunk', outcome: TASK_OUTCOME.DEFERRED };
     }
 
     // I5/R2.6: the chunk's time is its content's (its last entry's timestamp); the last hook's time is the fallback.
@@ -663,7 +664,7 @@ export async function runSummarizePending(db, task, {
         ).run(to, fp, attempt.tail ? attempt.tail.slice(-CONTEXT_TAIL_MAX) : null, sessionId);
       });
       if (attempt.end !== null && to < attempt.end) ensureSummarizeQueued(db, sessionId, { now: nowMs });
-      return { skipped: `chunk_failed: ${message}` };
+      return { skipped: `chunk_failed: ${message}`, outcome: TASK_OUTCOME.OBSERVATION_GAP };
     }
     db.prepare('UPDATE session_context SET observed_failures = ? WHERE session_id = ?').run(failures, sessionId);
     ensureSummarizeQueued(db, sessionId, {
@@ -672,7 +673,7 @@ export async function runSummarizePending(db, task, {
       mark: `chunk_retry:${failures}: ${message}`,
       now: nowMs
     });
-    return { skipped: `chunk_retry: ${message}` };
+    return { skipped: `chunk_retry: ${message}`, outcome: TASK_OUTCOME.CHUNK_RETRY };
   }
 
   async function applyItems({ llmOutput, usedCandidates, converge, shownSet, snapshotAt }) {

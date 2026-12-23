@@ -1547,15 +1547,16 @@ try {
         lastSuccess = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
       }
       process.stdout.write(
-        `ccmem: memory extraction last_success=${lastSuccess} skipped_24h=${extraction.skipped_24h} failed_24h=${extraction.failed_24h} timeouts_24h=${extraction.timeouts_24h ?? 'unavailable'} last_error=${extraction.last_error ?? 'none'}\n`
+        `ccmem: memory extraction last_success=${lastSuccess} skipped_24h=${extraction.skipped_24h ?? 'unavailable'} failed_24h=${extraction.failed_24h ?? 'unavailable'} timeouts_24h=${extraction.timeouts_24h ?? 'unavailable'} last_error=${extraction.last_error ?? (extraction.failed_24h === null ? 'unavailable' : 'none')}\n`
       );
       const recoveryCounts = [
         ['reclaimed_24h', extraction.reclaimed_24h],
         ['chunk_retry_24h', extraction.chunk_retry_24h],
-        ['observation_gap_24h', extraction.observation_gap_24h]
+        ['observation_gap_24h', extraction.observation_gap_24h],
+        ['backend_retry_24h', extraction.backend_retry_24h]
       ].filter(([, count]) => count > 0);
       if (recoveryCounts.length) {
-        process.stdout.write(`ccmem: memory extraction recovery ${recoveryCounts.map(([name, count]) => `${name}=${count}`).join(' ')}\n`);
+        process.stdout.write(`ccmem: memory extraction recovery ${recoveryCounts.map(([name, count]) => `${name}=${count}`).join(' ')}${extraction.backend_retry_24h > 0 ? ` last_backend_error=${extraction.last_backend_error}` : ''}\n`);
       }
       {
         const at = extraction.newest_memory_at;
@@ -1755,6 +1756,8 @@ try {
             process.stdout.write(`failed_24h ${issue.type} count=${issue.failed} last=${new Date(issue.last_at).toISOString()} error=${String(issue.last_error ?? 'unknown').replace(/\s+/g, ' ').slice(0, 160)}\n`);
           } else if (issue.kind === 'reclaimed_24h') {
             process.stdout.write(`reclaimed_24h ${issue.type} count=${issue.reclaimed} last=${new Date(issue.last_at).toISOString()}\n`);
+          } else if (issue.kind === 'backend_retry_24h') {
+            process.stdout.write(`backend_retry_24h ${issue.type} count=${issue.backend_retry} last=${new Date(issue.last_at).toISOString()} error=${String(issue.last_error ?? 'unknown').replace(/\s+/g, ' ').slice(0, 160)}\n`);
           } else if (issue.kind === 'overdue') {
             process.stdout.write(`overdue ${issue.type} queued=${issue.queued} oldest_ms=${issue.oldest_age_ms}\n`);
           }
@@ -2193,9 +2196,9 @@ try {
       } else {
         process.stdout.write('ccmem: daemon unavailable\n');
       }
-      // Tester #496 criterion 7: extraction lost to timeouts is memory lost; say so when it happened.
+      // Tester #496 criterion 7: extraction that keeps timing out is memory that arrives late or never; say so.
       if (result.extraction_timeouts_24h > 0) {
-        process.stdout.write(`ccmem: ${result.extraction_timeouts_24h} summarize_pending tasks did not finish because of timeouts in the last 24 h\n`);
+        process.stdout.write(`ccmem: ${result.extraction_timeouts_24h} memory extraction calls timed out in the last 24 h\n`);
       }
       // #496 residual + #635: every audited failure of the last 24 h, one line per action (a refusal apart from faults).
       const failureGroups = new Map();

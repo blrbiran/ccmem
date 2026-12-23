@@ -22,7 +22,7 @@ function enqueue(db, type = 'summarize_pending') {
 }
 
 function row(db, id) {
-  return db.prepare('SELECT status, finished_at, error_excerpt FROM tasks WHERE id=?').get(id);
+  return db.prepare('SELECT status, finished_at, error_excerpt, outcome FROM tasks WHERE id=?').get(id);
 }
 
 // #444: the success path wrote 'completed', a word the v0.1 spec's `tasks` CHECK never
@@ -95,47 +95,48 @@ test('a queued retired contradiction_audit row settles skipped and is not an LLM
   await runTask(db, task, dispatchTask);
   assert.equal(row(db, id).status, 'skipped');
   db.prepare('UPDATE tasks SET started_at = ?, finished_at = ? WHERE id = ?').run(yesterday, yesterday + 1, id);
-  // A summarize skip a legacy status CHECK stored as marked 'failed' is not a call or a failure either.
-  db.prepare(`INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt)
-    VALUES ('summarize_pending', '{}', ?, ?, ?, ?, 'failed', ?)`)
+  // A summarize skip a legacy status CHECK stored as 'failed' is not a call or a failure either.
+  db.prepare(`INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt, outcome)
+    VALUES ('summarize_pending', '{}', ?, ?, ?, ?, 'failed', ?, 'skip')`)
     .run(yesterday, yesterday, yesterday, yesterday + 1, "skipped: no-transcript (this tasks.status CHECK cannot store 'skipped')");
   writeMetricsDailyRollup(db);
   const rollup = db.prepare('SELECT llm_calls, llm_failures FROM metrics_daily_rollup ORDER BY day_key DESC LIMIT 1').get();
   assert.deepEqual({ ...rollup }, { llm_calls: 0, llm_failures: 0 });
 });
 
-// On a store whose tasks.status CHECK predates 'skipped', every type keeps the compatible 'failed' with the reserved
-// marker, and neither `admin cron` failures nor the metrics rollup read it as a failure.
-test('a skip on a legacy status CHECK is a marked failed row that failure reads exclude, for any type (#750)', async () => {
+// On a store whose tasks.status CHECK predates 'skipped', every type keeps the compatible 'failed' with a suffix that says
+// so; the stored outcome is what keeps it out of the failure reads.
+test('a skip on a legacy status CHECK is a failed row whose outcome is the skip, for any type (#750)', async () => {
   const { DatabaseSync } = await import('node:sqlite');
-  const { isLegacySkip, LEGACY_SKIP_SQL } = await import('../../scripts/lib/task-runs.mjs');
+  const { LEGACY_SKIP_SUFFIX } = await import('../../scripts/lib/task-runs.mjs');
   const legacy = new DatabaseSync(':memory:');
   legacy.exec(`CREATE TABLE tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, payload TEXT, scheduled_for INTEGER NOT NULL,
     enqueued_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER, status TEXT NOT NULL DEFAULT 'queued',
-    attempts INTEGER NOT NULL DEFAULT 0, error_excerpt TEXT, duration_ms INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0, error_excerpt TEXT, duration_ms INTEGER NOT NULL DEFAULT 0, outcome TEXT,
     CHECK (status IN ('queued', 'running', 'success', 'failed', 'superseded')))`);
   const id = Number(legacy.prepare(`INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status)
     VALUES ('embed_latency_probe', '{}', 0, 0, 'queued') RETURNING id`).get().id);
   await runTask(legacy, legacy.prepare('SELECT * FROM tasks WHERE id = ?').get(id), async () => ({ skipped: 'no_api_key' }));
-  const settled = legacy.prepare('SELECT status, error_excerpt FROM tasks WHERE id = ?').get(id);
+  const settled = legacy.prepare('SELECT status, error_excerpt, outcome FROM tasks WHERE id = ?').get(id);
   assert.equal(settled.status, 'failed');
-  assert.equal(isLegacySkip(settled.error_excerpt), true);
-  assert.equal(legacy.prepare(`SELECT count(*) AS n FROM tasks WHERE ${LEGACY_SKIP_SQL}`).get().n, 1);
+  assert.equal(settled.error_excerpt, `skipped: no_api_key${LEGACY_SKIP_SUFFIX}`);
+  // mutation: leave the outcome out of the fallback write -> null, red
+  assert.equal(settled.outcome, 'skip');
   legacy.close();
 });
 
-test('`admin cron list --issues` does not report a legacy-marked skip as a recent failure (#750)', async () => {
+test('`admin cron list --issues` does not report a skip stored as failed as a recent failure (#750)', async () => {
   const db = openDb();
   db.prepare('DELETE FROM tasks').run();
   const now = Date.now();
-  db.prepare(`INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt)
-    VALUES ('monthly_meta_synthesis', '{}', ?, ?, ?, ?, 'failed', ?)`)
+  db.prepare(`INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt, outcome)
+    VALUES ('monthly_meta_synthesis', '{}', ?, ?, ?, ?, 'failed', ?, 'skip')`)
     .run(now, now, now, now, "skipped: below_threshold (this tasks.status CHECK cannot store 'skipped')");
   const result = await cmdAdminCron(db, { verb: 'list', issues: true });
   assert.deepEqual(result.issues.filter((issue) => issue.kind === 'failed_24h'), []);
-  db.prepare(`INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt)
-    VALUES ('monthly_meta_synthesis', '{}', ?, ?, ?, ?, 'failed', 'boom')`).run(now, now, now, now + 1);
+  db.prepare(`INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt, outcome)
+    VALUES ('monthly_meta_synthesis', '{}', ?, ?, ?, ?, 'failed', 'boom', 'failure')`).run(now, now, now, now + 1);
   const failing = await cmdAdminCron(db, { verb: 'list', issues: true });
   assert.deepEqual(failing.issues.filter((issue) => issue.kind === 'failed_24h').map(({ failed, last_error }) => ({ failed, last_error })),
     [{ failed: 1, last_error: 'boom' }]);

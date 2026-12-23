@@ -64,6 +64,7 @@ const LEGACY_TASKS_STATUS_CHECK = `CREATE TABLE tasks (
   error_excerpt   TEXT,
   duration_ms     INTEGER NOT NULL DEFAULT 0,
   reclaimed_ms    INTEGER,
+  outcome         TEXT,
   CHECK (status IN ('queued', 'running', 'success', 'failed', 'superseded'))
 )`;
 
@@ -286,20 +287,20 @@ test('#635/#661 exact catalogue equality keeps near misses unknown', () => {
   }
 });
 
-test('#661 a current tasks table the timeout query cannot read reports null, not zero', () => {
-  // Only error_excerpt is absent: the timeout count would throw a generic SQL error, which must not read as zero.
+test('#661 the timeout count does not depend on the shape of the tasks table', () => {
+  // The count comes from the cost log (spec 2026-12-23 R17), so a drifted or missing table neither breaks it nor diagnose.
   const withoutErrorExcerpt = shippedDefinition('tasks').replace(/,\n  error_excerpt TEXT/, '');
   setSchema({ tasks: withoutErrorExcerpt });
   const { status, report } = diagnose();
   assert.equal(status, 1);
   assert.equal(report.tasks_schema.status, 'mismatch');
-  assert.equal(report.extraction_timeouts_24h, null, 'unknown is null, never a silent zero');
+  assert.equal(report.extraction_timeouts_24h, 0);
 
   setSchema({ tasks: null });
   const missing = diagnose();
   assert.equal(missing.status, 1);
   assert.equal(missing.report.tasks_schema.status, 'mismatch');
-  assert.equal(missing.report.extraction_timeouts_24h, null);
+  assert.equal(missing.report.extraction_timeouts_24h, 0);
 
   setSchema();
 });

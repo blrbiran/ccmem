@@ -49,16 +49,18 @@ test('startup reclaims running tasks whose owner died', () => {
 
     assert.equal(reclaimed, 2, 'both ownerless rows are reclaimed, whatever their type');
 
-    const read = (id) => db.prepare(`SELECT status, error_excerpt, duration_ms, finished_at FROM tasks WHERE id = ?`).get(id);
+    const read = (id) => db.prepare(`SELECT status, error_excerpt, duration_ms, finished_at, outcome FROM tasks WHERE id = ?`).get(id);
     assert.equal(read(orphan).status, 'failed', 'a task whose process died did fail — say so');
     assert.match(read(orphan).error_excerpt ?? '', /daemon/i, 'the reason must be legible, not blank');
     const reclaimedRow = read(otherOrphan);
     assert.equal(reclaimedRow.status, 'failed');
+    assert.equal(reclaimedRow.outcome, 'reclaimed', 'an interruption is not a failure of the work (spec 2026-12-23)');
     assert.equal(reclaimedRow.duration_ms, 0, 'orphan age must not be stored as execution time');
     assert.equal(db.prepare('SELECT reclaimed_ms FROM tasks WHERE id = ?').get(otherOrphan).reclaimed_ms,
       reclaimedRow.finished_at - monthsAgo);
 
     assert.equal(read(queued).status, 'queued', 'queued work is untouched — it never had an owner');
+    assert.equal(read(queued).outcome, null);
     assert.equal(read(done).status, 'completed', 'terminal rows are untouched');
   } finally {
     db.close();

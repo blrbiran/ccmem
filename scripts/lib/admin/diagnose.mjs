@@ -22,7 +22,7 @@ import { collectInjectionRows, countNeverInjected } from '../recent-injections.m
 import { getMode } from '../mode.mjs';
 import { maybeRunTier15 } from '../tier15.mjs';
 import { deriveTrust } from '../trust.mjs';
-import { describeInstalledPlistHealth } from './daemon.mjs';
+import { countExtractionTimeouts, describeInstalledPlistHealth } from './daemon.mjs';
 import { summarizeCandidates, summarizeLexical, summarizeShadowOr } from './retrievalReadouts.mjs';
 
 const SESSION_LIMIT = 10;
@@ -1470,10 +1470,9 @@ export async function cmdAdminDiagnose(
     // #577 criterion 1: injections per agent in the last 24 h (recent_injections.agent; NULL = rows from before
     // attribution, or an agent recorded as unknown), so "is ccmem reaching omp/pi/codex" is a count, not a guess.
     injections_by_agent_24h: injectionsByAgent(db, Date.now()),
-    // Drift can leave the timeout query without its table or columns. In that case the count is unknown.
-    extraction_timeouts_24h: schemaDiagnostics?.tasks_schema.status === 'mismatch'
-      ? null
-      : countExtractionTimeoutTasks(db, Date.now()),
+    // Tester #496 criterion 7: extraction calls killed by their timeout, retries included, from the cost log like the
+    // daemon's own timeouts_24h; null when that log cannot be read.
+    extraction_timeouts_24h: countExtractionTimeouts(Date.now() - 24 * 60 * 60 * 1000, Date.now()),
     // #635: every daemon step that catches its own error records an audit row named `*_error` or `*_failed`; one rule
     // counts them all, so a new failure kind is visible without a counter of its own.
     failures_24h: auditFailures24h(db, Date.now()),
@@ -1527,11 +1526,6 @@ export async function cmdAdminDiagnose(
 }
 
 /**
- * Tester #496 criterion 7: summarize_pending tasks that ended failed on a timeout (`<backend> timeout after <n>ms`,
- * claude-p.mjs) in the last 24 h. A task that timed out and then succeeded on retry finished, so it is not counted.
- * Bounded to the newest 200k task rows like describeExtractionHealth: `tasks` has no index serving this.
- */
-/**
  * #496 residual + #635: audit rows whose action ends in `_error` or `_failed` in the last 24 h, by action, kind and
  * error class. `kind` is 'refused' for a save-gate refusal (summarize_pending_insert_error, exit code 64), otherwise
  * 'error'; the class is the details' error_class, else its sqlite_code. audit_log has no index on ts: a scan, run only
@@ -1552,15 +1546,6 @@ function auditFailures24h(db, now) {
   } catch {
     return [];
   }
-}
-
-function countExtractionTimeoutTasks(db, now) {
-  const floor = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS n FROM tasks').get().n) - 200000;
-  return Number(db.prepare(
-    `SELECT COUNT(*) AS n FROM tasks
-     WHERE id > ? AND type = 'summarize_pending' AND status = 'failed' AND finished_at >= ?
-       AND error_excerpt LIKE '% timeout after %ms%'`
-  ).get(floor, now - 24 * 60 * 60 * 1000).n);
 }
 
 function quantile(sorted, p) {

@@ -2,7 +2,7 @@ import { cmdAdminDiagnose, cmdDiagnoseCost, cmdDiagnoseFeedback } from '../../ad
 import { candidateLine, lexicalLine, shadowOrLine } from '../../admin/retrievalReadouts.mjs';
 import { CliError } from '../../cli-intent.mjs';
 import { getDbPath } from '../../db.mjs';
-import { formatAgeDays, formatLocalTimestamp } from '../text.mjs';
+import { formatLocalTimestamp } from '../text.mjs';
 
 /** The views in the order they win when several flags are given. */
 const VIEWS = [

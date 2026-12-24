@@ -66,9 +66,16 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > **Orca 联动**：只走 CLI。Orca 用到的调用是 `list/show --json`、`export --json --current-for-run [--query-stdin]`、`orca-outcome upsert`、`orca-correction upsert|withdraw`，并用 `--help` 里有没有 `orca-outcome` 判断能不能回写。#697 显式合成回放、Hook 默认排序、真实质量基线、correction 写回未动。
 >
-> **#761 周综合仍待真验**（2026-12-21，会话 `cccf6387`）：`fix(synthesis): keep weekly verdict writes within a cluster (#761)`。周综合不是已退役的周矛盾审计。严格旧库只让 `consolidated` 存 `parent_ids`；`rule`／降级输出在审计保留来源并据此判断 `origin_agent`。模型、改写和 embedding 在事务外；单簇去重、写入、成功审计和受影响的注入缓存同事务提交，失败的簇不留下半写，周汇总记部分失败且不结清失败租约。原 schema、生产库和已提交历史不改；精确同租约重放仍缺有界簇清单／回执。低并发触发入口 126/126、串行全门 2,022/2,022、合后周综合夹具 11/11；前两次并发门的 hook／failover 时序失败不计通过。未运行真实周任务、未主动重启 daemon；先读回下一次真实周任务。#686 仍待测试者安装读回和 Codex `/hooks`；#742/#743 等 12-26、#698 等 12-31（见 §1.最新），#743 判据 9 已由 #754 交付。
+> **#761 周综合仍待真验**（2026-12-21，会话 `cccf6387`）：`fix(synthesis): keep weekly verdict writes within a cluster (#761)`。周综合不是已退役的周矛盾审计。严格旧库只让 `consolidated` 存 `parent_ids`；`rule`／降级输出在审计保留来源并据此判断 `origin_agent`。模型、改写和 embedding 在事务外；单簇去重、写入、成功审计和受影响的注入缓存同事务提交，失败的簇不留下半写，周汇总记部分失败且不结清失败租约。原 schema、生产库和已提交历史不改；精确同租约重放仍缺有界簇清单／回执。低并发触发入口 126/126、串行全门 2,022/2,022、合后周综合夹具 11/11；前两次并发门的 hook／failover 时序失败不计通过。未运行真实周任务。**验收方式更正（2026-12-24，会话 `3cfef477`）**：本机的 `memories` 表没有那条严格 CHECK，修复前后周综合都成功，所以读本机的周任务证明不了什么；要在测试者的机器，或带严格旧 schema 的库副本上读回。#686 仍待测试者安装读回和 Codex `/hooks`；#742/#743 等 12-26、#698 等 12-31（见 §1 的「2026-12-24 第二轮」），#743 判据 9 已由 #754 交付。
 
-### 1.最新 2026-12-24 第二轮（Orca 会话 `0bf4bcd6`）—— 只有人的话触发召回；`list` 是一次查询；同一会话里后说的替换先说的；攒批没过付费对照，没上线
+### 1.最新 2026-12-24 第三轮（Orca 会话 `3cfef477`）—— 质量闸只按路径占比判断
+
+- 主题行 `fix(quality-gate): judge paths by their share of the text…`：删掉 `path_list`。它把「三个斜杠、没有八个英文动词之一」的文本一律拒掉，`11/15/14 s`、`origin/main` 都算路径；累计拒了 994 条（其中含中文的 177 条），现有活跃记忆里有 26 条按它也会被拒。纯路径罗列仍由 `too_specific`（路径占一半以上）拒。旧规格与 dogfood 记录里的 `path_list` 是历史描述。`config.json` 里若还写着这个键，不起作用；`ccmem admin diagnose --config` 会把它列为未知键。
+- 整套 2,303 个用例，2,301 过／0 败／2 跳；合入后 daemon 已自己换代。被拒过的旧内容不追回。
+- 查过、不做：#796 的补充去重（写入时已有不依赖 embedding 的文字查重，全库只多出 4 条重复）；#798 的「是否用过」不进排序分（年龄已进分）。
+- 只是观察：活跃记忆约 22,377 条，77% 在 30 天内没被用到；要不要收，等 12-31 的数据一起看。
+
+### 1.上一轮 2026-12-24 第二轮（Orca 会话 `0bf4bcd6`）—— 只有人的话触发召回；`list` 是一次查询；同一会话里后说的替换先说的；攒批没过付费对照，没上线
 
 - **召回**（主题行 `fix(recall): only a person's words recall…`）：任务通知、其它会话或插件转来的消息、斜杠命令包装不再触发召回，也不占账本的一行；`metrics.jsonl` 记 `recall_skipped: not_a_person`（真实流量里已见到）。规则只有一处：`scripts/lib/transcripts/conversation.mjs` 的 `personWords`，抽取与召回共用。
 - **`ccmem list`**：文本与 `--json` 是同一次查询的两种写法，末行 `ccmem: 1-20 of N`；`list`／`show` 不再顺手写库。
@@ -576,7 +583,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-24，Orca 会话 `0bf4bcd6`：对外接口与 schema 没动，Orca 零产品改动。`list --json` 的 `score` 是 `fused/semantic/lexical`，Orca 只读 `fused`。其余看 Orca handoff §3.最新／§八首条。
+- 2026-12-24，Orca 会话 `3cfef477`：对外接口与 schema 没动，Orca 侧不用配合。`list --json` 的 `score` 是 `fused/semantic/lexical`，Orca 只读 `fused`。其余看 Orca handoff §3.最新／§八首条。
 
 ---
 

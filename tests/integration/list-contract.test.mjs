@@ -102,6 +102,30 @@ test('diagnostic lists retain their cross-project queries', () => {
   assert.deepEqual(textIds('--never-injected'), [1, 2, 3]);
 });
 
+// Tester #803: a diagnostic list ignored every one of these and answered with the full list, exit 0.
+test('a flag the chosen list cannot use is refused, not ignored', () => {
+  for (const [args, message] of [
+    [['scope', '--quarantined'], /--quarantined does not accept a query/],
+    [['scope', '--never-injected'], /--never-injected does not accept a query/],
+    [['--quarantined', '--never-injected'], /--quarantined does not accept --never-injected/],
+    [['--quarantined', '--days', '7'], /--quarantined does not accept --days/],
+    [['--quarantined', '--score'], /--quarantined does not accept --score/],
+    [['--never-injected', '--score'], /--never-injected does not accept --score/],
+    [['--never-injected', '--scope', 'all'], /--never-injected does not accept --scope/],
+    [['--quarantined', '--offset', '1'], /--quarantined does not accept --offset/],
+    [['--quarantined', '--json'], /--quarantined does not accept --json/],
+    [['--days', '7'], /--days needs --never-injected/],
+    [['--score'], /--score needs a query/]
+  ]) {
+    const out = spawnSync(process.execPath, ['--no-warnings', CLI, 'list', ...args], { cwd: dataRoot, env, encoding: 'utf8', timeout: 20000 });
+    assert.equal(out.status, 64, `${args.join(' ')}: ${out.stdout}${out.stderr}`);
+    const json = args.includes('--json');
+    assert.match(json ? JSON.parse(out.stdout).error : out.stderr, message, args.join(' '));
+    if (!json) assert.equal(out.stdout, '', args.join(' '));
+  }
+  assert.deepEqual(textIds('--never-injected', '--days', '7'), [1, 2, 3]);
+});
+
 test('legacy export without scope returns all rows, and Orca fallback scopes remain disjoint', () => {
   const projectKey = jsonList().project_key;
   const all = JSON.parse(cli('export')).memories;

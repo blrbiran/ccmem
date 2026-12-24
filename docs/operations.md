@@ -48,8 +48,9 @@ ccmem show 12
 ```
 
 `list` and `list --json` share the same default visibility and explicit `--scope project|global|all`. `--quarantined`
-and `--never-injected` remain cross-project diagnostics; they reject explicit `--scope` or `--offset`. Invalid
-numbers, missing option values, unknown options and incompatible query scopes exit 64 before the store is opened.
+and `--never-injected` are cross-project diagnostics; they take `--limit`
+(and `--days` for `--never-injected`) and refuse everything else, a query included. `--score` needs a query. Invalid
+numbers, missing option values, unknown options and refused combinations exit 64 before the store is opened.
 
 ### Change mode
 

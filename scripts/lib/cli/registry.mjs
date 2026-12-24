@@ -113,12 +113,19 @@ export const COMMANDS = [
       ...days('for --never-injected; default 30'),
       score: { type: 'boolean', help: 'print the retrieval scores of a query' }
     },
-    check({ query, scope: wanted, offset, json, quarantined, 'never-injected': neverInjected }) {
-      if (quarantined || neverInjected) {
-        if (wanted !== undefined) throw new CliUsageError('--quarantined and --never-injected do not accept --scope');
-        if (offset !== undefined) throw new CliUsageError('--quarantined and --never-injected do not accept --offset');
-        if (json) throw new CliUsageError('--json cannot be combined with --quarantined or --never-injected');
-      } else if (query && (wanted ?? 'project') !== 'project') {
+    // A flag the chosen list cannot use is refused: ignoring it answers a different question.
+    check({ query, ...flags }) {
+      const diagnostic = ['quarantined', 'never-injected'].find((flag) => flags[flag]);
+      if (diagnostic) {
+        if (query) throw new CliUsageError(`--${diagnostic} does not accept a query`);
+        const takes = diagnostic === 'quarantined' ? ['limit'] : ['limit', 'days'];
+        const extra = Object.keys(flags).find((flag) => flag !== diagnostic && !takes.includes(flag) && flags[flag] !== undefined && flags[flag] !== false);
+        if (extra) throw new CliUsageError(`--${diagnostic} does not accept --${extra}`);
+      } else if (flags.days !== undefined) {
+        throw new CliUsageError('--days needs --never-injected');
+      } else if (flags.score && !query) {
+        throw new CliUsageError('--score needs a query');
+      } else if (query && (flags.scope ?? 'project') !== 'project') {
         throw new CliUsageError('a list query supports only --scope project');
       }
     },

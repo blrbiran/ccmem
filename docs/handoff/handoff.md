@@ -279,7 +279,7 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 - **部署**：main 合了两次（`npm test` 1584/1584、1595/1595，exit 0）。daemon 按 #581 自重启后，先用 `.backup` 备份库（`~/.claude/ccmem/global.db.bak.1796785509473`，262 MB，删不删归人），再 `ccmem admin daemon restart` 重生成 plist：daemon PRI 31，plist `in_sync`，`hook.sock` 0600。
 - **线上结果**（acceptor 部署后 4 h、154 次 hook；`node docs/research/2026-12-09-hook-refusal-readout.mjs <metrics.jsonl 副本> 1796785520000`）：窗口拒绝 0（之前 26/60＝43%），`refused:busy` 1 次，走服务 153/154；p50 stop 157 ms、session_start 185 ms、prompt 559 ms（卡在 embedding 上）。100 ms 窗口不改。
 - **用数字关掉的**（重开条件在 spec）：(c) 常驻词法索引和 (e) 稳定区缓存——词法和稳定区读取已经和 embedding 等待重叠（57 条 prompt 上 `retrieval_ahead_ms` p50 53 ms，每条都短于 embedding），哪个都缩短不了 hook。计算 worker 保持 K=1：7 天内 busy 超过 2% 或重叠超过 5% 再开。
-- **(f) BM25 CJK 排序（D9 Q2）**：在 `~/.claude/ccmem-eval/and-vs-or-2026-12-02/` 包上离线评测，付费 judge 132 次 `claude -p`，工具报的 `total_cost_usd` 是 1.239761。判定 exit 3：两臂都没过「不变差」（C-order Δrelevant −0.04，C-full −0.27）。**不合入**，分支 `feat/644-r8-lexical-bm25` 留作记录。D9 Q3 就是上面的 (d)。
+- **(f) BM25 CJK 排序（D9 Q2）**：在 `~/.claude/ccmem-eval/and-vs-or-2026-12-02/` 包上离线评测，付费 judge 132 次 `claude -p`，工具报的 `total_cost_usd` 是 1.239761。判定 exit 3：两臂都没过「不变差」（C-order Δrelevant −0.04，C-full −0.27）。**不合入**；分支 `feat/644-r8-lexical-bm25` 已删，只在 `/Users/biran/code/skills/orca/branch-backups-20261224/` 的 bundle 里。D9 Q3 就是上面的 (d)。
 - **测试**：`hook-service.test.mjs` 的 flake 查清了——测试等的是 socket 文件，它在 bind 时就出现，早于 listen；已改成等服务接受（`test(hook): wait for the service to accept, not for its socket file …`）。已知：stub 子进程现在跑在 PRI 20，daemon 的两条测试（llm-failover A10、「a killed call records the output」）对负载更敏感了。
 - **分支**：`design/644-trigram-fts` 和 main patch 等价，但 `branch -d` 拒删，要人 `git branch -D`。
 - **#656 slice 2 仍未开工**（人说另起会话）。
@@ -594,7 +594,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-25，Orca 会话 `83785f19`：本仓代码、对外接口与 schema 都没动，Orca 侧不用配合。`list --json` 的 `score` 是 `fused/semantic/lexical`，Orca 只读 `fused`。读了台账里 #742/#743 的旧备注：说「4000 字尾巴、取代逻辑没变」是错的，12-19 起就是按字节的游标、每段 16,000 字；数据仍等 12-26。其余看 Orca handoff §3.最新／§八首条。
+- 2026-12-25，Orca 会话 `1ada9bbd`（同日前一轮 `83785f19`）：本仓代码、对外接口与 schema 都没动，Orca 侧不用配合。`list --json` 的 `score` 是 `fused/semantic/lexical`，Orca 只读 `fused`。台账里 #742/#743 说「4000 字尾巴还在」是错的：12-19 起就是按字节的游标、每段 16,000 字；数据仍等 12-26。本机 12-19 以来 `summarize_pending`：共 1,275 次：成功 1,045、延后 132、跳过 80、`chunk_retry` 11、`backend_retry` 1、失败 2、`observation_gap` 2、`reclaimed` 2。`work/2026-12-24-batch-extraction` 不合入，等 12-31 后的数据。其余看 Orca handoff §3.最新／§八首条。
 
 ---
 

@@ -265,10 +265,10 @@ const orca = (action, id) => changeDecayStatus(db, { ids: [id], from: ['active']
 
 test('unarchive: a forgotten memory is live again, also when it was forgotten twice', async () => {
   const [once, twice, probation] = [seed(), seed(), seed({ decay_status: 'probation' })];
-  for (const id of [once, twice, twice, probation]) await cmdForget(db, { id });
+  for (const id of [once, twice, twice, probation, probation]) await cmdForget(db, { id });
   assert.deepEqual(states([once, twice, probation]), ['archived', 'archived', 'archived']);
   for (const id of [once, twice, probation]) assert.equal(cmdUnarchive(db, { id }).status, 'restored');
-  // mutation: read only the newest audit -> `twice` has no earlier status; mutation: always `active` -> probation is lost
+  // mutation: read only the newest audit, or always answer `active` -> probation is lost
   assert.deepEqual(states([once, twice, probation]), ['active', 'active', 'probation']);
   assert.deepEqual(audits('memory_unarchived').map((row) => [row.ids, row.details.archived_by]), [[[once], 'forget'], [[twice], 'forget'], [[probation], 'forget']]);
 });

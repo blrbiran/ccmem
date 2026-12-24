@@ -202,7 +202,7 @@ export function cmdRecallReport(db, { days, top = 10, byAgent: splitByAgent = fa
     ...(splitByAgent ? { by_agent: byAgent(db, since) } : {}),
     notes: {
       referenced: 'a lower bound: a feedback row counts as helpful only when the reply quotes the whole memory verbatim or names m<id>; most rows stay unknown. A helpful row credits every id it lists.',
-      used: "the extraction model's judgement over the transcript excerpt it saw (the last ~4,000 chars): a memory applied earlier in a long session is missed, so it is a lower bound too, but a different one from referenced.",
+      used: "the extraction model's judgement, made for each part of the transcript as it is read, over the memories delivered up to then. It is not a bound in either direction: it credits a memory the answer agrees with, whether or not the agent relied on it (in 367 sessions of the earlier file delivery, 9% of the memories the agent never saw were credited). Do not retire or promote a memory on it alone.",
       window: `recent_injections keeps ${retentionDays} days and a capped number of prompts per session, so a longer window or a long session reads short.`
     }
   };

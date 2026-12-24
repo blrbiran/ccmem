@@ -105,6 +105,10 @@ test('#570 never-injected counts active injectable memories only; injected-but-n
   assert.equal(report.injected_never_referenced, 1);
   assert.deepEqual(report.feedback, { rows: 3, unknown: 2, helpful: 1, unhelpful: 0 });
   assert.match(report.notes.referenced, /lower bound/);
+  // It credits agreement, not reliance; calling it a lower bound invites retiring rows on it.
+  // mutation: call `used` a lower bound again -> red
+  assert.doesNotMatch(report.notes.used, /lower bound/);
+  assert.match(report.notes.used, /not a bound in either direction/);
 });
 
 function dump(database) {

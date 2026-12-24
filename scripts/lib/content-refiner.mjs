@@ -1,5 +1,5 @@
 import { callClaudeP } from '../daemon/claude-p.mjs';
-import { parseRawLlmOutput } from './llm-parse.mjs';
+import { parseRawLlmOutput, unwrapJsonStringContent } from './llm-parse.mjs';
 
 function refinerSchema(maxChars) {
   return {
@@ -34,7 +34,7 @@ export async function refineContentToLimit(content, {
   // The model seam summarize passes (its callModel); everything else calls claude -p.
   call = callClaudeP
 } = {}) {
-  const source = String(content ?? '').trim();
+  const source = unwrapJsonStringContent(content).trim();
   if (source.length <= maxChars) {
     return { ok: true, content: source };
   }
@@ -63,7 +63,7 @@ export async function refineContentToLimit(content, {
       jsonSchema: refinerSchema(maxChars),
       ...(mocks ? { mockOutput: nextMock() } : {})
     });
-    return String(parseRawLlmOutput(raw)?.content ?? '').trim();
+    return unwrapJsonStringContent(parseRawLlmOutput(raw)?.content).trim();
   };
 
   try {

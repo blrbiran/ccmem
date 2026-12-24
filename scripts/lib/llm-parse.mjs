@@ -35,8 +35,8 @@ function unwrapClaudeEnvelope(parsed) {
 
 // Models sometimes return an item's content as the JSON text of an object,
 // e.g. '{"content":"Only clean up X"}'. Storing that shape verbatim puts raw
-// JSON into memory (spec A5), so take the inner string instead.
-function unwrapJsonStringContent(value) {
+// JSON into memory (spec A5), so take the inner string instead. Every path that takes a memory's text from a model uses it.
+export function unwrapJsonStringContent(value) {
   const text = String(value ?? '');
   const trimmed = text.trim();
   if (!trimmed.startsWith('{')) {

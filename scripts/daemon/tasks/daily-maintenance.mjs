@@ -6,6 +6,7 @@ import { optimizeFts, pruneMigrationBackups, runInTransaction } from '../../lib/
 import { archiveFlaggedInTxn, changeDecayStatus, changeDecayStatusInTxn, flagForExpiryInTxn, UNARCHIVED } from '../../lib/lifecycle.mjs';
 import { runRetention } from '../../lib/retention.mjs';
 import { runTrustExpiryRepairOnce } from '../../lib/repair-trust-expiry.mjs';
+import { runWrappedContentRepairOnce } from '../../lib/repair-wrapped-content.mjs';
 import { rederiveTrust } from '../../lib/trust.mjs';
 import { runDatingPass } from '../../lib/expiry.mjs';
 import { rebuildInjectionCache } from '../../lib/injection-cache.mjs';
@@ -52,6 +53,7 @@ export async function runDailyMaintenance(db, task) {
   try {
     // #570: order matters -- the one-time repair reads the stored (pre-derivation) trust, then trust is re-derived.
     runTrustExpiryRepairOnce(db);
+    runWrappedContentRepairOnce(db);
     const rederived = rederiveTrust(db);
     if (rederived.changed > 0) {
       if (rederived.global) rebuildInjectionCache(db, null);

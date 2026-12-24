@@ -28,6 +28,13 @@ test('control: without mockOutputs the refiner reaches the LLM binary', async ()
   assert.deepEqual(await refineContentToLimit(source, { maxChars: 500 }), { ok: true, content: 'short rewrite' });
 });
 
+test('a rewrite wrapped in JSON once more is stored as its text, and so is a wrapped source', async () => {
+  const wrapped = JSON.stringify({ content: 'Keep "quotes" and\nlines' });
+  // mutation: take `.content` as it comes -> the memory reads {"content":"..."}, as 1,268 live ones did
+  assert.deepEqual(await refineContentToLimit(source, { maxChars: 500, mockOutputs: [JSON.stringify({ content: wrapped })] }), { ok: true, content: 'Keep "quotes" and\nlines' });
+  assert.deepEqual(await refineContentToLimit(wrapped, { maxChars: 500, mockOutputs: [] }), { ok: true, content: 'Keep "quotes" and\nlines' });
+});
+
 test('exhausted mockOutputs end as refine_failed, never as a real call', async () => {
   // the first rewrite is too long, so the re-ask finds the mock list empty
   const first = await refineContentToLimit(source, {

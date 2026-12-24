@@ -4,8 +4,6 @@ const VERSION_SNAPSHOT = /\b(?:v?\d+\.\d+|version\s*[=:]\s*\d+|schema\s*(?:versi
 const TEST_COUNT = /\b\d+\s*\/\s*\d+\s*(?:pass|tests?|fail)\b/i;
 const TEST_COUNT_NAMED = /\b(?:UT|IT|E2E)\s*\d+\s*pass\b/i;
 const ISO_DATE = /\d{4}-\d{2}-\d{2}/g;
-const FILE_PATH = /[\w.-]+\/[\w./-]+/g;
-const PATH_LIST_VERB = /\b(?:use|add|create|remove|change|update|prefer|avoid)\b/i;
 
 // High-confidence traces of "the tool is not installed / not configured".
 const ENV_FAILURE = /(?:command not found|no such file or directory|\bENOENT\b|is not recognized as|not installed|could not be found|找不到命令|未安装|无法找到该?命令)/i;
@@ -54,6 +52,8 @@ export function checkQuality(content, cfgOverride = null) {
     return { pass: false, reason: 'commit_format' };
   }
 
+  // The only rule about paths: content that is mostly paths. How many it names says nothing about its worth (`11/15/14 s`
+  // and `origin/main` count as paths, and a decision may name every file it touches).
   const pathMatches = text.match(FILE_PATH_HEAVY) ?? [];
   const pathChars = pathMatches.join('').length;
   if (enabled.too_specific !== false && pathChars > text.length * 0.5) {
@@ -72,13 +72,6 @@ export function checkQuality(content, cfgOverride = null) {
     const dateMatches = text.match(ISO_DATE) ?? [];
     if (dateMatches.join('').length > text.length * 0.3) {
       return { pass: false, reason: 'timestamp_dominant' };
-    }
-  }
-
-  if (enabled.path_list !== false) {
-    const paths = text.match(FILE_PATH) ?? [];
-    if (paths.length >= 3 && !PATH_LIST_VERB.test(text)) {
-      return { pass: false, reason: 'path_list' };
     }
   }
 

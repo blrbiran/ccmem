@@ -594,7 +594,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-24，Orca 会话 `3cfef477`：对外接口与 schema 没动，Orca 侧不用配合。`list --json` 的 `score` 是 `fused/semantic/lexical`，Orca 只读 `fused`。其余看 Orca handoff §3.最新／§八首条。
+- 2026-12-25，Orca 会话 `83785f19`：本仓代码、对外接口与 schema 都没动，Orca 侧不用配合。`list --json` 的 `score` 是 `fused/semantic/lexical`，Orca 只读 `fused`。读了台账里 #742/#743 的旧备注：说「4000 字尾巴、取代逻辑没变」是错的，12-19 起就是按字节的游标、每段 16,000 字；数据仍等 12-26。其余看 Orca handoff §3.最新／§八首条。
 
 ---
 

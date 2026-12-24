@@ -127,6 +127,14 @@ The minimum score 0.60 and `same_cosine` 0.88 belong to `ollama:bge-m3:1024` and
 `retrieval.calibration["<signature>"]`, replacing `min_cosine_by_signature`. A signature without a record uses the same
 weights and applies neither, as today. The replay passes the clock (`now`), so ages are those of the day of the prompt.
 
+**Correction, 2026-12-24 (issue 801), without an embedding only.** (a) ICU cuts a Chinese word its dictionary lacks (弹窗,
+回滚, 派单) into single characters, which are no tokens; each run of single characters now also gives its two-character
+pairs. (b) `idf` is 0 for a token no row of the pool holds: such tokens used to shrink every row's share, so that on a long
+prompt age alone ranked. Measured on 200 labelled pairs of lists of equal length (real prompts, two separate judgements of
+each row): useful rows per list +0.089 (95% interval 0.012 to 0.242), useless ones −0.131 (−0.329 to −0.059). With an
+embedding the same two changes made it worse (useless rows per list +0.064, 0.005 to 0.126), so that path, the minimum
+score and `search` with an embedding keep the formula above.
+
 Why these three terms: cross-validated by session on 3,307 labelled rows, cosine alone gives precision 0.520; with the word
 term and age 0.540 (these labels are the 2026-12-23 bundle's); "was it ever used" and "what is its type" add nothing (AUC change ≤ 0.001) and are not included. Usage
 could not be trusted anyway: until this change 73% of prompts never saw their rows. Trust is constant for 98% of rows and

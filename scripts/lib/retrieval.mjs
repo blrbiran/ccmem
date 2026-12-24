@@ -10,7 +10,8 @@ import { RETRIEVABLE_WHERE } from './injectable.mjs';
  *   score = cosine + LEX_WEIGHT * lex - AGE_WEIGHT * ln(1 + days since the memory was written)
  *
  * `lex` is the share of the prompt's words a row holds, a word weighing more the fewer rows of the pool hold it. Without
- * an embedding the cosine is 0 and nothing else changes. The weights were fitted on real, labelled prompts (§5).
+ * an embedding the cosine is 0, a word no row holds has no weight, and a run of single Chinese characters is matched by
+ * its pairs (issue 801, §4 correction). The weights were fitted on real, labelled prompts (§5).
  */
 const LEX_WEIGHT = 0.24;
 const AGE_WEIGHT = 0.014;
@@ -67,7 +68,11 @@ function getSegmenter() {
   return cachedSegmenter;
 }
 
-export function tokenize(text) {
+/**
+ * The words of a text. ICU cuts a Chinese word its dictionary lacks into single characters, which are no tokens; with
+ * `pairs`, each run of them also gives its two-character pairs (issue 801).
+ */
+export function tokenize(text, { pairs = false } = {}) {
   const raw = String(text ?? '').toLowerCase().trim();
   if (!raw) {
     return [];
@@ -84,14 +89,18 @@ export function tokenize(text) {
     if (CJK_RANGE.test(seg)) {
       const segmenter = getSegmenter();
       if (segmenter) {
-        let emitted = 0;
+        const before = tokens.length;
+        let previous = '';
         for (const { segment, isWordLike } of segmenter.segment(seg)) {
+          const single = pairs && /^\p{Script=Han}$/u.test(segment) ? segment : '';
           if (isWordLike && segment.length >= 2) {
             tokens.push(segment);
-            emitted += 1;
+          } else if (single && previous) {
+            tokens.push(previous + single);
           }
+          previous = single;
         }
-        if (emitted > 0) {
+        if (tokens.length > before) {
           continue;
         }
       }
@@ -132,7 +141,7 @@ function readRows(db, ids, scope) {
      WHERE id IN (SELECT value FROM json_each(?)) ${RETRIEVABLE_WHERE} ${scope.sql}`).all(JSON.stringify(ids), ...scope.params);
 }
 
-/** Every visible row that holds at least one token. */
+/** Every visible row that holds at least one token, and which of `tokens` it holds. */
 function lexicalPool(db, tokens, scope) {
   const pool = { rows: [], held: [] };
   for (const row of db.prepare(`SELECT ${ROW_COLUMNS} FROM memories WHERE 1 ${RETRIEVABLE_WHERE} ${scope.sql}`).iterate(...scope.params)) {
@@ -350,12 +359,15 @@ export async function rankMemories(db, prompt, projectKey, config, options = {})
   const { sig, vec, path, embedMs, error } = options.forceLexical
     ? { sig: null, vec: null, path: 'B-lexical-only' }
     : await promptVector(db, text, config, options, ahead);
-  const order = (rows, held) => scoreRows(rows, tokens, now, held).sort((a, b) => (b.score - a.score) || (b.id - a.id));
+  const order = (rows, words, held) => scoreRows(rows, words, now, held).sort((a, b) => (b.score - a.score) || (b.id - a.id));
 
   if (!vec) {
-    const pool = lexicalPool(db, tokens, scope);
+    const words = tokenize(text, { pairs: true });
+    const pool = lexicalPool(db, words, scope);
+    // A word no row holds says nothing about which row is better, but it would shrink every row's share until only age ranked.
+    const known = words.map((_, t) => t).filter((t) => pool.held.some((has) => has[t]));
     return {
-      rows: order(pool.rows, pool.held),
+      rows: order(pool.rows, known.map((t) => words[t]), pool.held.map((has) => known.map((t) => has[t]))),
       minimum: null, // every minimum tried on labelled prompts lost more useful rows than it may
       sameCosine: null,
       sig,
@@ -371,7 +383,7 @@ export async function rankMemories(db, prompt, projectKey, config, options = {})
   });
   const staleVecs = stale ? replayAhead(stale) : countStaleVecs(db, sig);
   const ids = options.union ? [...new Set([...topIds, ...lexicalPool(db, tokens, scope).rows.map((row) => row.id)])] : topIds;
-  const rows = order(readRows(db, ids, scope).map((row) => ({ ...row, cosine: cosineScores.get(row.id) ?? 0 })));
+  const rows = order(readRows(db, ids, scope).map((row) => ({ ...row, cosine: cosineScores.get(row.id) ?? 0 })), tokens);
   const calibration = config?.retrieval?.calibration?.[sig];
   return {
     rows,

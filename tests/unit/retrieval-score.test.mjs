@@ -92,6 +92,36 @@ test('short Chinese words match without an embedding', async (t) => {
   assert.deepEqual(result.rows.map((row) => row.id), [ids[0]]);
 });
 
+// Issue 801: ICU cuts a word its dictionary lacks into single characters, and a one-character piece is no token, so such a
+// word matched nothing. Without an embedding, a run of those pieces is matched by its pairs.
+test('without an embedding, a Chinese word the segmenter does not know still matches', async (t) => {
+  const { db, ids } = store([{ content: '弹窗要能用键盘关闭' }, { content: '处理超时' }, { content: '处理完成' }, { content: '窗弹' }]);
+  t.after(() => db.close());
+  const lexical = await rankMemories(db, '弹窗', KEY, config, { forceLexical: true, now: NOW });
+  assert.deepEqual(lexical.rows.map((row) => row.id), [ids[0]]);
+  const mixed = await rankMemories(db, '请处理弹窗问题', KEY, config, { forceLexical: true, now: NOW });
+  assert.equal(mixed.rows[0].id, ids[0], 'the rarer word weighs more than the common one');
+});
+
+// Issue 801: a prompt's words no memory holds used to shrink every row's share; without a cosine only age was left to rank.
+test('without an embedding, words no row holds do not weigh against the ones that match', async (t) => {
+  const { db, ids } = store([{ content: 'walrus', created: NOW - 400 * DAY }, { content: 'walrus tusk', created: NOW - 2000 * DAY }]);
+  t.after(() => db.close());
+  const noise = Array.from({ length: 60 }, (_, i) => `unheld${i}`).join(' ');
+  const { rows } = await rankMemories(db, `walrus tusk ${noise}`, KEY, config, { forceLexical: true, now: NOW });
+  assert.deepEqual(rows.map((row) => row.id), [ids[1], ids[0]]);
+  assert.equal(rows[0].lexical, 1);
+});
+
+// Measured on 220 labelled pairs of lists of equal length: the same change made the ranking with an embedding worse.
+test('with an embedding the words and their weights are what they were', async (t) => {
+  const { db } = store([{ content: '弹窗 walrus', vec: at(0.9) }]);
+  t.after(() => db.close());
+  const [row] = (await rankMemories(db, '请处理弹窗问题 walrus', KEY, config, QUERY)).rows;
+  // 处理 and 问题 are held by no row (weight ln 3), walrus by the one (ln 1.5); 弹窗 is no token here.
+  assert.ok(Math.abs(row.lexical - Math.log(1.5) / (Math.log(1.5) + 2 * Math.log(3))) < 1e-9, String(row.lexical));
+});
+
 test('only visible rows of this project and global ones are pooled, on both paths', async (t) => {
   const vec = at(0.9);
   const { db, ids } = store([

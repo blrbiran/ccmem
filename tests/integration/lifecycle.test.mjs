@@ -21,6 +21,7 @@ const { DEFAULT_CONFIG } = await import('../../scripts/lib/config.mjs');
 const { changeDecayStatus } = await import('../../scripts/lib/lifecycle.mjs');
 const { cmdRevertBatch } = await import('../../scripts/lib/cmd/revert.mjs');
 const { cmdForget } = await import('../../scripts/lib/cmd/forget.mjs');
+const { cmdUnarchive } = await import('../../scripts/lib/cmd/unarchive.mjs');
 const { revalidationAuditCore } = await import('../../scripts/lib/revalidation.mjs');
 const { runDailyMaintenance } = await import('../../scripts/daemon/tasks/daily-maintenance.mjs');
 const { runWeeklySynthesis } = await import('../../scripts/daemon/tasks/weekly-synthesis.mjs');
@@ -258,4 +259,62 @@ test('cli: audit list finds the batch, revert --batch undoes it and names both o
   assert.match(refused.stderr, /is forget, not a lifecycle batch; `ccmem audit list --action lifecycle_flagged` lists them/);
   assert.equal(get(ids[1]).decay_status, 'archived');
   assert.equal(cli('revert', '--batch', '999999').status, 2);
+});
+
+const orca = (action, id) => changeDecayStatus(db, { ids: [id], from: ['active'], to: 'archived', action });
+
+test('unarchive: a forgotten memory is live again, also when it was forgotten twice', async () => {
+  const [once, twice, probation] = [seed(), seed(), seed({ decay_status: 'probation' })];
+  for (const id of [once, twice, twice, probation]) await cmdForget(db, { id });
+  assert.deepEqual(states([once, twice, probation]), ['archived', 'archived', 'archived']);
+  for (const id of [once, twice, probation]) assert.equal(cmdUnarchive(db, { id }).status, 'restored');
+  // mutation: read only the newest audit -> `twice` has no earlier status; mutation: always `active` -> probation is lost
+  assert.deepEqual(states([once, twice, probation]), ['active', 'active', 'probation']);
+  assert.deepEqual(audits('memory_unarchived').map((row) => [row.ids, row.details.archived_by]), [[[once], 'forget'], [[twice], 'forget'], [[probation], 'forget']]);
+});
+
+test('unarchive: the next daily and weekly runs do not take the memory away again', async () => {
+  const { ids } = await staleBatch();
+  waitOver([ids[0]]);
+  const dated = seed({ temporal_type: 'time-bound', expires_at: Date.now() - DAY, expire_reason: 'default_ttl', created_at: Date.now() - 40 * DAY });
+  await daily();
+  assert.deepEqual(states([ids[0], dated]), ['archived', 'archived']);
+  assert.equal(cmdUnarchive(db, { id: ids[0] }).undated, false);
+  assert.equal(cmdUnarchive(db, { id: dated }).undated, true);
+  // mutation: keep the date -> daily archives `dated`; mutation: flagForExpiryInTxn ignores memory_unarchived -> weekly flags ids[0]
+  await daily();
+  await weekly([{ id: ids[0] }, { id: ids[2] }]);
+  assert.deepEqual(states([ids[0], dated, ids[2]]), ['active', 'active', 'candidate_expire']);
+});
+
+test('unarchive: a memory archived out of quarantine returns to quarantine with its original date', async () => {
+  const at = Date.now() - 3 * DAY;
+  const id = seed({ decay_status: 'quarantine', quarantined_at: at });
+  await cmdForget(db, { id });
+  assert.equal(cmdUnarchive(db, { id }).restoredTo, 'quarantine');
+  assert.deepEqual([get(id).decay_status, get(id).quarantined_at], ['quarantine', at]);
+});
+
+test('unarchive: a live memory and a correction Orca closed are refused and left alone', () => {
+  const live = seed();
+  const withdrawn = seed();
+  orca('orca_correction_withdrawn', withdrawn);
+  assert.match(cmdUnarchive(db, { id: live }).reason, /it is active, not archived/);
+  assert.match(cmdUnarchive(db, { id: withdrawn }).reason, /reopen it there/);
+  assert.equal(cmdUnarchive(db, { id: 999_999 }), null);
+  assert.deepEqual(states([live, withdrawn]), ['active', 'archived']);
+  assert.equal(audits('memory_unarchived').length, 0);
+});
+
+test('cli: forget prints the command that undoes it, and that command works', () => {
+  const id = seed();
+  const forgot = cli('forget', `m${id}`);
+  const undo = /undo: ccmem (unarchive \d+)\)/.exec(forgot.stdout)[1].split(' ');
+  const undone = cli(...undo);
+  assert.deepEqual([undone.status, undone.stdout], [0, `ccmem: unarchived #m${id} -> active\n`]);
+  assert.equal(cli(...undo).status, 64);
+  assert.equal(cli('unarchive', '999999').status, 2);
+  const replaced = seed({ status: 'superseded', superseded_by: id });
+  cli('forget', String(replaced));
+  assert.match(cli('unarchive', String(replaced)).stdout, new RegExp(`still replaced by m${id}: ccmem revert ${replaced}`));
 });

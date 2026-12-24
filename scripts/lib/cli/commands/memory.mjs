@@ -3,6 +3,7 @@ import { cmdForget } from '../../cmd/forget.mjs';
 import { cmdPin } from '../../cmd/pin.mjs';
 import { cmdPromote } from '../../cmd/promote.mjs';
 import { cmdRevert, cmdRevertBatch } from '../../cmd/revert.mjs';
+import { cmdUnarchive } from '../../cmd/unarchive.mjs';
 import { CliError } from '../../cli-intent.mjs';
 import { createStdinLineReader } from '../text.mjs';
 
@@ -11,7 +12,19 @@ const notFound = (id) => new CliError('memory not found', { exitCode: 2, status:
 export async function forget({ id }, { openStore }) {
   const result = await cmdForget(openStore(), { id });
   if (!result) throw notFound(id);
-  process.stdout.write(`ccmem: forgot memory #m${result.id} (${result.scope} ${result.type}; archived, see ccmem audit show ${result.audit_id})\n`);
+  process.stdout.write(`ccmem: forgot memory #m${result.id} (${result.scope} ${result.type}; archived, see ccmem audit show ${result.audit_id}; undo: ccmem unarchive ${result.id})\n`);
+}
+
+export function unarchive({ id }, { openStore }) {
+  const result = cmdUnarchive(openStore(), { id });
+  if (!result) throw notFound(id);
+  if (result.status === 'refused') throw new CliError(`cannot unarchive memory #m${id}: ${result.reason}`, { exitCode: 64, status: 'refused', id });
+  const notes = [
+    ...(result.undated ? ['its passed expiry date was removed'] : []),
+    ...(result.restoredTo === 'quarantine' ? ['still hidden: ccmem resurrect --quarantined decides about it'] : []),
+    ...(result.supersededBy === null ? [] : [`still replaced by m${result.supersededBy}: ccmem revert ${result.id}`])
+  ];
+  process.stdout.write(`ccmem: unarchived #m${result.id} -> ${result.restoredTo}${notes.map((note) => `; ${note}`).join('')}\n`);
 }
 
 export function revert({ id }, { openStore }) {

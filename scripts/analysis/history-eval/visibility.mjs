@@ -45,9 +45,9 @@ export function deriveFacts({ rows, audits, deliveries, frozenAt, archiveWaitMs 
       for (const id of ids) close(quarantine, id, audit.ts);
     } else if (audit.action === 'lifecycle_flagged') {
       for (const id of ids) open(flagged, id, audit.ts);
-    } else if (audit.action === 'lifecycle_reverted') {
+    } else if (audit.action === 'lifecycle_reverted' || audit.action === 'memory_unarchived') {
       // Undoing only the archive step leaves the row flagged, so still hidden.
-      if (parse(audit.details, {}).lifecycle?.to === 'active') for (const id of ids) close(flagged, id, audit.ts);
+      if (['active', 'probation'].includes(parse(audit.details, {}).lifecycle?.to)) for (const id of ids) close(flagged, id, audit.ts);
     } else if (audit.action === 'trust_floor_archive_reverted') {
       for (const id of ids) reverted.set(id, audit.ts);
     }

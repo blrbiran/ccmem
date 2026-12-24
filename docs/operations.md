@@ -84,12 +84,16 @@ ccmem promote 12 --global
 ccmem resurrect --quarantined   # a mode is required
 ccmem revert 42                 # undo a current weekly synthesis merge
 ccmem revert --batch 3107       # undo one automatic stale or archive batch
+ccmem unarchive 42              # bring one archived memory back, whatever archived it (forget included)
 ```
 
 `resurrect` also accepts `--alerts`, `--revalidation`, `--contradictions` or `--promote-candidates`.
 `--revalidation` looks at the flags of the last 30 days; `--days N` changes that window.
 
 `revert` restores a current merged version's source memories and audits the action. It refuses a version that has a successor; merges made before schema 22 cannot be reconstructed.
+
+`unarchive` returns a memory to the live pool, and removes an expiry date that has passed. One that was archived out of
+quarantine returns to quarantine. A correction that Orca withdrew or replaced is refused: reopen it in Orca.
 
 #### Undo an automatic archive
 

@@ -134,6 +134,13 @@ export const COMMANDS = [
     run: ['memory', 'forget']
   },
   {
+    path: ['unarchive'],
+    summary: 'bring an archived memory back, whatever archived it; one that came from quarantine returns there',
+    positionals: [memoryId],
+    store: 'write',
+    run: ['memory', 'unarchive']
+  },
+  {
     path: ['revert'],
     when: ['--batch'],
     summary: 'undo one automatic stale or archive batch; rows changed since are skipped and named',

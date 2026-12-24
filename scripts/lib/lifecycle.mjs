@@ -9,6 +9,8 @@ export const ANY_DECAY_STATUS = [...UNARCHIVED, 'archived'];
 const FLAGGED = 'lifecycle_flagged';
 const ARCHIVED = 'lifecycle_archived';
 const REVERTED = 'lifecycle_reverted';
+/** One archived row a person brought back (cmd/unarchive.mjs). */
+export const UNARCHIVED_BY_PERSON = 'memory_unarchived';
 
 /**
  * Tester #799: the only writer of `memories.decay_status` on an existing row (inserts: memory-row.mjs). It moves the rows
@@ -45,13 +47,13 @@ export function changeDecayStatusInTxn(db, { ids, from, to, action, details = {}
 export const changeDecayStatus = (db, change) => runInTransaction(db, () => changeDecayStatusInTxn(db, change));
 
 /**
- * Automatic judgement that active rows are stale: hidden now, archived after the wait. A row a person has restored from
- * such a batch is never flagged again; without that, the next run would repeat the verdict they just undid.
+ * Automatic judgement that active rows are stale: hidden now, archived after the wait. A row a person has restored, from
+ * such a batch or from the archive, is never flagged again; the next run would repeat the verdict they just undid.
  */
 export function flagForExpiryInTxn(db, { ids, details, now }) {
   const eligible = db.prepare(
     `SELECT value AS id FROM json_each(?) WHERE value NOT IN (
-       SELECT t.mem_id FROM audit_log a JOIN audit_log_targets t ON t.audit_id = a.id WHERE a.action = '${REVERTED}')`
+       SELECT t.mem_id FROM audit_log a JOIN audit_log_targets t ON t.audit_id = a.id WHERE a.action IN ('${REVERTED}', '${UNARCHIVED_BY_PERSON}'))`
   ).all(JSON.stringify(ids)).map((row) => row.id);
   return changeDecayStatusInTxn(db, { ids: eligible, from: ['active'], to: 'candidate_expire', action: FLAGGED, details, now });
 }

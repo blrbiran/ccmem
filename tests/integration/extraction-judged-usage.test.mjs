@@ -310,5 +310,5 @@ test('#570 recall-report counts used sessions per memory and the judged totals, 
   assert.ok([...usedIds].every((id) => report.memories.some((m) => m.id === id && m.used_count >= 1)));
   const text = formatRecallReport(report);
   assert.match(text, new RegExp(`judged by extraction: ${report.extraction.judged_sessions} sessions, ${report.extraction.used_memories} of ${report.extraction.judged_memories} judged memories used`));
-  assert.match(text, /used is the extraction model's judgement over the transcript excerpt it saw/);
+  assert.match(text, /used is the extraction model's judgement, made for each part of the transcript/);
 });

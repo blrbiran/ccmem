@@ -156,7 +156,7 @@ test('cli forget archives the memory and points at its audit row', () => {
 
   assert.equal(row.decay_status, 'archived');
   assert.equal(audits.length, 1);
-  assert.match(output, new RegExp(`ccmem: forgot memory #m${id} \\(project rule; archived, see ccmem audit show ${audits[0].id}\\)`));
+  assert.match(output, new RegExp(`ccmem: forgot memory #m${id} \\(project rule; archived, see ccmem audit show ${audits[0].id}; undo: ccmem unarchive ${id}\\)`));
 });
 
 test('cli pin and cli pin --remove flip the pinned flag', () => {

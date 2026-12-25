@@ -226,7 +226,8 @@ export async function daemonControl({ 'keep-bytes': keepBytes }, { openStore, ve
     );
     return 1;
   } else {
-    process.stderr.write(`ccmem: daemon ${verb} failed\n`);
+    // start_failed, stop_failed, and any status added later: what is known is never dropped.
+    process.stderr.write(`ccmem: daemon ${verb} failed (${result.status})${result.reason ? ` — ${result.reason}` : ''}\n`);
     return 1;
   }
 }

@@ -232,6 +232,7 @@ writeFileSync(fakeLaunchctlPath, [
   // unaffected. This is what makes the ordering between rewritePlistIfAllowed()
   // and startDaemon() (which falls through to bootstrap after a failed
   // kickstart) observable from the test side at all.
+  '    if [ -n "$CCMEM_FAKE_BOOTSTRAP_FAIL" ]; then rm -f "$STATE"; printf %s\\n "bootstrap refused by the fake" >&2; exit 5; fi',
   '    if [ -n "$CCMEM_FAKE_BOOTSTRAP_SNAPSHOT" ]; then cp "$3" "$CCMEM_FAKE_BOOTSTRAP_SNAPSHOT"; fi',
   // job 被接受了，但锁永远不由 fake 写出来 —— 谁来写、什么时候写，交给测试自己决定。
   '    if [ -n "$CCMEM_FAKE_START_NEVER" ]; then exit 0; fi',
@@ -940,6 +941,27 @@ test('CLI reporting: a failed restart names the phase and the reason on stderr',
     delete process.env.CCMEM_FAKE_BOOTOUT_FAIL;
   }
 }));
+
+// The same loss on the bare verbs: `start_failed` and `stop_failed` fell to the last branch, which printed only "failed".
+for (const [verb, variable, reason] of [['start', 'CCMEM_FAKE_BOOTSTRAP_FAIL', /bootstrap refused/], ['stop', 'CCMEM_FAKE_BOOTOUT_FAIL', /bootout refused/]]) {
+  test(`CLI reporting: a bare ${verb} that launchd refuses names the status and the reason on stderr`, () => withFakeLaunchctl(async () => {
+    const { spawnSync } = await import('node:child_process');
+    const { fileURLToPath } = await import('node:url');
+    const cliPath = fileURLToPath(new URL('../../scripts/cli.mjs', import.meta.url));
+    const agentDir = trackedMkdtemp('ccmem-la-');
+    writeFileSync(join(agentDir, 'com.ccmem.daemon.plist'), plistWith(RESTART_ENV));
+    const db = openDb();
+    db.prepare('DELETE FROM daemon_lock').run();
+    db.close();
+
+    const result = spawnSync(process.execPath, [cliPath, 'admin', 'daemon', verb], {
+      env: { ...process.env, CCMEM_LAUNCHAGENT_DIR: agentDir, [variable]: '1' }, encoding: 'utf8'
+    });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, new RegExp(`daemon ${verb} failed \\(${verb}_failed\\)`));
+    assert.match(result.stderr, reason);
+  }));
+}
 
 // bug-063 收尾。restart 的 start 阶段超时会被 restartDaemon 改写成 restart_failed,
 // 于是 cli.mjs 那条"超时不等于失败"的分支对 restart 永远不可达 —— 而 restart 正是

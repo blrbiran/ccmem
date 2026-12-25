@@ -59,6 +59,9 @@ Claude Code、Codex、OMP、Pi 共用的**跨会话记忆**：三个钩子（`Se
 - **删了**：`ccmem eval build|judge|report`、`scripts/analysis/eval-corpus*`、`eval replay` 的 `applicable-v1`。旧臂最后存在于 `eae0971`；`history-eval` 和它的包照旧可用。
 - **量过**（库副本，6,525 行，每次新进程，机器负载约 18）：新目标中位 283 ms（5 次，264–291），见过的目标 151 ms（10 次），旧的整库导出 145 ms（15 次），失败 0。新目标多出的时间在 ollama 的请求上。答案 1–4 KB，以前 7.4 MB。
 - **验证**：整套 `npm test` 通过。没有迁移。
+- **同日又做了两次付费盲评，都没过事先写好的线**（共 3.83 美元；spec 同上，Correction 1）：每个目标的有用条数，新办法比旧办法少。Orca 项目变好（1.86 对 0.77），本仓和 syncskill 变差，18 个目标里 13 个一条也拿不到，因为项目常驻规则对几乎所有任务都有用，却和任何目标的字面都不像。候选（再加上窗口开头那段里的项目规则）有用条数 2.45，现状 1.01，旧办法 3.42；占比 0.315，现状 0.238，旧办法 0.248。**候选没合入**，在 `work/2026-12-25-run-memory-window`，等人定（§5.0）。
+- **工作树要先有 `node_modules`**：没装依赖时 `admin-diagnose-command` 那条「falls back to the words」会稳定变红（缺 `openai` 包，算「没装」而不是「失败」）。
+- `npm test` 会在交接超过 40,000 字节时提示，不拦。
 
 ### 1.2 前几轮留下、现在仍成立的（细节在括号里的 R 节）
 
@@ -150,6 +153,7 @@ Claude Code、Codex、OMP、Pi 共用的**跨会话记忆**：三个钩子（`Se
 
 ### 5.0 等日期、等人的
 
+0. **等人定：Orca 的 run 用哪种记忆**（数据见 §1.最新）。建议合入候选；合入前补 `tests/integration/run-memory-export.test.mjs` 的用例和 spec 的 D2、D7。
 1. **等 12-26：#742／#743** 抽取节奏。看 `daemon-cost.jsonl` 每天调用数与费用（旧约 113 次／天）、超时（部署前 24 h 有 19 次 120 s 超时，现上限 180 s）、每块条目数与 `converge_shadow` 重复率、`observation_gap`／`transcript_reset` 计数、扫尾的 `empty_range` 频率。基线从 2026-12-19 起算。#743 判据 9 已由 #754 交付。
 2. **迁移的点头规则**（人裁，spec `2026-12-03-read-on-pending-migration-design.md` 末「Ruling」）：代码判为加法、且有测试证明 hook 读路径不需要它的迁移，可以不单独点头就合入 main；**非加法迁移合入前必须有人点头**。原话还写「执行归人」，那时 daemon 不会自动迁移；现在合入就会执行（§0.2）。迁移没执行前会话一律不保存，可接受。
 3. **等 12-31 以后：#698** 会话内替换。看三个数：替换条数、被撤回的替换、同会话近似条目是否变少。`shadow` 五天的基线在 `~/.claude/ccmem-eval/2026-12-24-s1-baseline/`。同时一起看：活跃记忆约 22,377 条（2026-12-24）、77% 在 30 天内没被用到，要不要收；收敛 spec §10 的 Q3（0.85 档存量付费计划）仍未授权；Q5 等的近邻余弦直方图已有数据（2026-12-25 有 4,411 条 `converge_shadow` 审计），可以定了；`contradiction_alerts` 表的去留没有裁决（R4）；`work/2026-12-24-batch-extraction` 分支留不留（不合入）。
@@ -187,7 +191,7 @@ Claude Code、Codex、OMP、Pi 共用的**跨会话记忆**：三个钩子（`Se
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-25，Orca 会话 `c0a392e9`：run 的记忆改成「Orca 给目标，本仓挑」，协议 `orca-run-memory-v2`（见 §1.最新）。Orca 对它做严格校验，加字段要两边一起改；任一边旧，run 就不带记忆并记下原因。升级先本仓后 Orca。`list --json` 的 `score` 是 `fused/semantic/lexical`，Orca 只读 `fused`。#742/#743 的数据等 12-26，#698 等 12-31；`work/2026-12-24-batch-extraction` 不合入，等 12-31 后的数据。其余看 Orca handoff §3.最新／§八首条。
+- 2026-12-25，Orca 会话 `c0a392e9`：run 的记忆改成「Orca 给目标，本仓挑」，协议 `orca-run-memory-v2`（见 §1.最新）。Orca 对它做严格校验，加字段要两边一起改；任一边旧，run 就不带记忆并记下原因。升级先本仓后 Orca。`list --json` 的 `score` 是 `fused/semantic/lexical`，Orca 只读 `fused`。第二轮没改接口，只做了盲评。#742/#743 的数据等 12-26，#698 等 12-31；`work/2026-12-24-batch-extraction` 不合入，等 12-31 后的数据。其余看 Orca handoff §3.最新／§八首条。
 
 ---
 

@@ -287,6 +287,8 @@ function frozenVector({ queryVec, queryVecSig }, sig) {
   return toFloat32Vec(queryVec);
 }
 
+const NOT_SET_UP = new Set(['EMBEDDING_CREDENTIALS_MISSING', 'CCMEM_OPTIONAL_DEP_MISSING']);
+
 /**
  * The prompt's vector: the frozen one, the cached one, or the provider's answer. `ahead` runs while the request is in
  * flight (the one wait on the network). `{ vec: null, path }` when there is none; `error` only when a request failed.
@@ -314,6 +316,8 @@ async function promptVector(db, text, config, options, ahead) {
     await provider.load(config);
     if (!provider.isLoaded()) throw new Error('the provider did not load');
   } catch (error) {
+    // Not set up on this machine is not an outage: nothing was tried, so there is nothing to count or wait out.
+    if (NOT_SET_UP.has(error?.code)) return { sig: knownSig, vec: null, path: 'B-off' };
     return failed(error, Date.now() - loadedFrom);
   }
   // A provider that measures its width (ollama without `ollama_dim`) has a signature only once it is loaded.

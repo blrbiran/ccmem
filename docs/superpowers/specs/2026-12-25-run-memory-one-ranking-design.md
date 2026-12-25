@@ -41,7 +41,7 @@ ccmem decides which memories fit a text. Orca sends the task's goal, puts the an
 - **D4a. The shared ranking is repaired for a process that has just started**, which is every run and every `ccmem list`:
   (1) the embedding's signature is read again after the provider loads, because an ollama model whose width is not configured has
   none before (it used to match no row and answer nothing); (2) a provider that fails to load counts as a circuit failure, as
-  one that fails to embed does; (3) each request of a run's embedding may take 5 s, not the configured 30 s, because Orca waits
+  one that fails to embed does, unless it is only not set up (no credential, package not installed); (3) each request of a run's embedding may take 5 s, not the configured 30 s, because Orca waits
   30 s for the whole answer; after a failure the rows are ranked by words.
 - **D4b. A new correction asks for its vector at once** (`orca-correction upsert` queues `vec_backfill`). The ranking sees only
   rows with a current vector, and the daily pass could be a day away.

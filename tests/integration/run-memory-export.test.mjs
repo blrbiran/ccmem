@@ -105,6 +105,13 @@ test('an embedding server that is gone or hangs costs a counted failure and a ra
   }));
 });
 
+test('a provider that is not set up is not an outage: words, no warning, nothing counted', async (t) => {
+  const s = store(t, { enabled: true, provider: 'openai' });
+  const rule = s.add('SHELF_ORDER_821 uses amber bins');
+  const out = await s.run();
+  assert.deepEqual([ids(out), out.stderr, s.failures()], [[rule], '', null]);
+});
+
 test('the goal is never printed, even when the server repeats it in its error', async (t) => {
   const s = store(t, await ollama(t, (body, res) => {
     if (body.includes('dimension probe')) return answerNear(body, res);

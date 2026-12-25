@@ -1,5 +1,5 @@
 /** Scores and verdicts (spec: ccmem_paper 2026-12-23-historical-replay-evaluation-design.md §6.4). Pure. */
-import { mulberry32 } from '../eval-corpus/cases.mjs';
+import { mulberry32 } from './cases.mjs';
 
 export const MARGIN = 0.1;
 export const STAGE_ARMS = Object.freeze(['no-merge', 'no-abstract', 'no-aging', 'no-floor', 'no-scope']);

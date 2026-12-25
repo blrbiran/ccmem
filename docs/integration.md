@@ -20,6 +20,7 @@ ccmem orca-outcome upsert           # one orca-run-outcome-v1 JSON on stdin; cwd
 ccmem orca-outcome list [--project KEY] [--since DATE] [--json]
 ccmem orca-correction upsert       # one JSON on stdin; cwd is the target repository
 ccmem orca-correction withdraw     # one JSON on stdin; cwd is the target repository
+ccmem export --json --current-for-run --query-stdin   # a task's goal on stdin; answers orca-run-memory-v2
 ```
 
 See the [run outcome parser](../scripts/lib/cmd/orca-outcome.mjs) and the [correction import spec](superpowers/specs/2026-10-21-orca-correction-import-design.md) for the JSON fields and responses.

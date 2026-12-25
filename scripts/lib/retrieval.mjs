@@ -164,6 +164,15 @@ function promptHash(sig, promptText) {
   return createHash('sha256').update(`${sig}\n${promptText}`).digest('hex');
 }
 
+/**
+ * A cache or circuit write. Spec 2026-12-03 §3.2: a frozen (read-only, pending-migration) store gets none. A write that
+ * fails (another process holds the lock) must not cost the caller its answer.
+ */
+function keepBooks(db, write) {
+  if (db.pendingMigration !== undefined) return;
+  try { write(); } catch {}
+}
+
 function readQueryEmbeddingCache(db, promptText, sig) {
   const hash = promptHash(sig, promptText);
   const row = db.prepare(
@@ -175,14 +184,11 @@ function readQueryEmbeddingCache(db, promptText, sig) {
     return null;
   }
 
-  // Spec 2026-12-03 §3.2: a frozen (read-only, pending-migration) connection reads the cache and counts nothing.
-  if (db.pendingMigration === undefined) {
-    db.prepare(
-      `UPDATE query_embedding_cache
-       SET hit_count = hit_count + 1
-       WHERE prompt_hash = ?`
-    ).run(hash);
-  }
+  keepBooks(db, () => db.prepare(
+    `UPDATE query_embedding_cache
+     SET hit_count = hit_count + 1
+     WHERE prompt_hash = ?`
+  ).run(hash));
 
   return {
     hash,
@@ -265,7 +271,10 @@ function countStaleVecs(db, sig) {
   ).get(sig).n;
 }
 
-const scopeOf = (projectKey, config) => (config?.eval?.disable_scope_isolation === true
+/** The rows a text may be given: this project's and the global ones, or with `projectOnly` (an Orca run) this project's alone. */
+const scopeOf = (projectKey, config, projectOnly) => (projectOnly
+  ? { sql: "AND scope = 'project' AND project_key = ?", params: [projectKey] }
+  : config?.eval?.disable_scope_isolation === true
   ? { sql: '', params: [] }
   : { sql: "AND (scope = 'global' OR project_key = ?)", params: [projectKey] });
 
@@ -285,19 +294,32 @@ function frozenVector({ queryVec, queryVecSig }, sig) {
 async function promptVector(db, text, config, options, ahead) {
   const configured = getProvider(config);
   // The configured provider's identity, not the circuit's: an open circuit does not change which vectors are current.
-  const sig = configured ? currentEmbeddingSig(configured, config) : null;
-  const frozenVec = frozenVector(options, sig);
+  const knownSig = configured ? currentEmbeddingSig(configured, config) : null;
+  const frozenVec = frozenVector(options, knownSig);
   if (frozenVec) return { sig: options.queryVecSig, vec: frozenVec, embedMs: 0 };
-  const cached = sig ? readQueryEmbeddingCache(db, text, sig)?.queryVec : null;
-  if (cached) return { sig, vec: cached, embedMs: 0 };
+  const cachedUnder = (sig) => (sig ? readQueryEmbeddingCache(db, text, sig)?.queryVec ?? null : null);
+  const cached = cachedUnder(knownSig);
+  if (cached) return { sig: knownSig, vec: cached, embedMs: 0 };
 
   const { provider, circuit } = getProviderWithCircuit(db, config);
-  let loaded = false;
+  if (!provider) return { sig: knownSig, vec: null, path: circuit === 'open' ? 'B-circuit' : 'B-off' };
+  const failed = (error, embedMs) => {
+    keepBooks(db, () => recordEmbedFailure(db, config));
+    // A provider's error can repeat the text it was sent; a caller whose text is private gets no reason.
+    process.stderr.write(`ccmem: embedding API failed${options.privateText ? '' : ` (${error.message})`}, falling back to lexical retrieval\n`);
+    return { sig: knownSig, vec: null, path: 'B-fail', embedMs, error: String(error.message ?? error) };
+  };
+  const loadedFrom = Date.now();
   try {
-    await provider?.load(config);
-    loaded = provider?.isLoaded() ?? false;
-  } catch {}
-  if (!loaded) return { sig, vec: null, path: circuit === 'open' ? 'B-circuit' : 'B-off' };
+    await provider.load(config);
+    if (!provider.isLoaded()) throw new Error('the provider did not load');
+  } catch (error) {
+    return failed(error, Date.now() - loadedFrom);
+  }
+  // A provider that measures its width (ollama without `ollama_dim`) has a signature only once it is loaded.
+  const sig = knownSig ?? currentEmbeddingSig(provider, config);
+  const cachedNow = knownSig ? null : cachedUnder(sig);
+  if (cachedNow) return { sig, vec: cachedNow, embedMs: 0 };
 
   const startedAt = Date.now();
   // async: a provider that throws synchronously is caught like one that rejects. The settle time is the provider's own.
@@ -311,21 +333,13 @@ async function promptVector(db, text, config, options, ahead) {
   await yieldToIo();
   ahead(sig);
   const answer = await request;
-  const frozen = db.pendingMigration !== undefined;
-  try {
-    if (answer.error !== undefined) throw answer.error;
-    const vec = toFloat32Vec(answer.value[0]);
-    // Spec 2026-12-03 §3.2: a frozen store gets no circuit or cache bookkeeping; the vector is used, nothing is written.
-    if (!frozen) {
-      recordEmbedSuccess(db);
-      if (sig && vec) writeQueryEmbeddingCache(db, text, sig, vec);
-    }
-    return { sig, vec, embedMs: answer.ms };
-  } catch (error) {
-    if (!frozen) recordEmbedFailure(db, config);
-    process.stderr.write(`ccmem: embedding API failed (${error.message}), falling back to lexical retrieval\n`);
-    return { sig, vec: null, path: 'B-fail', embedMs: answer.ms, error: String(error.message ?? error) };
-  }
+  if (answer.error !== undefined) return failed(answer.error, answer.ms);
+  const vec = toFloat32Vec(answer.value[0]);
+  keepBooks(db, () => {
+    recordEmbedSuccess(db);
+    if (sig && vec) writeQueryEmbeddingCache(db, text, sig, vec);
+  });
+  return { sig, vec, embedMs: answer.ms };
 }
 
 /**
@@ -333,7 +347,8 @@ async function promptVector(db, text, config, options, ahead) {
  *
  * Options: `vectorIndex` (the warm service's resident vectors), `queryVec` + `queryVecSig` (an offline evaluation's frozen
  * vector), `now` (the clock ages are read against), `forceLexical` (resolve no provider), `union` (a person's search: the
- * nearest rows and every row holding a word).
+ * nearest rows and every row holding a word), `projectOnly` (no global rows), `privateText` (never print why an embedding
+ * failed).
  */
 export async function rankMemories(db, prompt, projectKey, config, options = {}) {
   const text = retrievalQueryText(prompt);
@@ -341,7 +356,7 @@ export async function rankMemories(db, prompt, projectKey, config, options = {})
   const now = options.now ?? Date.now();
   if (!tokens.length) return { rows: [], minimum: null, sameCosine: null, sig: null, queryVec: null, timing: null };
 
-  const scope = scopeOf(projectKey, config);
+  const scope = scopeOf(projectKey, config, options.projectOnly === true);
   const vectors = options.vectorIndex ?? SCAN_VECTORS;
   const target = (sig) => ({ sig, scopeSql: scope.sql, scopeParams: scope.params });
   let listing = null;

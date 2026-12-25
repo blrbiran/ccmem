@@ -22,8 +22,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 import { defaultDataRoot, getEvalDir } from '../lib/paths.mjs';
-import { dedupe, readCandidates, shuffled } from './eval-corpus/cases.mjs';
-import { ensurePrivateDir, resolveCaseProject, stripSecrets, writePrivate } from './eval-corpus/snapshot.mjs';
+import { dedupe, readCandidates, shuffled } from './history-eval/cases.mjs';
+import { ensurePrivateDir, resolveCaseProject, stripSecrets, writePrivate } from './history-eval/snapshot.mjs';
 import { fieldReport } from './history-eval/field.mjs';
 import { judgeSets, readJudgments, RUBRIC_SHA256, setHash } from './history-eval/judge.mjs';
 import { ARMS, readFacts, replayArm } from './history-eval/replay.mjs';

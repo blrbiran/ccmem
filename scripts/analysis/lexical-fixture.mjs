@@ -3,7 +3,6 @@ import { DatabaseSync } from 'node:sqlite';
 import { ensureSchema, hasUsableFts } from '../lib/db.mjs';
 import { DEFAULT_CONFIG } from '../lib/config.mjs';
 import { retrieveMemories } from '../lib/retrieval.mjs';
-import { selectTaskRecall } from '../lib/task-recall.mjs';
 import { LIFECYCLE_FIXTURE_VERSION, replayLifecycleFixture } from './lifecycle-fixture.mjs';
 import { LifecycleFixtureError } from './lifecycle-replica.mjs';
 
@@ -18,7 +17,6 @@ const time = value => Number.isSafeInteger(value) && value >= 0;
 const record = (value, fields) => value !== null && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).every(key => fields.includes(key));
 const own = (value, key) => Object.hasOwn(value, key);
-const taskPolicy = policy => policy === 'applicable-v1';
 
 function readFixture(file) {
   let fd;
@@ -42,27 +40,23 @@ function readFixture(file) {
 }
 
 function validate(bundle) {
-  requireFixture(record(bundle, ['version','asOf','memories','cases','policy']) && bundle.version === fixtureVersion &&
-    (!own(bundle,'policy') || taskPolicy(bundle.policy)) &&
+  requireFixture(record(bundle, ['version','asOf','memories','cases']) && bundle.version === fixtureVersion &&
     time(bundle.asOf) && Array.isArray(bundle.memories) && bundle.memories.length <= 2048 &&
     Array.isArray(bundle.cases) && bundle.cases.length > 0 && bundle.cases.length <= 512, 'invalid fixture header');
   const ids = new Set();
   for (const row of bundle.memories) {
-    requireFixture(record(row, ['id','content','projectKey','createdAt','expiresAt', ...(taskPolicy(bundle.policy) ? ['status'] : [])]) &&
-      (!own(row,'status') || ['active','superseded'].includes(row.status)) && text(row.id, 96) &&
+    requireFixture(record(row, ['id','content','projectKey','createdAt','expiresAt']) && text(row.id, 96) &&
       !ids.has(row.id) && text(row.content, 4096) && (!own(row,'projectKey') || text(row.projectKey, 256)) &&
       (!own(row,'createdAt') || time(row.createdAt)) && (!own(row,'expiresAt') || time(row.expiresAt)), 'invalid or repeated memory');
     ids.add(row.id);
   }
   const cases = new Set();
   for (const item of bundle.cases) {
-    const optional = taskPolicy(bundle.policy) ? ['unavailable'] : [];
-    requireFixture(record(item, ['id','prompt','projectKey','required','forbidden','empty', ...optional]) && text(item.id, 96) &&
+    requireFixture(record(item, ['id','prompt','projectKey','required','forbidden','empty']) && text(item.id, 96) &&
       !cases.has(item.id) && text(item.prompt, 32768) && text(item.projectKey, 256), 'invalid or repeated case');
-    const {required = [], forbidden = [], empty = false, unavailable = false} = item;
+    const {required = [], forbidden = [], empty = false} = item;
     requireFixture(Array.isArray(required) && Array.isArray(forbidden) && typeof empty === 'boolean' &&
-      (!own(item, 'unavailable') || unavailable === true) && !(empty && unavailable) &&
-      (empty || unavailable ? required.length + forbidden.length === 0 : required.length + forbidden.length > 0),
+      (empty ? required.length + forbidden.length === 0 : required.length + forbidden.length > 0),
     'case lacks an unambiguous assertion');
     const labels = [...required, ...forbidden];
     requireFixture(labels.every(id => ids.has(id)) && new Set(labels).size === labels.length, 'unknown, duplicate or conflicting labels');
@@ -77,34 +71,27 @@ async function replay(bundle) {
     delete process.env.CCMEM_DISABLE_FTS5;
     ensureSchema(db);
     requireFixture(hasUsableFts(db), 'fixture replay requires Node SQLite with FTS5');
-    const applicable = taskPolicy(bundle.policy);
-    const insert = db.prepare(`INSERT INTO memories (scope, project_key, type, content, source, last_touched_at, created_at, updated_at, expires_at, status)
-      VALUES (?, ?, 'rule', ?, 'user_explicit', ?, ?, ?, ?, ?)`);
+    const insert = db.prepare(`INSERT INTO memories (scope, project_key, type, content, source, last_touched_at, created_at, updated_at)
+      VALUES (?, ?, 'rule', ?, 'user_explicit', ?, ?, ?)`);
     const ids = new Map();
     for (const row of bundle.memories) {
       const created = row.createdAt ?? 0;
-      // Prompt retrieval reads the rows visible now, so they are projected at load time; task recall sees all rows and owns the as-of predicate.
-      if (!applicable && (created > bundle.asOf || (row.expiresAt !== undefined && row.expiresAt <= bundle.asOf))) continue;
+      // Retrieval reads the rows visible now, so they are projected at load time.
+      if (created > bundle.asOf || (row.expiresAt !== undefined && row.expiresAt <= bundle.asOf)) continue;
       const project = row.projectKey ?? null;
-      const saved = insert.run(project === null ? 'global' : 'project', project, row.content, created, created, created,
-        applicable ? row.expiresAt ?? null : null, row.status ?? 'active');
+      const saved = insert.run(project === null ? 'global' : 'project', project, row.content, created, created, created);
       ids.set(Number(saved.lastInsertRowid), row.id);
     }
     const cases = [];
     for (const item of bundle.cases) {
-      const outcome = applicable
-        ? { rows: selectTaskRecall(db,item.prompt,item.projectKey,{asOf:bundle.asOf}), retrievalPath:bundle.policy }
-        : await retrieveMemories(db, item.prompt, item.projectKey, DEFAULT_CONFIG, {forceLexical:true, now:bundle.asOf});
-      const unavailable = outcome.rows === null;
-      const returned = (outcome.rows ?? []).map(row => ids.get(row.id));
+      const outcome = await retrieveMemories(db, item.prompt, item.projectKey, DEFAULT_CONFIG, {forceLexical:true, now:bundle.asOf});
+      const returned = outcome.rows.map(row => ids.get(row.id));
       const missing = (item.required ?? []).filter(id => !returned.includes(id));
       const unexpected = item.empty ? returned : returned.filter(id => item.forbidden?.includes(id));
-      const path = unavailable ? 'applicable-unavailable' : (outcome.retrievalPath ?? 'empty-query');
-      cases.push({id:item.id, path, returned, missing, unexpected,
-        ...(unavailable !== (item.unavailable === true) ? {availabilityMismatch:true} : {})});
+      cases.push({id:item.id, path:outcome.retrievalPath ?? 'empty-query', returned, missing, unexpected});
     }
     return {version:'ccmem-lexical-replay-v1', backend:'fts5', asOf:bundle.asOf, cases,
-      passed:cases.every(x => !x.availabilityMismatch && !x.missing.length && !x.unexpected.length)};
+      passed:cases.every(x => !x.missing.length && !x.unexpected.length)};
   } finally {
     if (inheritedFts !== undefined) process.env.CCMEM_DISABLE_FTS5 = inheritedFts;
     db.close();
@@ -124,7 +111,7 @@ export async function runFixtureReplay(args, io = process) {
       const inheritedFts = process.env.CCMEM_DISABLE_FTS5;
       try {
         delete process.env.CCMEM_DISABLE_FTS5;
-        result = replayLifecycleFixture(bundle);
+        result = await replayLifecycleFixture(bundle);
       } finally {
         if (inheritedFts !== undefined) process.env.CCMEM_DISABLE_FTS5 = inheritedFts;
       }

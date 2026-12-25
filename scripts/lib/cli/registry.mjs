@@ -199,15 +199,15 @@ export const COMMANDS = [
   {
     path: ['export'],
     when: ['--current-for-run', '--query-stdin'],
-    summary: 'current project and global memories as of one read, for an Orca run',
+    summary: 'the memories of this project that fit the task goal on stdin, for an Orca run',
     options: {
       json: { ...JSON_FLAG.json, required: true },
       'current-for-run': { type: 'boolean', required: true },
-      'query-stdin': { type: 'boolean', help: 'only the memories relevant to the task text on stdin' }
+      'query-stdin': { type: 'boolean', required: true, help: 'read the goal from stdin' }
     },
     usageExit: 2,
-    usageError: (args) => (args.includes('--query-stdin') ? 'ccmem: ccmem-task-query-invalid' : 'usage: ccmem export --json --current-for-run'),
-    store: 'none',
+    usageError: () => 'usage: ccmem export --json --current-for-run --query-stdin < goal',
+    store: 'read',
     run: ['export', 'exportForRun']
   },
   {
@@ -258,8 +258,8 @@ export const COMMANDS = [
   {
     path: ['eval'],
     raw: true,
-    usage: 'ccmem eval replay --bundle <synthetic-json> --json | build|replay|judge|report --name <bundle> ...',
-    summary: 'an isolated, offline lexical replay, or the private corpus (scripts/analysis/eval-corpus.mjs)',
+    usage: 'ccmem eval replay --bundle <synthetic-json> --json',
+    summary: 'an isolated, offline lexical replay of a synthetic fixture',
     store: 'none',
     run: ['eval', 'evaluate']
   },

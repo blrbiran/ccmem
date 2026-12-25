@@ -1,3 +1,4 @@
+import { enqueueVecBackfill } from '../../daemon/tasks/vec-backfill.mjs';
 import { loadConfig } from '../config.mjs';
 import { changeDecayStatusInTxn, UNARCHIVED } from '../lifecycle.mjs';
 import { resolveProjectKey } from '../project-key.mjs';
@@ -101,6 +102,8 @@ export async function cmdOrcaCorrectionUpsert(db, { cwd, input }) {
       tags: ['orca-correction', ref, RETRIEVAL_ONLY_TAG],
       embedSync: false
     });
+    // Without a vector the next run's ranking cannot see it; the daily pass alone would leave it out for up to a day.
+    enqueueVecBackfill(db);
     return {
       action: current.length ? 'superseded' : 'inserted',
       memoryId: saved.id,

@@ -1,58 +1,28 @@
-import { selectTaskRecall, TASK_QUERY_MAX_BYTES } from '../task-recall.mjs';
-import { currentVisibleMemoryWhere } from '../injectable.mjs';
-
-export async function readTaskQuery(input) {
-  const chunks = [];
-  let size = 0;
-  try {
-    for await (const chunk of input) {
-      size += chunk.length;
-      if (size > TASK_QUERY_MAX_BYTES) return null;
-      chunks.push(chunk);
-    }
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks,size));
-    return text.trim() && !text.includes('\0') ? text : null;
-  } catch { return null; }
-}
-
-export function encodeTaskMemoryExport(response) {
-  if (response === null) return null;
-  const wire = JSON.stringify(response);
-  return Buffer.byteLength(wire) > 512 * 1024 ? null : `${wire}\n`;
-}
-
-export function cmdTaskMemoryExport(db,{ projectKey, query, asOf = Date.now() }) {
-  if (Buffer.byteLength(projectKey) > 512) return null;
-  const memories = selectTaskRecall(db,query,projectKey,{asOf});
-  return memories && { version:'orca-task-memory-v1',project_key:projectKey,exported_at:asOf,memories };
-}
+import { RETRIEVABLE_WHERE } from '../injectable.mjs';
+import { promptLimit, rankMemories, selectRanked } from '../retrieval.mjs';
 
 const EXPORT_ROWS = `SELECT id, scope, project_key, type, content, pinned, source,
                             trust_score, tags, created_at, updated_at
                      FROM memories`;
 
-function runMemoryRows(db) {
-  return db.prepare(`${EXPORT_ROWS} WHERE ${currentVisibleMemoryWhere()} ORDER BY id ASC`);
-}
-
-const runHeader = (projectKey, asOf) => ({ version: 'orca-run-memory-v1', project_key: projectKey, exported_at: asOf });
-
-/** The bounded delivery is selected by Orca; this view proves eligibility at one read instant. */
-export function cmdRunMemoryExport(db, { projectKey, asOf = Date.now() }) {
-  return { ...runHeader(projectKey, asOf), memories: runMemoryRows(db).all(projectKey, asOf, asOf) };
-}
-
-/** Exact default export, bounded by the receiving process's stdout ceiling. Null means transport overflow. */
-export function boundedRunMemoryExport(db, { projectKey, asOf, maxBytes }) {
-  const parts = [`${JSON.stringify(runHeader(projectKey, asOf)).slice(0, -1)},"memories":[`];
-  let bytes = Buffer.byteLength(parts[0]) + 3; // final ]} and LF
-  for (const row of runMemoryRows(db).iterate(projectKey, asOf, asOf)) {
-    const encoded = `${parts.length === 1 ? '' : ','}${JSON.stringify(row)}`;
-    bytes += Buffer.byteLength(encoded);
-    if (bytes > maxBytes) return null;
-    parts.push(encoded);
-  }
-  return bytes > maxBytes ? null : parts.join('') + ']}\n';
+/**
+ * What an Orca run is given (spec 2026-12-25-run-memory-one-ranking-design.md): the memories of this project that a prompt
+ * with this text would get, best first. `total` is how many the project has, so an empty answer says whether there was
+ * anything to choose from. The rows are read again after the embedding: one may have expired or moved in the meantime.
+ */
+export async function cmdRunMemoryExport(db, { projectKey, goal, config, ...options }) {
+  const ranking = await rankMemories(db, goal, projectKey, config, { ...options, projectOnly: true, privateText: true });
+  const chosen = selectRanked(db, ranking, { limit: promptLimit(config) }).rows.map((row) => row.id);
+  const current = `scope = 'project' AND project_key = ? ${RETRIEVABLE_WHERE}`;
+  const rows = new Map(db.prepare(`${EXPORT_ROWS} WHERE id IN (SELECT value FROM json_each(?)) AND ${current}`)
+    .all(JSON.stringify(chosen), projectKey).map((row) => [row.id, row]));
+  return {
+    version: 'orca-run-memory-v2',
+    project_key: projectKey,
+    exported_at: Date.now(),
+    total: db.prepare(`SELECT COUNT(*) AS n FROM memories WHERE ${current}`).get(projectKey).n,
+    memories: chosen.flatMap((id) => rows.get(id) ?? [])
+  };
 }
 
 export function cmdExport(db, { scope = null, projectKey = null } = {}) {

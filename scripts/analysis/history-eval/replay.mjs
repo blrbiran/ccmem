@@ -4,11 +4,33 @@
  * store: prompts run in time order and only rows whose visibility changed are touched, so the REAL retrieveMemories
  * reads a store that holds exactly the arm's population. Query vectors are frozen; no provider is called.
  */
-import { constants, copyFileSync, readFileSync } from 'node:fs';
+import { constants, copyFileSync, existsSync, readdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import path from 'node:path';
 
-import { assertIsolatedRoot } from '../eval-corpus/replay.mjs';
+import { defaultDataRoot } from '../../lib/paths.mjs';
 import { deriveFacts, intervalsFor } from './visibility.mjs';
+
+class EvalError extends Error {
+  constructor(code, message) {
+    super(`${code}: ${message}`);
+    this.code = code;
+  }
+}
+
+/** The production store, or anything that is not a dedicated directory, is refused by name. */
+function assertIsolatedRoot(root) {
+  const production = defaultDataRoot();
+  if (!root || path.resolve(root) === path.resolve(homedir()) || path.resolve(root) === production || path.resolve(root) === defaultDataRoot(path.dirname(path.dirname(path.resolve(root))))) {
+    throw new EvalError('E_EVAL_DATA_ROOT', 'CCMEM_DATA_ROOT must name an isolated directory, never the production store');
+  }
+  if (process.env.CCMEM_DATA_ROOT !== root) {
+    throw new EvalError('E_EVAL_DATA_ROOT', `CCMEM_DATA_ROOT is ${process.env.CCMEM_DATA_ROOT ?? 'unset'}, the replay was given ${root}`);
+  }
+  if (existsSync(root) && readdirSync(root).length > 0) {
+    throw new EvalError('E_EVAL_DATA_ROOT', `${root} is not empty; each replay starts from a fresh copy`);
+  }
+}
 
 const ALL_OFF = { merge: false, abstract: false, aging: false };
 /** `latest` is not compared: it shows how much the approximated exits can matter. `lexical` answers without an embedding. */

@@ -11,9 +11,9 @@ import { dbBytes, frozenStore, isolatedEnv } from '../helpers/frozen-store.mjs';
 
 const CLI = fileURLToPath(new URL('../../scripts/cli.mjs', import.meta.url));
 
-function run(root, argv) {
+function run(root, argv, { input = '' } = {}) {
   const out = spawnSync(process.execPath, ['--no-warnings', CLI, ...argv], {
-    cwd: path.dirname(root), env: isolatedEnv(root), encoding: 'utf8', timeout: 20_000
+    cwd: path.dirname(root), env: isolatedEnv(root), encoding: 'utf8', input, timeout: 20_000
   });
   assert.ifError(out.error);
   return out;
@@ -126,7 +126,7 @@ test('user-supplied -- preserves dash-leading positionals and current-for-run st
   const imported = run(root, ['import', '--', '-file.json']);
   assert.equal(imported.status, 0, imported.stderr);
   assert.match(imported.stdout, /imported 1/);
-  const runExport = run(root, ['export', '--json', '--current-for-run']);
+  const runExport = run(root, ['export', '--json', '--current-for-run', '--query-stdin'], { input: 'lead note' });
   assert.equal(runExport.status, 0, runExport.stderr);
-  assert.equal(JSON.parse(runExport.stdout).version, 'orca-run-memory-v1');
+  assert.equal(JSON.parse(runExport.stdout).version, 'orca-run-memory-v2');
 });

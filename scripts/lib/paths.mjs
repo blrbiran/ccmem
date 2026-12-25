@@ -41,7 +41,7 @@ export function getPreviousLink(dataRoot = getDataRoot()) {
   return path.join(dataRoot, 'previous');
 }
 
-/** Offline evaluation bundles (scripts/analysis/eval-corpus.mjs); CCMEM_EVAL_DIR redirects. */
+/** Offline evaluation bundles (scripts/analysis/history-eval.mjs); CCMEM_EVAL_DIR redirects. */
 export function defaultEvalDir(home = os.homedir()) {
   return path.join(home, '.claude', 'ccmem-eval');
 }

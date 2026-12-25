@@ -76,10 +76,9 @@ function fixture(t, overrides = {}) {
     tasks: db.prepare('SELECT * FROM task_runs ORDER BY id').all()
   }));
   const current = (inProject = cwd) => {
-    const { version, project_key, memories } = JSON.parse(success(cli(['export', '--json', '--current-for-run'], { cwd: inProject })));
-    assert.equal(version, 'orca-run-memory-v1');
-    assert.equal(project_key, inProject === cwd ? PROJECT : OTHER_PROJECT);
-    return memories.map(({ id, content }) => [id, content]);
+    const { memories } = JSON.parse(success(cli(['export', '--json'], { cwd: inProject })));
+    const project = inProject === cwd ? PROJECT : OTHER_PROJECT;
+    return memories.filter((row) => row.scope === 'global' || row.project_key === project).map(({ id, content }) => [id, content]);
   };
   success(cli(['mode', 'off']));
   const oldId = JSON.parse(success(cli(['orca-correction', 'upsert'], {

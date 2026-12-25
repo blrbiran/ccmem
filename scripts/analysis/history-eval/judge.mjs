@@ -1,17 +1,17 @@
 /**
  * Set-level blind labels (spec: ccmem_paper 2026-12-23-historical-replay-evaluation-design.md §6.3). One call sees one
  * prompt and every memory any arm delivered for it, so duplicates and superseded facts can be told apart from merely
- * related ones. It never sees which arm delivered a row. The per-row rubric of eval-corpus/judge.mjs is left as it is.
+ * related ones. It never sees which arm delivered a row.
  */
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { claudeBackend } from '../../daemon/backends/claude.mjs';
-import { shuffled } from '../eval-corpus/cases.mjs';
-import { JUDGE_ARGS, spawnCall } from '../eval-corpus/judge.mjs';
-import { writePrivate } from '../eval-corpus/snapshot.mjs';
+import { claudeBackend, ISOLATION_ARGS } from '../../daemon/backends/claude.mjs';
+import { shuffled } from './cases.mjs';
+import { writePrivate } from './snapshot.mjs';
 
 const RUBRIC = [
   'You judge whether stored memories would help an AI coding agent answer a user prompt.',
@@ -50,6 +50,25 @@ const SCHEMA = {
   additionalProperties: false
 };
 export const RUBRIC_SHA256 = createHash('sha256').update(`${RUBRIC}\n${JSON.stringify(SCHEMA)}`).digest('hex');
+
+// The daemon's own isolated argv (one list, backends/claude.mjs), spelled out so neither CCMEM_CLAUDE_P_ARGS_JSON nor
+// configured per-task extra args can change what the judge runs; the model is the judge's own, never inherited.
+const JUDGE_ARGS = ['-p', ...ISOLATION_ARGS, '--model'];
+
+function spawnCall(invocation, cwd, timeoutMs) {
+  return new Promise((resolve) => {
+    const child = spawn(invocation.command, invocation.args, { cwd, env: invocation.env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => child.kill('SIGTERM'), timeoutMs);
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', (error) => { clearTimeout(timer); resolve({ status: null, stdout, stderr: `${stderr}${error.message}` }); });
+    child.on('close', (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+    child.stdin.on('error', () => {});
+    child.stdin.end(invocation.stdin);
+  });
+}
 
 export const setHash = (ids) => createHash('sha256').update([...ids].sort((a, b) => a - b).join(',')).digest('hex').slice(0, 16);
 const keyOf = (row) => [row.caseId, row.setHash, row.rubricSha256, row.seed, row.requested].join('|');

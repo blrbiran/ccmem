@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { appendFileSync, truncateSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { acquireDaemonLock, releaseDaemonLock } from '../../scripts/daemon/lock.mjs';
-import { cmdTaskMemoryExport } from '../../scripts/lib/cmd/export.mjs';
-import { selectTaskRecall } from '../../scripts/lib/task-recall.mjs';
+import { DEFAULT_CONFIG } from '../../scripts/lib/config.mjs';
+import { retrieveMemories } from '../../scripts/lib/retrieval.mjs';
 import { encodeLifecycleRecords, openLifecycleReplica } from '../../scripts/analysis/lifecycle-replica.mjs';
 
 const stream = {project:'fixture/project', session:'session-a', generation:'branch-a'};
@@ -12,7 +12,10 @@ const initial = {kind:'assert', fact:'sort-order', content:'Use amber bins for S
 const next = {kind:'replace', fact:'sort-order', previous:1, content:'Use gröna bins for SHELF_ORDER_821.'};
 const asOf = 10_123;
 
-function withReplica(events, run) {
+const read = async (db, query) => (await retrieveMemories(db,query,stream.project,DEFAULT_CONFIG,{forceLexical:true,projectOnly:true,now:asOf}))
+  .rows.map(row => row.content);
+
+async function withReplica(events, run) {
   const [first,second,third] = encodeLifecycleRecords(events);
   const full = Buffer.concat([first,second,...(third ? [third] : [])]);
   const replica = openLifecycleReplica({stream,sourceBytes:full,asOf});
@@ -20,7 +23,7 @@ function withReplica(events, run) {
   const begin = {stream,from:0,through:first.length};
   const advance = {stream,from:first.length,through:first.length + second.length};
   try {
-    return run({replica,other,begin,advance,full,first,second});
+    return await run({replica,other,begin,advance,full,first,second});
   } finally { try { other.close(); } finally { replica.close(); } }
 }
 
@@ -86,7 +89,7 @@ test('complete malformed UTF-8 or a sequence gap never becomes committed evidenc
   }
 });
 
-test('a receipt failure rolls back the old state, new row, audit and cursor together', () => withReplica([initial,next], fixture => {
+test('a receipt failure rolls back the old state, new row, audit and cursor together', () => withReplica([initial,next], async fixture => {
   const {replica,other,begin,advance,full} = fixture;
   appendFileSync(replica.source,full);
   replica.consume(begin,replica.credential);
@@ -95,8 +98,7 @@ test('a receipt failure rolls back the old state, new row, audit and cursor toge
   assert.throws(() => replica.consume(advance,replica.credential), /fixture receipt rejected/);
   assert.deepEqual(state(other),before);
   const query = 'Inspect SHELF_ORDER_821';
-  assert.deepEqual(cmdTaskMemoryExport(other,{projectKey:stream.project,query,asOf}).memories.map(row => row.content),[initial.content]);
-  assert.deepEqual(selectTaskRecall(other,query,stream.project,{asOf}).map(row => row.content),[initial.content]);
+  assert.deepEqual(await read(other,query),[initial.content]);
   assert.equal(other.prepare('SELECT at_byte FROM lifecycle_progress').get().at_byte,begin.through);
   assert.equal(other.prepare('SELECT superseded_by FROM memories').get().superseded_by,null);
   other.exec('DROP TRIGGER reject_receipt');
@@ -135,13 +137,13 @@ test('an already superseded predecessor cannot be replaced by another later reco
 }));
 
 test('a correction to one fact does not compete with another fact in the same project', () => withReplica([initial,
-  {kind:'assert',fact:'access-hours',content:'Use morning hours for SHELF_HOURS_822.'},next], fixture => {
+  {kind:'assert',fact:'access-hours',content:'Use morning hours for SHELF_HOURS_822.'},next], async fixture => {
   const {replica,other,begin,advance,full} = fixture;
   appendFileSync(replica.source,full);
   assert.doesNotThrow(() => replica.consume({...begin,through:advance.through},replica.credential));
   replica.consume({stream,from:advance.through,through:full.length},replica.credential);
-  assert.deepEqual(cmdTaskMemoryExport(other,{projectKey:stream.project,query:'Inspect SHELF_ORDER_821',asOf}).memories.map(row => row.content),[next.content]);
-  assert.deepEqual(cmdTaskMemoryExport(other,{projectKey:stream.project,query:'Inspect SHELF_HOURS_822',asOf}).memories.map(row => row.content),['Use morning hours for SHELF_HOURS_822.']);
+  assert.deepEqual(await read(other,'Inspect SHELF_ORDER_821'),[next.content]);
+  assert.deepEqual(await read(other,'Inspect SHELF_HOURS_822'),['Use morning hours for SHELF_HOURS_822.']);
 }));
 
 test('receipt mismatch or loss of a committed suffix refuses an earlier replay', () => withReplica([initial,next], fixture => {

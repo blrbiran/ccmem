@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { dedupe, readCandidates, sampleCases } from '../../scripts/analysis/eval-corpus/cases.mjs';
+import { dedupe, readCandidates } from '../../scripts/analysis/history-eval/cases.mjs';
 
 // Spec 2026-12-02-eval-corpus-pooled-model-labels-design.md §1 + Revision 1 (MUST 3, SUGGEST 16), criterion 10. A case
 // must be a prompt the owner typed: anything an agent, a hook or the harness wrote would measure retrieval on text no
@@ -49,16 +49,4 @@ test('only the prompt the owner typed survives the filters and dedupe', () => {
   assert.equal(skipped['agent-cwd'], 1, 'dispatch worktrees run as cli but are agent-written');
   assert.equal(kept[0].sessionId, 's1');
   assert.equal(kept[0].cwd, '/Users/o/code/app');
-});
-
-test('the sample is seeded, capped per project and split by script', () => {
-  const pool = [];
-  for (let i = 0; i < 40; i += 1) pool.push({ id: `a${i}`, prompt: `a${i}`, project: 'big', script: 'latin' });
-  for (let i = 0; i < 6; i += 1) pool.push({ id: `b${i}`, prompt: `b${i}`, project: `p${i}`, script: 'cjk' });
-  for (let i = 0; i < 6; i += 1) pool.push({ id: `c${i}`, prompt: `c${i}`, project: `q${i}`, script: 'latin' });
-  const first = sampleCases(pool, { n: 12, seed: 7 });
-  assert.deepEqual(sampleCases(pool, { n: 12, seed: 7 }).map((c) => c.id), first.map((c) => c.id), 'same seed, same sample');
-  assert.ok(first.filter((c) => c.project === 'big').length <= 3, 'no project above 25% of n');
-  assert.equal(first.length, 12);
-  assert.ok(first.some((c) => c.script === 'cjk'));
 });

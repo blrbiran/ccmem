@@ -54,8 +54,8 @@ test('the first reversal creates a new row with the exact previous value and rep
   });
 });
 
-test('lifecycle replay returns just the new revision ', () => {
-  const result = replayLifecycleFixture({version:'ccmem-lifecycle-fixture-v1',asOf,stream,query,
+test('lifecycle replay returns just the new revision ', async () => {
+  const result = await replayLifecycleFixture({version:'ccmem-lifecycle-fixture-v1',asOf,stream,query,
     records:[a,b,x,c,revert(4)],stages:[{through:4,expected:[4]},{through:5,expected:[5]},{through:5,expected:[5]}]});
   assert.equal(result.passed,true);
   assert.deepEqual(result.stages.map(({ranked,foreign,replayed}) => [ranked,foreign,replayed]),[

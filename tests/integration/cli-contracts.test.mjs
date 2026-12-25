@@ -78,24 +78,16 @@ test('orca-correction: bare and unknown 64, upsert and withdraw answer one JSON 
   assert.match(refused.stderr, /^ccmem: orca-correction: /);
 });
 
-test('export --current-for-run: fixed texts and exits, in any flag order', () => {
-  for (const argv of [['--json', '--current-for-run'], ['--current-for-run', '--json']]) {
-    assert.equal(JSON.parse(ok(['export', ...argv])).version, 'orca-run-memory-v1');
+test('export --current-for-run: one form, a goal on stdin, one fixed line for every bad call', () => {
+  const argv = ['export', '--json', '--current-for-run', '--query-stdin'];
+  assert.equal(JSON.parse(ok(argv, { input: 'blue pipeline deploys' })).version, 'orca-run-memory-v2');
+  const usage = 'usage: ccmem export --json --current-for-run --query-stdin < goal\n';
+  // The first is what an Orca from before 2026-12-25 calls: it must fail, never answer with rows the old reader would trust.
+  for (const [bad, input] of [[argv.slice(0, 3), ''], [argv, ''], [argv, 'a\0b'], [argv, Buffer.from([0xc0, 10])], [argv, 'x'.repeat(1024 * 1024 + 1)],
+    [[...argv, '--scope', 'all'], 'q'], [[...argv, '--bogus'], 'q'], [[...argv, 'surplus'], 'q']]) {
+    const out = run(bad, { input });
+    assert.deepEqual([out.status, out.stdout, out.stderr], [2, '', usage], bad.join(' '));
   }
-  assert.equal(run(['export', '--json', '--current-for-run'], { dataRoot: missing }).status, 1);
-  for (const extra of [[], ['--json', '--scope', 'all'], ['--json', '--json'], ['--json', '--bogus'], ['--json', 'surplus']]) {
-    const out = run(['export', '--current-for-run', ...extra], { dataRoot: missing });
-    assert.deepEqual([out.status, out.stdout, out.stderr], [2, '', 'usage: ccmem export --json --current-for-run\n'], extra.join(' '));
-  }
-  const ranked = ['export', '--json', '--current-for-run', '--query-stdin'];
-  assert.equal(JSON.parse(ok(ranked, { input: 'blue pipeline deploys' })).version, 'orca-task-memory-v1');
-  for (const [argv, input] of [[ranked, ''], [ranked, 'a\0b'], [['export', '--query-stdin'], 'q'], [['export', '--json', '--query-stdin'], 'q'], [[...ranked, '--bogus'], 'q'], [[...ranked, '--json'], 'q']]) {
-    const out = run(argv, { input, dataRoot: missing });
-    assert.deepEqual([out.status, out.stdout, out.stderr], [2, '', 'ccmem: ccmem-task-query-invalid\n'], argv.join(' '));
-  }
-  const unavailable = run(ranked, { input: 'q', dataRoot: missing });
-  assert.deepEqual([unavailable.status, unavailable.stdout, unavailable.stderr], [1, '', 'ccmem: ccmem-task-memory-unavailable\n']);
-  assert.equal(existsSync(missing), false);
 });
 
 test('the JSON reads Orca parses: export --scope, list and show', () => {
@@ -135,9 +127,6 @@ test('eval hands its arguments to the implementation, whose usage exit is 2 (R3)
     assert.deepEqual([out.status, out.stdout, out.stderr], [2, '', usage], argv.join(' '));
   }
   assert.equal(ok(['eval', '--help'], { dataRoot: missing }), usage.replace('usage: ', ''));
-  const corpus = run(['eval', 'report', '--name', '../outside'], { dataRoot: missing });
-  assert.equal(corpus.status, 1);
-  assert.match(corpus.stderr, /ccmem eval-corpus: usage: --name <bundle>/);
   assert.equal(existsSync(missing), false);
 });
 

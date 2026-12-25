@@ -142,7 +142,10 @@ with no writes, an empty `memories` array is a successful no-op, and row-level s
 rows are retained. Empty content (after Unicode trimming) is refused for saves and shared writes. `audit show` accepts one
 positive safe-integer ID (optional `--json`); an unknown ID exits nonzero with a named message.
 
-`ccmem export --json --current-for-run` reads current-project and global memories from an existing store at one read instant. It excludes expired memories even before background cleanup runs, and uses the distinct `orca-run-memory-v1` response. It never creates or migrates a store, but SQLite itself may maintain WAL coordination files. Keep ordinary `export --json --scope …` for the legacy export/import format.
+`ccmem export --json --current-for-run --query-stdin` reads a task's goal from stdin and answers the memories an Orca run is
+given: the ones a prompt with that text would get, from this project only, best first (`orca-run-memory-v2`; `total` is how many
+the project has). The goal is never printed. An embedding request may take 5 s; after that the rows are ranked by words. Use
+ordinary `export --json --scope …` for the export/import format.
 
 ### Offline synthetic recall evaluation
 

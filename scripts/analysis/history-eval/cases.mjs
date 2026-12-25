@@ -1,7 +1,7 @@
 /**
  * Evaluation cases from the owner's own Claude Code transcripts (spec 2026-12-02-eval-corpus-pooled-model-labels-design.md
- * §1 and Revision 1: MUST 3, SUGGEST 16). Pure code, no model: which prompt is a candidate, dedupe and the seeded,
- * stratified sample are all decided here so that the same transcripts and seed give the same cases.
+ * §1 and Revision 1: MUST 3, SUGGEST 16). Pure code, no model: which prompt is a candidate, dedupe and the seeded shuffle
+ * are all decided here so that the same transcripts and seed give the same cases.
  */
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
@@ -142,82 +142,4 @@ export function shuffled(items, seed) {
     [out[i], out[j]] = [out[j], out[i]];
   }
   return out;
-}
-
-/**
- * A seeded sample of `n`: no project above `maxProjectShare` of n, and each script (CJK / Latin) close to its share of
- * the population. Script quotas are filled first; a shortfall is then filled under the project cap alone.
- */
-export function sampleCases(candidates, { n, seed, maxProjectShare = 0.25 }) {
-  const order = shuffled([...candidates].sort((a, b) => a.id.localeCompare(b.id)), seed);
-  const projectCap = Math.max(1, Math.floor(n * maxProjectShare));
-  const scripts = ['cjk', 'latin'];
-  const share = Object.fromEntries(scripts.map((script) => [script, order.filter((c) => c.script === script).length / Math.max(1, order.length)]));
-  const quota = { cjk: Math.round(n * share.cjk), latin: n - Math.round(n * share.cjk) };
-  const perProject = new Map();
-  const perScript = { cjk: 0, latin: 0 };
-  const chosen = [];
-  const chosenIds = new Set();
-  const take = (candidate) => {
-    chosen.push(candidate);
-    chosenIds.add(candidate.id);
-    perProject.set(candidate.project, (perProject.get(candidate.project) ?? 0) + 1);
-    perScript[candidate.script] += 1;
-  };
-  for (const pass of ['quota', 'fill']) {
-    for (const candidate of order) {
-      if (chosen.length >= n) break;
-      if (chosenIds.has(candidate.id)) continue;
-      if ((perProject.get(candidate.project) ?? 0) >= projectCap) continue;
-      if (pass === 'quota' && perScript[candidate.script] >= quota[candidate.script]) continue;
-      take(candidate);
-    }
-  }
-  return chosen;
-}
-
-/**
- * Confirmed Orca task goals (`objective.goal`, what Orca sends ccmem as the task query) with the run's `targetRepo`,
- * from the JSON records under `<orcaRoot>/control/**`. Read-only; exact duplicates (goal + repo) collapse to one case.
- */
-export function readOrcaGoals(orcaRoot) {
-  const found = new Map();
-  const visit = (value, file, repos) => {
-    if (Array.isArray(value)) { for (const inner of value) visit(inner, file, repos); return; }
-    if (value === null || typeof value !== 'object') return;
-    if (typeof value.targetRepo === 'string') repos.add(value.targetRepo);
-    const goal = value.objective?.goal;
-    if (typeof goal === 'string' && goal.trim()) {
-      if (!found.has(goal)) found.set(goal, { files: new Set(), repos: new Set() });
-      found.get(goal).files.add(file);
-    }
-    for (const inner of Object.values(value)) visit(inner, file, repos);
-  };
-  const runRepos = new Map();
-  const walk = (dir, run) => {
-    for (const name of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      const full = path.join(dir, name.name);
-      if (name.isDirectory()) {
-        if (name.name === 'repo' || name.name === 'node_modules' || name.name === '.git') continue;
-        walk(full, /^run-[0-9a-f-]+$/.test(name.name) ? full : run);
-      } else if (name.isFile() && name.name.endsWith('.json') && statSync(full).size <= 2_000_000) {
-        let parsed;
-        try { parsed = JSON.parse(readFileSync(full, 'utf8')); } catch { continue; }
-        const repos = runRepos.get(run ?? full) ?? new Set();
-        runRepos.set(run ?? full, repos);
-        visit(parsed, run ?? full, repos);
-      }
-    }
-  };
-  const control = path.join(orcaRoot, 'control');
-  walk(control, null);
-  const out = [];
-  for (const [goal, { files }] of found) {
-    const repos = [...new Set([...files].flatMap((file) => [...(runRepos.get(file) ?? [])]))].sort();
-    for (const cwd of repos.length ? repos : [null]) {
-      out.push({ prompt: goal, cwd, sessionId: null, timestamp: null, project: cwd, script: scriptOf(goal), origin: 'orca-goal',
-        id: `o-${sha(`${cwd}\n${normalized(goal)}`).slice(0, 12)}` });
-    }
-  }
-  return out.sort((a, b) => a.id.localeCompare(b.id));
 }

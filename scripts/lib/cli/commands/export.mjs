@@ -1,7 +1,6 @@
-import { DatabaseSync } from 'node:sqlite';
-import { cmdExport, cmdRunMemoryExport, cmdTaskMemoryExport, encodeTaskMemoryExport, readTaskQuery } from '../../cmd/export.mjs';
+import { cmdExport, cmdRunMemoryExport } from '../../cmd/export.mjs';
 import { CliUsageError } from '../../cli-intent.mjs';
-import { DB_BUSY_TIMEOUT_MS, getDbPath } from '../../db.mjs';
+import { loadConfig } from '../../config.mjs';
 import { resolveProjectKey } from '../../project-key.mjs';
 
 export function exportMemories({ scope = null }, { openStore }) {
@@ -9,34 +8,43 @@ export function exportMemories({ scope = null }, { openStore }) {
   process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
 }
 
-/** An Orca run reads an existing store at one instant, on its own read-only connection; it never creates or migrates one. */
-export async function exportForRun({ 'query-stdin': ranked }) {
-  if (ranked) return exportForTask();
-  const projectKey = resolveProjectKey(process.cwd());
-  const reader = new DatabaseSync(getDbPath(), { readOnly: true });
+const GOAL_MAX_BYTES = 1024 * 1024;
+
+/** The task's goal on stdin, or null when it is empty, too long or not text. */
+async function readGoal(input) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of input) {
+    size += chunk.length;
+    if (size > GOAL_MAX_BYTES) return null;
+    chunks.push(chunk);
+  }
   try {
-    reader.exec(`PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS};`);
-    process.stdout.write(`${JSON.stringify(cmdRunMemoryExport(reader, { projectKey }))}\n`);
-  } finally { reader.close(); }
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+    return text.trim() && !text.includes('\0') ? text : null;
+  } catch { return null; }
 }
 
-async function exportForTask() {
-  const query = await readTaskQuery(process.stdin);
-  if (query === null) throw new CliUsageError('the task query on stdin is empty, too long or not text');
+/** Orca waits 30 s for the whole answer; an embedding server that hangs must leave time to rank by words. */
+const EMBED_TIMEOUT_MS = 5000;
+function withShortEmbedding(config) {
+  const embedding = { ...config.embedding };
+  for (const key of ['ollama_timeout_ms', 'openai_timeout_ms', 'api_timeout_ms']) {
+    embedding[key] = Math.min(Number(embedding[key]) || EMBED_TIMEOUT_MS, EMBED_TIMEOUT_MS);
+  }
+  return { ...config, embedding };
+}
+
+/** The goal is private: no message here may repeat it, so a failure is one fixed line. */
+export async function exportForRun(_intent, { openStore }) {
+  const goal = await readGoal(process.stdin);
+  if (goal === null) throw new CliUsageError('the goal on stdin is empty, too long or not text');
+  const db = openStore();
   try {
-    const projectKey = resolveProjectKey(process.cwd());
-    const reader = new DatabaseSync(getDbPath(), {readOnly:true});
-    let response;
-    try {
-      reader.exec(`PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS}; BEGIN;`);
-      response = cmdTaskMemoryExport(reader,{projectKey,query});
-      reader.exec('COMMIT');
-    } finally { reader.close(); }
-    const wire = encodeTaskMemoryExport(response);
-    if (wire === null) throw new Error('unavailable');
-    process.stdout.write(wire);
+    const answer = await cmdRunMemoryExport(db, { projectKey: resolveProjectKey(process.cwd()), goal, config: withShortEmbedding(loadConfig()) });
+    process.stdout.write(`${JSON.stringify(answer)}\n`);
   } catch {
-    process.stderr.write('ccmem: ccmem-task-memory-unavailable\n');
+    process.stderr.write('ccmem: run memory is unavailable\n');
     return 1;
   }
 }

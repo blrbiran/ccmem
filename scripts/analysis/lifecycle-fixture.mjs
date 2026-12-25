@@ -1,8 +1,9 @@
 import { appendFileSync } from 'node:fs';
-import { cmdTaskMemoryExport } from '../lib/cmd/export.mjs';
-import { TASK_QUERY_MAX_BYTES } from '../lib/task-recall.mjs';
+import { DEFAULT_CONFIG } from '../lib/config.mjs';
+import { retrieveMemories } from '../lib/retrieval.mjs';
 import { encodeLifecycleRecords, LifecycleFixtureError, openLifecycleReplica } from './lifecycle-replica.mjs';
 
+const QUERY_MAX_BYTES = 16 * 1024;
 export const LIFECYCLE_FIXTURE_VERSION = 'ccmem-lifecycle-fixture-v1';
 
 function validObject(value, keys) {
@@ -13,7 +14,7 @@ function validObject(value, keys) {
 function validate(bundle) {
   if (!validObject(bundle,['version','asOf','stream','records','query','stages']) ||
       bundle.version !== LIFECYCLE_FIXTURE_VERSION || typeof bundle.query !== 'string' || !bundle.query.trim() ||
-      !bundle.query.isWellFormed() || bundle.query.includes('\0') || Buffer.byteLength(bundle.query) > TASK_QUERY_MAX_BYTES ||
+      !bundle.query.isWellFormed() || bundle.query.includes('\0') || Buffer.byteLength(bundle.query) > QUERY_MAX_BYTES ||
       !Array.isArray(bundle.stages) || bundle.stages.length === 0 || bundle.stages.length > 128) {
     throw new LifecycleFixtureError('invalid lifecycle fixture header');
   }
@@ -31,16 +32,14 @@ function validate(bundle) {
   return records;
 }
 
-export function replayLifecycleFixture(bundle) {
+export async function replayLifecycleFixture(bundle) {
   const records = validate(bundle);
   const {stream,asOf,query} = bundle;
   const replica = openLifecycleReplica({stream,asOf,sourceBytes:Buffer.concat(records)});
   try {
     const index = replica.db.prepare('SELECT seq FROM lifecycle_identity WHERE memory_id = ?');
-    function selected(rows) {
-      if (!rows) throw new LifecycleFixtureError('lifecycle read unavailable');
-      return rows.map(row => index.get(row.id).seq);
-    }
+    const selected = async (project) => (await retrieveMemories(replica.db, query, project, DEFAULT_CONFIG,
+      {forceLexical:true, projectOnly:true, now:asOf})).rows.map(row => index.get(row.id).seq);
 
     let last = 0;
     let end = 0;
@@ -56,8 +55,8 @@ export function replayLifecycleFixture(bundle) {
       const receipt = replica.consume(previous,replica.credential);
       last = stage.through;
       end = receipt.end;
-      const ranked = selected(cmdTaskMemoryExport(replica.db,{projectKey:stream.project,query,asOf})?.memories);
-      const foreign = selected(cmdTaskMemoryExport(replica.db,{projectKey:foreignProject,query,asOf})?.memories);
+      const ranked = await selected(stream.project);
+      const foreign = await selected(foreignProject);
       const revisions = replica.db.prepare('SELECT count(*) AS n FROM lifecycle_identity').get().n;
       const matches = actual => actual.length === stage.expected.length && actual.every((seq,i) => seq === stage.expected[i]);
       stages.push({through:last, ranked, foreign, replayed:receipt.replayed, revisions,

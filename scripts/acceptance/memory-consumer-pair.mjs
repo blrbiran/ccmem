@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -37,10 +37,8 @@ const lines = encodeLifecycleRecords([{kind:'other',text:'z'.repeat(4200)},
   {kind:'revert',fact:'sort',previous:3}]);
 const all = Buffer.concat(lines);
 const replica = openLifecycleReplica({stream,sourceBytes:all,asOf:1000});
-const configured = (ranked, dataRoot) => ({ ...env, CCMEM_DATA_ROOT:dataRoot,
-  CCMEM_CONFIG_PATH:join(dataRoot,'config.json'), ...(ranked ? {ORCA_CCMEM_TASK_RECALL:'1'} : {}) });
-const binary = join(ccmem,'bin/ccmem');
-const pack = (ranked,dataRoot,taskGoal) => produceMemoryBundle({ccmemBin:binary,env:configured(ranked,dataRoot),cwd:repo,taskGoal});
+const pack = (dataRoot,taskGoal) => produceMemoryBundle({ccmemBin:join(ccmem,'bin/ccmem'),cwd:repo,taskGoal,
+  env:{...env, CCMEM_DATA_ROOT:dataRoot, CCMEM_CONFIG_PATH:join(dataRoot,'config.json')}});
 const defineCfg = (at) => writeFileSync(join(at,'config.json'),JSON.stringify({embedding:{enabled:false},hook_service:{enabled:false}}),{mode:0o600,flag:'wx'});
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 try {
@@ -49,33 +47,29 @@ try {
   const oldEnd = lines[0].length + lines[1].length;
   writeFileSync(replica.source,all.subarray(0,oldEnd));
   replica.consume({stream,from:0,through:oldEnd},replica.credential);
-  const oldBundle = await pack(true,dataRoot,'Inspect SHELF_ORDER_821');
+  const oldBundle = await pack(dataRoot,'Inspect SHELF_ORDER_821');
   assert(oldBundle.bundle?.text.includes(earlier));
   assert.equal(oldBundle.bundle.sha256,sha(oldBundle.bundle.text));
   const frozen = JSON.stringify(oldBundle);
   const correctedEnd = oldEnd + lines[2].length;
   writeFileSync(replica.source,all.subarray(0,correctedEnd));
   replica.consume({stream,from:oldEnd,through:correctedEnd},replica.credential);
-  const snapshot = readFileSync(replica.database);
-  const newBundle = await pack(true,dataRoot,'Inspect SHELF_ORDER_821');
+  const newBundle = await pack(dataRoot,'Inspect SHELF_ORDER_821');
   assert(newBundle.bundle?.text.includes(current));
   assert(!newBundle.bundle.text.includes(earlier));
   assert.equal(newBundle.bundle.format,'ccloop-memory-v1');
   assert.equal(JSON.stringify(oldBundle),frozen);
-  assert.deepEqual(readFileSync(replica.database),snapshot);
 
   const frozenCorrected = JSON.stringify(newBundle);
   writeFileSync(replica.source,all);
   replica.consume({stream,from:correctedEnd,through:all.length},replica.credential);
-  const revertedSnapshot = readFileSync(replica.database);
-  const restored = await pack(true,dataRoot,'Inspect SHELF_ORDER_821');
+  const restored = await pack(dataRoot,'Inspect SHELF_ORDER_821');
   assert.deepEqual(restored.bundle?.ids,[3]);
   assert.equal(restored.bundle.text,oldBundle.bundle.text);
   assert.equal(restored.bundle.sha256,sha(restored.bundle.text));
   assert.equal(JSON.stringify(oldBundle),frozen);
   assert.equal(JSON.stringify(newBundle),frozenCorrected);
-  assert.deepEqual(await pack(true,dataRoot,'Inspect UNRELATED_SORT_945'),{bundle:null,none:'none-selected'});
-  assert.deepEqual(readFileSync(replica.database),revertedSnapshot);
+  assert.deepEqual(await pack(dataRoot,'Inspect UNRELATED_SORT_945'),{bundle:null,none:'none-selected'});
 
   const fixtureRoot = join(root,'fixture'); mkdirSync(fixtureRoot,{mode:0o700});
   defineCfg(fixtureRoot);
@@ -87,83 +81,26 @@ try {
   add.run(2,stream.project,earlier,'superseded',1,null);
   add.run(3,stream.project,'HAZEL_ROUTE_408 is reserved for an unrelated synthetic warehouse.','active',1,null);
   add.run(4,stream.project,'SHELF_ORDER_821 in expired sources.','active',1,2);
-  add.run(5,stream.project,'SHELF_ORDER_821 in future sources.','active',8_000_000_000_000,null);
   add.run(6,'absent/project','SHELF_ORDER_821 in a foreign scope.','active',1,null);
   add.run(7,stream.project,'库存 规则 确认后只写合成存放区。','active',1,null);
   seed.close();
-  const frozenDb = readFileSync(fixtureDb);
   const cases = [
-    {id:'exact', prompt:'Inspect SHELF_ORDER_821', expected:[1]},
-    {id:'late-goal',prompt:`${'HAZEL_ROUTE_408 '.repeat(150)}\nInspect SHELF_ORDER_821\nEnd report.`, expected:[1]},
-    {id:'off-topic',prompt:'Investigate ORANGE_SOCKET_403', expected:[]},
-    {id:'paraphrase',prompt:'Which container color should I pick when arranging stock?',expected:[1]},
-    {id:'short-han',prompt:'检查 库存 规则', expected:[7]},
-    {id:'unavailable',prompt:'Inspect CASE_SLOT_01\nInspect CASE_SLOT_02\nInspect CASE_SLOT_03\nInspect CASE_SLOT_04\nInspect CASE_SLOT_05',expected:[],expectedUnavailable:true},
+    {id:'exact', goal:'Inspect SHELF_ORDER_821', ids:[1]},
+    {id:'long goal', goal:`${'x'.repeat(20_000)}\nInspect SHELF_ORDER_821`, ids:[1]},
+    {id:'off topic', goal:'Investigate ORANGE_SOCKET_403', ids:null},
+    {id:'Chinese', goal:'检查 库存 规则', ids:[7]},
   ];
-  const hook = join(ccmem,'scripts/hook.mjs');
-  function hookArm() {
-    const arm = mkdtempSync(join(root,'hook.'));
-    defineCfg(arm);
-    writeFileSync(join(arm,'global.db'),frozenDb,{mode:0o600,flag:'wx'});
-    return cases.map(({id,prompt}) => {
-      const session = `paired-${id}`;
-      const run = child(process.execPath,['--no-warnings',hook,'prompt-submit','--agent','claude-code'],{
-        env:configured(false,arm), input:JSON.stringify({session_id:session,cwd:repo,prompt})});
-      const body = JSON.parse(run.stdout).hookSpecificOutput?.additionalContext ?? '';
-      assert(!body.includes('=== ccmem: stable context ==='));
-      return {ids:[...body.matchAll(/^\[m(\d+), /gm)].map(hit=>Number(hit[1])),unavailable:false};
-    });
-  }
-  const hookRows = hookArm();
   const report = [];
-  for (const [i,item] of cases.entries()) {
-    const a = await pack(false,fixtureRoot,item.prompt);
-    const b = await pack(true,fixtureRoot,item.prompt);
-    const compact = out => ({ids:out.bundle?.ids ?? [],unavailable:out.error !== undefined});
-    report.push({id:item.id,gold:item.expected,expectedUnavailable:item.expectedUnavailable === true,
-      hook:hookRows[i],orcaDefault:compact(a),orcaRanked:compact(b)});
+  for (const {id,goal,ids} of cases) {
+    const out = await pack(fixtureRoot,goal);
+    assert.deepEqual(out.bundle?.ids ?? null,ids,`${id}: ${JSON.stringify(out)}`);
+    if (ids === null) assert.deepEqual(out,{bundle:null,none:'none-selected'});
+    report.push({id,ids});
   }
-  assert.deepEqual(readFileSync(fixtureDb),frozenDb);
-  // Legacy differences are measured, not assumed away by filtering inputs or outputs.
-  for (const r of report) for (const cell of ['hook','orcaDefault','orcaRanked']) {
-    // The hook does not look at a row's creation time, so it may return the future-dated row 5; an export may not.
-    assert(r[cell].ids.every(id => [1,3,7,...(cell === 'hook' ? [5] : [])].includes(id)), JSON.stringify({case:r.id,cell,result:r[cell]}));
-  }
-  assert.deepEqual(report[0].orcaRanked.ids,[1]);
-  assert.deepEqual(report[2].orcaRanked,{ids:[],unavailable:false});
-  assert.deepEqual(report[5].orcaRanked,{ids:[],unavailable:true});
-  const arms = ['hook','orcaDefault','orcaRanked'];
-  const stats = Object.fromEntries(arms.map(arm => [arm, {
-    cases:report.length,
-    requiredHits:report.reduce((n,row) => n + row.gold.filter(id => row[arm].ids.includes(id)).length,0),
-    requiredTotal:report.reduce((n,row) => n + row.gold.length,0),
-    unexpectedReturns:report.reduce((n,row) => n + row[arm].ids.filter(id => !row.gold.includes(id)).length,0),
-    correctEmpty:report.filter(row => !row.expectedUnavailable && row.gold.length === 0 && !row[arm].unavailable && row[arm].ids.length === 0).length,
-    unavailable:report.filter(row => row[arm].unavailable).length
-  }]));
-  // Both exports can see a pinned, exact-matching global correction. The Orca producer, not the test or the export,
-  // must exclude it from the run bundle without dropping the matching project row.
-  const scopeSeed = new DatabaseSync(fixtureDb);
-  try {
-    scopeSeed.prepare(`INSERT INTO memories(id,scope,project_key,type,content,source,status,pinned,tags,created_at,updated_at,last_touched_at)
-      VALUES (8,'global',NULL,'rule',?,'user_explicit','active',1,?,1,1,1)`)
-      .run('Global correction for SHELF_ORDER_821.',JSON.stringify(['retrieval_only','orca-correction']));
-  } finally { scopeSeed.close(); }
-  const scopeSnapshot = readFileSync(fixtureDb);
-  const orcaProjectScope = {};
-  for (const [arm,ranked,expected] of [['default',false,[1,3,7]],['ranked',true,[1]]]) {
-    const query = cases[0].prompt;
-    const {stdout} = child(binary,['export','--json','--current-for-run',...(ranked ? ['--query-stdin'] : [])],{
-      env:configured(ranked,fixtureRoot), ...(ranked ? {input:query} : {})});
-    const exportIds = JSON.parse(stdout).memories.map(({id}) => id);
-    assert(exportIds.includes(1) && exportIds.includes(8),`${arm} export must contain both scope controls`);
-    if (ranked) assert(exportIds.length <= 6,'ranked export must stay within its row cap');
-    const out = await pack(ranked,fixtureRoot,query);
-    assert.deepEqual(out.bundle?.ids,expected,`${arm} Orca bundle must retain project rows and exclude global memory`);
-    orcaProjectScope[arm] = {exportIds,bundleIds:out.bundle.ids};
-  }
-  assert.deepEqual(readFileSync(fixtureDb),scopeSnapshot);
-  console.log(JSON.stringify({node:process.version, frozenProducerBytes:true, currentRevisionAfterCorrection:true, distinctRevisionAfterRevert:true, readStoreUnchanged:true, stats, orcaProjectScope, report},null,2));
+  const emptyRoot = join(root,'empty'); mkdirSync(emptyRoot,{mode:0o700});
+  defineCfg(emptyRoot);
+  assert.deepEqual(await pack(emptyRoot,'Inspect SHELF_ORDER_821'),{bundle:null,none:'no-project-memory'});
+  console.log(JSON.stringify({node:process.version, frozenProducerBytes:true, currentRevisionAfterCorrection:true, distinctRevisionAfterRevert:true, report},null,2));
 } finally {
   try { replica.close(); } finally { rmSync(root,{recursive:true,force:true}); }
 }

@@ -2,7 +2,7 @@
  * A private, offline page on which the owner labels a random sample of (prompt, memory) pairs without seeing the
  * model's labels, so the model can be checked against a person. One pair per prompt: rows of one prompt are related.
  */
-import { shuffled } from '../eval-corpus/cases.mjs';
+import { shuffled } from './cases.mjs';
 
 export function samplePairs(work, { n, seed }) {
   return shuffled([...work].sort((a, b) => a.caseId.localeCompare(b.caseId)), seed).slice(0, n)

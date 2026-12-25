@@ -77,6 +77,24 @@ function auditActions(memId) {
   }
 }
 
+// Mutation "drop enqueueVecBackfill" -> 0 tasks, red. Until it has a vector, a correction is invisible to the ranking an
+// Orca run is given (spec 2026-12-25-run-memory-one-ranking-design.md), and the daily pass may be a day away.
+test('a new correction asks the daemon for its embedding at once; the same one again asks for nothing', () => {
+  const queued = () => {
+    const db = openDb();
+    try { return db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE type = 'vec_backfill' AND status = 'queued'").get().n; } finally { db.close(); }
+  };
+  const input = { version: 1, id: 'c-embed', content: 'Embed this rule before the next run' };
+  assert.equal(runCorrection('upsert', input).json?.action, 'inserted');
+  assert.equal(queued(), 1);
+  const db = openDb();
+  db.exec("DELETE FROM tasks WHERE type = 'vec_backfill'");
+  db.close();
+  assert.equal(runCorrection('upsert', input).json?.action, 'unchanged');
+  assert.equal(queued(), 0);
+  runCorrection('withdraw', { version: 1, id: 'c-embed' });
+});
+
 test('upsert inserts one project rule with the external ref, trust 0.8, source external', () => {
   const out = runCorrection('upsert', { version: 1, id: 'c-1', content: 'Use median of a copy; never sort the caller array in place.' });
   assert.equal(out.status, 0, out.stderr);

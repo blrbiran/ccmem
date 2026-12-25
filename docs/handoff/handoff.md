@@ -64,11 +64,20 @@ nvm default 是 v22.23.4（**有 fts5**，ABI 127；人 2026-11-07 升级，Orca
 
 > 2026-10-18（Orca 会话 `a3b2a7a7`）把 §1.0／§1.1 的分支与操作流水压成结论；过程原文在 git 历史（§7）。
 
-> **Orca 联动**：只走 CLI。Orca 用到的调用是 `list/show --json`、`export --json --current-for-run [--query-stdin]`、`orca-outcome upsert`、`orca-correction upsert|withdraw`，并用 `--help` 里有没有 `orca-outcome` 判断能不能回写。#697 显式合成回放、Hook 默认排序、真实质量基线、correction 写回未动。
+> **Orca 联动**：只走 CLI。Orca 用到的调用是 `list/show --json`、`export --json --current-for-run --query-stdin`（目标走 stdin，答 `orca-run-memory-v2`）、`orca-outcome upsert`、`orca-correction upsert|withdraw`，并用 `--help` 里有没有 `orca-outcome` 判断能不能回写。#697 显式合成回放、Hook 默认排序、真实质量基线、correction 写回未动。
 >
 > **#761 周综合仍待真验**（2026-12-21，会话 `cccf6387`）：`fix(synthesis): keep weekly verdict writes within a cluster (#761)`。周综合不是已退役的周矛盾审计。严格旧库只让 `consolidated` 存 `parent_ids`；`rule`／降级输出在审计保留来源并据此判断 `origin_agent`。模型、改写和 embedding 在事务外；单簇去重、写入、成功审计和受影响的注入缓存同事务提交，失败的簇不留下半写，周汇总记部分失败且不结清失败租约。原 schema、生产库和已提交历史不改；精确同租约重放仍缺有界簇清单／回执。低并发触发入口 126/126、串行全门 2,022/2,022、合后周综合夹具 11/11；前两次并发门的 hook／failover 时序失败不计通过。未运行真实周任务。**验收方式更正（2026-12-24，会话 `3cfef477`）**：本机的 `memories` 表没有那条严格 CHECK，修复前后周综合都成功，所以读本机的周任务证明不了什么；要在测试者的机器，或带严格旧 schema 的库副本上读回。#686 仍待测试者安装读回和 Codex `/hooks`；#742/#743 等 12-26、#698 等 12-31（见 §1 的「2026-12-24 第二轮」），#743 判据 9 已由 #754 交付。
 
-### 1.最新 2026-12-24 第六轮（Orca 会话 `59935efd`）—— 没有向量时中文词也能配上；`list` 不再默默丢掉参数
+### 1.最新 2026-12-25（Orca 会话 `c0a392e9`）—— Orca 的 run 用同一套排序挑记忆；冷启动进程的三处毛病修了
+
+- **一个调用、一套排序**（spec `docs/superpowers/specs/2026-12-25-run-memory-one-ranking-design.md`，主题行 `feat(export): an Orca run is given the memories the one ranking picks for its goal`）：`export --json --current-for-run --query-stdin` 从 stdin 读目标，只在本项目的行里用提示词那套排序挑。旧的整库导出、`task-recall.mjs`、`orca-run-memory-v1`、`orca-task-memory-v1` 都删了。
+- **排序本身修了三处**，提示词和 `list` 也受益：embedding 的签名在加载之后再读一次（ollama 没配维度时，新进程以前一条都配不上）；加载失败也计入熔断，但「没配凭据、没装包」不算故障；别的进程占着库时，丢的是一条缓存，不是答案。
+- **新的 Orca 纠正马上排队算向量**，以前最多要等一天才进得了排序。
+- **删了**：`ccmem eval build|judge|report`、`scripts/analysis/eval-corpus*`、`eval replay` 的 `applicable-v1`。旧臂最后存在于 `eae0971`；`history-eval` 和它的包照旧可用。下文提到 `eval-corpus.mjs` 的地方都是历史。
+- **量过**（库副本，6,525 行，每次新进程，机器负载约 18）：新目标中位 283 ms（5 次，264–291），见过的目标 151 ms（10 次），旧的整库导出 145 ms（15 次），失败 0。新目标多出的时间在 ollama 的请求上。答案 1–4 KB，以前 7.4 MB。
+- **验证**：干净克隆里整套 `npm test` 2,261 过、0 红、0 跳。没有迁移。
+
+### 1.上一轮 2026-12-24 第六轮（Orca 会话 `59935efd`）—— 没有向量时中文词也能配上；`list` 不再默默丢掉参数
 
 - **#801**（主题行 `fix(retrieval): without an embedding, unknown Chinese words match…`；依据写在 spec `2026-12-24-session-scoped-recall-design.md` §4 的具名更正）：只改「没有向量」这条路，也就是 embedding 关着、失败或熔断时。
   - 分词器不认识的中文词（弹窗、回滚、派单）会被切成单字，单字不算词，所以整句里配不上。现在连着的单字按两两相邻补成词。
@@ -594,7 +603,7 @@ shell 正则遇 NUL 可截成空模式；跑过扫描器 ≠ 有效检查，恒�
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-25，Orca 会话 `1ada9bbd`（同日前一轮 `83785f19`）：本仓代码、对外接口与 schema 都没动，Orca 侧不用配合。`list --json` 的 `score` 是 `fused/semantic/lexical`，Orca 只读 `fused`。台账里 #742/#743 说「4000 字尾巴还在」是错的：12-19 起就是按字节的游标、每段 16,000 字；数据仍等 12-26。本机 12-19 以来 `summarize_pending`：共 1,275 次：成功 1,045、延后 132、跳过 80、`chunk_retry` 11、`backend_retry` 1、失败 2、`observation_gap` 2、`reclaimed` 2。`work/2026-12-24-batch-extraction` 不合入，等 12-31 后的数据。其余看 Orca handoff §3.最新／§八首条。
+- 2026-12-25，Orca 会话 `c0a392e9`：run 的记忆改成「Orca 给目标，本仓挑」，协议 `orca-run-memory-v2`（见 §1.最新）。Orca 对它做严格校验，加字段要两边一起改；任一边旧，run 就不带记忆并记下原因。升级先本仓后 Orca。`list --json` 的 `score` 是 `fused/semantic/lexical`，Orca 只读 `fused`。#742/#743 的数据等 12-26，#698 等 12-31；`work/2026-12-24-batch-extraction` 不合入，等 12-31 后的数据。其余看 Orca handoff §3.最新／§八首条。
 
 ---
 

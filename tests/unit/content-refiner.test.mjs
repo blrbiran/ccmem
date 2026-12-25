@@ -51,6 +51,7 @@ test('a failure that says the backend cannot answer now is transient; any other 
   assert.equal(isTransientLlmError(Object.assign(new Error('x'), { exhaustion: { backend: 'codex', resetAt: null } })), true);
   assert.equal(isTransientLlmError(Object.assign(new Error('x'), { retryAfter: 60000 })), true);
   assert.equal(isTransientLlmError(Object.assign(new Error('x'), { timedOut: true })), true);
+  assert.equal(isTransientLlmError(Object.assign(new Error('x'), { backendUnavailable: { backend: 'claude' } })), true);
   assert.equal(isTransientLlmError(new Error('claude -p exit 1: bad json')), false);
   assert.equal(isTransientLlmError(Object.assign(new Error('x'), { retryAfter: 0, timedOut: false })), false);
 });

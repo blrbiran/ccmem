@@ -708,17 +708,18 @@ function getSynthesisDiagnostics(db, { days = 30 } = {}) {
      WHERE action = 'quality_gate_reject' AND ts > ?
      GROUP BY reason`
   ).all(since);
+  // A week that waited for quota has a row per run; the resumed ones add to the week, they are not another one.
   const weeklyRuns = Number(db.prepare(
     `SELECT COUNT(*) AS n
      FROM audit_log
-     WHERE action = 'weekly_synthesis_run' AND ts > ?`
+     WHERE action = 'weekly_synthesis_run' AND json_extract(details, '$.resumed') IS NULL AND ts > ?`
   ).get(since)?.n ?? 0);
   const synthAgg = db.prepare(
     `SELECT
        COALESCE(SUM(CAST(json_extract(details, '$.synth_proposed') AS INTEGER)), 0) AS proposed,
        COALESCE(SUM(CAST(json_extract(details, '$.synth_accepted') AS INTEGER)), 0) AS accepted,
        COALESCE(SUM(CAST(json_extract(details, '$.synth_rejected') AS INTEGER)), 0) AS rejected,
-       COALESCE(AVG(CAST(json_extract(details, '$.llm_calls') AS INTEGER)), 0) AS avg_llm
+       COALESCE(SUM(CAST(json_extract(details, '$.llm_calls') AS INTEGER)), 0) AS llm_calls
      FROM audit_log
      WHERE action = 'weekly_synthesis_run' AND ts > ?`
   ).get(since);
@@ -742,7 +743,7 @@ function getSynthesisDiagnostics(db, { days = 30 } = {}) {
     proposed: Number(synthAgg?.proposed ?? 0),
     accepted: Number(synthAgg?.accepted ?? 0),
     rejected: Number(synthAgg?.rejected ?? 0),
-    avg_llm_calls: Number(synthAgg?.avg_llm ?? 0),
+    avg_llm_calls: weeklyRuns > 0 ? Number(synthAgg?.llm_calls ?? 0) / weeklyRuns : 0,
     consolidated_active: consolidated,
     consolidated_superseded: superseded
   };

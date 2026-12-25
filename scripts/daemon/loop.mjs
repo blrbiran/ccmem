@@ -310,7 +310,7 @@ function unavailableWaitsSoFar(task) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
-function isRetryableTaskError(error) {
+export function isRetryableTaskError(error) {
   if (error?.backendUnavailable != null) {
     return true;
   }
@@ -376,6 +376,8 @@ function scheduleRetry(db, task, error, currentAttempt) {
     return false;
   }
 
+  // A run that did part of its work says what is left (spec 2026-12-25-weekly-synthesis-quota-retry D5).
+  if (error?.retryPayload != null) task = { ...task, payload: JSON.stringify(error.retryPayload) };
   const enqueuedAt = Date.now();
   if (error?.backendUnavailable != null) {
     const waits = unavailableWaitsSoFar(task) + 1;
@@ -392,7 +394,8 @@ function scheduleRetry(db, task, error, currentAttempt) {
   const mark = backend
     ? `${EXHAUSTED_RETRY_MARK}${backend}: ${errorMessage(error)}`.slice(0, ERROR_EXCERPT_MAX)
     : null;
-  return insertRetryTask(db, task, enqueuedAt, delayMs, currentAttempt, mark);
+  // Waiting for quota spends no attempt, as waiting for a backend that cannot start does not (above).
+  return insertRetryTask(db, task, enqueuedAt, delayMs, exhausted ? currentAttempt - 1 : currentAttempt, mark);
 }
 
 /**

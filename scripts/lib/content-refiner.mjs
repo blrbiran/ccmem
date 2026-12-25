@@ -13,11 +13,11 @@ function refinerSchema(maxChars) {
 }
 
 // True for a call that failed because the backend could not answer now --
-// exhausted (claude-p.mjs sets error.exhaustion), rate-limited (retryAfter) or
-// timed out -- as opposed to one that answered badly. Such a failure says
+// exhausted (claude-p.mjs sets error.exhaustion), rate-limited (retryAfter),
+// timed out or unable to start -- as opposed to one that answered badly. Such a failure says
 // nothing about the content, so it is not a reason to reject it.
 export function isTransientLlmError(error) {
-  return error?.exhaustion != null || Number(error?.retryAfter) > 0 || error?.timedOut === true;
+  return error?.exhaustion != null || error?.backendUnavailable != null || Number(error?.retryAfter) > 0 || error?.timedOut === true;
 }
 
 // Rewrites over-long content with the LLM. It never slices: when the rewrite

@@ -544,7 +544,8 @@ test('exhaustion never uses up a task: after more than three exhausted attempts 
     }
     const [last] = queuedTasks(db);
     assert.ok(last, 'six exhausted attempts, still queued (RETRY_ATTEMPTS_MAX is 3)');
-    assert.equal(last.attempts, 6);
+    // mutation: insert the retry with currentAttempt -> 6, and one ordinary failure afterwards is final, red
+    assert.equal(last.attempts, 0, 'waiting for quota spends no attempt');
   });
 });
 

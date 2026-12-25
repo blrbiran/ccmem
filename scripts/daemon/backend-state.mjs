@@ -318,10 +318,17 @@ export function hasUsableApproval(db, now = Date.now()) {
 // the backend's own retry-after (the next call goes elsewhere); otherwise no
 // sooner than the earlier of that retry-after and the recorded reset, and
 // never under a minute -- nothing is gained by asking an exhausted backend
-// again sooner.
-export function exhaustedRetryDelay(db, until, retryAfter, now = Date.now()) {
+// again sooner. When the backend that ran out was itself a fallback and the next
+// call would run on another one that works, that minute is all there is to wait
+// (spec 2026-12-25-weekly-synthesis-quota-retry D3a); one that is down does not
+// count, or the task would be spent on its ordinary failure.
+export function exhaustedRetryDelay(db, until, retryAfter, now = Date.now(), config = null) {
   if (retryAfter != null && hasUsableApproval(db, now)) {
     return retryAfter;
+  }
+  const next = config == null ? null : pickActiveBackend(db, config, now);
+  if (next != null && exhaustedUntil(db, next, now) == null && !isDown(db, next, now)) {
+    return MIN_RETRY_AFTER_MS;
   }
   const untilWait = until == null ? Infinity : until - now;
   const wait = Math.min(untilWait, retryAfter ?? Infinity);

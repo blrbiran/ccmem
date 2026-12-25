@@ -335,7 +335,7 @@ function runClaudeP(prompt, opts, queuedAt) {
       if (exhaustion.exhausted) {
         const delay = withDb((db) => {
           const { exhaustedUntil: until } = recordExhaustion(db, backend.id, { resetAt: exhaustion.resetAt, error: excerpt, config: cfg });
-          return exhaustedRetryDelay(db, until, retryAfter);
+          return exhaustedRetryDelay(db, until, retryAfter, undefined, cfg);
         });
         // delay is null when the state DB could not be written: the task must
         // still wait and stay queued, so it gets the reset-based wait instead.

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { callClaudeP } from '../claude-p.mjs';
-import { weeklyLeaseKey } from '../loop.mjs';
+import { isRetryableTaskError, weeklyLeaseKey } from '../loop.mjs';
 import { loadConfig } from '../../lib/config.mjs';
 import { writeAudit } from '../../lib/audit.mjs';
 import { prepareMemory, writePreparedMemory } from '../../lib/cmd/save.mjs';
@@ -45,32 +45,30 @@ function projectScopes(db) {
   ).all().map((row) => row.project_key);
 }
 
-// Exported for its criterion (retrieval_only rows never enter a batch).
-export function selectBatch(db, scope, limit) {
-  if (scope === 'global') {
-    return db.prepare(
-      `SELECT id, type, content, consolidation_depth, created_at, last_touched_at, trust_score, embedding
-       FROM memories
-       WHERE scope = 'global'
-         AND type != 'consolidated'
-         AND status = 'active'
-         AND decay_status IN ('active', 'probation')
-       ORDER BY last_touched_at DESC, id DESC
-       LIMIT ?`
-    ).all(limit);
-  }
+const inScope = (scope) => scope === 'global' ? "scope = 'global'" : `project_key = ? AND ${notRetrievalOnlySql()}`;
+const scopeParams = (scope) => scope === 'global' ? [] : [scope];
 
+function selectSources(db, scope, tail, params) {
   return db.prepare(
     `SELECT id, type, content, consolidation_depth, created_at, last_touched_at, trust_score, embedding
      FROM memories
-     WHERE project_key = ?
+     WHERE ${inScope(scope)}
        AND type != 'consolidated'
        AND status = 'active'
        AND decay_status IN ('active', 'probation')
-       AND ${notRetrievalOnlySql()}
-     ORDER BY last_touched_at DESC, id DESC
-     LIMIT ?`
-  ).all(scope, limit);
+       ${tail}`
+  ).all(...scopeParams(scope), ...params);
+}
+
+// Exported for its criterion (retrieval_only rows never enter a batch).
+export function selectBatch(db, scope, limit) {
+  return selectSources(db, scope, 'ORDER BY last_touched_at DESC, id DESC LIMIT ?', [limit]);
+}
+
+/** Those of `ids` that selectBatch could still select, in the order given. */
+function selectByIds(db, scope, ids) {
+  const rows = new Map(selectSources(db, scope, 'AND id IN (SELECT value FROM json_each(?))', [JSON.stringify(ids)]).map((row) => [row.id, row]));
+  return ids.map((id) => rows.get(id)).filter(Boolean);
 }
 
 function loadExistingConsolidated(db, scope) {
@@ -462,23 +460,35 @@ async function prepareSynthesized(db, scope, cluster, clusterIds, synthesized, e
   return { proposed, outputs, rejected, firstOutputType };
 }
 
-async function runScopeSynthesis(db, scope, payload, cfg, provider, taskId) {
-  const batch = selectBatch(db, scope, Number(cfg.consolidation?.weeklyMaxBatch ?? 50));
-  if (!batch.length) {
-    return {
-      llmCalls: 0,
-      synthProposed: 0,
-      synthAccepted: 0,
-      synthRejected: 0,
-      dedupMerged: 0,
-      staleFlagged: 0,
-      staleBatch: null,
-      firstOutputType: null,
-      hadClusterWork: false, failures: []
-    };
+// Telemetry must not cost the week its retry: the failure being recorded is what decides that (spec 2026-12-25 D4).
+function auditFailure(db, action, details) {
+  try {
+    writeAudit(db, action, null, details);
+  } catch (error) {
+    process.stderr.write(`ccmem: could not audit ${action} (${error?.message ?? error})\n`);
   }
+}
 
-  const clusters = clusterBatchV2(batch, cfg);
+const idsOf = (rows) => rows.map((row) => row.id);
+
+/**
+ * One scope of the week: `{ scope }`, not started, or what an earlier run left of it, `{ scope, clusters, stale }` in ids.
+ * `left` is what this run leaves, in the order it should be asked, or null (spec 2026-12-25-weekly-synthesis-quota-retry).
+ */
+async function runScopeSynthesis(db, work, payload, cfg, provider, taskId) {
+  const { scope } = work;
+  const staleEnabled = cfg.consolidation?.stale_check_enabled !== false;
+  let clusters, staleRows;
+  if (work.clusters) {
+    // The verdict must be about the rows as they are now. New rows wait for the next week.
+    clusters = work.clusters.map((ids) => selectByIds(db, scope, ids));
+    staleRows = staleEnabled ? selectByIds(db, scope, work.stale) : [];
+  } else {
+    const batch = selectBatch(db, scope, Number(cfg.consolidation?.weeklyMaxBatch ?? 50));
+    clusters = clusterBatchV2(batch, cfg);
+    staleRows = staleEnabled && batch.length >= 5 ? batch : [];
+  }
+  clusters = clusters.filter((cluster) => cluster.length >= 2);
   const existing = loadExistingConsolidated(db, scope);
   let llmCalls = 0;
   let synthProposed = 0;
@@ -489,8 +499,8 @@ async function runScopeSynthesis(db, scope, payload, cfg, provider, taskId) {
   let staleBatch = null;
   let firstOutputType = null;
   let mockConsumed = false;
-  const failures = [];
-  let hadClusterWork = false;
+  const failures = [], failedClusters = [];
+  let unreached = [], staleLeft = [], exhausted = false;
 
   // Over-long LLM output is rewritten to the limit or rejected with its full
   // text audited; it is never sliced to fit, and a rejected merge supersedes
@@ -514,12 +524,16 @@ async function runScopeSynthesis(db, scope, payload, cfg, provider, taskId) {
     return null;
   };
 
-  for (const cluster of clusters) {
-    if (cluster.length < 2) {
-      continue;
-    }
-
-    hadClusterWork = true;
+  for (const [index, cluster] of clusters.entries()) {
+    // Returns whether the run is over: a used-up quota refuses every later call as well (D3).
+    const failed = (error) => {
+      failures.push(error);
+      exhausted = error?.exhaustion != null;
+      if (exhausted) unreached = clusters.slice(index);
+      else failedClusters.push(cluster);
+      auditFailure(db, 'weekly_synthesis_cluster_failed', { scope, cluster_size: cluster.length, error: String(error?.message ?? error).slice(0, 200) });
+      return exhausted;
+    };
     let raw = null;
     try {
       if (typeof payload.llm_output === 'string') {
@@ -536,11 +550,7 @@ async function runScopeSynthesis(db, scope, payload, cfg, provider, taskId) {
       } else continue;
       llmCalls += 1;
     } catch (error) {
-      failures.push({ error, ids: cluster.map((row) => row.id) });
-      writeAudit(db, 'weekly_synthesis_cluster_failed', null, {
-        scope, cluster_size: cluster.length,
-        error: String(error?.message ?? error).slice(0, 200)
-      });
+      if (failed(error)) break;
       continue;
     }
 
@@ -559,22 +569,23 @@ async function runScopeSynthesis(db, scope, payload, cfg, provider, taskId) {
         synthAccepted += written.length;
       }
     } catch (error) {
-      failures.push({ error, ids: cluster.map((row) => row.id) });
-      writeAudit(db, 'weekly_synthesis_cluster_failed', null, { scope, error: String(error?.message ?? error).slice(0, 200) });
+      if (failed(error)) break;
     }
   }
 
-  if (cfg.consolidation?.stale_check_enabled !== false && batch.length >= 5) {
+  if (exhausted) {
+    staleLeft = staleRows;
+  } else if (staleRows.length > 0) {
     try {
-      const raw = await callClaudeP(buildStaleCheckPrompt(batch), {
+      const raw = await callClaudeP(buildStaleCheckPrompt(staleRows), {
         taskType: 'weekly_synthesis',
         jsonSchema: STALE_CHECK_SCHEMA,
         mockOutput: typeof payload.stale_llm_output === 'string' ? payload.stale_llm_output : undefined
       });
       llmCalls += 1;
       const verdict = parseStaleVerdict(raw);
-      const failedIds = new Set(failures.flatMap(({ ids }) => ids));
-      const eligible = new Map(batch.filter((memory) => !failedIds.has(memory.id)).map((memory) => [memory.id, memory]));
+      const failedIds = new Set(failedClusters.flatMap(idsOf));
+      const eligible = new Map(staleRows.filter((memory) => !failedIds.has(memory.id)).map((memory) => [memory.id, memory]));
       const flagged = runInTransaction(db, () => {
         const unchanged = db.prepare(`SELECT 1 FROM memories
           WHERE id = ? AND status = 'active' AND decay_status = 'active' AND content = ? AND last_touched_at = ?
@@ -594,9 +605,16 @@ async function runScopeSynthesis(db, scope, payload, cfg, provider, taskId) {
       staleFlagged = flagged.rows.length;
       staleBatch = flagged.auditId;
     } catch (error) {
-      writeAudit(db, 'weekly_synthesis_stale_check_failed', null, { scope, error: String(error?.message ?? error).slice(0, 200) });
+      if (isRetryableTaskError(error)) {
+        failures.push(error);
+        staleLeft = staleRows;
+        exhausted = error?.exhaustion != null;
+      }
+      auditFailure(db, 'weekly_synthesis_stale_check_failed', { scope, error: String(error?.message ?? error).slice(0, 200) });
     }
   }
+
+  const leftClusters = [...unreached, ...failedClusters];
 
   return {
     llmCalls,
@@ -607,7 +625,11 @@ async function runScopeSynthesis(db, scope, payload, cfg, provider, taskId) {
     staleFlagged,
     staleBatch,
     firstOutputType,
-    hadClusterWork, failures
+    hadClusterWork: clusters.length > 0,
+    failures,
+    failedClusters: failedClusters.length + (unreached.length > 0 ? 1 : 0),
+    exhausted,
+    left: leftClusters.length + staleLeft.length === 0 ? null : { scope, clusters: leftClusters.map(idsOf), stale: idsOf(staleLeft) }
   };
 }
 
@@ -639,8 +661,13 @@ export async function runWeeklySynthesis(db, task) {
   let hadClusterWork = false;
 
   const failures = [];
-  for (const scope of ['global', ...projectScopes(db)]) {
-    const result = await runScopeSynthesis(db, scope, payload, cfg, provider?.isLoaded?.() ? provider : null, task.id);
+  let failedClusters = 0;
+  const resumed = Array.isArray(payload.resume);
+  const works = resumed ? payload.resume : ['global', ...projectScopes(db)].map((scope) => ({ scope }));
+  // What this run leaves, scopes with nothing but failures last: what never works must not use up the quota first (D2).
+  const left = [], leftFailed = [];
+  for (const [index, work] of works.entries()) {
+    const result = await runScopeSynthesis(db, work, payload, cfg, provider?.isLoaded?.() ? provider : null, task.id);
     llmCalls += result.llmCalls;
     synthProposed += result.synthProposed;
     synthAccepted += result.synthAccepted;
@@ -650,12 +677,18 @@ export async function runWeeklySynthesis(db, task) {
     if (result.staleBatch !== null) staleBatches.push(result.staleBatch);
     hadClusterWork = hadClusterWork || result.hadClusterWork;
     failures.push(...result.failures);
+    failedClusters += result.failedClusters;
+    if (result.left) (result.exhausted ? left : leftFailed).push(result.left);
     if (!firstOutputType && result.firstOutputType) {
       firstOutputType = result.firstOutputType;
     }
+    if (result.exhausted) {
+      left.push(...works.slice(index + 1));
+      break;
+    }
   }
 
-  if (!hadClusterWork && process.env.CCMEM_TEST_MODE === '1' && shouldUseClaudeBridge(payload)) {
+  if (!hadClusterWork && !resumed && process.env.CCMEM_TEST_MODE === '1' && shouldUseClaudeBridge(payload)) {
     const raw = typeof payload.llm_output === 'string'
       ? payload.llm_output
       : await callClaudeP(buildSynthesisPromptV2([], []), {
@@ -670,7 +703,13 @@ export async function runWeeklySynthesis(db, task) {
     }
   }
 
-  writeAudit(db, 'weekly_synthesis_run', null, {
+  // One error speaks for the run: the one with the longest-lived retry (D4).
+  const error = failures.find((failure) => failure?.exhaustion != null)
+    ?? failures.find((failure) => failure?.backendUnavailable != null)
+    ?? failures.find(isRetryableTaskError)
+    ?? failures[0];
+  const resume = failures.length > 0 && isRetryableTaskError(error) ? [...left, ...leftFailed] : [];
+  const details = {
     task_id: task.id,
     item_count: synthProposed,
     first_output_type: firstOutputType,
@@ -682,8 +721,15 @@ export async function runWeeklySynthesis(db, task) {
     dedup_merged: dedupMerged,
     stale_flagged: staleFlagged,
     stale_batches: staleBatches,
-    ...(failures.length === 0 ? {} : { failed_clusters: failures.length })
-  });
-  if (failures.length > 0) throw failures[0].error;
+    ...(failedClusters === 0 ? {} : { failed_clusters: failedClusters }),
+    ...(resumed ? { resumed: true } : {}),
+    ...(resume.length === 0 ? {} : { left_over: resume.length })
+  };
+  if (failures.length > 0) {
+    auditFailure(db, 'weekly_synthesis_run', details);
+    if (resume.length > 0) error.retryPayload = { ...payload, lease_key: leaseKey, resume };
+    throw error;
+  }
+  writeAudit(db, 'weekly_synthesis_run', null, details);
   markLeaseComplete(db, 'weekly_synthesis', leaseKey);
 }

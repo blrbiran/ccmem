@@ -104,3 +104,38 @@ embedding server's three requests.
 
 An independent review (2026-12-25) found the three faults of D4a, two wrong rows in the version table, the consumers this list had
 missed, and the delay of D4b. All are taken in above; each was reproduced or read in the code before it was changed.
+
+## Correction 1 (2026-12-25, Orca session `c0a392e9`): two blind comparisons, and the goal alone is not enough
+
+§6 said no paid comparison was needed. The owner then asked for one. Both pass lines were written before the calls. A model judged
+every row blind (which way chose it was hidden), twice, on a migrated copy of the 2026-12-18 snapshot. The goals are earlier real
+work in Orca, ccmem and syncskill, not Orca run goals; the judge is a model, not a person.
+
+**First, 40 goals: this ranking against the order it replaced.** Failed.
+
+| | this ranking | before (trust order) |
+|---|---|---|
+| rows judged useful, share per goal | 0.468 (line: 0.50) | 0.229 |
+| useful rows per goal | 2.15 fewer (95 % interval 0.80 to 3.56 fewer) | |
+| goals given nothing, of the 18 in ccmem and syncskill | 13 | 0 |
+
+Orca's goals gained (1.86 useful rows against 0.77); ccmem's and syncskill's lost (0.08 against 7.58, 0.33 against 3.67). The rules
+that hold for all work in a project help nearly every goal and match the words of none. A window gets them when it opens; a run
+did not.
+
+**Second, 40 other goals: the same ranking followed by the project's standing rows** (branch
+`work/2026-12-25-run-memory-window`, not merged).
+
+| per goal | with standing rows | this ranking | before |
+|---|---|---|---|
+| rows, tokens | 7.7, 748 | 2.1, 217 | 13.1, 1,195 |
+| useful rows | 2.45 | 1.01 | 3.42 |
+| share useful | 0.315 | 0.238 | 0.248 |
+| goals given nothing | 0 | 18 | 0 |
+
+Against the old order the share is higher (+0.067, 95 % interval 0.015 to 0.118) and no row was outdated, but there are 0.98 fewer
+useful rows per goal, interval 0.16 to 1.84 fewer; the line allowed 1.0. **So it failed too, and was not shipped.** Against the
+deployed ranking it gives 1.44 more useful rows per goal (1.15 to 1.75). Which of them runs should use is the owner's decision.
+
+160 judgements, none failed, agreement between the two passes 0.82 and 0.80 (kappa), 3.83 USD in all. What limits the numbers: 40
+goals each, and most rows of every arm are judged not useful, so an average of useful rows favours whichever arm sends more.

@@ -20,7 +20,7 @@ const STUB_DIR = mkdtempSync(path.join(tmpdir(), 'ccmem-timeout-stub-'));
  *    production rows carry wall clocks of 151s / 172s / 1008s / 1318s / 1974s
  *    under budgets of 60s and 120s. A budget cannot be exceeded by 30 minutes:
  *    those are calls whose setTimeout could not fire on time because the
- *    machine slept, not calls that generated too much. Without the budget
+ *    daemon could not run, not calls that generated too much. Without the budget
  *    stored beside the wall clock, no consumer can separate "the cap bit" from
  *    "the timer was starved", and the cap decision has to fall back on probe
  *    data instead of production. Recording it makes the split mechanical:
@@ -97,7 +97,7 @@ test('a killed call records the budget that killed it', async () => {
   assert.equal(
     row.timeout_ms,
     700,
-    'without the budget on the row, a kill at the cap and a timer starved by machine sleep are indistinguishable'
+    'without the budget on the row, a kill at the cap and a timer that could not run are indistinguishable'
   );
 });
 
@@ -152,8 +152,7 @@ test('a killed call records the output it had already generated', async () => {
  * things happened:
  *
  *   1. the call really did use its whole budget          -> the cap is binding
- *   2. the machine suspended mid-call, so the timer's own
- *      clock stopped while the wall clock kept going     -> nothing was wrong
+ *   2. the machine slept mid-call                        -> nothing was wrong
  *   3. the machine was awake but saturated, so the timer
  *      fired late because the event loop could not run   -> the box is
  *                                                           overloaded
@@ -165,14 +164,16 @@ test('a killed call records the output it had already generated', async () => {
  * from a genuine cap hit.
  *
  * `performance.now()` is driven by the same monotonic clock libuv uses to
- * schedule `setTimeout`, on both macOS and Linux. That is what makes the pair
- * portable: whatever each platform's clock does or does not count, the recorded
- * elapsed is measured against the very clock the budget was armed on. So
- * `monotonic_ms ~= timeout_ms` is case 1 or 2 and `monotonic_ms >> timeout_ms`
- * is case 3, on either platform, without anyone having to know which POSIX
- * clock the runtime picked. Cases 1 and 2 are then split by the gap between the
- * two numbers: `wall_clock_ms - monotonic_ms` is time the timer's clock did not
- * count.
+ * schedule `setTimeout`, on both macOS and Linux, so the recorded elapsed is
+ * measured on the clock the budget is counted on. `monotonic_ms ~= timeout_ms`
+ * is case 1, `monotonic_ms >> timeout_ms` says that this process could not run:
+ * case 3, or case 2 on macOS, whose clock goes on during sleep (Linux's stops,
+ * and there case 2 shows as the gap between the two numbers).
+ *
+ * CORRECTION 2026-12-25 (spec 2026-12-25-background-call-budget): this header
+ * said that the timer's clock stops during a suspend on either platform. It
+ * does not on macOS. Since that spec a sleep or a stall no longer uses up the
+ * budget, so a row far over its budget can also be a call that answered.
  *
  * REGISTERED LIMIT, so the next reader does not mistake this for full cover:
  * no test here can make the two clocks diverge. Divergence needs the machine

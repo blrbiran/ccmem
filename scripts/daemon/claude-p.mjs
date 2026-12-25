@@ -25,6 +25,12 @@ import { ompBackend } from './backends/omp.mjs';
 
 const BLACKLIST_TTL_MS = 30 * 60 * 1000;
 
+// Spec 2026-12-25-background-call-budget: a call's budget is counted in slices, so that a sleep or a stall takes one
+// slice of it at most. A last slice this late may have an answer waiting behind it.
+const BUDGET_SLICE_MS = 1000;
+const LATE_SLICE_MS = 100;
+const INTERRUPTED_RETRY_MS = 60_000;
+
 const BACKENDS = {
   claude: claudeBackend,
   codex: codexBackend,
@@ -175,11 +181,8 @@ function runClaudeP(prompt, opts, queuedAt) {
   const { command, args, outputFormat } = invocation;
   const timeoutMs = resolveTimeoutMs(opts);
   const tStart = Date.now();
-  // Same clock libuv schedules the timeout on, on both macOS and Linux, so the
-  // recorded elapsed is measured against the budget's own clock rather than
-  // against the world. See the header of
-  // tests/integration/v015-timeout-cost-visibility.test.mjs for what the pair
-  // of numbers is able to tell apart.
+  // The clock libuv schedules timers on, on both macOS and Linux. On macOS it
+  // goes on while the machine sleeps, on Linux it stops.
   const tStartMono = performance.now();
   const childEnv = {
     ...process.env,
@@ -211,6 +214,8 @@ function runClaudeP(prompt, opts, queuedAt) {
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let budgetTimer;
+    let interrupted = false;
 
     const finish = (fn, value, outcome) => {
       if (settled) {
@@ -218,7 +223,7 @@ function runClaudeP(prompt, opts, queuedAt) {
       }
 
       settled = true;
-      clearTimeout(timer);
+      clearTimeout(budgetTimer);
       removeWorkDir(workDir);
 
       // Telemetry must never change control flow: recordDaemonCost swallows its
@@ -230,16 +235,13 @@ function runClaudeP(prompt, opts, queuedAt) {
         output_format: outputFormat,
         queue_wait_ms: tStart - queuedAt,
         wall_clock_ms: Date.now() - tStart,
-        // wall_clock_ms counts seconds the world spent; this counts seconds the
-        // timer's clock spent. monotonic_ms ~= timeout_ms means the call used
-        // its budget; monotonic_ms >> timeout_ms means the callback could not
-        // run on time (a saturated machine); a large wall_clock_ms with a small
-        // gap-free monotonic_ms means the clock itself stopped (suspend).
+        // Time that passed on the timers' clock. More than a second or two above
+        // timeout_ms means that the daemon could not run for the difference: the
+        // machine slept (macOS), or something held the event loop. Such a call
+        // may have answered all the same; timed_out says whether it did.
         monotonic_ms: Math.round(performance.now() - tStartMono),
-        // The budget the timer was actually armed with, so a consumer can tell
-        // a call the cap cut off (wall_clock_ms ~= timeout_ms) from one whose
-        // timer was starved while the machine slept (wall_clock_ms >>
-        // timeout_ms). timed_out alone conflates the two.
+        // The budget the call was given, without which neither number above can
+        // be read.
         timeout_ms: timeoutMs,
         // A killed call keeps no usage -- that lives in a result envelope it
         // never finished printing -- but it was still billed for what it
@@ -253,14 +255,29 @@ function runClaudeP(prompt, opts, queuedAt) {
       fn(value);
     };
 
-    const timer = setTimeout(() => {
+    const timeOut = () => {
       child.kill('SIGTERM');
       const error = new Error(`${backend.label} timeout after ${timeoutMs}ms`);
       // loop.mjs retries on this flag, whichever backend timed out.
       error.timedOut = true;
       error.callFailed = true;
       finish(reject, error, { exitCode: null, timedOut: true });
-    }, timeoutMs);
+    };
+    // Each slice takes its own length off the budget, however late it runs: the child could not work either while the
+    // machine slept. Timers run before what has arrived is read, so after a late last slice the pipes and the child's
+    // exit get one more to be heard in.
+    const spendBudget = (left, extra = false) => {
+      const slice = extra ? BUDGET_SLICE_MS : Math.min(BUDGET_SLICE_MS, left);
+      const due = performance.now() + slice;
+      budgetTimer = setTimeout(() => {
+        const late = performance.now() - due;
+        if (late > BUDGET_SLICE_MS) interrupted = true;
+        if (left > slice) spendBudget(left - slice);
+        else if (!extra && late > LATE_SLICE_MS) spendBudget(0, true);
+        else timeOut();
+      }, slice);
+    };
+    spendBudget(timeoutMs);
 
     child.stdout.on('data', (chunk) => {
       stdout += String(chunk);
@@ -324,6 +341,8 @@ function runClaudeP(prompt, opts, queuedAt) {
         // still wait and stay queued, so it gets the reset-based wait instead.
         retryAfter = delay ?? Math.max(60000, retryAfter ?? retryAfterFromReset(exhaustion.resetAt));
       } else {
+        // A connection that died while the machine slept says nothing about the backend: the call is made again.
+        if (interrupted && retryAfter == null) retryAfter = INTERRUPTED_RETRY_MS;
         // Tester #445: not a quota limit -- a backend that exits non-zero is counted toward unhealthy, unless the
         // call was already settled ('error' after a failed spawn recorded it; a timeout is load, not the backend).
         // Spec 2026-12-02-unhealthy-backend-failover Revision 2: a rate limit that names its own retry-after is quota-like

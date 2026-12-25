@@ -25,7 +25,8 @@ await runTask(db, db.prepare('SELECT * FROM tasks').get(), async () => {
 });
 console.log(JSON.stringify({ answer, error: db.prepare('SELECT error_excerpt AS e FROM tasks WHERE id = 1').get().e,
   retries: db.prepare("SELECT attempts, scheduled_for - enqueued_at AS wait FROM tasks WHERE status = 'queued'").all(),
-  streaks: db.prepare("SELECT count(*) AS n FROM config_kv WHERE key LIKE 'llm_backend.%'").get().n }));
+  streaks: db.prepare("SELECT count(*) AS n FROM config_kv WHERE key LIKE 'llm_backend.%'").get().n,
+  timers: process.getActiveResourcesInfo().filter((kind) => kind === 'Timeout').length }));
 `;
 
 /** Runs `child` (its own ten steps of 100 ms, then `end`); `stops` are [ms after its start, or after the last stop; ms]. */
@@ -110,6 +111,12 @@ test('6: an interrupted call that then fails is retried and says nothing about t
   // mutation: treat every failure as an interrupted one -> red
   const awake = await call(t, FAIL);
   assert.deepEqual([awake.retries, awake.streaks], [[], 1]);
+});
+
+test('7: a call that is over leaves no timer behind', async (t) => {
+  // mutation: do not clear the pending slice -> one timer, which would keep a one-off process alive for the rest of the budget, red
+  const { answer, timers } = await call(t, ANSWER, { budget: 10_000 });
+  assert.deepEqual([answer, timers], ['done', 0]);
 });
 
 // The daemon alone is held, and its child goes on and answers meanwhile.

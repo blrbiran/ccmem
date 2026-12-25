@@ -174,10 +174,26 @@ test('5: waiting for quota spends no attempt, so a timeout after six refusals is
   assert.equal(queued(db)[0]?.attempts, 1);
 });
 
+test('5b: a quota that runs out on the last ordinary attempt still waits, and leaves that attempt', async (t) => {
+  const db = week(t, FOUR, { attempts: 3 });
+  await run(db, 'quota');
+  // mutation: hold a used-up quota to the limit on attempts -> nothing queued, red
+  assert.deepEqual(queued(db).map((task) => task.attempts), [3]);
+});
+
 test('6: a timeout does not stop the run, and the retry asks for the timed-out cluster only', async (t) => {
   const db = week(t, FOUR, { llm: { claude_p_timeout_per_task: { weekly_synthesis: 3000 } } });
   assert.equal((await run(db, 'hang ok ...')).calls.length, 8);
   assert.deepEqual((await run(db, 'ok')).calls, ['cluster g5']);
+  assert.equal(lease(db), 'completed');
+});
+
+test('6b: an unusable verdict before a rate limit does not cost the week its retry', async (t) => {
+  const db = week(t, FOUR);
+  await run(db, 'bad ok short ok ...');
+  // mutation: let the first failure speak for the run -> the week fails with nothing queued, red
+  assert.equal(queued(db).length, 1);
+  assert.deepEqual((await run(db, 'ok ...')).calls, ['cluster g5', 'cluster a5']);
   assert.equal(lease(db), 'completed');
 });
 

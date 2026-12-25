@@ -2,6 +2,8 @@ const T_ENTRY = process.hrtime.bigint();
 const mode = process.argv[2];
 const argv = process.argv.slice(3);
 
+const { ignoreClosedPipes } = await import('./lib/closed-pipe.mjs');
+ignoreClosedPipes();
 const { agentWarning, hookOutcome } = await import('./lib/hook-run.mjs');
 
 // `--agent <id>` names the calling agent; absent means claude-code. An unrecognised id must never break the session the

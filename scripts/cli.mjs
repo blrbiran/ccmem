@@ -1,5 +1,6 @@
 import { beforeSeparator, CliError, CliUsageError, parseIntent } from './lib/cli-intent.mjs';
 import { commandPage, groupPage, groupUsageLine, usageLine } from './lib/cli/help.mjs';
+import { ignoreClosedPipes } from './lib/closed-pipe.mjs';
 import { findCommand, findGroup } from './lib/cli/registry.mjs';
 
 // #686 (spec 2026-12-21-path-launcher-follows-current-design.md §9 B1): the tree a PATH call reached before the launcher
@@ -7,14 +8,8 @@ import { findCommand, findGroup } from './lib/cli/registry.mjs';
 const invokedRoot = process.env.CCMEM_INVOKED_ROOT || null;
 delete process.env.CCMEM_INVOKED_ROOT;
 
-// docs/handoff/reference.md R6.3: `ccmem admin daemon status | head -1` died with an unhandled EPIPE stack once head had its line and closed
-// the pipe. A reader that stops reading is a normal end of output, not a failure: the rest of stdout is dropped and the
-// command finishes with its own status, so whatever it was doing to the database is not cut off halfway. Any other stdout
-// error still fails as before.
-process.stdout.on('error', (error) => {
-  if (error?.code === 'EPIPE') return;
-  throw error;
-});
+// docs/handoff/reference.md R6.3: whatever a command was doing to the database must not be cut off halfway by its reader.
+ignoreClosedPipes();
 
 const args = process.argv.slice(2);
 // `admin -- <command>` is the legacy separator; for other commands `--` belongs to the user's positionals.

@@ -29,12 +29,12 @@ const env = {
 };
 delete env.CCMEM_CONFIG_PATH;
 
-function runWithClosedStdout(args) {
+function runWithClosed(name, args) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, ['--no-warnings', CLI, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-    child.stdout.destroy();
+    child[name].destroy();
     let stderr = '';
-    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    if (name !== 'stderr') child.stderr.on('data', (chunk) => { stderr += chunk; });
     child.on('close', (status, signal) => resolve({ status, signal, stderr }));
   });
 }
@@ -46,9 +46,15 @@ test('setup: an isolated store answers normally', () => {
 
 for (const args of [['admin', 'daemon', 'status'], ['stats'], ['list']]) {
   test(`ccmem ${args.join(' ')} into a reader that has closed ends quietly with the verb's own status`, async () => {
-    const result = await runWithClosedStdout(args);
+    const result = await runWithClosed('stdout', args);
     assert.equal(result.stderr, '', 'nothing on stderr: no EPIPE, no stack');
     assert.equal(result.signal, null);
     assert.equal(result.status, 0);
   });
 }
+
+test('a message on stderr that nobody can read leaves the command its own status', async () => {
+  // `ccmem ... 2>&1 | head` closes both streams.
+  const result = await runWithClosed('stderr', ['no-such-command']);
+  assert.deepEqual([result.status, result.signal], [64, null]);
+});

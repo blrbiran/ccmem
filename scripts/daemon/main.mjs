@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { ignoreClosedPipes } from '../lib/closed-pipe.mjs';
 import { ConfigError, loadConfig } from '../lib/config.mjs';
 import { autoRepairLegacySchema } from '../lib/admin/auto-schema-repair.mjs';
 import { MIGRATION_REMEDY, getDataRoot, getDbPath, openDb, pendingMigrations } from '../lib/db.mjs';
@@ -51,6 +52,8 @@ async function warmSemanticProvider(db) {
 
   enqueueVecBackfill(db);
 }
+
+ignoreClosedPipes();
 
 // Before anything claims a resource: launchd restarts an exiting daemon forever
 // (KeepAlive), so a daemon that dies during startup writes one more line into

@@ -1,6 +1,13 @@
 #!/bin/sh
 set -u
 
+# A handoff holds the current state; what is finished goes to reference.md beside it. Told, never refused.
+handoff=docs/handoff/handoff.md
+if [ -f "$handoff" ]; then
+  handoff_bytes=$(/usr/bin/wc -c < "$handoff" | /usr/bin/tr -d ' ')
+  [ "$handoff_bytes" -le 40000 ] || echo "warning: $handoff is $handoff_bytes bytes, over 40000: move what is finished to docs/handoff/reference.md" >&2
+fi
+
 test_tmp_base=${TMPDIR:-/private/tmp}
 data_root=$(/usr/bin/mktemp -d "${test_tmp_base%/}/ccmem-test.XXXXXX") || exit 1
 

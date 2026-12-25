@@ -199,7 +199,7 @@ export const COMMANDS = [
   {
     path: ['export'],
     when: ['--current-for-run', '--query-stdin'],
-    summary: 'the memories of this project that fit the task goal on stdin, for an Orca run',
+    summary: 'the memories of this project for the task goal on stdin (its matches, then the standing rows), for an Orca run',
     options: {
       json: { ...JSON_FLAG.json, required: true },
       'current-for-run': { type: 'boolean', required: true },

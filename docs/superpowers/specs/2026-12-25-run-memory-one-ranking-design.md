@@ -139,3 +139,26 @@ deployed ranking it gives 1.44 more useful rows per goal (1.15 to 1.75). Which o
 
 160 judgements, none failed, agreement between the two passes 0.82 and 0.80 (kappa), 3.83 USD in all. What limits the numbers: 40
 goals each, and most rows of every arm are judged not useful, so an average of useful rows favours whichever arm sends more.
+
+## Correction 2 (2026-12-25, Orca session `c0a392e9`): the standing rows ship, and D2 and D7 change
+
+The owner chose to ship the second comparison's candidate (「上线候选」, 2026-12-25) knowing that it missed the line written before
+it: 0.98 fewer useful rows per goal than the old order, interval 0.16 to 1.84 fewer, where the line allowed 1.0. What decided it
+is the other comparison of the same 40 goals, against what was deployed: 2.45 useful rows per goal instead of 1.01, share useful
+0.315 instead of 0.238, and no goal given nothing instead of 18. The old order gave 3.42 useful rows for 1,195 tokens; this gives
+2.45 for 748. The missed line stays missed: nothing here says that this is as good as the old order in useful rows.
+
+- **D2 now reads**: the selection is what a window opened in the project and given this text would hold, from this project's rows
+  only. First the goal's own matches, best first, exactly as before (`rankMemories`, `selectRanked`, `inject.max_per_prompt`). Then
+  the project's standing rows: the ones `buildStableSection` puts in the window's opening section, in its order. A row that is
+  both comes once, among the matches. The standing rows are bounded by that section (4,096 bytes, in which the person's global
+  rows still take their share before the run's answer leaves them out), and take no place from the matches.
+- The order is for Orca, which fills its token budget from the front: when it must leave rows out, they are standing rows.
+- **D3 is unchanged for the matches.** A `retrieval_only` row is never a standing row, so an Orca correction still arrives only
+  when it fits the goal.
+- **D7 now reads**: `inject.max_per_prompt: 0` stops the matches and leaves the standing rows, as it does for a window. `off` and
+  `shadow` still do not stop a run's export. A run without memory is Orca's switch, not this repository's.
+- The wire is unchanged: `orca-run-memory-v2`, the same row columns, project rows only (I2). `total` still counts the project's
+  current rows. An answer is empty only when the project has no current row, or none that matches or that the section holds.
+- I1 still holds: one function *ranks* memories for a text. The standing rows are not ranked for the text, and come from the one
+  function that chooses them for a window.

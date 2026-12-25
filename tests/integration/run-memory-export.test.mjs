@@ -9,7 +9,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { ensureSchema } from '../../scripts/lib/db.mjs';
 import { vecToBlob } from '../../scripts/lib/embedding/cosine.mjs';
+import { rebuildInjectionCache } from '../../scripts/lib/injection-cache.mjs';
 import { resolveProjectKey } from '../../scripts/lib/project-key.mjs';
+import { STABLE_SECTION_MAX_BYTES } from '../../scripts/lib/stable-section.mjs';
 import { isolatedEnv } from '../helpers/frozen-store.mjs';
 
 // Spec 2026-12-25-run-memory-one-ranking-design.md. Every case is the real command in a new process, as Orca starts it:
@@ -41,7 +43,9 @@ function store(t, embedding = { enabled: false }, extra = {}) {
     child.stdin.end(goal);
   });
   const failures = () => db.prepare("SELECT value FROM config_kv WHERE key = 'embedding.consecutive_failures'").get()?.value ?? null;
-  return { db, add, run, failures, projectKey: resolveProjectKey(cwd) };
+  // What every writer of memories does after its write; `add` writes the row alone, so a case without this has no standing rows.
+  const publish = () => rebuildInjectionCache(db, resolveProjectKey(cwd));
+  return { db, add, run, failures, publish, projectKey: resolveProjectKey(cwd) };
 }
 
 /** `embed(body, res)` answers /api/embed; the tag list always names the model. */
@@ -134,4 +138,70 @@ test('a writer holding the store costs the cache entry, not the memory', async (
   assert.equal(out.status, 0, out.stderr);
   assert.deepEqual(out.answer.memories.map((row) => [row.id, row.content]), [[near, 'Containers are arranged by colour']]);
   assert.equal(s.failures(), null, 'a busy store is not an embedding failure');
+});
+
+// Correction 2: a rule that holds for all work in a project matches the words of no goal, so it is given beside the matches.
+// The key set is Orca's: its parser is strict and refuses the whole answer for one column more or one global row.
+const ROW_KEYS = ['id', 'scope', 'project_key', 'type', 'content', 'pinned', 'source', 'trust_score', 'tags', 'created_at', 'updated_at'];
+
+test('a run whose goal matches nothing still gets its own project\'s standing rows, on the wire Orca accepts', async (t) => {
+  const s = store(t);
+  const rule = s.add('Never edit the live checkout');
+  s.add('A correction that fits another task', { tags: '["retrieval_only","orca-correction"]' });
+  s.add('How the person likes to be spoken to', { scope: 'global' });
+  s.add('A rule of another project', { key: 'other/project' });
+  s.publish();
+  rebuildInjectionCache(s.db, 'other/project');
+  // Still named by the cache: it left after the last rebuild, as an expiry does.
+  const gone = s.add('Archived since the last rebuild');
+  s.publish();
+  s.db.prepare("UPDATE memories SET decay_status = 'archived' WHERE id = ?").run(gone);
+  const out = await s.run('kumquat');
+  assert.equal(out.status, 0, out.stderr);
+  assert.deepEqual(ids(out), [rule]);
+  assert.deepEqual(Object.keys(out.answer), ['version', 'project_key', 'exported_at', 'total', 'memories']);
+  assert.deepEqual([out.answer.version, out.answer.project_key, out.answer.total], ['orca-run-memory-v2', s.projectKey, 2]);
+  assert.deepEqual(Object.keys(out.answer.memories[0]), ROW_KEYS);
+  assert.deepEqual([out.answer.memories[0].scope, out.answer.memories[0].project_key], ['project', s.projectKey]);
+});
+
+test('the goal\'s matches come first, best first, then the standing rows, and a row that is both comes once', async (t) => {
+  const s = store(t);
+  // A pinned row leads the standing rows, so only the order of the two groups can put it last.
+  const pinned = s.add('Never edit the live checkout');
+  s.db.prepare('UPDATE memories SET pinned = 1 WHERE id = ?').run(pinned);
+  const weaker = s.add('SHELF_ORDER_821 uses green bins');
+  const best = s.add('Inspect SHELF_ORDER_821 before the amber move');
+  s.publish();
+  const out = await s.run();
+  assert.equal(out.status, 0, out.stderr);
+  // Orca fills its token budget from the front: the rows chosen for this goal must not be the ones it leaves out.
+  assert.deepEqual(ids(out), [best, weaker, pinned]);
+});
+
+test('standing rows are bounded by the window\'s section in bytes, and do not take the places of the goal\'s matches', async (t) => {
+  const s = store(t, { enabled: false }, { inject: { max_per_prompt: 2 } });
+  const long = 'x'.repeat(400);
+  const standing = Array.from({ length: 30 }, (_, n) => s.add(`Rule number ${n} ${long}`));
+  s.publish();
+  // Not in the cache, so only the ranking can choose them.
+  const matches = [1, 2, 3].map((n) => s.add(`SHELF_ORDER_821 case ${n}`));
+  const out = await s.run();
+  assert.equal(out.status, 0, out.stderr);
+  const given = ids(out);
+  assert.equal(given.slice(0, 2).every((id) => matches.includes(id)), true, 'the two places of the goal');
+  assert.equal(given.filter((id) => matches.includes(id)).length, 2);
+  const rest = out.answer.memories.slice(2);
+  assert.ok(rest.length > 0 && rest.length < standing.length && rest.every((row) => standing.includes(row.id)));
+  const bytes = rest.reduce((sum, row) => sum + Buffer.byteLength(`- ${row.content}\n`), 0);
+  assert.ok(bytes <= STABLE_SECTION_MAX_BYTES, `${bytes} bytes`);
+  assert.equal(out.stderr, '', 'a cut section is normal for a run and is not reported');
+});
+
+test('no places for matches leaves a run the standing rows, as it leaves a window its section', async (t) => {
+  const s = store(t, { enabled: false }, { inject: { max_per_prompt: 0 } });
+  const rule = s.add('Never edit the live checkout');
+  s.publish();
+  s.add('SHELF_ORDER_821 uses amber bins');
+  assert.deepEqual(ids(await s.run()), [rule]);
 });

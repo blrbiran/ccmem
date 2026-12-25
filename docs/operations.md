@@ -143,8 +143,9 @@ rows are retained. Empty content (after Unicode trimming) is refused for saves a
 positive safe-integer ID (optional `--json`); an unknown ID exits nonzero with a named message.
 
 `ccmem export --json --current-for-run --query-stdin` reads a task's goal from stdin and answers the memories an Orca run is
-given: the ones a prompt with that text would get, from this project only, best first (`orca-run-memory-v2`; `total` is how many
-the project has). The goal is never printed. An embedding request may take 5 s; after that the rows are ranked by words. Use
+given (`orca-run-memory-v2`; `total` is how many the project has): the ones a prompt with that text would get, best first, then
+the project's standing rows, the ones a window opened there begins with. Only this project's rows. `inject.max_per_prompt` limits
+the first group and the window's section size the second. The goal is never printed. An embedding request may take 5 s; after that the rows are ranked by words. Use
 ordinary `export --json --scope …` for the export/import format.
 
 ### Offline synthetic recall evaluation

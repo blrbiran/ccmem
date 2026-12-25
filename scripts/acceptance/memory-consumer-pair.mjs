@@ -13,6 +13,7 @@ assert.equal(process.argv.length,4,'usage: node --import tsx memory-consumer-pai
 const ccmem = resolve(process.argv[2]);
 const orca = resolve(process.argv[3]);
 const { ensureSchema } = await import(pathToFileURL(join(ccmem,'scripts/lib/db.mjs')));
+const { rebuildInjectionCache } = await import(pathToFileURL(join(ccmem,'scripts/lib/injection-cache.mjs')));
 const { produceMemoryBundle } = await import(pathToFileURL(join(orca,'src/memory/bundle.ts')));
 const { encodeLifecycleRecords, openLifecycleReplica } = await import(pathToFileURL(join(ccmem,'scripts/analysis/lifecycle-replica.mjs')));
 const root = mkdtempSync(join(tmpdir(),'ccmem-synthetic-consumers.'));
@@ -83,7 +84,6 @@ try {
   add.run(4,stream.project,'SHELF_ORDER_821 in expired sources.','active',1,2);
   add.run(6,'absent/project','SHELF_ORDER_821 in a foreign scope.','active',1,null);
   add.run(7,stream.project,'库存 规则 确认后只写合成存放区。','active',1,null);
-  seed.close();
   const cases = [
     {id:'exact', goal:'Inspect SHELF_ORDER_821', ids:[1]},
     {id:'long goal', goal:`${'x'.repeat(20_000)}\nInspect SHELF_ORDER_821`, ids:[1]},
@@ -97,6 +97,11 @@ try {
     if (ids === null) assert.deepEqual(out,{bundle:null,none:'none-selected'});
     report.push({id,ids});
   }
+  // The standing rows, once the cache names them: after the match, and alone when nothing matches.
+  rebuildInjectionCache(seed,stream.project);
+  assert.deepEqual((await pack(fixtureRoot,'Inspect SHELF_ORDER_821')).bundle?.ids,[1,3,7]);
+  assert.deepEqual((await pack(fixtureRoot,'Investigate ORANGE_SOCKET_403')).bundle?.ids,[1,3,7]);
+  seed.close();
   const emptyRoot = join(root,'empty'); mkdirSync(emptyRoot,{mode:0o700});
   defineCfg(emptyRoot);
   assert.deepEqual(await pack(emptyRoot,'Inspect SHELF_ORDER_821'),{bundle:null,none:'no-project-memory'});

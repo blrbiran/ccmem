@@ -174,6 +174,7 @@
 - **time-bound 到期**（spec `2026-12-02-trust-and-expiry-design.md`，迁移 023）：没写日期的按 `created_at + expiry.time_bound_default_days(30)` 到期，可撤回。
 - **周综合 #761**（spec `2026-12-21-weekly-synthesis-cluster-commit-design.md`）：周综合不是已退役的周矛盾审计。严格旧库只让 `consolidated` 存 `parent_ids`；`rule`／降级输出在审计保留来源并据此判断 `origin_agent`。模型、改写和 embedding 在事务外；单簇去重、写入、成功审计和受影响的注入缓存同事务提交，失败的簇不留下半写，周汇总记部分失败且不结清失败租约。**精确同租约重放仍缺有界簇清单／回执。** 验收方式见 `handoff.md` §5.0。
 - **综合版本化**（迁移 022，spec `2026-11-28-weekly-synthesis-reversible-versions.md`）：`version/root_id/parent_id/superseded_by`；`ccmem revert <id>` 只还原最近一次合并；此前已原地覆盖的 66 次原文已丢。
+- 2026-12-25 上线的「额度用完后只补做剩下的」是另一件事：剩下的清单放在重试任务的 payload 里，不碰下面这五项前提（spec `2026-12-25-weekly-synthesis-quota-retry-design.md`）。
 - **GAP 3（无 LLM 合成落库／断点续做）只有设计**（`2026-12-03-gap3-weekly-synthesis-resume-design.md`，末尾有五项前提）：先证明 daemon 锁原子接管、排队调用 fencing 和同进程忙库结算；再定父响应／应用游标、缺失或回滚的未知状态、embedding 签名。不是合成重试实现，未定迁移；**不要直接把错误抛回 daemon 重付成功的调用**。原重试／修表混合分支 `fix/635-judgment-write-synthesis-retry` 不合入。逐簇、二次调用、应用游标需要可恢复断点；按 lease 隔离，恢复重核适用作用域。
 - 周汇总遇额度用完记 `weekly_synthesis_cluster_failed` 跳过、不重试（登记，2026-10-17）。
 
@@ -192,7 +193,6 @@
 - 日志轮转是 `admin daemon rotate-log`，不自动轮转（日志是人的数据）。
 - `daemon_lock.holder_pid` 是 `NOT NULL` ⇒ `pid=null` 只能是读到「行不存在」。要和 pid 一起报的地方用 `isLockRowAlive(自己已读到的行)`。
 - `restartDaemon` 未导出，只能经 `cmdAdminDaemon(db,{verb})`。launchd 的 stop 路径不 `waitFor`。
-- 登记未修：裸 `start`／`stop` 失败仍丢 `reason`（与 bug-063 同类；2026-12-25 核过：`scripts/lib/cli/commands/daemon.mjs` 没有 `start_failed`／`stop_failed` 的分支，只打一句 failed）；机器睡眠饿死定时器（只是可见，没修）。
 
 ### R5.2 代码变了自己重启、自己迁移
 

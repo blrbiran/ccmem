@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /**
- * Handoff §1.B (registered unfixed): `ccmem admin daemon status | head -1` crashed with Node's "Unhandled 'error' event
+ * docs/handoff/reference.md R6.3: `ccmem admin daemon status | head -1` crashed with Node's "Unhandled 'error' event
  * ... write EPIPE" stack and exit 1 once `head` had its line and closed the pipe. A reader that stops reading is how a
  * pipeline ends normally, so the person saw a crash report for a command that did what they asked. The CLI must end
  * quietly: no stack, nothing on stderr, and the verb's own exit status (0 here), so a `set -o pipefail` script that

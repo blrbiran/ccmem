@@ -7,7 +7,7 @@ import { findCommand, findGroup } from './lib/cli/registry.mjs';
 const invokedRoot = process.env.CCMEM_INVOKED_ROOT || null;
 delete process.env.CCMEM_INVOKED_ROOT;
 
-// Handoff §1.B: `ccmem admin daemon status | head -1` died with an unhandled EPIPE stack once head had its line and closed
+// docs/handoff/reference.md R6.3: `ccmem admin daemon status | head -1` died with an unhandled EPIPE stack once head had its line and closed
 // the pipe. A reader that stops reading is a normal end of output, not a failure: the rest of stdout is dropped and the
 // command finishes with its own status, so whatever it was doing to the database is not cut off halfway. Any other stdout
 // error still fails as before.

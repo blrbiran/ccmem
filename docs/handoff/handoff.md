@@ -51,14 +51,17 @@ Claude Code、Codex、OMP、Pi 共用的**跨会话记忆**：三个钩子（`Se
 
 ## 1. 当前状态
 
-### 1.最新 2026-12-26（Orca 会话 `1eec4433`）—— 新装时几个会话同时启动不再撞
+### 1.最新 2026-12-26（Orca 会话 `83b17c90`）—— 会话开头只送本项目的规则，和人自己置顶或保存的全局规则
 
-- **新库一次出现就是完整的**（主题行 `fix(db): a new store appears whole…`）：以前几个会话同时在空目录上首次启动，会互相踩到建了一半的库（66 个进程只有 24 个正常）。现在 `openDb` 发现没有库，就在旁边的私有草稿 `.global.db.new-<uuid>` 里建完整、切好 WAL，再原子地 link 过去；谁先到用谁的，不加锁。死进程留下的草稿满一分钟后由下一次建库清掉。已有的库走原路，没有迁移。
-- `closed-pipe.test` 自己的连接补了 `busy_timeout`（负载下红过一次 `database is locked`，是测试的问题，不是产品的）。
-- 整套分两半跑，0 红；daemon 在合入那一刻已换代。
+- **机器推断的全局规则不再在会话开头送**，等 prompt 匹配到才送（主题行 `feat(session-start): a global rule a model inferred…`；spec `2026-12-24-session-scoped-recall-design.md` 末尾 Correction 2026-12-26）。依据：开头送的全局规则判过 1,129 次，用上 9 次；prompt 匹配送的判过 4,670 次，用上 585 次。规则只有一处：`scripts/lib/injectable.mjs` 的 `STANDING_WHERE`，写缓存和读缓存都用它。
+- **开头那一段因此约短一半**（库副本上 Orca 4,093 → 2,106 字节；要扫的行 12,598 → 7,169）：本项目那半和以前一样。没有拿更多项目规则去填空出来的地方，那些规则匹配到时照样会送。人想让一条全局规则每次都在：`ccmem pin <id>`，或让 agent 明确保存。
+- **`last_error` 和 `failed_24h` 看同一个 24 小时**：旧错误不再挂在「失败 0 次」旁边。
+- 没有迁移，退回用 `git revert`，下次重建缓存就补回来。daemon 已自己换代。整套 0 红。
+- **要看效果**：12-31 后和 #698 一起看 `ccmem admin diagnose --injections`，开头那段的「用上」比例应当上升。「用上」是模型看每条前 200 字判的，默默照做的规则会被漏掉。
 
 ### 1.2 前几轮留下、现在仍成立的（细节在括号里的 R 节）
 
+- **新库一次出现就是完整的**（主题行 `fix(db): a new store appears whole…`）：没有库时先在旁边的草稿 `.global.db.new-<uuid>` 里建完整，再原子地 link 过去，谁先到用谁的；死进程的草稿满一分钟后清掉。已有的库走原路。
 - **旧库里的旧 CHECK 自己修好**（#810、#761 的来源；spec `docs/superpowers/specs/2026-12-19-daemon-schema-repair-design.md`）：以发布的 schema 为清单，每张表都向它收敛；先备份、按 rowid 核对；一张表修不了只挡它自己。没有新迁移，schema 仍是 27。
 - **送达不依赖记账**：会话开始时记录写不进去，规则照样送出；记账最多等 300 ms；`diagnose` 报最近 24 小时的 hook 错误。
 - **`admin diagnose --metrics` 直接从原始记录算**（spec `docs/superpowers/specs/2026-12-26-stats-on-read-design.md`）：按本地日历日，每部分带自己覆盖的 `days`；「有用」只有一个定义（`FEEDBACK_COUNTS_SQL`）。**旧日报表 `metrics_daily_rollup` 没人写也没人读**，留到下一次本来就要做的迁移里删。
@@ -122,7 +125,7 @@ Claude Code、Codex、OMP、Pi 共用的**跨会话记忆**：三个钩子（`Se
 - `task_runs` 只由有租约的任务写；手工触发后台任务走 `ccmem admin cron run`，别自己写 SQL 入队。
 - mode 为 `off` 时 daemon 不排任何 cron；空闲睡 300 s／活跃 30 s。
 - v1 `orca-correction upsert` 的迟到旧输入可覆盖新值，未修（stdin 无权威源序）。
-- 多进程同时冷启动全新空库已修（2026-12-26，见 §1）。库文件**已存在但是空的或很旧**时仍走原来的迁移路径。
+- 多进程同时冷启动全新空库已修（见 §1.2）。库文件**已存在但是空的或很旧**时仍走原来的迁移路径。
 - Qoder 的 `post-commit`／`post-checkout` git 钩子已停用（人授权；主仓里两个都改名为 `*.qoder-backup.*`，改回原名即可恢复）。Qoder 再启动可能重写，首次提交前看一眼 `.git/hooks`。
 - `~/.ccmem-inspect-reminder.log`（「通知有没有送达」的唯一证据）与改名为 `.disabled-20260826` 的巡检提醒 plist 是刻意保留的，别当垃圾删。
 
@@ -160,7 +163,7 @@ Claude Code、Codex、OMP、Pi 共用的**跨会话记忆**：三个钩子（`Se
 1. **#742／#743 看过了，都可关**（人 2026-12-26 同意）：游标上线前 593 次抽取调用里 17 次超时，之后 1,683 次里 11 次（2.9% → 0.7%）。看的是 `daemon-cost.jsonl`。
 2. **迁移的点头规则**（人裁，spec `2026-12-03-read-on-pending-migration-design.md` 末「Ruling」）：代码判为加法、且有测试证明 hook 读路径不需要它的迁移，可以不单独点头就合入 main；**非加法迁移合入前必须有人点头**。原话还写「执行归人」，那时 daemon 不会自动迁移；现在合入就会执行（§0.2）。迁移没执行前会话一律不保存，可接受。
 3. **等 12-31 以后：#698** 会话内替换。看三个数：替换条数、被撤回的替换、同会话近似条目是否变少。`shadow` 五天的基线在 `~/.claude/ccmem-eval/2026-12-24-s1-baseline/`。同时一起看：活跃记忆约 22,377 条（2026-12-24）、77% 在 30 天内没被用到，要不要收；收敛 spec §10 的 Q3（0.85 档存量付费计划）仍未授权；Q5 等的近邻余弦直方图已有数据（2026-12-25 有 4,411 条 `converge_shadow` 审计），可以定了；`contradiction_alerts` 表的去留没有裁决（R4）；`work/2026-12-24-batch-extraction` 分支留不留（不合入）。
-4. **#761 周综合仍待真验**：旧 CHECK 现在会自动修（§1.最新），但本机的 `memories` 表本来就没有那条严格 CHECK，**读本机的周任务证明不了什么**；要在测试者的机器，或带严格旧 schema 的库副本上读回（R4）。
+4. **#761 周综合仍待真验**：旧 CHECK 现在会自动修（§1.2），但本机的 `memories` 表本来就没有那条严格 CHECK，**读本机的周任务证明不了什么**；要在测试者的机器，或带严格旧 schema 的库副本上读回（R4）。
 5. **#686 等测试者**：拉 ccmem 后直接 `ccmem install`（不需要 sudo）→ `ccmem admin release status` 应无 `not through current`；从 2026-12-20 之前的版本升级的，还要跑一次 `ccmem admin daemon restart`（R5.2）；Codex 里 `/hooks` 重新批准（本机已批准）。#662 建议「决定不改」，也等测试者。
 6. **time-bound 30 天到期归档**（12-02 时已 974 条，每天在涨）：觉得过激可设 `expiry.time_bound_default_days: 0` 全撤，或单条 `ccmem pin`。评审抽样 12 条大多是「截至某日」的状态快照。
 7. **可逆决定待人审**（12-02 会话 `b1bc857e`）：切后端不问人（花费可能落到 codex/omp）；短 429 不计入 streak；重启 2 min 去抖；GAP 4 用模型标签作临时 ground truth；`resurrect` 的 keep_a/keep_b 改为替代、merge 分支不写 `superseded_by`。
@@ -194,7 +197,7 @@ Claude Code、Codex、OMP、Pi 共用的**跨会话记忆**：三个钩子（`Se
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-26，Orca 会话 `1eec4433`：Orca 与本仓之间的接口没变。run 的记忆是「Orca 给目标，本仓挑」，协议 `orca-run-memory-v2`；Orca 严格校验，加字段要两边一起改，任一边旧，run 就不带记忆并记下原因，升级先本仓后 Orca。`list --json` 的 `score` 是 `fused/semantic/lexical`，Orca 只读 `fused`。`work/2026-12-24-batch-extraction` 不合入，和 #698 一起等 12-31 后的数据。其余看 Orca handoff §三。
+- 2026-12-26，Orca 会话 `83b17c90`：Orca 与本仓之间的接口没变；会话开头的新规则不影响 run 的记忆（它本来就不含全局行）。run 的记忆是「Orca 给目标，本仓挑」，协议 `orca-run-memory-v2`；Orca 严格校验，加字段要两边一起改，任一边旧，run 就不带记忆并记下原因，升级先本仓后 Orca。`list --json` 的 `score` 是 `fused/semantic/lexical`，Orca 只读 `fused`。`work/2026-12-24-batch-extraction` 不合入，和 #698 一起等 12-31 后的数据。其余看 Orca handoff §三。
 
 ---
 

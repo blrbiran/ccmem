@@ -166,8 +166,8 @@
 - **`forget` 是归档，不是删除**（人裁原话「forget 同意改成归档」）：设 `decay_status='archived'`＋`updated_at`，写审计 `forget`（含 `previous_decay_status`），重建注入缓存。检索、注入缓存、export 只读 `active`/`probation`。不写 trash 文件（归档行就是备份）。**代码里没有任何地方硬删归档行**，所以归档行永久保留。规格更正在 `docs/ccmem-v0.1-spec.md` 附录 F。
 - **`ccmem unarchive <id>`** 能恢复任何归档：从隔离区来的回隔离区，试用期的回试用期；过期日期清掉并记成「人恢复的」，不会再被自动归档。不是归档状态 exit 64，找不到 exit 2；`orca_correction_*` 由 Orca 管，不在这里恢复；被替换掉的还要再用 `ccmem revert`。
 - id 严格解析：`scripts/lib/memory-id.mjs` 的 `parseMemoryId` 只收 `123`／`m123`，坏 id 在开库前 exit 64（原来 `forget 1abc` 会忘掉 #1）。
-- **替换**（spec `2026-12-02-fact-supersession-design.md`）：唯一写入方 `supersede.mjs`；同作用域，或全局替项目；项目行不能替全局行。`save --replaces` 预检，`ccmem revert <旧 id>` 可撤。`resurrect --contradictions` 的 keep_a/keep_b 是替代（可 revert），不是归档；merge 分支不写 `superseded_by`。
-- **周矛盾审计与 auto-resolve 已退役**（`feat(daemon): retire the weekly contradiction audit and its auto-resolve (#698)`；2,735 条告警没有一条被确认）。`contradiction_alerts` 表保留、到期自清；原定「S2 时再定」这张表，S2（会话内替换）已上线，表的去留没有新裁决；存量告警仍可用 `resurrect --contradictions` 处理。因此「GAP 1 切 apply」这件待办作废，判定脚本 `supersession-verdict.mjs` 已不在仓库。
+- **替换**（spec `2026-12-02-fact-supersession-design.md`）：唯一写入方 `supersede.mjs`；同作用域，或全局替项目；项目行不能替全局行。`save --replaces` 预检，`ccmem revert <旧 id>` 可撤。
+- **周矛盾审计与 auto-resolve 已退役**（`feat(daemon): retire the weekly contradiction audit and its auto-resolve (#698)`；2,735 条告警没有一条被确认）。2026-12-27 起另外两个只等人处理的产出（跨项目候选、跨作用域告警）和对应的 `resurrect` 模式也已删除（spec `2026-12-27-no-unanswered-queues-design.md`）；三张表留着、检出满 60 天自清，等下一次本来就需要的迁移时一起删，删前先改 `repair-trust-expiry.mjs`。因此「GAP 1 切 apply」这件待办作废，判定脚本 `supersession-verdict.mjs` 已不在仓库。
   - 审计时期留下的事实：整轮真实对数 739,608，约 24,654 次调用；命中率在余弦 0.70–0.90 基本持平 ⇒ 提阈值会按比例丢矛盾。30 天内 17,464 条活跃行的 `updated_at` 全被 revalidation 改过 ⇒ **水位别按 `updated_at` 定**，要按 id。
   - W48 的同步配对阶段把 daemon 卡住约 1 h，180 s 超时晚 53–61 min 才触发。长循环要隔一段让出事件循环。
 - **过期判定**（#799；怎么撤见 `docs/operations.md` 的 Undo an automatic archive）：标记过期与之后的归档（原文写 14 天；2026-12-25 核过代码与 `docs/operations.md`，`adaptive_decay.candidate_expire_archive_days` 默认是 30 天）各写一条带批次的审计行，`ccmem revert --batch <审计号>` 可整批撤回，撤回的记忆不再被自动标记。2026-12-20 标记的 35 行早于这条记录，不能整批撤。#795 里那条从不触发的半衰期规则也在这一轮删了。

@@ -1,7 +1,6 @@
 import { ensureSummarizeQueued } from '../../daemon/tasks/summarize-queue.mjs';
 import { isDaemonAlive } from '../../daemon/lock.mjs';
 import { dayKey, weeklyLeaseKey } from '../../daemon/loop.mjs';
-import { loadConfig } from '../config.mjs';
 import { FAILURE_OUTCOMES, TASK_FAILURE_SQL, TASK_OUTCOME } from '../task-outcome.mjs';
 import { RAN_BY, tryClaimLease } from '../task-runs.mjs';
 import { touchWakeFile } from '../../daemon/wake.mjs';
@@ -11,19 +10,17 @@ const TRACKED_TYPES = [
   'summarize_pending',
   'weekly_synthesis',
   'security_audit',
-  'cross_project_patterns',
   'monthly_meta_synthesis',
   'revalidation_audit',
   'vec_backfill'
 ];
-const MANUAL_RUN_TYPES = ['daily_maintenance', 'summarize_pending', 'weekly_synthesis', 'security_audit', 'cross_project_patterns', 'monthly_meta_synthesis', 'revalidation_audit', 'vec_backfill'];
+const MANUAL_RUN_TYPES = ['daily_maintenance', 'summarize_pending', 'weekly_synthesis', 'security_audit', 'monthly_meta_synthesis', 'revalidation_audit', 'vec_backfill'];
 export const QUEUE_OVERDUE_MS = 5 * 60 * 1000;
 const RUNNING_ZOMBIE_MS = 10 * 60 * 1000;
 const RUN_AUDIT_BY_TASK = Object.freeze({
   summarize_pending: 'summarize_pending_applied',
   weekly_synthesis: 'weekly_synthesis_run',
   security_audit: 'security_audit_run',
-  cross_project_patterns: 'cross_project_run',
   monthly_meta_synthesis: 'monthly_meta_run',
   revalidation_audit: 'revalidation_audit_run',
   vec_backfill: 'vec_backfill_run'
@@ -117,9 +114,7 @@ function summarizeAudit(taskType, details) {
     case 'weekly_synthesis':
       return `proposed=${Number(details.synth_proposed ?? 0)} accepted=${Number(details.synth_accepted ?? 0)} rejected=${Number(details.synth_rejected ?? 0)} llm_calls=${Number(details.llm_calls ?? 0)}`;
     case 'security_audit':
-      return `scanned=${Number(details.candidates_scanned ?? 0)} quarantined=${Number(details.quarantined ?? 0)} alerts=${Number(details.alerts_emitted ?? 0)} llm_calls=${Number(details.llm_calls ?? 0)}`;
-    case 'cross_project_patterns':
-      return `projects=${Number(details.projects_scanned ?? 0)} pairs=${Number(details.pairs_checked ?? 0)} candidates=${Number(details.candidates_found ?? 0)} clusters=${Number(details.clusters_formed ?? 0)}`;
+      return `scanned=${Number(details.candidates_scanned ?? 0)} quarantined=${Number(details.quarantined ?? 0)} llm_calls=${Number(details.llm_calls ?? 0)}`;
     case 'monthly_meta_synthesis':
       return `input=${Number(details.input_count ?? 0)} output=${Number(details.output_count ?? 0)} superseded=${Number(details.superseded_count ?? 0)}`;
     case 'revalidation_audit':
@@ -377,14 +372,6 @@ function manualLeaseKey(taskType, now) {
   }
   if (taskType === 'weekly_synthesis' || taskType === 'security_audit') {
     return weeklyLeaseKey(now);
-  }
-  if (taskType === 'cross_project_patterns') {
-    const cfg = loadConfig().cross_project?.audit ?? {};
-    return weeklyLeaseKey(now, {
-      weekday: Number(cfg.schedule_weekday ?? 0),
-      hour: Number(cfg.schedule_hour ?? 4),
-      minute: Number(cfg.schedule_minute ?? 47)
-    });
   }
   return null;
 }

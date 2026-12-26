@@ -115,9 +115,6 @@ function auditSums(db, { start, now }) {
             ${sum('security_audit_run', 'quarantined')} AS security_quarantined,
             ${sum('revalidation_audit_run', 'quarantined')} AS revalidation_quarantined,
             ${sum('revalidation_audit_run', 'flagged')} AS revalidation_flagged,
-            ${sum('security_audit_run', 'alerts_emitted')} AS cross_scope_alerts_emitted,
-            ${count("action = 'security_alert_acknowledged'")} AS cross_scope_alerts_acknowledged,
-            ${count("action = 'contradiction_detected'")} AS contradictions_detected,
             ${sum('vec_backfill_run', 'embedded')} AS embedded
      FROM audit_log
      WHERE ts >= ? AND ts <= ?`

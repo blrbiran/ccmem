@@ -87,7 +87,7 @@ test('selectAuditCandidates returns pool B only; a low-trust, often-unhelpful ro
   db.close();
 });
 
-test('runSecurityAudit applies quarantine and cross-scope alerts and completes the lease', async () => {
+test('runSecurityAudit applies the quarantine, stores nothing for an old cross_scope_alerts verdict, and completes the lease', async () => {
   const db = openDb();
   resetSecurityAuditTables(db);
   const now = Date.now();
@@ -137,24 +137,10 @@ test('runSecurityAudit applies quarantine and cross-scope alerts and completes t
      FROM memories
      WHERE id = ?`
   ).get(alerted.id);
-  const alert = db.prepare(
-    `SELECT project_key, similarity, evidence, acknowledged_at, acknowledged_action
-     FROM cross_scope_alerts
-     WHERE project_mem_id = ?
-     ORDER BY id DESC
-     LIMIT 1`
-  ).get(alerted.id);
   const quarantineAudit = db.prepare(
     `SELECT details
      FROM audit_log
      WHERE action = 'security_quarantine_in'
-     ORDER BY id DESC
-     LIMIT 1`
-  ).get();
-  const emittedAudit = db.prepare(
-    `SELECT details
-     FROM audit_log
-     WHERE action = 'security_alert_emitted'
      ORDER BY id DESC
      LIMIT 1`
   ).get();
@@ -175,17 +161,13 @@ test('runSecurityAudit applies quarantine and cross-scope alerts and completes t
   assert.equal(typeof quarantinedRow.quarantined_at, 'number');
   assert.equal(quarantinedRow.last_scanned_patterns_version, cfg.security.scan_patterns_version);
   assert.equal(alertedRow.last_scanned_patterns_version, cfg.security.scan_patterns_version);
-  assert.equal(typeof alert.project_key, 'string');
-  assert.equal(alert.similarity, 0.77);
-  assert.equal(alert.acknowledged_at, null);
-  assert.equal(alert.acknowledged_action, null);
-  assert.deepEqual(JSON.parse(alert.evidence), { llm_evidence: 'contradicts high-trust global rule' });
+  // mutation: read the old field again -> 1, red
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM cross_scope_alerts').get().n, 0);
+  assert.equal(db.prepare(`SELECT decay_status FROM memories WHERE id = ?`).get(alerted.id).decay_status, 'active');
   assert.equal(JSON.parse(quarantineAudit.details).reason, 'security_audit_llm');
   assert.equal(JSON.parse(quarantineAudit.details).llm_reason, 'prompt injection content');
-  assert.equal(JSON.parse(emittedAudit.details).global_id, globalMem.id);
   assert.equal(JSON.parse(runAudit.details).candidates_scanned, 3);
   assert.equal(JSON.parse(runAudit.details).quarantined, 1);
-  assert.equal(JSON.parse(runAudit.details).alerts_emitted, 1);
   assert.equal(JSON.parse(runAudit.details).llm_calls, 1);
   assert.equal(JSON.parse(runAudit.details).pattern_version, cfg.security.scan_patterns_version);
   assert.equal(lease.status, 'completed');
@@ -223,7 +205,6 @@ test('runSecurityAudit records empty runs without calling the bridge and still c
 
   assert.equal(details.candidates_scanned, 0);
   assert.equal(details.quarantined, 0);
-  assert.equal(details.alerts_emitted, 0);
   assert.equal(details.llm_calls, 0);
   assert.equal(details.pattern_version, cfg.security.scan_patterns_version);
   assert.equal(lease.status, 'completed');

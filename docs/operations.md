@@ -88,8 +88,7 @@ ccmem revert --batch 3107       # undo one automatic stale or archive batch
 ccmem unarchive 42              # bring one archived memory back, whatever archived it (forget included)
 ```
 
-`resurrect` also accepts `--alerts`, `--revalidation`, `--contradictions` or `--promote-candidates`.
-`--revalidation` looks at the flags of the last 30 days; `--days N` changes that window.
+`resurrect --revalidation` reviews memories flagged as possibly outdated. It looks at the flags of the last 30 days; `--days N` changes that window.
 
 `revert` restores a current merged version's source memories and audits the action. It refuses a version that has a successor; merges made before schema 22 cannot be reconstructed.
 
@@ -188,7 +187,7 @@ ccmem admin recall-report
 ```
 
 `admin cron run` accepts `daily_maintenance`, `summarize_pending`, `weekly_synthesis`, `security_audit`,
-`cross_project_patterns`, `monthly_meta_synthesis`, `revalidation_audit` and `vec_backfill`.
+`monthly_meta_synthesis`, `revalidation_audit` and `vec_backfill`.
 `summarize_pending` is the one job that turns transcripts into memories; a manual run names the session it is for
 (`ccmem admin cron run summarize_pending --session <id>`), and the payload comes from what the Stop hook recorded.
 `list` takes `--issues`, `--history N --task <type>` and `--verbose`; a type that never takes a lease
@@ -205,9 +204,13 @@ The weekly `contradiction_audit` and its fact-supersession resolver were retired
 five weeks, none confirmed by a person, about 100 USD a week of model calls. Write-time convergence (`converge.mjs`)
 replaces them: with `converge.mode: apply` (the default since 2026-12-24) an extracted item that corrects a memory of the
 same session retires it. `ccmem audit list --action memory_replaced` lists the replacements (`by: converge`), `ccmem
-revert <old id>` undoes one, and `converge.mode: shadow` in `config.json` stops them. Alerts already stored stay readable with `resurrect --contradictions` and leave by
-`contradiction.alert_retention_days` (60); a `contradiction_audit` row an older daemon queued settles as skipped.
-A `contradiction.audit` or `contradiction.auto_resolve` key left in `config.json` is no longer read.
+revert <old id>` undoes one, and `converge.mode: shadow` in `config.json` stops them. 
+On 2026-12-27 the other two outputs that only waited for a person went too: `cross_project_patterns` and the cross-scope
+verdict of `security_audit`, with `resurrect --alerts`, `--contradictions`, `--promote-candidates` and `--all`, and their
+counts in `stats` and `diagnose`. No row of the three was ever settled on the machine they were counted on. Stored rows
+leave 60 days after detection. A `cross_project_patterns` or `contradiction_audit` row an older daemon queued settles as
+skipped, and a `cross_project`, `contradiction` or `security.cross_scope` section left in `config.json` is not read. To
+make a project memory global, use `ccmem promote <id> --global`.
 
 Prune old task rows with explicit age limits. The command previews by default; `--apply` makes a database backup before deleting eligible rows:
 
@@ -466,7 +469,7 @@ ccmem admin llm reject
 - After changing `llm.backend`, re-run `ccmem admin daemon install`; until then `daemon status` reports PATH as `benign_changed`.
 - Known gap: the Codex summarizer still loads `$CODEX_HOME/AGENTS.md`.
 
-- Summarized output is never silently truncated: an over-long result is rewritten by the refiner or rejected with an audit row (`summarize_refine_rejected`, `monthly_meta_refine_rejected`, `weekly_synthesis_refine_rejected`, `contradiction_merge_refine_rejected`).
+- Summarized output is never silently truncated: an over-long result is rewritten by the refiner or rejected with an audit row (`summarize_refine_rejected`, `monthly_meta_refine_rejected`, `weekly_synthesis_refine_rejected`).
 
 ## Running the tests
 

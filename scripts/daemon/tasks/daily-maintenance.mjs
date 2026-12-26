@@ -35,6 +35,8 @@ function projectScopes(db) {
 
 let inflightDaily = false;
 
+const RETIRED_QUEUE_RETENTION_MS = 60 * 86400000;
+
 export async function runDailyMaintenance(db, task) {
   if (inflightDaily) {
     return;
@@ -125,15 +127,10 @@ export async function runDailyMaintenance(db, task) {
       });
     }
 
-    db.prepare(
-      `DELETE FROM cross_scope_alerts
-       WHERE detected_at < ?`
-    ).run(now - (cfg.security.cross_scope.alert_retention_days * 86400000));
-
-    db.prepare(
-      `DELETE FROM contradiction_alerts
-       WHERE detected_at < ?`
-    ).run(now - (Number(cfg.contradiction?.alert_retention_days ?? 60) * 86400000));
+    // Nothing writes these any more (spec 2026-12-27-no-unanswered-queues); what is stored leaves by age.
+    for (const table of ['contradiction_alerts', 'cross_scope_alerts', 'promote_candidates']) {
+      db.prepare(`DELETE FROM ${table} WHERE detected_at < ?`).run(now - RETIRED_QUEUE_RETENTION_MS);
+    }
 
     const archiveDays = Number(cfg.adaptive_decay?.candidate_expire_archive_days ?? 30);
     runInTransaction(db, () => archiveFlaggedInTxn(db, {
@@ -160,11 +157,6 @@ export async function runDailyMaintenance(db, task) {
       details: { cause: 'consolidated_age', task_id: task?.id ?? null, max_age_days: expireDays },
       now
     }));
-
-    db.prepare(
-      `DELETE FROM promote_candidates
-       WHERE detected_at < ?`
-    ).run(now - (Number(cfg.cross_project?.alert_retention_days ?? 60) * 86400000));
 
     try {
       revalidationAuditCore(db, { trigger: 'daily' });

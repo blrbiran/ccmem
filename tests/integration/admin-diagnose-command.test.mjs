@@ -68,7 +68,6 @@ function resetDiagnoseTables(db) {
   db.prepare(`DELETE FROM recent_injections`).run();
   db.prepare(`DELETE FROM session_context`).run();
   db.prepare(`DELETE FROM injection_cache`).run();
-  db.prepare(`DELETE FROM cross_scope_alerts`).run();
   db.prepare(`DELETE FROM audit_log_targets`).run();
   db.prepare(`DELETE FROM audit_log`).run();
   db.prepare(`DELETE FROM context_write_log`).run();
@@ -150,28 +149,6 @@ async function seedSecurityDiagnostics(db, now = Date.now()) {
   ).run(Number(quarantineAudit.lastInsertRowid), projectMem.id);
 
   db.prepare(
-    `INSERT INTO cross_scope_alerts (
-      global_mem_id, project_mem_id, project_key, similarity, evidence, detected_at
-     ) VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(globalMem.id, projectMem.id, 'demo/repo', 0.91, 'shared shell command', now - 3600000);
-
-  db.prepare(
-    `INSERT INTO cross_scope_alerts (
-      global_mem_id, project_mem_id, project_key, similarity, evidence, detected_at,
-      acknowledged_at, acknowledged_action
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    globalMem.id,
-    projectMem.id,
-    'demo/repo',
-    0.88,
-    'older duplicate',
-    now - 7200000,
-    now - 1800000,
-    'keep_global'
-  );
-
-  db.prepare(
     `INSERT INTO audit_log (ts, action, affected_ids, details)
      VALUES (?, 'security_audit_run', NULL, ?)`
   ).run(
@@ -180,7 +157,6 @@ async function seedSecurityDiagnostics(db, now = Date.now()) {
       pattern_version: '2026-06-04-v03',
       candidates_scanned: 4,
       quarantined: 1,
-      alerts_emitted: 2,
       llm_calls: 1,
       duration_ms: 1234,
       pool_a: 1,
@@ -263,7 +239,6 @@ test('cmdAdminDiagnose returns security diagnostics when requested', async () =>
   assert.deepEqual(result.security.last_run, {
     candidates_scanned: 4,
     quarantined: 1,
-    alerts_emitted: 2,
     llm_calls: 1,
     duration_ms: 1234,
     pool_b: 2
@@ -271,8 +246,6 @@ test('cmdAdminDiagnose returns security diagnostics when requested', async () =>
   assert.equal(result.security.quarantine_pool.total, 1);
   assert.deepEqual(result.security.quarantine_pool.by_reason, [{ reason: 'tier3_auto', count: 1 }]);
   assert.equal(result.security.quarantine_pool.oldest.id, projectMem.id);
-  assert.equal(result.security.alerts.pending, 1);
-  assert.equal(result.security.alerts.acknowledged, 1);
   db.close();
 });
 
@@ -464,11 +437,10 @@ test('cli admin diagnose --security prints security diagnostics', async () => {
 
   assert.match(output, /Security audit:/);
   assert.match(output, /pattern version\s+: 2026-06-04-v03/);
-  assert.match(output, /last scan stats\s+: 4 candidates \/ 1 quarantined \/ 2 alerts \/ 1 LLM calls \/ 1234ms/);
+  assert.match(output, /last scan stats\s+: 4 candidates \/ 1 quarantined \/ 1 LLM calls \/ 1234ms/);
   assert.match(output, /pool yields\s+: B=2\n/);
   assert.match(output, /Quarantine pool\s+: 1 memories/);
   assert.match(output, /tier3_auto : 1/);
-  assert.match(output, /Cross-scope alerts: 1 pending \/ 1 acknowledged/);
 });
 
 test('cli admin diagnose --tuning reports insufficient data before 7 days of audit rows', () => {
@@ -785,10 +757,8 @@ test('cli admin diagnose --metrics prints what the raw records say, with the day
   recordMetric({ hook: 'session_start', ms_total: 45 });
   const audit = db.prepare('INSERT INTO audit_log (ts, action, details) VALUES (?, ?, ?)');
   audit.run(now - 20 * 86_400_000, 'fixture', '{}'); // the store is older than the window
-  audit.run(now, 'security_audit_run', JSON.stringify({ quarantined: 2, alerts_emitted: 1 }));
+  audit.run(now, 'security_audit_run', JSON.stringify({ quarantined: 2 }));
   audit.run(now, 'revalidation_audit_run', JSON.stringify({ quarantined: 1, flagged: 3 }));
-  audit.run(now, 'security_alert_acknowledged', '{}');
-  audit.run(now, 'contradiction_detected', '{}');
   audit.run(now, 'vec_backfill_run', JSON.stringify({ embedded: 28 }));
   db.prepare(`INSERT INTO tasks (type, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, outcome)
     VALUES ('summarize_pending', ?, ?, ?, ?, 'success', 1, 'success')`).run(now, now, now - 2000, now);
@@ -802,8 +772,6 @@ test('cli admin diagnose --metrics prints what the raw records say, with the day
   assert.match(output, /LLM calls\n\s+total:\s+1 /);
   assert.match(output, /security_audit quarantined:\s+2/);
   assert.match(output, /revalidation quarantined:\s+1\s+flagged: 3/);
-  assert.match(output, /cross-scope alerts emitted:\s+1\s+acknowledged: 1/);
-  assert.match(output, /contradictions detected:\s+1/);
   assert.match(output, /rate:\s+2\/day avg/);
   assert.match(output, /Memory pool \(now\)/);
 });

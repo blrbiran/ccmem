@@ -44,7 +44,6 @@ const { codexBackend } = await import('../../scripts/daemon/backends/codex.mjs')
 const { ompBackend } = await import('../../scripts/daemon/backends/omp.mjs');
 const { buildSummarizePrompt, SUMMARIZE_PENDING_JSON_SCHEMA } = await import('../../scripts/daemon/tasks/summarize-pending.mjs');
 const { MONTHLY_META_SCHEMA } = await import('../../scripts/lib/llm-prompts/monthly-meta-synthesis.mjs');
-const { MERGE_SCHEMA } = await import('../../scripts/lib/llm-prompts/contradiction-merge.mjs');
 const { SYNTHESIS_V2_SCHEMA } = await import('../../scripts/lib/llm-prompts/weekly-synthesis-v2.mjs');
 const { STALE_CHECK_SCHEMA } = await import('../../scripts/lib/llm-prompts/stale-check.mjs');
 const { refineContentToLimit } = await import('../../scripts/lib/content-refiner.mjs');
@@ -453,7 +452,6 @@ test('the summarize prompt does not tell a non-Claude model it is Claude Code', 
 const NAMED_SCHEMAS = {
   SUMMARIZE_PENDING_JSON_SCHEMA,
   MONTHLY_META_SCHEMA,
-  MERGE_SCHEMA,
   SYNTHESIS_V2_SCHEMA,
   STALE_CHECK_SCHEMA
 };

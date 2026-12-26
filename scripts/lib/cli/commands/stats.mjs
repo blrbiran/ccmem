@@ -26,24 +26,14 @@ export async function stats({ json, buckets }, { openStore }) {
     `Memories : ${result.memories.active} active / ${result.memories.probation} probation / ${result.memories.quarantined} quarantine / ${result.memories.archived} archived\n`
   );
   process.stdout.write(`Trust    : avg ${result.trust.avg.toFixed(2)}\n`);
-  if (result.security.quarantined > 0 || result.security.alerts_pending > 0) {
+  if (result.security.quarantined > 0) {
     process.stdout.write(
-      `Security : ${result.security.quarantined} quarantined (${result.security.pending_sunset} pending sunset) | ${result.security.alerts_pending} cross-scope alerts pending\n`
-    );
-  }
-  if (result.security.contradictions_pending > 0) {
-    process.stdout.write(
-      `Contradict: ${result.security.contradictions_pending} unacknowledged audit alerts (a record, not a to-do)\n`
+      `Security : ${result.security.quarantined} quarantined (${result.security.pending_sunset} pending sunset)\n`
     );
   }
   if (result.injection.active_count > 0 && (result.injection.never_injected_30d / result.injection.active_count) > result.injection.alert_ratio) {
     process.stdout.write(
       `Injection: ${result.injection.never_injected_30d} memories never injected in 30d (${Math.round((result.injection.never_injected_30d / result.injection.active_count) * 100)}%) — run /ccmem:admin diagnose --injections\n`
-    );
-  }
-  if (result.promote.pending > 0) {
-    process.stdout.write(
-      `Promote  : ${result.promote.pending} cross-project patterns detected — run /ccmem:resurrect --promote-candidates\n`
     );
   }
   process.stdout.write(

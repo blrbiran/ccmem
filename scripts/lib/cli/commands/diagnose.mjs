@@ -103,7 +103,7 @@ function printSecurity(result) {
   process.stdout.write(`  pattern version  : ${security.pattern_version ?? 'unknown'}\n`);
   if (security.last_run) {
     process.stdout.write(
-      `  last scan stats  : ${security.last_run.candidates_scanned} candidates / ${security.last_run.quarantined} quarantined / ${security.last_run.alerts_emitted} alerts / ${security.last_run.llm_calls} LLM calls / ${security.last_run.duration_ms}ms\n`
+      `  last scan stats  : ${security.last_run.candidates_scanned} candidates / ${security.last_run.quarantined} quarantined / ${security.last_run.llm_calls} LLM calls / ${security.last_run.duration_ms}ms\n`
     );
     process.stdout.write(
       `  pool yields      : B=${security.last_run.pool_b}\n`
@@ -118,9 +118,6 @@ function printSecurity(result) {
       `  oldest quarantined: m${security.quarantine_pool.oldest.id} (${security.quarantine_pool.oldest.age_days} days)\n`
     );
   }
-  process.stdout.write(
-    `Cross-scope alerts: ${security.alerts.pending} pending / ${security.alerts.acknowledged} acknowledged\n`
-  );
 }
 
 function printInjections(result) {
@@ -348,12 +345,6 @@ function printMetrics(result) {
   process.stdout.write(`    security_audit quarantined:    ${metrics.flow.security_quarantined}\n`);
   process.stdout.write(
     `    revalidation quarantined:      ${metrics.flow.revalidation_quarantined}   flagged: ${metrics.flow.revalidation_flagged}\n`
-  );
-  process.stdout.write(
-    `    cross-scope alerts emitted:    ${metrics.flow.cross_scope_alerts_emitted}   acknowledged: ${metrics.flow.cross_scope_alerts_acknowledged}\n`
-  );
-  process.stdout.write(
-    `    contradictions detected:       ${metrics.flow.contradictions_detected}\n`
   );
 
   process.stdout.write(`\n  Embedding${covered(metrics.embedding)}\n`);

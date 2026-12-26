@@ -40,10 +40,7 @@ function keepBytes(raw, name) {
 
 const RESURRECT_MODES = {
   quarantined: 'quarantined memories',
-  alerts: 'memories that repeat across scopes',
-  revalidation: 'memories flagged as possibly outdated',
-  contradictions: 'memories that contradict each other',
-  'promote-candidates': 'project memories that several projects share'
+  revalidation: 'memories flagged as possibly outdated'
 };
 
 const DIAGNOSE_VIEWS = {
@@ -183,7 +180,6 @@ export const COMMANDS = [
     summary: 'review memories one by one and keep, forget or skip them',
     options: {
       ...flags(RESURRECT_MODES),
-      all: { type: 'boolean', help: 'with --promote-candidates: candidates of every project' },
       ...days('with --revalidation: flagged in the last N days; default 30'),
       limit: { type: 'string', value: 'N', parse: positiveInteger, help: 'default 10' }
     },

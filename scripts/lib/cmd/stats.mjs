@@ -1,6 +1,5 @@
 import { isLockRowAlive } from '../../daemon/lock.mjs';
 import { loadConfig } from '../config.mjs';
-import { LIVE_PAIR_ALERT_SQL } from '../contradiction-resolve.mjs';
 import { getTuningDiagnostics } from '../admin/diagnose.mjs';
 import { FEEDBACK_COUNTS_SQL } from '../feedback.mjs';
 import { getProvider } from '../embedding/provider.mjs';
@@ -136,18 +135,6 @@ export async function cmdStats(db, { buckets = false } = {}) {
          ORDER BY decay_status ASC`
       ).all()
     : [];
-  const alertsRow = db.prepare(
-    `SELECT
-       SUM(CASE WHEN acknowledged_at IS NULL THEN 1 ELSE 0 END) AS pending,
-       SUM(CASE WHEN acknowledged_at IS NOT NULL THEN 1 ELSE 0 END) AS acknowledged
-     FROM cross_scope_alerts`
-  ).get();
-  const contradictionsRow = db.prepare(
-    `SELECT COUNT(*) AS n
-     FROM contradiction_alerts a
-     WHERE a.acknowledged_at IS NULL
-       AND ${LIVE_PAIR_ALERT_SQL}`
-  ).get();
   const pendingSunsetCutoff = now - ((cfg.security.quarantine.sunset_days - 5) * 86400000);
   const pendingSunsetRow = db.prepare(
     `SELECT COUNT(*) AS n
@@ -175,11 +162,6 @@ export async function cmdStats(db, { buckets = false } = {}) {
     : 0;
   const neverInjected = countNeverInjected(db, 30);
   const activeCount = toCount(memoryRow?.active) + toCount(memoryRow?.probation);
-  const promotePending = Number(db.prepare(
-    `SELECT COUNT(*) AS n
-     FROM promote_candidates
-     WHERE acknowledged_at IS NULL`
-  ).get()?.n ?? 0);
 
   return {
     tier1: { available: true },
@@ -207,10 +189,7 @@ export async function cmdStats(db, { buckets = false } = {}) {
     },
     security: {
       quarantined: toCount(memoryRow?.quarantined),
-      pending_sunset: toCount(pendingSunsetRow?.n),
-      alerts_pending: toCount(alertsRow?.pending),
-      alerts_acknowledged: toCount(alertsRow?.acknowledged),
-      contradictions_pending: toCount(contradictionsRow?.n)
+      pending_sunset: toCount(pendingSunsetRow?.n)
     },
     feedback: { helpful: toCount(feedback.helpful), unhelpful: toCount(feedback.unhelpful), unknown: toCount(feedback.unknown) },
     tuning: {
@@ -229,9 +208,6 @@ export async function cmdStats(db, { buckets = false } = {}) {
       never_injected_30d: neverInjected,
       active_count: activeCount,
       alert_ratio: Number(cfg.injection_observability?.never_injected_alert_ratio ?? 0.15)
-    },
-    promote: {
-      pending: promotePending
     },
     buckets: buckets
       ? Object.fromEntries(bucketRows.map((row) => [row.decay_status, Number(row.n ?? 0)]))

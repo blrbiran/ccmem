@@ -255,12 +255,6 @@ function loadSecurityDiagnostics(db) {
      ORDER BY quarantined_at ASC, id ASC
      LIMIT 1`
   ).get();
-  const alertCounts = db.prepare(
-    `SELECT
-       SUM(CASE WHEN acknowledged_at IS NULL THEN 1 ELSE 0 END) AS pending,
-       SUM(CASE WHEN acknowledged_at IS NOT NULL THEN 1 ELSE 0 END) AS acknowledged
-     FROM cross_scope_alerts`
-  ).get();
   const quarantineCount = db.prepare(
     `SELECT COUNT(*) AS n FROM memories WHERE decay_status = 'quarantine'`
   ).get();
@@ -272,7 +266,6 @@ function loadSecurityDiagnostics(db) {
       ? {
           candidates_scanned: Number(details.candidates_scanned ?? 0),
           quarantined: Number(details.quarantined ?? 0),
-          alerts_emitted: Number(details.alerts_emitted ?? 0),
           llm_calls: Number(details.llm_calls ?? 0),
           duration_ms: Number(details.duration_ms ?? 0),
           pool_b: Number(details.pool_b ?? 0)
@@ -291,10 +284,6 @@ function loadSecurityDiagnostics(db) {
             age_days: Math.floor((Date.now() - oldest.quarantined_at) / 86400000)
           }
         : null
-    },
-    alerts: {
-      pending: Number(alertCounts?.pending ?? 0),
-      acknowledged: Number(alertCounts?.acknowledged ?? 0)
     }
   };
 }
@@ -396,43 +385,6 @@ function computePoolBSuggestion(db, cfg, startMs) {
     'security.audit.pool_b.clusterMinSize',
     current,
     `pool_b quarantine ratio ${round(ratio, 2)} stayed in the healthy middle band`
-  );
-}
-
-function computeDedupSuggestion(db, cfg, startMs) {
-  const current = Number(cfg.security.cross_scope.dedup_window_days ?? 30);
-  const rows = db.prepare(
-    `SELECT detected_at, acknowledged_at
-     FROM cross_scope_alerts
-     WHERE acknowledged_at IS NOT NULL
-       AND acknowledged_at >= ?`
-  ).all(startMs);
-
-  if (rows.length < 5) {
-    return buildKeepSuggestion(
-      'security.cross_scope.dedup_window_days',
-      current,
-      formatKeepRationale('acknowledged alerts', rows.length, 5)
-    );
-  }
-
-  const p90Days = percentile(rows.map((row) => (row.acknowledged_at - row.detected_at) / 86400000), 0.9);
-  const threshold = current * Number(cfg.tuning_suggest.dedup_window_p90_ratio ?? 0.5);
-
-  if (Number(p90Days ?? current) < threshold) {
-    return buildSuggestion(
-      'security.cross_scope.dedup_window_days',
-      current,
-      Math.max(1, Math.round(current / 2)),
-      `acknowledged-alert p90 is ${round(p90Days, 1)}d vs current ${current}d window`,
-      'same alerts surface faster after similar drift'
-    );
-  }
-
-  return buildKeepSuggestion(
-    'security.cross_scope.dedup_window_days',
-    current,
-    `acknowledged-alert p90 is ${round(p90Days, 1)}d within the current ${current}d window`
   );
 }
 
@@ -564,7 +516,6 @@ export function computeTuningSuggestions(db, cfg = loadConfig()) {
 
   return [
     computePoolBSuggestion(db, cfg, startMs),
-    computeDedupSuggestion(db, cfg, startMs),
     computeSunsetSuggestion(db, cfg, startMs),
     computeRevalidationThresholdSuggestion(db, cfg, startMs),
     // #568: `time-bound` with no date is a label nothing consumes; name the count so the field stops silently misleading.

@@ -3,8 +3,7 @@ import { injectableWhere } from './injectable.mjs';
 import { rebuildInjectionCache } from './injection-cache.mjs';
 
 // Fact supersession (spec 2026-12-02-fact-supersession-design.md §2, Revision 1): the only writer that retires one
-// memory in favour of another. Every caller -- `save --replaces`, `resurrect --contradictions` keep_a/keep_b and the
-// contradiction resolver -- goes through here, so the scope rule, the guarded write and the `memory_replaced` audit
+// memory in favour of another. Every caller (`save --replaces`, write-time convergence) goes through here, so the scope rule, the guarded write and the `memory_replaced` audit
 // that `revert` reads back are written one way.
 
 function refused(message, reason) {
@@ -28,7 +27,7 @@ export function scopeAllows(oldRow, newRow) {
  * status check (R1.5), so a row that changed after the caller read it is refused here, not overwritten.
  * Returns the old row's scope for the caller's cache rebuild.
  */
-export function supersedeInTxn(db, { oldId, newId, by, alertId = null }) {
+export function supersedeInTxn(db, { oldId, newId, by }) {
   const oldNum = Number(oldId);
   const newNum = Number(newId);
   if (oldNum === newNum) {
@@ -55,8 +54,7 @@ export function supersedeInTxn(db, { oldId, newId, by, alertId = null }) {
   writeAuditMany(db, 'memory_replaced', [oldNum, newNum], {
     replaced_id: oldNum,
     replacement_id: newNum,
-    by,
-    ...(alertId == null ? {} : { alert_id: Number(alertId) })
+    by
   });
   return { scope: oldRow.scope, project_key: oldRow.project_key ?? null };
 }

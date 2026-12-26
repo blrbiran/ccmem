@@ -31,9 +31,6 @@ function resetStatsTables(db) {
   db.prepare(`DELETE FROM tasks`).run();
   db.prepare(`DELETE FROM recent_injections`).run();
   db.prepare(`DELETE FROM memory_feedback`).run();
-  db.prepare(`DELETE FROM contradiction_alerts`).run();
-  db.prepare(`DELETE FROM cross_scope_alerts`).run();
-  db.prepare(`DELETE FROM promote_candidates`).run();
   db.prepare(`DELETE FROM audit_log_targets`).run();
   db.prepare(`DELETE FROM audit_log`).run();
   db.prepare(`DELETE FROM injection_cache`).run();
@@ -101,29 +98,6 @@ function seedSecurityStatsFixture(db, now = Date.now()) {
     now
   });
   insertMemory(db, { content: 'stable item', trust: 0.8, now });
-
-  db.prepare(
-    `INSERT INTO cross_scope_alerts (
-      global_mem_id, project_mem_id, project_key, similarity, evidence, detected_at
-     ) VALUES (1, 2, 'demo/repo', 0.84, 'pending duplicate', ?)`
-  ).run(now - 2000);
-
-  db.prepare(
-    `INSERT INTO cross_scope_alerts (
-      global_mem_id, project_mem_id, project_key, similarity, evidence, detected_at,
-      acknowledged_at, acknowledged_action
-     ) VALUES (1, 2, 'demo/repo', 0.79, 'ack duplicate', ?, ?, 'keep_global')`
-  ).run(now - 4000, now - 1000);
-
-  // Fact supersession R1.9 #11: only an alert whose both sides are still injectable is pending, so the pair is live.
-  insertMemory(db, { content: 'tabs for indentation', trust: 0.8, now });
-  insertMemory(db, { content: 'spaces for indentation', trust: 0.8, now });
-  db.prepare(
-    `INSERT INTO contradiction_alerts (
-      mem_id_a, mem_id_b, scope, cosine_similarity, evidence, detected_at
-     ) VALUES ((SELECT id FROM memories WHERE content = 'tabs for indentation'),
-               (SELECT id FROM memories WHERE content = 'spaces for indentation'), 'demo/repo', 0.88, ?, ?)`
-  ).run(JSON.stringify({ llm_reason: 'style contradiction' }), now - 1500);
 }
 
 test('cmdStats aggregates runtime state and opportunistic maintenance', async () => {
@@ -158,7 +132,6 @@ test('cmdStats aggregates runtime state and opportunistic maintenance', async ()
   assert.equal(result.feedback.unhelpful, 1);
   assert.equal(result.feedback.unknown, 1);
   assert.equal(result.security.quarantined, 0);
-  assert.equal(result.security.alerts_pending, 0);
   assert.equal(result.buckets.active, 3);
   assert.equal(result.buckets.archived, 1);
   assert.equal(lease.status, 'completed');
@@ -184,7 +157,7 @@ test('stats and recall-report count the same feedback, and neither counts what t
   db.close();
 });
 
-test('cmdStats reports security quarantine and cross-scope alert counts', async () => {
+test('cmdStats reports the security quarantine', async () => {
   const db = openDb();
   resetStatsTables(db);
   const now = Date.now();
@@ -193,12 +166,9 @@ test('cmdStats reports security quarantine and cross-scope alert counts', async 
   const result = await cmdStats(db, { buckets: true });
 
   assert.equal(result.memories.quarantined, 1);
-  assert.equal(result.memories.active, 3); // the stable item and the live contradiction pair
+  assert.equal(result.memories.active, 1);
   assert.equal(result.security.quarantined, 1);
   assert.equal(result.security.pending_sunset, 1);
-  assert.equal(result.security.alerts_pending, 1);
-  assert.equal(result.security.alerts_acknowledged, 1);
-  assert.equal(result.security.contradictions_pending, 1);
   assert.equal(result.buckets.quarantine, 1);
   db.close();
 });
@@ -272,7 +242,7 @@ test('cli stats prints human summary', () => {
   assert.match(output, /Feedback : helpful 2 \/ unhelpful 1 \/ unknown 1/);
 });
 
-test('cli stats prints the security line when quarantine or alerts exist', () => {
+test('cli stats prints the security line when something is quarantined', () => {
   const db = openDb();
   resetStatsTables(db);
   seedSecurityStatsFixture(db);
@@ -284,11 +254,7 @@ test('cli stats prints the security line when quarantine or alerts exist', () =>
     encoding: 'utf8'
   });
 
-  assert.match(output, /Security : 1 quarantined \(1 pending sunset\) \| 1 cross-scope alerts pending/);
-  // #698: the alert backlog is reported as a record, never as a command to run.
-  // mutation: restore the old 'contradictions pending — run /ccmem:resurrect --contradictions' line -> red
-  assert.match(output, /Contradict: 1 unacknowledged audit alerts \(a record, not a to-do\)/);
-  assert.doesNotMatch(output, /resurrect --contradictions/);
+  assert.match(output, /Security : 1 quarantined \(1 pending sunset\)\n/);
 });
 
 test('cli stats --json returns structured stats', () => {
@@ -308,8 +274,6 @@ test('cli stats --json returns structured stats', () => {
   assert.equal(parsed.memories.archived, 1);
   assert.equal(parsed.memories.quarantined, 0);
   assert.equal(parsed.feedback.helpful, 2);
-  assert.equal(parsed.security.alerts_pending, 0);
-  assert.equal(parsed.security.contradictions_pending, 0);
   assert.equal(parsed.buckets.archived, 1);
 });
 
@@ -354,7 +318,7 @@ test('cli stats prints the tuning hint when suggestions are available', () => {
   assert.match(output, /Tuning  : \d+ suggestions available — run \/ccmem:admin diagnose --tuning/);
 });
 
-test('cli stats prints injection and promote hints when thresholds are exceeded', () => {
+test('cli stats prints the injection hint when its threshold is exceeded', () => {
   const db = openDb();
   resetStatsTables(db);
   const now = Date.now();
@@ -366,10 +330,6 @@ test('cli stats prints injection and promote hints when thresholds are exceeded'
     `INSERT INTO recent_injections (session_id, prompt_idx, inject_source, mem_ids, created_at)
      VALUES ('s-hint', 1, 'user_prompt_submit', ?, ?)`
   ).run(JSON.stringify([ids[0]]), now);
-  db.prepare(
-    `INSERT INTO promote_candidates (mem_id, project_key, similar_in, trigger, detected_at)
-     VALUES (?, 'demo/repo', ?, 'cosine_cross_project', ?)`
-  ).run(ids[0], JSON.stringify([{ project_key: 'demo/other', mem_id: ids[1], cosine: 0.91 }]), now);
   db.close();
 
   const output = execFileSync(NODE, [CLI, 'stats'], {
@@ -379,7 +339,6 @@ test('cli stats prints injection and promote hints when thresholds are exceeded'
   });
 
   assert.match(output, /Injection: 2 memories never injected in 30d \(67%\) — run \/ccmem:admin diagnose --injections/);
-  assert.match(output, /Promote  : 1 cross-project patterns detected — run \/ccmem:resurrect --promote-candidates/);
 });
 
 test.after(() => rmSync(dataRoot, { recursive: true, force: true }));

@@ -30,7 +30,6 @@ const { selectStableRows } = await import('../../scripts/lib/stable-section.mjs'
 const { rankMemories } = await import('../../scripts/lib/retrieval.mjs');
 const LEXICAL_ONLY = { embedding: { enabled: false } };
 const { selectBatch } = await import('../../scripts/daemon/tasks/weekly-synthesis.mjs');
-const { loadProjectRows } = await import('../../scripts/daemon/tasks/cross-project-patterns.mjs');
 const { rebuildInjectionCache } = await import('../../scripts/lib/injection-cache.mjs');
 
 process.on('exit', () => {
@@ -178,9 +177,6 @@ test('daemon selectors that could carry it into stable context skip retrieval_on
     const batchIds = selectBatch(db, PROJECT_KEY, 1000).map((row) => row.id);
     assert.ok(batchIds.includes(ordinary.id));
     assert.ok(!batchIds.includes(up.json.memoryId));
-    const crossIds = loadProjectRows(db, PROJECT_KEY, 0).map((row) => row.id);
-    assert.ok(crossIds.includes(ordinary.id));
-    assert.ok(!crossIds.includes(up.json.memoryId));
   } finally {
     db.close();
   }

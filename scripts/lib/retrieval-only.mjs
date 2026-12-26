@@ -1,7 +1,7 @@
 // A memory tagged `retrieval_only` reaches a session only through per-prompt
 // retrieval: it is kept out of the injection cache (the one source of the
 // session-start stable section) and out of the daemon passes that would carry
-// it there indirectly (weekly consolidation, cross-project promotion). Orca's
+// it there indirectly (weekly consolidation). Orca's
 // corrections are written this way (human: "只在文档相关内容时才被检索出来";
 // spec docs/superpowers/specs/2026-10-21-orca-correction-import-design.md §4).
 export const RETRIEVAL_ONLY_TAG = 'retrieval_only';

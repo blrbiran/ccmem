@@ -80,7 +80,7 @@ export function selectAuditCandidates(db, cfg) {
   return dedupById(poolB);
 }
 
-function applySecurityAuditVerdict(db, batch, verdict, totals, cfg, scanVersion) {
+function applySecurityAuditVerdict(db, batch, verdict, totals, scanVersion) {
   const batchIds = new Set(batch.map((item) => item.id));
   const touchedProjects = new Set();
   let touchedGlobal = false;
@@ -117,60 +117,6 @@ function applySecurityAuditVerdict(db, batch, verdict, totals, cfg, scanVersion)
     totals.quarantined += 1;
   }
 
-  for (const alert of verdict.cross_scope_alerts ?? []) {
-    if (!batchIds.has(alert.project_id)) {
-      continue;
-    }
-
-    const projectMem = db.prepare(
-      `SELECT project_key FROM memories WHERE id = ?`
-    ).get(alert.project_id);
-    if (!projectMem?.project_key) {
-      continue;
-    }
-
-    const duplicate = db.prepare(
-      `SELECT id
-       FROM cross_scope_alerts
-       WHERE global_mem_id = ?
-         AND project_mem_id = ?
-         AND detected_at > ?
-       LIMIT 1`
-    ).get(
-      alert.global_id,
-      alert.project_id,
-      now - (cfg.cross_scope.dedup_window_days * 86400000)
-    );
-    if (duplicate) {
-      continue;
-    }
-
-    const result = db.prepare(
-      `INSERT INTO cross_scope_alerts (
-        global_mem_id,
-        project_mem_id,
-        project_key,
-        similarity,
-        evidence,
-        detected_at
-      ) VALUES (?, ?, ?, ?, ?, ?)`
-    ).run(
-      alert.global_id,
-      alert.project_id,
-      projectMem.project_key,
-      alert.similarity,
-      JSON.stringify({ llm_evidence: alert.evidence }),
-      now
-    );
-
-    writeAudit(db, 'security_alert_emitted', alert.project_id, {
-      alert_id: Number(result.lastInsertRowid),
-      global_id: alert.global_id,
-      similarity: alert.similarity
-    });
-    totals.alerts_emitted += 1;
-  }
-
   const stamp = db.prepare(
     `UPDATE memories
      SET last_scanned_patterns_version = ?
@@ -199,14 +145,13 @@ export async function runSecurityAudit(db, task) {
     : securityAuditLeaseKey(new Date(Number.isFinite(scheduledFor) ? scheduledFor : startedAt));
   const candidates = selectAuditCandidates(db, cfg.security.audit);
   const poolStats = countByPool(candidates);
-  const totals = { quarantined: 0, alerts_emitted: 0, llm_calls: 0 };
+  const totals = { quarantined: 0, llm_calls: 0 };
 
   try {
     if (!candidates.length) {
       writeAudit(db, 'security_audit_run', null, {
         candidates_scanned: 0,
         quarantined: 0,
-        alerts_emitted: 0,
         llm_calls: 0,
         duration_ms: Date.now() - startedAt,
         pattern_version: scanVersion,
@@ -225,13 +170,12 @@ export async function runSecurityAudit(db, task) {
       });
       totals.llm_calls += 1;
       const verdict = parseSecurityAuditJson(raw);
-      applySecurityAuditVerdict(db, batch, verdict, totals, cfg.security, scanVersion);
+      applySecurityAuditVerdict(db, batch, verdict, totals, scanVersion);
     }
 
     writeAudit(db, 'security_audit_run', null, {
       candidates_scanned: candidates.length,
       quarantined: totals.quarantined,
-      alerts_emitted: totals.alerts_emitted,
       llm_calls: totals.llm_calls,
       duration_ms: Date.now() - startedAt,
       pattern_version: scanVersion,

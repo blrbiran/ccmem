@@ -139,21 +139,6 @@ export const DEFAULT_CONFIG = {
   injection_observability: {
     never_injected_alert_ratio: 0.15
   },
-  cross_project: {
-    audit: {
-      enabled: true,
-      schedule_weekday: 0,
-      schedule_hour: 4,
-      schedule_minute: 47,
-      cosine_threshold: 0.85,
-      min_projects: 2,
-      min_trust: 0.5,
-      max_candidates_per_run: 5,
-      dedup_window_days: 30,
-      max_pairs: 500000
-    },
-    alert_retention_days: 60
-  },
   llm: {
     // Which agent CLI runs the daemon's LLM tasks: 'claude', 'codex' or 'omp'.
     backend: 'claude',
@@ -181,8 +166,7 @@ export const DEFAULT_CONFIG = {
       summarize_pending: 180000,
       weekly_synthesis: 180000,
       security_audit: 180000,
-      monthly_meta_synthesis: 180000,
-      contradiction_merge: 60000
+      monthly_meta_synthesis: 180000
     },
     // Appended to the built-in, already isolated argv (backends/claude.mjs ISOLATION_ARGS) per task type.
     claude_p_extra_args_per_task: {}
@@ -195,11 +179,6 @@ export const DEFAULT_CONFIG = {
   cron: {
     daily_at: '02:17',
     weekly_at: 'Sun 03:17'
-  },
-  contradiction: {
-    // #698 (2026-12-19): the weekly audit and its auto-resolve are retired; write-time convergence (converge.mjs)
-    // replaces them. Alerts already stored stay readable (`resurrect --contradictions`) until this retention drops them.
-    alert_retention_days: 60
   },
   security: {
     scan_patterns_version: '2026.07',
@@ -225,10 +204,6 @@ export const DEFAULT_CONFIG = {
         clusterMinSize: 3,
         maxRows: 50
       }
-    },
-    cross_scope: {
-      dedup_window_days: 30,
-      alert_retention_days: 60
     },
     quarantine: {
       sunset_days: 30
@@ -265,7 +240,6 @@ export const DEFAULT_CONFIG = {
   },
   tuning_suggest: {
     pool_b_zero_quarantine_ratio: 0.7,
-    dedup_window_p90_ratio: 0.5,
     sunset_resurrect_high_rate: 0.5
   },
   daemon: {

@@ -151,7 +151,7 @@ test('spellings accepted before the command table still work', () => {
     ['admin', 'repair-legacy-schema', '--table', 'tasks', '--table', 'memory_feedback', '--json'],
     ['admin', 'tasks-prune', '--failed-days', '30', '--success-days', '90'], ['admin', 'migrate', '--dry-run', '--json'],
     ['admin', 'recall-report', '--days', '3', '--top', '5', '--by-agent', '--json'], ['admin', 'llm', 'status'], ['admin', 'semantic', 'status'],
-    ['resurrect', '--quarantined', '--all'], ['resurrect', '--alerts', '--limit', '3'], ['stats', '--buckets', '--json'],
+    ['resurrect', '--quarantined'], ['resurrect', '--revalidation', '--limit', '3'], ['stats', '--buckets', '--json'],
     ['admin', 'release', 'list', '--json'], ['admin', 'db-stats', '--json'], ['admin', 'store', 'backup']
   ];
   for (const argv of accepted) ok(argv);

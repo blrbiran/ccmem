@@ -51,23 +51,23 @@ Claude Code、Codex、OMP、Pi 共用的**跨会话记忆**：三个钩子（`Se
 
 ## 1. 当前状态
 
-### 1.最新 2026-12-25（Orca 会话 `c0a392e9`）—— Orca 的 run 用同一套排序挑记忆；冷启动进程的三处毛病修了
+### 1.最新 2026-12-26（Orca 会话 `bb3525a7`）—— 旧表形状自动修好；统计改成读的时候现算
 
-- **一个调用、一套排序**（spec `docs/superpowers/specs/2026-12-25-run-memory-one-ranking-design.md`，主题行 `feat(export): an Orca run is given the memories the one ranking picks for its goal`）：`export --json --current-for-run --query-stdin` 从 stdin 读目标，只在本项目的行里用提示词那套排序挑。旧的整库导出、`task-recall.mjs`、`orca-run-memory-v1`、`orca-task-memory-v1` 都删了。
-- **排序本身修了三处**，提示词和 `list` 也受益：embedding 的签名在加载之后再读一次（ollama 没配维度时，新进程以前一条都配不上）；加载失败也计入熔断，但「没配凭据、没装包」不算故障；别的进程占着库时，丢的是一条缓存，不是答案。
-- **新的 Orca 纠正马上排队算向量**，以前最多要等一天才进得了排序。
-- **删了**：`ccmem eval build|judge|report`、`scripts/analysis/eval-corpus*`、`eval replay` 的 `applicable-v1`。旧臂最后存在于 `eae0971`；`history-eval` 和它的包照旧可用。
-- **量过**（库副本，6,525 行，每次新进程，机器负载约 18）：新目标中位 283 ms（5 次，264–291），见过的目标 151 ms（10 次），旧的整库导出 145 ms（15 次），失败 0。新目标多出的时间在 ollama 的请求上。答案 1–4 KB，以前 7.4 MB。
-- **验证**：整套 `npm test` 通过。没有迁移。
-- **run 还会带上本项目的常驻规则**（第三轮，人裁；主题行 `feat(export): the standing rows of a run ship`）：目标匹配到的在前，窗口开头那段里的本项目规则在后，去重。依据是两次付费盲评（共 3.83 美元；spec 同上，Correction 1）：有用条数 2.45，只按目标挑时 1.01，更早的整库办法 3.42。它没过事先写好的线，是人看过数据后定的。协议仍是 v2，Orca 不用改。`inject.max_per_prompt: 0` 现在只停目标匹配，常驻规则照发。
-- **周综合遇到额度用完，立刻停下，排队等额度恢复，只补做剩下的**（spec `2026-12-25-weekly-synthesis-quota-retry-design.md`）：等额度不消耗重试次数；没答好的那几组排在最后再问。仍在的缺口：不是周综合那天、补做进行到一半时 daemon 被重启或崩溃，这一周剩下的就丢了（排队等待期间重启没事）。陈旧检查一直超时到重试用完，现在会让这一周记为失败，以前是略过。
-- **后台调用的超时按「daemon 真的在跑的时间」算**（spec `2026-12-25-background-call-budget-design.md`）：合上盖子再打开，调用不再一醒来就被杀。被打断后又失败的调用一分钟后重试，不算后端的错。用 SIGSTOP 模拟验证的，没有在真的睡眠上验过。
-- **小修**：裸 `daemon start`／`stop` 失败会说出状态和原因；读输出的一方先走掉（EPIPE）不再弄死 hook 和 daemon。
-- **工作树要先有 `node_modules`**：没装依赖时 `admin-diagnose-command` 那条「falls back to the words」会稳定变红（缺 `openai` 包，算「没装」而不是「失败」）。
-- `npm test` 会在交接超过 40,000 字节时提示，不拦。
+- **旧库里的旧 CHECK 会自己修好**（#810，也是 #761 的来源；主题行 `fix(schema): every shipped table converges to its definition…` 及其后一笔；spec `docs/superpowers/specs/2026-12-19-daemon-schema-repair-design.md`）：以前修复和诊断手工点名两张表，别的表留着旧 CHECK，写入静默失败。现在以发布的 schema 本身为清单，每张表都向它收敛；先备份，按 rowid 核对，触发器放回去；一张表修不了只挡它自己，并点名被新 CHECK 拒绝的行。**没有新迁移**，schema 仍是 27。
+- **送达不再依赖记账**：会话开始时记录写不进去，规则照样送出；记账最多等 300 ms；`diagnose` 报最近 24 小时的 hook 错误，并写明哪些仍然送到了。
+- **`admin diagnose --metrics` 直接从原始记录算**（#814、#815、#817、#819、#820；spec `docs/superpowers/specs/2026-12-26-stats-on-read-design.md`）：以前夜里汇总一次，日界是 UTC，定时任务是本地时间，会缺天。现在按本地日历日，每部分带自己覆盖的 `days`。「有用」只有一个定义（`FEEDBACK_COUNTS_SQL`）。去掉了从来没有值的会话时长和分母错误的百分比。放弃的：90 天趋势和 JSON 里的 `rows`。
+- **旧日报表 `metrics_daily_rollup` 已没人写也没人读**，留到下一次本来就要做的迁移里删；配置键 `metrics_rollup.*` 已删。
+- 量过（真实库的副本）：`--metrics` 14 天 787 ms（冷，各一次），90 天 96 ms（热）。本机 daemon 已换到新代码，迁移诊断正常。
 
 ### 1.2 前几轮留下、现在仍成立的（细节在括号里的 R 节）
 
+- **run 的记忆用提示词那一套排序**（spec `2026-12-25-run-memory-one-ranking-design.md`，含 Correction 1）：`export --json --current-for-run --query-stdin` 按目标挑，后面接本项目常驻规则，去重，协议 v2。新目标中位 283 ms，见过的 151 ms。`inject.max_per_prompt: 0` 只停目标匹配。它没过事先写好的盲评线，是人看过数据后定的。
+- **排序的 embedding 签名在加载之后再读一次**；加载失败计入熔断，「没配凭据、没装包」不算故障。新的 Orca 纠正马上排队算向量。
+- **删了** `ccmem eval build|judge|report`（旧臂最后存在于 `eae0971`）；`history-eval` 照旧可用。
+- **周综合遇到额度用完就停，等恢复后只补剩下的**（spec `2026-12-25-weekly-synthesis-quota-retry-design.md`）；等额度不消耗重试。缺口：不是周综合那天、补做到一半 daemon 死掉，剩下的就丢了。陈旧检查一直超时会让这一周记为失败。
+- **后台调用的超时按 daemon 真在跑的时间算**（spec `2026-12-25-background-call-budget-design.md`）；没有在真的睡眠上验过。
+- 裸 `daemon start`／`stop` 失败会说出状态和原因；读输出的一方先走掉（EPIPE）不再弄死 hook 和 daemon。
+- **工作树要先有 `node_modules`**：没装时 `admin-diagnose-command` 的「falls back to the words」稳定变红。`npm test` 会在交接超过 40,000 字节时提示，不拦。
 - **投递**（R2.1）：记忆直接进对话，每条只送一次（最近 20 条 prompt 内送过的不再送），压缩后重送。不再写 `.ccmem/context-*.md`。`injection.*` 开关已删。
 - **召回**（R1）：只有人的话触发；一个分数＝余弦＋词面−时间；下限按 embedding 签名标定，**换 embedding 模型要重新标定**。没有向量时另有两处词面处理，**不要搬到有向量的路上**。`list` 与 `show` 不写库。
 - **抽取**（R3）：每个会话一个字节游标，每段对话只抽一次，只收人的 prompt 和 agent 正文。没拿到回答的调用不算到内容头上。最后一次 Stop 丢了由 daemon 扫尾补。
@@ -156,10 +156,10 @@ Claude Code、Codex、OMP、Pi 共用的**跨会话记忆**：三个钩子（`Se
 
 ### 5.0 等日期、等人的
 
-1. **等 12-26：#742／#743** 抽取节奏。看 `daemon-cost.jsonl` 每天调用数与费用（旧约 113 次／天）、超时（部署前 24 h 有 19 次 120 s 超时，现上限 180 s）、每块条目数与 `converge_shadow` 重复率、`observation_gap`／`transcript_reset` 计数、扫尾的 `empty_range` 频率。基线从 2026-12-19 起算。#743 判据 9 已由 #754 交付。
+1. **#742／#743 看过了，都可关**（人 2026-12-26 同意）：游标上线前 593 次抽取调用里 17 次超时，之后 1,683 次里 11 次（2.9% → 0.7%）。看的是 `daemon-cost.jsonl`。
 2. **迁移的点头规则**（人裁，spec `2026-12-03-read-on-pending-migration-design.md` 末「Ruling」）：代码判为加法、且有测试证明 hook 读路径不需要它的迁移，可以不单独点头就合入 main；**非加法迁移合入前必须有人点头**。原话还写「执行归人」，那时 daemon 不会自动迁移；现在合入就会执行（§0.2）。迁移没执行前会话一律不保存，可接受。
 3. **等 12-31 以后：#698** 会话内替换。看三个数：替换条数、被撤回的替换、同会话近似条目是否变少。`shadow` 五天的基线在 `~/.claude/ccmem-eval/2026-12-24-s1-baseline/`。同时一起看：活跃记忆约 22,377 条（2026-12-24）、77% 在 30 天内没被用到，要不要收；收敛 spec §10 的 Q3（0.85 档存量付费计划）仍未授权；Q5 等的近邻余弦直方图已有数据（2026-12-25 有 4,411 条 `converge_shadow` 审计），可以定了；`contradiction_alerts` 表的去留没有裁决（R4）；`work/2026-12-24-batch-extraction` 分支留不留（不合入）。
-4. **#761 周综合仍待真验**：本机的 `memories` 表没有那条严格 CHECK，修复前后都成功，所以**读本机的周任务证明不了什么**；要在测试者的机器，或带严格旧 schema 的库副本上读回（R4）。
+4. **#761 周综合仍待真验**：旧 CHECK 现在会自动修（§1.最新），但本机的 `memories` 表本来就没有那条严格 CHECK，**读本机的周任务证明不了什么**；要在测试者的机器，或带严格旧 schema 的库副本上读回（R4）。
 5. **#686 等测试者**：拉 ccmem 后直接 `ccmem install`（不需要 sudo）→ `ccmem admin release status` 应无 `not through current`；从 2026-12-20 之前的版本升级的，还要跑一次 `ccmem admin daemon restart`（R5.2）；Codex 里 `/hooks` 重新批准（本机已批准）。#662 建议「决定不改」，也等测试者。
 6. **time-bound 30 天到期归档**（12-02 时已 974 条，每天在涨）：觉得过激可设 `expiry.time_bound_default_days: 0` 全撤，或单条 `ccmem pin`。评审抽样 12 条大多是「截至某日」的状态快照。
 7. **可逆决定待人审**（12-02 会话 `b1bc857e`）：切后端不问人（花费可能落到 codex/omp）；短 429 不计入 streak；重启 2 min 去抖；GAP 4 用模型标签作临时 ground truth；`resurrect` 的 keep_a/keep_b 改为替代、merge 分支不写 `superseded_by`。
@@ -170,7 +170,7 @@ Claude Code、Codex、OMP、Pi 共用的**跨会话记忆**：三个钩子（`Se
 ### 5.1 没人催、登记着的
 
 - **v0.15 范围**：人 2026-10-18 同意先做 `summarize_pending` 超时（会话没被整理＝记忆在丢；之后已有游标、180 s 上限、失败归因）和 **L2.5 引用检测**（v0.13 spec §0.5；注意 trust 后来改为不吃反馈，R1.4）；`credential_assignment`、revalidation 排水往后；记忆膨胀与 L2.5 一起看。其余输入在 `docs/ccmem-v0.14-dogfood.md` §八。
-- **GAP 2 入库存别名**：没做，要新迁移；别名读路径在新表／新列缺失时要能回退。**GAP 3 周综合断点续做**：额度用完、超时后的续做已上线（§1.最新）；进程中途死掉后的续做仍只有设计和五项前提（R4）。
+- **GAP 2 入库存别名**：没做，要新迁移；别名读路径在新表／新列缺失时要能回退。**GAP 3 周综合断点续做**：额度用完、超时后的续做已上线（§1.2）；进程中途死掉后的续做仍只有设计和五项前提（R4）。
 - 精确同租约重放缺有界簇清单／回执（#761）。等额度的周综合超过 10 分钟，会在 `ccmem admin cron list --issues` 里显示成 `zombie`（早就这样，只是显示）。
 - 没验过：真 launchd 安装；Codex、omp、pi 在真会话里压缩后重送。
 - 小缺口：`tasks` 的 `skipped` 行不裁；`audit_log` 无 `ts/action` 索引；`retrieval-eval.mjs` 插入不带 `lastTouchedAt`；revalidation 覆盖索引；Finding 13 深层解；`@xenova/transformers` 停维护；测试「留下活进程即失败」的守卫可从 Orca 照抄；密钥脱敏；Claude Code 回退（rewind）之后，稳定规则要等下次压缩才重送。
@@ -193,7 +193,7 @@ Claude Code、Codex、OMP、Pi 共用的**跨会话记忆**：三个钩子（`Se
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-25，Orca 会话 `c0a392e9`：run 的记忆改成「Orca 给目标，本仓挑」，协议 `orca-run-memory-v2`（见 §1.最新）。Orca 对它做严格校验，加字段要两边一起改；任一边旧，run 就不带记忆并记下原因。升级先本仓后 Orca。`list --json` 的 `score` 是 `fused/semantic/lexical`，Orca 只读 `fused`。第三轮：run 多带本项目常驻规则，协议没变。#742/#743 的数据等 12-26，#698 等 12-31；`work/2026-12-24-batch-extraction` 不合入，等 12-31 后的数据。其余看 Orca handoff §3.最新／§八首条。
+- 2026-12-26，Orca 会话 `bb3525a7`：Orca 与本仓之间的接口没变。run 的记忆是「Orca 给目标，本仓挑」，协议 `orca-run-memory-v2`；Orca 严格校验，加字段要两边一起改，任一边旧，run 就不带记忆并记下原因，升级先本仓后 Orca。`list --json` 的 `score` 是 `fused/semantic/lexical`，Orca 只读 `fused`。`work/2026-12-24-batch-extraction` 不合入，和 #698 一起等 12-31 后的数据。其余看 Orca handoff §三。
 
 ---
 

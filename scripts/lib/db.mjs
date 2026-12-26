@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -1078,12 +1078,45 @@ function openFrozen({ requireAdditive = true } = {}) {
   return db;
 }
 
+/** A store creation takes tens of milliseconds; a draft older than this was left by a process that died. */
+const STORE_DRAFT_STALE_MS = 60_000;
+
+/**
+ * A store appears whole or not at all: it is built in a private file beside its place and linked there once complete, so
+ * several sessions that start together on a new install never see each other's half-built schema and never wait on a lock.
+ * One link wins; the others drop their draft and open the winner's. WAL is set in the draft: switching the published file
+ * would be one more write that concurrent first opens fight over.
+ */
+function createStore(dbPath) {
+  const directory = path.dirname(dbPath);
+  const prefix = `.${path.basename(dbPath)}.new-`;
+  for (const name of readdirSync(directory)) {
+    if (!name.startsWith(prefix)) continue;
+    const stale = statSync(path.join(directory, name), { throwIfNoEntry: false });
+    if (stale && Date.now() - stale.mtimeMs > STORE_DRAFT_STALE_MS) rmSync(path.join(directory, name), { force: true });
+  }
+  const draft = path.join(directory, `${prefix}${randomUUID()}`);
+  try {
+    const db = new DatabaseSync(draft);
+    try {
+      db.exec('PRAGMA journal_mode = WAL;');
+      ensureSchema(db);
+    } finally { db.close(); }
+    try { linkSync(draft, dbPath); }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+    syncBackupDirectory(directory);
+  } finally {
+    for (const suffix of ['', '-wal', '-shm']) rmSync(`${draft}${suffix}`, { force: true });
+  }
+}
+
 export function openDb({ migrate = false, forDaemonStop = false, readOnly = false, readStale = false, migrationReport, by = 'cli', self = null } = {}) {
   if (readStale || readOnly) {
     const frozen = openFrozen({ requireAdditive: !readOnly });
     if (frozen) return frozen;
   }
   mkdirSync(getDataRoot(), { recursive: true });
+  if (!existsSync(getDbPath())) createStore(getDbPath());
   const db = new DatabaseSync(getDbPath());
   try {
     // busy_timeout 必须先装：打开/恢复 WAL 要拿排它锁，而 `PRAGMA journal_mode = WAL`

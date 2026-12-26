@@ -23,6 +23,7 @@ function store(t) {
   const root = mkdtempSync(path.join(tmpdir(), 'ccmem-closed-pipe-'));
   writeFileSync(path.join(root, 'config.json'), JSON.stringify({ embedding: { enabled: false }, hook_service: { enabled: false } }));
   const db = new DatabaseSync(path.join(root, 'global.db'));
+  db.exec('PRAGMA busy_timeout = 5000;'); // the daemon under test writes to the same store
   ensureSchema(db);
   t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
   return { root, db };

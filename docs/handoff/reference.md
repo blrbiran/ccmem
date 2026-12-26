@@ -222,7 +222,7 @@
   2026-12-26 更正：日报已停写停读（#814，spec `2026-12-26-stats-on-read-design.md`），`--metrics` 查询时现算；旧表和旧行留着，等下次有迁移时再删。
 - `task_runs` 只由有租约的任务写 ⇒ **`revalidation_audit` 永远没有行**，它的状态只在 `audit_log`（主键列 `affected_ids`）。手工触发后台任务走 `admin/cron.mjs` 的 `MANUAL_RUN_TYPES`，别自己写 SQL 入队。
 - mode 为 `off` 时 `mainLoop` 在 `scheduleCronTasks` 前就 `continue`；`mainLoop` 空闲睡 300 s／活跃 30 s，wake 文件能打断。
-- `cron list --issues` 列 24 h 内失败任务；`diagnose` 的 `failures_24h` 统计所有 `_error`/`_failed` audit（#635）。`stats` 的告警行写 "a record, not a to-do"。
+- `cron list --issues` 列 24 h 内失败任务；`diagnose` 的 `failures_24h` 统计所有 `_error`/`_failed` audit（#635）。
 
 ### R5.5 诊断入口
 

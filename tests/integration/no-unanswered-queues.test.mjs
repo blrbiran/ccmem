@@ -71,6 +71,8 @@ test('a retired task somebody queued settles as skipped and ends the lease it ho
     // mutation: leave the lease alone -> nothing ever reclaims a manual one, red
     assert.notEqual(db.prepare('SELECT status FROM task_runs WHERE type = ?').get(type).status, 'running', type);
   }
+  // A payload nobody can read names no lease; the row still settles.
+  for (const payload of ['', 'null', '{bad']) assert.deepEqual(await dispatchTask(db, { id: 1, type: 'cross_project_patterns', payload }), { skipped: 'retired' });
   assert.equal(count(db, 'promote_candidates'), 0);
   db.close();
 });

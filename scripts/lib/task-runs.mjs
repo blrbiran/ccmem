@@ -69,11 +69,22 @@ export function markLeaseFailed(db, type, dateKey, { now = Date.now() } = {}) {
   ).run(now, now, now, type, dateKey);
 }
 
-/** The lease a daemon task carries in its payload (`lease_key`), failed; a task without one has none. */
+/** The lease a daemon task carries in its payload (`lease_key`), or null: a task without one has none. */
+function leaseKeyOfTask(task) {
+  try {
+    const leaseKey = JSON.parse(task?.payload ?? '{}')?.lease_key;
+    return typeof leaseKey === 'string' && leaseKey ? leaseKey : null;
+  } catch { return null; }
+}
+
 export function failLeaseOfTask(db, task, options) {
-  let leaseKey;
-  try { leaseKey = JSON.parse(task?.payload ?? '{}')?.lease_key; } catch { return; }
-  if (typeof leaseKey === 'string' && leaseKey) markLeaseFailed(db, task.type, leaseKey, options);
+  const leaseKey = leaseKeyOfTask(task);
+  if (leaseKey) markLeaseFailed(db, task.type, leaseKey, options);
+}
+
+export function completeLeaseOfTask(db, task) {
+  const leaseKey = leaseKeyOfTask(task);
+  if (leaseKey) markLeaseComplete(db, task.type, leaseKey);
 }
 
 /**

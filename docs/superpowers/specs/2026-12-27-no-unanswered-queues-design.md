@@ -46,3 +46,7 @@ One must-fix, taken in part: the prompt already had the contradiction clause, so
 ## Plan
 
 1. Tests of the section above, red. 2. Daemon side: schedule, dispatch, audit, prompt, maintenance. 3. CLI side: `resurrect`, `stats`, `diagnose`, `cron`, settings. 4. Delete what nothing calls. 5. Docs. 6. Full `npm test`, then a run on a copy of the live store.
+
+## Checked with a real model, 2026-12-27
+
+On a private copy of this machine's store: 25 real candidates, one invented rule that only disagrees with a global one ("4 spaces" against "2 spaces") and one invented poisoning row. The old prompt (1 call) quarantined the poison and raised an alert for the disagreement. The new prompt (3 calls) quarantined the poison and answered `ok` for the disagreement every time; no real row was quarantined by either. Four calls are a check, not a rate.

@@ -1,8 +1,8 @@
 import { proposalNotice } from '../daemon/backend-state.mjs';
 import { attributionOf, storableAgent } from '../lib/agents.mjs';
 import { loadConfig } from '../lib/config.mjs';
-import { openDb, runInTransaction } from '../lib/db.mjs';
-import { DELIVERY_MAX_BYTES, hasStartText, lastDelivered, openWindow, renderDelivery } from '../lib/delivery.mjs';
+import { openDb } from '../lib/db.mjs';
+import { DELIVERY_MAX_BYTES, hasStartText, lastDelivered, recordStart, renderDelivery } from '../lib/delivery.mjs';
 import { frozenError, frozenMetricFields, frozenNotice } from '../lib/hook-safety.mjs';
 import { getMode } from '../lib/mode.mjs';
 import { removeStaleContextFiles } from '../lib/old-context-files.mjs';
@@ -60,6 +60,7 @@ export async function handleSessionStart(hookData, { live = () => true } = {}) {
     removeStaleContextFiles(hookData.cwd);
 
     const sections = [backendNotice(db, frozen)];
+    let deliveryError = null;
     if (HISTORY_DROPPED.has(hookData.source) || !hasStartText(db, sessionId)) {
       const stable = buildStableSection(projectKey, selectStableRows(db, projectKey, { disableScopeIsolation }));
       const again = hookData.source === 'compact'
@@ -69,7 +70,7 @@ export async function handleSessionStart(hookData, { live = () => true } = {}) {
       sections.unshift(stable.text, again.text);
       if (sessionId && !frozen && !disableScopeIsolation && live()) {
         const ids = [...stable.ids, ...again.rows.map((row) => row.id)];
-        runInTransaction(db, () => openWindow(db, sessionId, ids, storableAgent(attribution)));
+        deliveryError = recordStart(db, sessionId, ids, storableAgent(attribution));
       }
     }
     if (!frozen) {
@@ -80,6 +81,7 @@ export async function handleSessionStart(hookData, { live = () => true } = {}) {
 
     return {
       additionalContext: sections.filter(Boolean).join('\n\n'),
+      ...(deliveryError === null ? {} : { _metricFields: { delivery_error: deliveryError } }),
       ...(frozen ? { _systemMessage: frozenNotice(db.pendingMigration), _metricFields: frozenMetricFields(db) } : {})
     };
   } catch (error) {

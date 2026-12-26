@@ -2,14 +2,13 @@ import { closeSync, constants, fsyncSync, openSync, readFileSync, renameSync, rm
 import path from 'node:path';
 import { writeAudit } from '../audit.mjs';
 import { getDataRoot } from '../paths.mjs';
-import { buildMigrationSchemaReference, describeMigrationSchemas } from './feedback-schema.mjs';
+import { buildMigrationSchemaReference, describeMigrationSchemas, repairableTables } from './feedback-schema.mjs';
 import { applyLegacySchemaRepair, previewLegacySchemaRepair } from './repair-legacy-schema.mjs';
 
-// Spec 2026-12-19-daemon-schema-repair-design.md (rev2): the daemon converges `memory_feedback` and `tasks` to the shipped
-// definition at start when only their constraints differ, so a person never runs the repair for that case (#635, #661,
+// Spec 2026-12-19-daemon-schema-repair-design.md (rev2, rev5): the daemon converges every shipped table to its
+// definition at start when only its constraints differ, so a person never runs the repair for that case (#635, #661,
 // #693). It runs after the daemon holds its lock (R2.1), behind an attempt marker outside the store (R2.2), without the
 // rehearsal copy (R2.3), and never stops the daemon (R2.8).
-const TARGETS = ['memory_feedback', 'tasks'];
 export const REPAIR_MARKER = 'legacy-schema-repair.json';
 
 function readMarker(file) {
@@ -34,7 +33,7 @@ function writeMarker(file, planId, now) {
 }
 
 /**
- * Returns what happened (for the daemon's stderr), or null when both tables already match -- the common case, which writes
+ * Returns what happened (for the daemon's stderr), or null when every table already matches -- the common case, which writes
  * nothing. `owner` is the credential acquireDaemonLock returned.
  */
 export function autoRepairLegacySchema(db, { dbPath, owner, dataRoot = getDataRoot(), now = Date.now, apply = applyLegacySchemaRepair } = {}) {
@@ -49,7 +48,7 @@ export function autoRepairLegacySchema(db, { dbPath, owner, dataRoot = getDataRo
   try {
     reference = buildMigrationSchemaReference();
     const verdicts = describeMigrationSchemas(db, reference);
-    const tables = TARGETS.filter((name) => verdicts[`${name}_schema`]?.status !== 'match');
+    const tables = repairableTables(reference).filter((name) => verdicts[`${name}_schema`]?.status !== 'match');
     if (tables.length === 0) return null;
     // Rev4 R4.4: each table is previewed alone, so one table's refusal never stops the other's repair (I8).
     const admitted = [];

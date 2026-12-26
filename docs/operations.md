@@ -248,7 +248,8 @@ writes); `--json` prints the whole result.
 | Memory is read-only or off after an update | `ccmem admin diagnose`, `ccmem admin daemon status` | `migration pending` or `schema STALE`. See [Database upgrades](#database-upgrades) for when hooks can still inject and how to finish the upgrade. |
 | New memories stop appearing | `ccmem admin daemon status` | `memory extraction last_success`, `failed_24h`, `last_error`, `backend_retry_24h` with `last_backend_error`, `newest extracted memory` |
 | Saving a memory reports an error involving `memories_fts`, the full-text search index | `ccmem admin diagnose` | `FTS triggers: repair-needed` means the triggers that keep the index in sync need attention. See [Database upgrades](#database-upgrades) for how to stop the daemon and run `ccmem admin migrate` to repair recognized FTS artifacts. Ask a maintainer if the diagnosis lists unrecognized triggers. |
-| SQLite reports a `CHECK constraint failed` error on `memory_feedback.injection_source` or `tasks.status` | `ccmem admin diagnose --migrations` | A `known_legacy` verdict identifies a candidate for [legacy schema repair](#repair-known-legacy-check-constraints). For a `mismatch` verdict, ask a maintainer. If a migration is pending, run the shape check again after upgrading. |
+| SQLite reports a `CHECK constraint failed` error | `ccmem admin diagnose --migrations` | When it says the daemon can rebuild the table, run `ccmem admin daemon restart`; see [legacy schema repair](#repair-known-legacy-check-constraints). Otherwise ask a maintainer. If a migration is pending, run the shape check again after upgrading. |
+| New sessions start without the stable rules, or a prompt keeps getting the same memories | `ccmem admin diagnose` | `N session_start hook errors in the last 24 h: <message>`: the hook failed, or sent its memories and could not record them |
 | The daemon runs old code | `ccmem admin daemon status` | `code/schema STALE: code-changed` → `ccmem admin daemon restart` |
 | Background LLM calls fail or wait | `ccmem admin llm status` | `exhausted=…`, a pending `proposal` (`ccmem admin llm approve` / `reject`) |
 | A scheduled job never runs again | `ccmem admin cron list --issues` | a lease left `failed`/`running`; `ccmem admin cron run <task>` queues one now |
@@ -379,16 +380,18 @@ stopped and the current database files moved aside.
 
 ### Repair known legacy CHECK constraints
 
-Run `ccmem admin diagnose --migrations` to check both tables. On schema version 24,
-`admin repair-legacy-schema` can rebuild a table that the diagnosis identifies as
-`known_legacy`. It enables future `summarize_pending` judgment writes in
-`memory_feedback` and future `skipped` statuses in `tasks`. The repair preserves
-existing rows, including historical `failed` tasks and their error excerpts.
-`admin migrate` leaves these legacy CHECK constraints in place. If a migration is
+The daemon does this by itself: at its next start it rebuilds every shipped table whose columns match the shipped
+definition and whose constraints do not, after a backup, and records `legacy_schema_repair` in `audit_log`. The command
+below is for a store the daemon refused, or for looking first.
+
+Run `ccmem admin diagnose --migrations` to check every shipped table except the metadata tables and the full-text index.
+At the current schema version, `admin repair-legacy-schema` can rebuild a table that the diagnosis says the daemon can
+rebuild. The repair preserves existing rows, including historical `failed` tasks and their error excerpts, and puts the
+table's triggers back. `admin migrate` leaves old constraints in place. If a migration is
 pending, finish the upgrade before checking the table shapes again.
 
-Preview the table you want to repair. Repeat `--table` to include the other table.
-The preview shows both shape verdicts, the selected changes, counts, ID sequences,
+Preview the table you want to repair. Repeat `--table` to include more.
+The preview shows every table's shape verdict, the selected changes, counts, ID sequences,
 dependencies and a `plan-id`. It leaves the main database and committed WAL bytes
 unchanged. SQLite can maintain the shared-memory index or create an empty WAL.
 

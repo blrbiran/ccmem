@@ -300,7 +300,7 @@ export const COMMANDS = [
     path: ['admin', 'repair-legacy-schema'],
     summary: 'preview (the default) or apply the repair of a known legacy CHECK; stop the daemon, disable automatic restarts and drain database clients before --apply',
     options: {
-      table: { type: 'string', multiple: true, required: true, choices: ['memory_feedback', 'tasks'], help: 'repeat it to name both' },
+      table: { type: 'string', multiple: true, required: true, value: '<table>', help: 'a shipped table that `admin diagnose --migrations` names; repeat it for more' },
       'dry-run': { type: 'boolean', help: 'preview only (the default)' },
       apply: { type: 'boolean', help: 'repair; needs --confirm' },
       confirm: { type: 'string', value: '<plan-id>', help: 'the plan id the preview printed' },

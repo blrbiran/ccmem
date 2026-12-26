@@ -180,7 +180,7 @@ process.on('SIGTERM', () => {
 });
 
 ownerCredential = acquireDaemonLock(db).credential;
-// Spec 2026-12-19-daemon-schema-repair-design.md rev2: constraint-only drift of memory_feedback / tasks is rebuilt to the
+// Spec 2026-12-19-daemon-schema-repair-design.md rev2: constraint-only drift of any shipped table is rebuilt to the
 // shipped definition here, holding the lock and before the heartbeat or hook service start; it never stops the daemon.
 {
   const repaired = autoRepairLegacySchema(db, { dbPath: getDbPath(), owner: ownerCredential });

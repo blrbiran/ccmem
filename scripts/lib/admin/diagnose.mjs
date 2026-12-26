@@ -1202,6 +1202,22 @@ function hookCallsByAgent(days) {
   return [...counts.values()].map((row) => ({ ...row, no_prompt_coverage: row.session_start > 0 && row.prompt_submit === 0 }));
 }
 
+/**
+ * #810: a hook that failed, or that sent its memories and could not record them, says so only in its metrics line.
+ * Counted by hook and message, so a store that refuses every write is a line here and not a green readout.
+ */
+function hookErrors24h() {
+  const counts = new Map();
+  for (const { hook, error, delivery_error: unrecorded } of readMetricsLines(1)) {
+    const message = error ?? unrecorded;
+    if (typeof hook !== 'string' || typeof message !== 'string') continue;
+    const key = JSON.stringify([hook, message]);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return [...counts].map(([key, count]) => { const [hook, error] = JSON.parse(key); return { hook, error, count }; })
+    .sort((a, b) => b.count - a.count);
+}
+
 function injectionsByAgent(db, now) {
   try {
     return db.prepare(
@@ -1309,6 +1325,7 @@ export async function cmdAdminDiagnose(
     // #635: every daemon step that catches its own error records an audit row named `*_error` or `*_failed`; one rule
     // counts them all, so a new failure kind is visible without a counter of its own.
     failures_24h: auditFailures24h(db, Date.now()),
+    hook_errors_24h: hookErrors24h(),
     daemon: {
       alive: daemonAlive,
       pid: lock?.holder_pid ?? null,

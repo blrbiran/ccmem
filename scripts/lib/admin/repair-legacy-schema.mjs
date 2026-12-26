@@ -7,16 +7,14 @@ import { isDeepStrictEqual } from 'node:util';
 import { createMigrationBackup, DB_BUSY_TIMEOUT_MS, fileHash, FTS_TRIGGER_SQL, latestMigrationVersion } from '../db.mjs';
 import {
   buildMigrationSchemaReference, convergibleLayout, describeMigrationSchemas, indexBlocker, indexDifference, indexDifferenceIsEmpty,
-  normalizedIndexes, normalizeSchemaSql, tableIndexes, tableLayout
+  METADATA_TABLES as METADATA, normalizedIndexes, normalizeSchemaSql, repairableTables, tableIndexes, tableLayout
 } from './feedback-schema.mjs';
 import { matchesDaemonCredential, readDaemonLock } from '../../daemon/lock.mjs';
 
-// The shipped schema version: the repair rebuilds the two tables from the shipped migrations' own reference schema, so it
+// The shipped schema version: the repair rebuilds tables from the shipped migrations' own reference schema, so it
 // follows the latest migration instead of a constant every new migration had to bump (it refused every repair until then).
 const REPAIR_VERSION = latestMigrationVersion();
-const PLAN_REVISION = 'v2';
-const TARGETS = ['memory_feedback', 'tasks'];
-const METADATA = ['schema_meta', 'daemon_lock', 'config_kv', 'schema_migrations'];
+const PLAN_REVISION = 'v3';
 // Spec 2026-12-19-daemon-schema-repair-design.md rev3 R3.4: what a rebuild changes is derived from the two definitions.
 const DEFINITION_CHANGE = 'Replace the table definition with the shipped one (same columns; its constraints differ).';
 
@@ -150,24 +148,25 @@ function inspectViewsAndTriggers(db, verdicts) {
 
 function inspectForeignKeys(db, tables, verdicts) {
   const keys = db.prepare(`
-    SELECT s.name AS owner, fk.*,
-      (s.name = 'memory_feedback' COLLATE NOCASE OR fk."table" = 'memory_feedback' COLLATE NOCASE) AS memory_feedback,
-      (s.name = 'tasks' COLLATE NOCASE OR fk."table" = 'tasks' COLLATE NOCASE) AS tasks
+    SELECT s.name AS owner, fk.*
     FROM main.sqlite_schema AS s JOIN pragma_foreign_key_list(s.name, 'main') AS fk
     WHERE s.type = 'table'
     ORDER BY s.name COLLATE BINARY, fk.id, fk.seq
   `).all();
   for (const name of tables) {
-    if (keys.some((key) => key[name])) {
+    if (keys.some((key) => [key.owner, key.table].some((end) => end.toLowerCase() === name))) {
       refusal(`foreign_keys_${name}`, `An inbound or outbound foreign key involves ${name}.`, verdicts);
     }
   }
-  return keys.map(({ memory_feedback, tasks, ...key }) => key);
+  return keys;
 }
 
-function readTableSize(db, name, verdicts) {
-  // The caller admits only fixed TARGETS before constructing this query.
-  const count = db.prepare(`SELECT count(*) AS rows, max(id) AS maxId FROM main.${name}`);
+// Rev5 R5.2: only an AUTOINCREMENT table has a sequence; for any other shipped table an entry is a leftover to look at.
+const isAutoincrement = (sql) => /\bautoincrement\b/.test(normalizeSchemaSql(sql));
+
+function readTableSize(db, name, autoincrement, verdicts) {
+  // The caller admits only names of the shipped schema before constructing this query.
+  const count = db.prepare(`SELECT count(*) AS rows, max(rowid) AS maxId FROM main.${name}`);
   count.setReadBigInts(true);
   const { rows, maxId } = count.get();
   const sequence = db.prepare(`
@@ -176,7 +175,7 @@ function readTableSize(db, name, verdicts) {
   sequence.setReadBigInts(true);
   const entries = sequence.all(name);
   const entry = entries[0];
-  if (entries.length > 1 || (!entry && rows !== 0n)
+  if (entries.length > 1 || (autoincrement ? !entry && rows !== 0n : entry !== undefined)
     || (entry && (entry.name !== name || typeof entry.seq !== 'bigint' || entry.seq < 0n || (maxId !== null && entry.seq < maxId)))) {
     refusal(`sequence_${name}`, `${name} has missing, invalid or ambiguous sqlite_sequence state.`, verdicts);
   }
@@ -192,6 +191,7 @@ function buildLegacySchemaRepairPlan(db, reference, store, tables) {
   const version = Number(recorded);
   const validLedger = hasValidMigrationLedger(db);
   // With exact metadata tables and version REPAIR_VERSION, both shape verdicts are usable even in a ledger refusal.
+  const targets = repairableTables(reference);
   const verdicts = describeMigrationSchemas(db, reference);
   if (!validLedger) {
     refusal('invalid_migration_ledger', `Expected one valid ${REPAIR_VERSION - 1}→${REPAIR_VERSION} migration entry and no later or ambiguous entry.`, verdicts);
@@ -200,7 +200,7 @@ function buildLegacySchemaRepairPlan(db, reference, store, tables) {
   // repairable when the index rule below holds; a selected target of any other shape is refused by name. An unselected
   // target is refused only when it is missing (a store without it is not a ccmem store); its other problems belong to its
   // own repair, so one table never blocks the other's.
-  for (const name of TARGETS) {
+  for (const name of targets) {
     const verdict = verdicts[`${name}_schema`];
     const present = Boolean(tableSql(db, name));
     const constraintsOnly = verdict.status === 'mismatch' && present
@@ -232,7 +232,7 @@ function buildLegacySchemaRepairPlan(db, reference, store, tables) {
     const blocker = indexBlocker(db, reference, name);
     if (blocker) refusal(blocker.reason, blocker.message, verdicts);
     const indexChanges = indexDifference(checkedIndexes, indexes);
-    const size = readTableSize(db, name, verdicts);
+    const size = readTableSize(db, name, isAutoincrement(sql), verdicts);
     const status = verdicts[`${name}_schema`].status;
     const requiresRebuild = status !== 'match';
     const fills = requiresRebuild ? planFills(db, reference, name, liveLayout, layout, verdicts) : [];
@@ -256,7 +256,7 @@ function buildLegacySchemaRepairPlan(db, reference, store, tables) {
   // SQL orders variable inventories by binary names and the caller sorts the explicit selection.
   const contract = {
     revision: PLAN_REVISION, path: store.path, dev: store.dev.toString(), ino: store.ino.toString(),
-    version, expectedVersion, verdicts: TARGETS.map((name) => verdicts[`${name}_schema`].status),
+    version, expectedVersion, verdicts: targets.map((name) => verdicts[`${name}_schema`].status),
     definitions, triggers, foreignKeys
   };
   const digest = createHash('sha256').update(JSON.stringify(contract)).digest('hex');
@@ -277,24 +277,25 @@ function buildLegacySchemaRepairPlan(db, reference, store, tables) {
   };
 }
 
-function selectedTables(tables) {
+function selectedTables(tables, reference) {
+  const targets = repairableTables(reference);
   if (!Array.isArray(tables) || tables.length === 0 || new Set(tables).size !== tables.length
-    || tables.some((name) => !TARGETS.includes(name))) usage('Select one or both repair tables exactly once');
+    || tables.some((name) => !targets.includes(name))) usage(`Select each repair table once, from: ${targets.join(', ')}`);
   return [...tables].sort();
 }
 
 export function previewLegacySchemaRepair({ dbPath, tables, reference: shared }) {
-  const selection = selectedTables(tables);
-  const store = resolveLegacySchemaStore(dbPath);
   let db;
   let reference;
   try {
+    reference = shared ?? buildMigrationSchemaReference();
+    const selection = selectedTables(tables, reference);
+    const store = resolveLegacySchemaStore(dbPath);
     db = new DatabaseSync(store.path, { readOnly: true });
     db.exec('BEGIN');
-    reference = shared ?? buildMigrationSchemaReference();
     return buildLegacySchemaRepairPlan(db, reference, store, selection).report;
   } catch (error) {
-    if (error.report) throw error;
+    if (error.report || error.exitCode) throw error;
     refusal('store_read_failed', 'Could not read the repair plan from the database snapshot.', undefined, error);
   } finally {
     try {
@@ -367,10 +368,10 @@ function checkSelectedRows(db, { name, columns }, fills = []) {
     return `typeof(a.${column}) <> typeof(${expected}) OR ${exactValue(`a.${column}`)} IS NOT ${exactValue(expected)}`;
   }).join(' OR ');
   if (db.prepare(`
-    SELECT 1 FROM main.${name} AS a LEFT JOIN repair_source.${name} AS b ON b.id = a.id
-    WHERE b.id IS NULL OR ${different}
+    SELECT 1 FROM main.${name} AS a LEFT JOIN repair_source.${name} AS b ON b.rowid = a.rowid
+    WHERE b.rowid IS NULL OR ${different}
     UNION ALL
-    SELECT 1 FROM repair_source.${name} AS b WHERE NOT EXISTS (SELECT 1 FROM main.${name} AS a WHERE a.id = b.id)
+    SELECT 1 FROM repair_source.${name} AS b WHERE NOT EXISTS (SELECT 1 FROM main.${name} AS a WHERE a.rowid = b.rowid)
     LIMIT 1
   `).get(params)) throw new Error(`Rows in ${name} differ from the starting snapshot.`);
 }
@@ -408,7 +409,8 @@ function checkInventory(db, reference, selected, rebuilt = []) {
   const main = sqliteSchema(db, 'main');
   const saved = sqliteSchema(db, 'repair_source');
   const names = rebuilt.map(({ name }) => name);
-  const isPreserved = ({ tbl_name }) => !names.includes(tbl_name);
+  // Rev5 R5.3: a rebuilt table's triggers go with the old table and are put back, so they count as preserved.
+  const isPreserved = ({ type, tbl_name }) => type === 'trigger' || !names.includes(tbl_name);
   const mainNames = new Set(main.map(({ name }) => name));
   const savedNames = new Set(saved.map(({ name }) => name));
   const statsCreated = ({ type, name, tbl_name, sql }) => names.length > 0
@@ -437,7 +439,7 @@ function checkIntegrity(db, schema) {
 }
 
 function rebuildTables(db, rebuild) {
-  const stats = sqliteSchema(db, 'repair_source');
+  const saved = sqliteSchema(db, 'repair_source');
   for (const { name, sql, columns, indexes, fills = [] } of rebuild) {
     const columnList = columns.map(quoteIdentifier).join(', ');
     const params = {};
@@ -449,12 +451,15 @@ function rebuildTables(db, rebuild) {
     }).join(', ');
     db.exec(`DROP TABLE main.${name}`);
     db.exec(sql);
-    db.prepare(`INSERT INTO main.${name} (${columnList}) SELECT ${selectList} FROM repair_source.${name}`).run(params);
+    db.prepare(`INSERT INTO main.${name} (rowid, ${columnList}) SELECT rowid, ${selectList} FROM repair_source.${name}`).run(params);
+    // Rev5 R5.2: rows keep their rowid, also in a table whose key is not one. R5.3: the triggers are created after the
+    // copy, so the full-text index, which the drop does not touch, is not written twice.
     // Rev4 R4.7: a table constraint's index (no SQL) comes with the table definition.
     for (const index of indexes) if (index.sql != null) db.exec(index.sql);
+    for (const { sql } of saved.filter(({ type, tbl_name }) => type === 'trigger' && tbl_name === name)) db.exec(sql);
     db.prepare('DELETE FROM main.sqlite_sequence WHERE name = ?').run(name);
     db.prepare('INSERT INTO main.sqlite_sequence (name, seq) SELECT name, seq FROM repair_source.sqlite_sequence WHERE name = ?').run(name);
-    if (Object.keys(PLANNER_STATS).some((table) => stats.some((object) => object.name === table)
+    if (Object.keys(PLANNER_STATS).some((table) => saved.some((object) => object.name === table)
       && db.prepare(`SELECT 1 FROM repair_source.${table} WHERE tbl = ? COLLATE NOCASE LIMIT 1`).get(name))) {
       db.exec(`ANALYZE main.${name}`);
     }
@@ -472,7 +477,7 @@ function verifyRebuild(db, reference, store, selected, plan) {
   }
   checkInventory(db, reference, selected, plan.rebuild);
   checkIntegrity(db, 'main');
-  return Object.fromEntries(TARGETS.map((name) => [`${name}_schema`, report[`${name}_schema`]]));
+  return Object.fromEntries(repairableTables(reference).map((name) => [`${name}_schema`, report[`${name}_schema`]]));
 }
 
 function removeOwnedScratch(dir) {
@@ -502,7 +507,8 @@ export function applyLegacySchemaRepair({ dbPath, tables, confirm, onVerifiedBac
   let rollbackError;
   let cleanupError;
   try {
-    const selection = selectedTables(tables);
+    reference = buildMigrationSchemaReference();
+    const selection = selectedTables(tables, reference);
     if (!confirm) usage('Apply requires a plan ID');
     const store = resolveLegacySchemaStore(dbPath);
     phase = 'reservation';
@@ -511,7 +517,6 @@ export function applyLegacySchemaRepair({ dbPath, tables, confirm, onVerifiedBac
     reserved = true;
     phase = 'preflight';
     checkStoreIdentity(store);
-    reference = buildMigrationSchemaReference();
     const plan = buildLegacySchemaRepairPlan(writer, reference, store, selection);
     report = plan.report;
     if (writer.prepare('SELECT 1 FROM main.daemon_lock LIMIT 1').get()

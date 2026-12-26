@@ -51,6 +51,7 @@ export async function handlePromptSubmit(hookData, { vectorIndex, live = () => t
       _metricFields: {
         matched: delivery.rows.length,
         delivered_bytes: Buffer.byteLength(delivery.text),
+        ...(delivery.error === undefined ? {} : { delivery_error: delivery.error }),
         // Rows above the minimum that this conversation already holds.
         retrieval_repeated: delivery.repeated,
         retrieval_gated: ranking.rows.length - delivery.relevant,

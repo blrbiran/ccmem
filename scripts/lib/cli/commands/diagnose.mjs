@@ -36,14 +36,17 @@ export async function diagnose(intent, { openStore }) {
     days: intent.days ?? 14
   });
 
-  const schemas = [['memory_feedback', result.memory_feedback_schema], ['tasks', result.tasks_schema]];
+  const schemas = Object.entries(result).filter(([key]) => key.endsWith('_schema')).map(([key, schema]) => [key.slice(0, -'_schema'.length), schema]);
   const schemaFailed = schemas.some(([, schema]) => schema?.status === 'mismatch' || schema?.status === 'known_legacy');
   // #525 criterion 4 / #577 criterion 2: `--json` prints the whole result object instead of the text report.
   if (intent.json) {
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return schemaFailed ? 1 : 0;
   }
-  for (const [table, schema] of schemas) printSchema(table, schema);
+  // A pending migration leaves every table unchecked for the same reason: one line, not one per table.
+  const unchecked = schemas.filter(([, schema]) => schema?.status === 'not_checked');
+  if (unchecked.length) process.stdout.write('ccmem: table shapes are checked only at the current schema version\n');
+  for (const [table, schema] of schemas) if (schema?.status !== 'not_checked') printSchema(table, schema);
   const view = VIEWS.find(([name]) => intent[name]);
   const healthy = view ? view[1](result) : printOverview(result);
   return schemaFailed || healthy === false ? 1 : 0;
@@ -386,6 +389,9 @@ function printOverview(result) {
   for (const [label, rows] of failureGroups) {
     const total = rows.reduce((sum, row) => sum + row.count, 0);
     process.stdout.write(`ccmem: ${total} ${label} in the last 24 h (${rows.map((row) => `${row.error_class} ${row.count}`).join(', ')}); audit_log has the details\n`);
+  }
+  for (const { hook, error, count } of result.hook_errors_24h) {
+    process.stdout.write(`ccmem: ${count} ${hook} hook errors in the last 24 h: ${error}\n`);
   }
 
   // A launchd job that execs a path that no longer exists is a KeepAlive

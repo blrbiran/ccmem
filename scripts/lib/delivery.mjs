@@ -66,9 +66,25 @@ export function lastDelivered(db, sessionId, { projectKey, limit, exclude }) {
 
 // UNIQUE(session_id, prompt_idx) ON CONFLICT REPLACE: a second start takes the place of the first, with a new id.
 const writeWindow = (db, sessionId, source, ids, agent) => writeRecentInjection(db, sessionId, 0, source, ids, null, agent);
-export const openWindow = (db, sessionId, ids, agent) => writeWindow(db, sessionId, WINDOW_START, ids, agent);
 
 const round = (value) => Number(value.toFixed(3));
+
+/**
+ * Runs a write of the delivery record. What a session is sent never depends on whether the record can be kept: a failure
+ * is answered, for the hook's metrics line, instead of thrown. `diagnose` counts it.
+ */
+function recording(write) {
+  try {
+    return { value: write() };
+  } catch (error) {
+    process.stderr.write(`ccmem: delivery not recorded (${error.message})\n`);
+    return { error: error.message };
+  }
+}
+
+/** Records the text a session start sends; answers the error of a record that could not be written, else null. */
+export const recordStart = (db, sessionId, ids, agent) =>
+  recording(() => runInTransaction(db, () => writeWindow(db, sessionId, WINDOW_START, ids, agent))).error ?? null;
 
 /**
  * Chooses a prompt's rows and records them, in one transaction so that two prompts of a session cannot both take a row
@@ -85,28 +101,24 @@ export function deliverToPrompt(db, ranking, config, { sessionId, agent, record,
     return { ...selection, ...renderDelivery(selection.rows) };
   };
   if (!record) return choose([]);
-  try {
-    return runInTransaction(db, () => {
-      if (!live()) return { text: '', rows: [], relevant: 0, repeated: 0 };
-      const window = readWindow(db, sessionId);
-      if (window === null) writeWindow(db, sessionId, WINDOW_OPENED_BY_PROMPT, [], agent);
-      const chosen = choose(window ?? []);
-      const ids = chosen.rows.map((row) => row.id);
-      const index = Number(db.prepare('SELECT MAX(prompt_idx) AS n FROM recent_injections WHERE session_id = ?').get(sessionId).n ?? 0) + 1;
-      writeRecentInjection(db, sessionId, index, 'user_prompt_submit', ids, chosen.rows.map((row) => {
-        const { fused, semantic, lexical } = scoreOf(row);
-        return { id: row.id, cos: round(semantic), lex: round(lexical), f: round(fused) };
-      }), agent);
-      if (ids.length) {
-        db.prepare(
-          `INSERT INTO memory_feedback (session_id, injection_source, injected_ids, outcome, agent, recorded_at)
-           VALUES (?, 'user_prompt_submit', ?, 'unknown', ?, ?)`
-        ).run(sessionId, JSON.stringify(ids), agent, Date.now());
-      }
-      return chosen;
-    });
-  } catch (error) {
-    process.stderr.write(`ccmem: delivery not recorded (${error.message})\n`);
-    return choose([]);
-  }
+  const { value, error } = recording(() => runInTransaction(db, () => {
+    if (!live()) return { text: '', rows: [], relevant: 0, repeated: 0 };
+    const window = readWindow(db, sessionId);
+    if (window === null) writeWindow(db, sessionId, WINDOW_OPENED_BY_PROMPT, [], agent);
+    const chosen = choose(window ?? []);
+    const ids = chosen.rows.map((row) => row.id);
+    const index = Number(db.prepare('SELECT MAX(prompt_idx) AS n FROM recent_injections WHERE session_id = ?').get(sessionId).n ?? 0) + 1;
+    writeRecentInjection(db, sessionId, index, 'user_prompt_submit', ids, chosen.rows.map((row) => {
+      const { fused, semantic, lexical } = scoreOf(row);
+      return { id: row.id, cos: round(semantic), lex: round(lexical), f: round(fused) };
+    }), agent);
+    if (ids.length) {
+      db.prepare(
+        `INSERT INTO memory_feedback (session_id, injection_source, injected_ids, outcome, agent, recorded_at)
+         VALUES (?, 'user_prompt_submit', ?, 'unknown', ?, ?)`
+      ).run(sessionId, JSON.stringify(ids), agent, Date.now());
+    }
+    return chosen;
+  }));
+  return error === undefined ? value : { ...choose([]), error };
 }

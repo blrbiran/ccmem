@@ -17,6 +17,8 @@ const { openDb } = await import('../../scripts/lib/db.mjs');
 const { DELIVERY_MAX_BYTES, readWindow, renderDelivery, WINDOW_PROMPTS } = await import('../../scripts/lib/delivery.mjs');
 const { insertMemory } = await import('../../scripts/lib/cmd/save.mjs');
 const { runWithBudget } = await import('../../scripts/lib/hook-safety.mjs');
+const { recordMetric } = await import('../../scripts/lib/metrics.mjs');
+const { cmdAdminDiagnose } = await import('../../scripts/lib/admin/diagnose.mjs');
 const { handleSessionStart } = await import('../../scripts/handlers/session-start.mjs');
 const { handlePromptSubmit } = await import('../../scripts/handlers/prompt-submit.mjs');
 
@@ -116,6 +118,31 @@ test('a record that cannot be written costs a repeat, never the memory', async (
     await withDb((db) => db.exec('DROP TRIGGER refuse'));
   }
   assert.match(err, /delivery not recorded \(refused\)/);
+});
+
+// #810: a store that refuses the window row lost the session's stable rules, and every readout stayed green.
+test('a start whose record is refused still sends the rules, and diagnose counts both hooks\' refusals', async () => {
+  const s = 'refused';
+  await withDb((db) => db.exec("CREATE TRIGGER refuse BEFORE INSERT ON recent_injections WHEN new.session_id = 'refused' BEGIN SELECT RAISE(ABORT, 'no record'); END"));
+  try {
+    const started = await handleSessionStart({ session_id: s, cwd, source: 'startup' });
+    // mutation: let the record's error out of the handler -> no rules, red
+    assert.match(started.additionalContext, /Stable rule: run the linter first/);
+    assert.deepEqual(started._metricFields, { delivery_error: 'no record' });
+    const asked = await handlePromptSubmit({ session_id: s, cwd, prompt: 'walrus port' });
+    assert.match(asked.additionalContext, /7311/);
+    assert.equal(asked._metricFields.delivery_error, 'no record');
+    recordMetric({ hook: 'session_start', error: null, ...started._metricFields });
+    recordMetric({ hook: 'prompt_submit', error: null, ...asked._metricFields });
+    recordMetric({ hook: 'session_start', error: 'timeout' });
+    recordMetric({ hook: 'session_start', error: null });
+    const { hook_errors_24h: errors } = await withDb((db) => cmdAdminDiagnose(db, { cwd }));
+    assert.deepEqual(errors.sort((a, b) => `${a.hook}${a.error}`.localeCompare(`${b.hook}${b.error}`)), [
+      { hook: 'prompt_submit', error: 'no record', count: 1 }, { hook: 'session_start', error: 'no record', count: 1 },
+      { hook: 'session_start', error: 'timeout', count: 1 }]);
+  } finally {
+    await withDb((db) => db.exec('DROP TRIGGER refuse'));
+  }
 });
 
 test('without a session id nothing is recorded and memories are still delivered', async () => {

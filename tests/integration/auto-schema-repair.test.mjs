@@ -442,3 +442,76 @@ test('admin diagnose --migrations prints index differences by name', (t) => {
   assert.doesNotMatch(out.stdout, /ccmem: tasks indexes differ/);
   assert.doesNotMatch(out.stdout, /CREATE INDEX/);
 });
+
+// Rev5: the tester's store came from the design documents, not from the shipped migrations. These are its two other tables
+// (docs/ccmem-v0.2-spec.md recent_injections, docs/ccmem-v0.1-spec.md memories), written as their CHECKs on today's columns.
+const withChecks = (db, table, checks) => {
+  const { sql } = db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table);
+  const dependents = db.prepare("SELECT sql FROM sqlite_schema WHERE tbl_name = ? AND type <> 'table' AND sql IS NOT NULL").all(table);
+  db.exec(`DROP TABLE ${table}; ${sql.replace(/\)\s*$/, `, ${checks})`)}`);
+  for (const dependent of dependents) db.exec(dependent.sql);
+};
+const OLD_SOURCES = "CHECK (inject_source IN ('user_prompt_submit', 'session_start'))";
+const OLD_PARENTS = "CHECK ((type = 'consolidated' AND parent_ids IS NOT NULL) OR (type <> 'consolidated' AND parent_ids IS NULL))";
+const addMemory = (db, content, parents = null) => db.prepare(
+  "INSERT INTO memories(scope, type, content, source, parent_ids, last_touched_at, created_at, updated_at) VALUES ('global', 'rule', ?, 'user_explicit', ?, 1, 1, 1)"
+).run(content, parents);
+const search = (db, words) => db.prepare('SELECT rowid AS id FROM memories_fts WHERE memories_fts MATCH ?').all(words).map((row) => row.id);
+
+test('recent_injections and memories from the design documents converge, with rows, triggers and full-text index intact', (t) => {
+  const f = store(t, { legacy: false });
+  t.after(() => f.db.close());
+  withChecks(f.db, 'recent_injections', OLD_SOURCES);
+  withChecks(f.db, 'memories', OLD_PARENTS);
+  addMemory(f.db, 'walrus service');
+  addMemory(f.db, 'to be deleted');
+  addMemory(f.db, 'heron queue');
+  f.db.exec("DELETE FROM memories WHERE id = 2; INSERT INTO recent_injections(session_id, prompt_idx, inject_source, mem_ids, created_at) VALUES ('s', 1, 'user_prompt_submit', '[1]', 1)");
+  const window = () => f.db.prepare("INSERT INTO recent_injections(session_id, prompt_idx, inject_source, mem_ids, created_at) VALUES ('s', 0, 'window_start', '[]', 1)").run();
+  assert.throws(window, /CHECK constraint failed/);
+  assert.throws(() => addMemory(f.db, 'derived rule', '[1]'), /CHECK constraint failed/);
+  const read = () => ['memories', 'recent_injections'].map((table) => f.db.prepare(`SELECT * FROM ${table} ORDER BY id`).all());
+  const triggers = () => f.db.prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name").all();
+  const before = [read(), triggers()];
+  const owner = acquireDaemonLock(f.db).credential;
+  const result = autoRepairLegacySchema(f.db, { dbPath: f.dbPath, owner, dataRoot: f.root });
+  assert.equal(result.status, 'applied', JSON.stringify(result));
+  assert.deepEqual(result.tables, ['memories', 'recent_injections']);
+  // mutation: do not put the triggers back -> verification rolls the rebuild back, red above
+  assert.deepEqual([read(), triggers()], before);
+  window();
+  // mutation: create the triggers before the copy -> each word is indexed twice, red
+  assert.deepEqual(search(f.db, 'walrus'), [1]);
+  addMemory(f.db, 'walrus derived rule', '[1]');
+  assert.deepEqual(search(f.db, 'walrus').sort(), [1, 4], 'new rows are indexed and the deleted row\'s id is not reused');
+  assert.equal(backups(f.root).length, 1);
+});
+
+test('a table whose key is not a rowid converges and keeps its rowids', (t) => {
+  const f = store(t, { legacy: false });
+  t.after(() => f.db.close());
+  withChecks(f.db, 'injection_cache', "CHECK (scope <> 'project:new')");
+  const columns = f.db.prepare('PRAGMA table_info(injection_cache)').all();
+  const add = (scope) => f.db.prepare(`INSERT INTO injection_cache(${columns.map(({ name }) => name).join(',')}) VALUES (${columns.map(() => '?').join(',')})`)
+    .run(...columns.map(({ name, type }) => name === 'scope' ? scope : type === 'INTEGER' ? 1 : '[]'));
+  for (const scope of ['global', 'project:gone', 'project:a']) add(scope);
+  f.db.exec("DELETE FROM injection_cache WHERE scope = 'project:gone'");
+  assert.throws(() => add('project:new'), /CHECK constraint failed/);
+  const read = () => f.db.prepare('SELECT rowid AS r, * FROM injection_cache ORDER BY rowid').all();
+  const before = read();
+  assert.deepEqual(before.map(({ r }) => r), [1, 3]);
+  const owner = acquireDaemonLock(f.db).credential;
+  // mutation: copy without the rowid -> the rows are renumbered and the verification refuses, red
+  assert.equal(autoRepairLegacySchema(f.db, { dbPath: f.dbPath, owner, dataRoot: f.root }).status, 'applied');
+  assert.deepEqual(read(), before);
+  add('project:new');
+});
+
+test('every table the shipped migrations create is checked, except metadata and the full-text index', (t) => {
+  const f = store(t, { legacy: false });
+  t.after(() => f.db.close());
+  const tables = f.db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'memories_fts%'").all().map(({ name }) => name);
+  const metadata = ['schema_meta', 'daemon_lock', 'config_kv', 'schema_migrations'];
+  // mutation: a list written by hand -> the next migration's table is missing from it, red
+  assert.deepEqual(Object.keys(describeMigrationSchemas(f.db)).sort(), tables.filter((name) => !metadata.includes(name)).map((name) => `${name}_schema`).sort());
+});

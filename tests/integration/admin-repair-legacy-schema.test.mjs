@@ -266,7 +266,7 @@ test('help_and_usage_are_pure', () => {
   });
   assert.deepEqual(read(['--table', 'tasks', '--apply', '--confirm', 'token']), { table: ['tasks'], apply: true, confirm: 'token' });
   for (const args of [
-    [], ['--table'], ['--table', '--json'], ['--table', 'other'],
+    [], ['--table'], ['--table', '--json'],
     ...[
       ['--table', 'tasks'], ['--unknown'], ['positional'], ['--json', '--json'], ['--dry-run', '--dry-run'],
       ['--apply'], ['--apply', '--confirm'], ['--apply', '--confirm', '--json'], ['--confirm', 'token'],
@@ -275,6 +275,11 @@ test('help_and_usage_are_pure', () => {
     ].map((extra) => ['--table', 'tasks', ...extra])
   ]) {
     assert.throws(() => read(args), (error) => error.exitCode === 64, JSON.stringify(args));
+  }
+  // Rev5 R5.1 (person's approval of 2026-12-26 to rewrite criteria): the names come from the shipped schema, so the
+  // command itself refuses an unknown one, before it looks for a store.
+  for (const table of ['other', 'schema_meta', 'memories_fts', 'sqlite_sequence']) {
+    assert.throws(() => previewLegacySchemaRepair({ dbPath: '/nonexistent/global.db', tables: [table] }), (error) => error.exitCode === 64, table);
   }
 });
 

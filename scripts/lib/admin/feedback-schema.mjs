@@ -185,7 +185,21 @@ function tableDefinition(db, table) {
   return db.prepare("SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = ?").get(table)?.sql || null;
 }
 
-/** Build one migrated reference for both tables. The caller owns the open connection. */
+/** The tables that say which schema a store has. A rebuild trusts them, so it requires them exact and never rebuilds them. */
+export const METADATA_TABLES = ['schema_meta', 'daemon_lock', 'config_kv', 'schema_migrations'];
+
+/**
+ * Rev5 R5.1: the tables a rebuild can converge, read from the shipped schema itself: every ordinary table with rowids that
+ * is not metadata. FTS5's virtual and shadow tables are not `table` rows, and SQLite's own tables are named apart.
+ */
+export function repairableTables(reference) {
+  return reference.prepare('PRAGMA main.table_list').all()
+    .filter(({ schema, name, type, wr }) => schema === 'main' && type === 'table' && wr === 0
+      && !name.startsWith('sqlite_') && !METADATA_TABLES.includes(name))
+    .map(({ name }) => name).sort();
+}
+
+/** Build one migrated reference for every table. The caller owns the open connection. */
 export function buildMigrationSchemaReference() {
   const reference = new DatabaseSync(':memory:');
   try {
@@ -198,7 +212,7 @@ export function buildMigrationSchemaReference() {
 }
 
 function schemaDifference(db, reference, table, tableMissing) {
-  // Names come from KNOWN_LEGACY_SHAPES, never the catalog. A direct PRAGMA is not shadowable by a table named
+  // Names come from the shipped reference, never the live catalog. A direct PRAGMA is not shadowable by a table named
   // pragma_table_xinfo; the main qualifier also keeps TEMP objects out. On a catalog miss do not inspect a view or alias.
   const metadata = `PRAGMA main.table_xinfo(${table})`;
   const shipped = reference.prepare(metadata).all();
@@ -233,7 +247,7 @@ function describeShape(db, table, reference, differences) {
   // Rev4 R4.3: with differences, every verdict names how the table's indexes differ from the shipped ones (names only).
   const indexes = differences && actualSql != null ? { indexes: indexDifference(tableIndexes(db, table), tableIndexes(reference, table)) } : {};
   if (actual === normalizeSchemaSql(expectedSql)) return { status: 'match', ...indexes };
-  if (actual != null && KNOWN_LEGACY_SHAPES[table].includes(actual)) {
+  if (actual != null && KNOWN_LEGACY_SHAPES[table]?.includes(actual)) {
     return { status: 'known_legacy', message: `${LEGACY_MESSAGES[table]}${rebuildWording(db, reference, table)}`, ...indexes };
   }
   const problem = actual == null ? 'is missing' : 'definition differs (check its columns or CHECK constraints)';
@@ -260,7 +274,7 @@ function describeShape(db, table, reference, differences) {
   return verdict;
 }
 
-/** Both `memory_feedback` and `tasks` shape verdicts for diagnosis and explicit repair. */
+/** One `<table>_schema` verdict per repairable table, for the diagnosis and the repair. */
 export function describeMigrationSchemas(db, reference, { differences = false } = {}) {
   // An outer caller can already own a read or write transaction. A savepoint takes no write lock and preserves it.
   // Compare the version, catalog and column flags in one snapshot, not on opposite sides of a migration.
@@ -275,7 +289,8 @@ export function describeMigrationSchemas(db, reference, { differences = false } 
     const pending = version !== latestMigrationVersion();
     if (!pending && !reference) ownedReference = buildMigrationSchemaReference();
     const current = pending ? null : reference ?? ownedReference;
-    return Object.fromEntries(Object.keys(KNOWN_LEGACY_SHAPES).map(table => [
+    // A pending migration is not run to say that nothing is checked: the names are then the store's own.
+    return Object.fromEntries(repairableTables(current ?? db).map(table => [
       `${table}_schema`, describeShape(db, table, current, differences)
     ]));
   } finally {

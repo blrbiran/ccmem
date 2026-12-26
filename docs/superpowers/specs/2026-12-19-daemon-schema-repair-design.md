@@ -384,3 +384,34 @@ nothing, I1). Index creation after a rebuild is the existing cost.
 - R4.15 (N5) T13's mutation signal is "a backup was written / the apply fails after the backup", not a surviving
   duplicate. Added tests: T17 (R4.6 mutant), T18 an ANALYZEd store with `sqlite_stat1` rows for the extra indexes
   through a daemon apply, T19 a case-variant shipped index name held by another table (preview, injected reference).
+
+## 10. Revision 5 (2026-12-26, tester #810, cause of #761): every shipped table
+
+Approved by the person on 2026-12-26 (automatic repair for every ordinary table, `memories` included; criteria may be
+rewritten). Two hand-written lists named the two tables a rebuild covers, so the tester's `recent_injections` (the v0.2
+design document's CHECK) refused every `window_start` row and `memories` kept the v0.1 `parent_ids` CHECK, unrepaired and
+undiagnosed. The shipped migrations never had either CHECK.
+
+- R5.1 **The shipped schema is the list.** `repairableTables(reference)` is every ordinary rowid table of the migrated
+  reference except the four metadata tables a rebuild itself trusts (`METADATA_TABLES`, still required exact). FTS5 tables
+  are virtual or shadow. The diagnosis, the plan, the command's `--table` and the daemon all read it. An unknown
+  `--table` exits 64 from the command instead of the argument parser. The admission rules (R3.1, R4.1, R4.8) are unchanged:
+  same columns in the same order and types; anything else is reported, never rebuilt.
+- R5.2 **Rows are matched and copied by rowid**, which is the primary key where it is an integer and preserves order and
+  identity where the key is text or composite. Only an AUTOINCREMENT table must have a `sqlite_sequence` entry; an entry
+  for any other shipped table refuses `sequence_<table>`.
+- R5.3 **Triggers of a rebuilt table are put back after the copy**, from the snapshot, and verification counts them as
+  preserved. Dropping a table fires no trigger, so `memories_fts` is not touched. A fill can never reach `content`: it is
+  NOT NULL without a default, which refuses before the backup (R3.7).
+- R5.4 Plan revision `v3`. `diagnose --migrations` prints one line, not one per table, when a migration is pending.
+- R5.5 **Delivery does not depend on its record.** A refused `window_start` row used to throw away the stable rules. Both
+  hooks now send and put `delivery_error` in their metrics line; `admin diagnose` counts `error` and `delivery_error` of
+  the last 24 h per hook and message (`hook_errors_24h`).
+
+Rollback: the repair writes `global.db.bak.<epoch>` first; with every ccmem process stopped, the report's `recovery` steps
+restore it.
+
+Measured (2026-12-26, a fresh backup copy of the development store, 374 MB, 27,148 memories, one run each): the start-time
+check of a matching store 20 ms; `recent_injections` alone 2.9 s under the write lock; with `memories` 4.6 s. The backup and
+two integrity checks take most of it. It happens once per store; hooks meanwhile read, and a delivery they cannot record is
+sent anyway (R5.5).

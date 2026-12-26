@@ -49,6 +49,28 @@ export function recordMetric(event) {
   appendWithRotation(metricsFile(), event, 'metrics');
 }
 
+/** Every row of the runtime-metrics stream that carries a numeric ts, both generations, oldest first. */
+export function readMetrics() {
+  const out = [];
+  for (const file of [`${metricsFile()}.1`, metricsFile()]) {
+    let raw;
+    try {
+      raw = readFileSync(file, 'utf8');
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue; // missing generation is normal
+      throw error;
+    }
+    for (const line of raw.split('\n')) {
+      if (!line) continue;
+      try {
+        const parsed = JSON.parse(line);
+        if (typeof parsed.ts === 'number') out.push(parsed);
+      } catch { /* skip malformed line */ }
+    }
+  }
+  return out;
+}
+
 const DEFAULT_DECISION_DATA_FILE = 'l25-probe.jsonl';
 
 /** The decision-data stream's on-disk path. Exported so readers (diagnose

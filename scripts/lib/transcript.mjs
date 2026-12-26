@@ -311,8 +311,7 @@ function countTranscriptLinesOf(entries) {
 export function computeSessionStatsOf(entries) {
   return {
     toolCalls: entries.filter((entry) => entry.type === 'tool').length,
-    messageCount: entries.length,
-    durationMs: 0
+    messageCount: entries.length
   };
 }
 

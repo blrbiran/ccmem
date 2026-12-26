@@ -16,12 +16,13 @@ import { stableSectionFit } from '../stable-section.mjs';
 import { getOmpAgentDir } from '../install/omp.mjs';
 import { getPiAgentDir } from '../install/pi.mjs';
 import { getDataRoot } from '../paths.mjs';
-import { daemonCostFile, decisionDataFile, decisionDataSizeBytes, metricsFile } from '../metrics.mjs';
+import { daemonCostFile, decisionDataFile, decisionDataSizeBytes, readMetrics } from '../metrics.mjs';
 import { fallbackProjectKey, resolveProjectKey } from '../project-key.mjs';
 import { collectInjectionRows, countNeverInjected } from '../recent-injections.mjs';
 import { getMode } from '../mode.mjs';
 import { maybeRunTier15 } from '../tier15.mjs';
 import { deriveTrust } from '../trust.mjs';
+import { getMetricsDiagnostics } from './metrics-report.mjs';
 import { countExtractionTimeouts, describeInstalledPlistHealth } from './daemon.mjs';
 import { summarizeCandidates } from './retrievalReadouts.mjs';
 
@@ -180,21 +181,15 @@ function sumJsonField(rows, key) {
   return rows.reduce((sum, row) => sum + Number(parseDetails(row.details)?.[key] ?? 0), 0);
 }
 
-function clampMetricsDays(days) {
-  const n = Number(days ?? 14);
-  if (!Number.isFinite(n)) {
-    return 14;
-  }
-
-  return Math.max(1, Math.min(90, Math.trunc(n)));
-}
-
 function windowStartMs(days) {
   return Date.now() - (days * 86400000);
 }
 
-function countRollupDays(db) {
-  return Number(db.prepare(`SELECT COUNT(*) AS n FROM metrics_daily_rollup`).get()?.n ?? 0);
+/** How many local days of the tuning window have an audit row: whether there is enough to suggest thresholds from. */
+function countAuditDays(db) {
+  return Number(db.prepare(
+    `SELECT COUNT(DISTINCT date(ts / 1000, 'unixepoch', 'localtime')) AS n FROM audit_log WHERE ts >= ?`
+  ).get(windowStartMs(TUNING_WINDOW_DAYS))?.n ?? 0);
 }
 
 function formatKeepRationale(label, have, need) {
@@ -203,7 +198,7 @@ function formatKeepRationale(label, have, need) {
 
 function loadSessionDiagnostics(db) {
   const sessions = db.prepare(
-    `SELECT session_id, project_key, tool_calls, message_count, duration_ms, last_seq, updated_at
+    `SELECT session_id, project_key, tool_calls, message_count, last_seq, updated_at
      FROM session_context
      ORDER BY updated_at DESC, session_id ASC
      LIMIT ?`
@@ -214,7 +209,6 @@ function loadSessionDiagnostics(db) {
     project_key: session.project_key,
     tool_calls: session.tool_calls,
     message_count: session.message_count,
-    duration_ms: session.duration_ms,
     last_seq: session.last_seq,
     updated_at: session.updated_at,
     recent_injections: db
@@ -654,9 +648,9 @@ function getQualityGateRejects(db, startMs) {
 }
 
 export function getTuningDiagnostics(db, cfg = loadConfig()) {
-  const minDays = Number(cfg.metrics_rollup?.min_days_for_tuning ?? 7);
-  const daysAvailable = countRollupDays(db);
-  // Reported regardless of whether there is enough rollup data to suggest
+  const minDays = Math.min(TUNING_WINDOW_DAYS, Number(cfg.metrics_rollup?.min_days_for_tuning ?? 7));
+  const daysAvailable = countAuditDays(db);
+  // Reported regardless of whether there is enough data to suggest
   // thresholds: the rejection rate is an intake observation, not a tuning
   // computation, and it is most worth seeing on a young store.
   const qualityGateRejects = getQualityGateRejects(db, windowStartMs(TUNING_WINDOW_DAYS));
@@ -683,14 +677,6 @@ export function getTuningDiagnostics(db, cfg = loadConfig()) {
     quality_gate_rejects: qualityGateRejects,
     audit_id: null
   };
-}
-
-function dayKeyToStartMs(dayKey) {
-  return Date.parse(`${dayKey}T00:00:00Z`);
-}
-
-function averageField(rows, key) {
-  return average(rows.map((row) => row[key]));
 }
 
 function getSynthesisDiagnostics(db, { days = 30 } = {}) {
@@ -749,173 +735,9 @@ function getSynthesisDiagnostics(db, { days = 30 } = {}) {
   };
 }
 
-function buildHookMetric(currentRows, priorRows, keyPrefix, budget) {
-  const p50 = averageField(currentRows, `${keyPrefix}_p50`);
-  const p95 = averageField(currentRows, `${keyPrefix}_p95`);
-  const priorP50 = averageField(priorRows, `${keyPrefix}_p50`);
-  const priorP95 = averageField(priorRows, `${keyPrefix}_p95`);
-
-  let status = 'OK';
-  if (Number.isFinite(p50) && p50 > Number(budget?.p50 ?? Infinity)) {
-    status = 'WARN p50';
-  } else if (Number.isFinite(p95) && p95 > Number(budget?.p95 ?? Infinity)) {
-    status = 'WARN p95';
-  }
-
-  let trend = null;
-  if (Number.isFinite(p50) && Number.isFinite(priorP50) && priorP50 > 0) {
-    const delta = p50 - priorP50;
-    const ratio = delta / priorP50;
-    if (Math.abs(ratio) >= 0.15) {
-      trend = {
-        metric: 'p50',
-        arrow: delta >= 0 ? '↑' : '↓',
-        delta_ms: Math.round(delta),
-        compare_days: priorRows.length
-      };
-    }
-  }
-
-  if (!trend && Number.isFinite(p95) && Number.isFinite(priorP95) && priorP95 > 0) {
-    const delta = p95 - priorP95;
-    const ratio = delta / priorP95;
-    if (Math.abs(ratio) >= 0.2) {
-      trend = {
-        metric: 'p95',
-        arrow: delta >= 0 ? '↑' : '↓',
-        delta_ms: Math.round(delta),
-        compare_days: priorRows.length
-      };
-    }
-  }
-
-  return {
-    p50: Number.isFinite(p50) ? Math.round(p50) : null,
-    p95: Number.isFinite(p95) ? Math.round(p95) : null,
-    budget,
-    status,
-    trend
-  };
-}
-
-
-function getMetricsDiagnostics(db, { days = 14, cfg = loadConfig() } = {}) {
-  const clampedDays = clampMetricsDays(days);
-  const rows = db.prepare(
-    `SELECT *
-     FROM metrics_daily_rollup
-     ORDER BY day_key DESC
-     LIMIT ?`
-  ).all(clampedDays * 2);
-  const currentRows = rows.slice(0, clampedDays);
-  const priorRows = rows.slice(clampedDays, clampedDays * 2);
-
-  if (!currentRows.length) {
-    return {
-      no_data: true,
-      days: clampedDays,
-      rows: [],
-      hooks: null,
-      llm: null,
-      flow: null,
-      embedding: null,
-      memory_pool: null
-    };
-  }
-
-  const latestRow = currentRows[0];
-  const earliestCurrent = currentRows.reduce((min, row) => (row.day_key < min ? row.day_key : min), currentRows[0].day_key);
-  const latestCurrent = currentRows.reduce((max, row) => (row.day_key > max ? row.day_key : max), currentRows[0].day_key);
-  const startMs = dayKeyToStartMs(earliestCurrent);
-  const endMs = dayKeyToStartMs(latestCurrent) + 86400000;
-  const alertsAcknowledged = Number(db.prepare(
-    `SELECT COUNT(*) AS n
-     FROM audit_log
-     WHERE action = 'security_alert_acknowledged'
-       AND ts >= ?
-       AND ts < ?`
-  ).get(startMs, endMs)?.n ?? 0);
-  const totalEmbedded = Number(db.prepare(
-    `SELECT COUNT(*) AS n
-     FROM memories
-     WHERE embedding IS NOT NULL
-       AND status = 'active'
-       AND decay_status IN ('active', 'probation')`
-  ).get()?.n ?? 0);
-  const totalPendingEmbeddings = Number(db.prepare(
-    `SELECT COUNT(*) AS n
-     FROM memories
-     WHERE embedding IS NULL
-       AND status = 'active'
-       AND decay_status IN ('active', 'probation')`
-  ).get()?.n ?? 0);
-  const avgEmbeddingRate = averageField(currentRows, 'vec_backfill_embedded');
-
-  return {
-    no_data: false,
-    days: clampedDays,
-    rows: currentRows,
-    hooks: {
-      session_start: buildHookMetric(currentRows, priorRows, 'hook_session_start', cfg.hook_budget_ms?.session_start),
-      prompt_submit: buildHookMetric(currentRows, priorRows, 'hook_prompt_submit', cfg.hook_budget_ms?.prompt_submit),
-      stop: buildHookMetric(currentRows, priorRows, 'hook_stop', cfg.hook_budget_ms?.stop)
-    },
-    llm: {
-      total: currentRows.reduce((sum, row) => sum + Number(row.llm_calls ?? 0), 0),
-      duration_ms: currentRows.reduce((sum, row) => sum + Number(row.llm_total_duration_ms ?? 0), 0),
-      failures: currentRows.reduce((sum, row) => sum + Number(row.llm_failures ?? 0), 0),
-      dead_letters: currentRows.reduce((sum, row) => sum + Number(row.llm_dead_letters ?? 0), 0),
-      avg_per_day: round(currentRows.reduce((sum, row) => sum + Number(row.llm_calls ?? 0), 0) / currentRows.length, 1),
-      avg_duration_s: round((currentRows.reduce((sum, row) => sum + Number(row.llm_total_duration_ms ?? 0), 0) /
-        Math.max(1, currentRows.reduce((sum, row) => sum + Number(row.llm_calls ?? 0), 0))) / 1000, 1)
-    },
-    flow: {
-      tier15_clusters: currentRows.reduce((sum, row) => sum + Number(row.tier15_clusters ?? 0), 0),
-      security_quarantined: currentRows.reduce((sum, row) => sum + Number(row.sec_quarantined ?? 0), 0),
-      revalidation_quarantined: currentRows.reduce((sum, row) => sum + Number(row.reval_quarantined ?? 0), 0),
-      revalidation_flagged: currentRows.reduce((sum, row) => sum + Number(row.reval_flagged ?? 0), 0),
-      cross_scope_alerts_emitted: currentRows.reduce((sum, row) => sum + Number(row.sec_alerts_emitted ?? 0), 0),
-      cross_scope_alerts_acknowledged: alertsAcknowledged,
-      contradictions_detected: currentRows.reduce((sum, row) => sum + Number(row.contra_detected ?? 0), 0)
-    },
-    embedding: {
-      embedded: totalEmbedded,
-      pending: totalPendingEmbeddings,
-      avg_rate_per_day: Number.isFinite(avgEmbeddingRate) ? round(avgEmbeddingRate, 1) : 0
-    },
-    memory_pool: {
-      day_key: latestRow.day_key,
-      active: Number(latestRow.mems_active ?? 0),
-      probation: Number(latestRow.mems_probation ?? 0),
-      quarantine: Number(latestRow.mems_quarantine ?? 0),
-      archived: Number(latestRow.mems_archived ?? 0)
-    }
-  };
-}
-
 export function readMetricsLines(days) {
   const cutoff = windowStartMs(days);
-  const base = metricsFile();
-  const out = [];
-
-  // Oldest generation first so chronological order is preserved.
-  for (const file of [`${base}.1`, base]) {
-    let raw;
-    try {
-      raw = readFileSync(file, 'utf8');
-    } catch (error) {
-      if (error?.code === 'ENOENT') continue; // missing generation is normal
-      throw error;
-    }
-    for (const line of raw.split('\n')) {
-      if (!line) continue;
-      try {
-        const parsed = JSON.parse(line);
-        if (typeof parsed.ts === 'number' && parsed.ts >= cutoff) out.push(parsed);
-      } catch { /* skip malformed line */ }
-    }
-  }
-  return out;
+  return readMetrics().filter((row) => row.ts >= cutoff);
 }
 
 export function aggregateRetrievalTiming(days) {
@@ -1510,7 +1332,8 @@ export function cmdDiagnoseFeedback(db, { days = 7, json = false } = {}) {
   const base = {
     version: 1,
     kind: 'feedback',
-    days: Number(days),
+    // The decision stream has no window: it is read whole.
+    days: decisionEnabled ? null : Number(days),
     source: decisionEnabled ? 'decision_stream' : 'metrics_fallback',
     decision_data_enabled: decisionEnabled,
     file: decisionEnabled ? 'l25-probe.jsonl' : 'metrics.jsonl',

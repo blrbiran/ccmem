@@ -219,6 +219,7 @@
 - 所有任务类型的跳过都由一个 `settleSkipped` 结算；旧 CHECK 库的保留标记与 SQL 判定只在 `task-runs.mjs`（#750）。#613：失败 lease 冷却 1 h 同周期只重领一次，lease 按 `started_at` 30 天裁。
 - #507：每日维护裁 tasks（失败 30 d／成功 90 d）与运维噪声审计（`retention.*`，不自动 VACUUM）。登记未做：`tasks` 的 `skipped` 行不裁；`audit_log` 无 `ts/action` 索引（2026-12-25 核过迁移文件，仍没有）。
 - **#507 历史日报不回算**（2026-12-12）：`6f2e2e0` 修的是新生成日报的口径；`writeMetricsDailyRollup` 只写昨天的 UTC 日，行里存四项汇总和值的写入时间，`metrics_rollup_written` 只记 `day_key`，都不记任务类型明细或计算口径。`pruneTasks` 可能在日报过期前就删掉生成该行的失败任务（默认 30 天与 90 天）；剩余任务与汇总不一致也不能证明原汇总有误。隔离反例：取 `6f2e2e0^` 的 writer，分别只喂一条失败的 `vec_backfill` / `summarize_pending`，用现行 `pruneTasks` 裁掉源行；整条日报、审计行、空任务表均一致，但用 `2dfb447` 的 writer 在完全任务输入上重算，前者应排除、后者应保留。因此不按日期、异常值或残存任务猜测，也不改诊断数值：`getMetricsDiagnostics` 仍直接汇总窗口内的日报，旧行在窗口内就可能影响 LLM 指标；没有完整源任务证据的旧日报保留到自然过期。
+  2026-12-26 更正：日报已停写停读（#814，spec `2026-12-26-stats-on-read-design.md`），`--metrics` 查询时现算；旧表和旧行留着，等下次有迁移时再删。
 - `task_runs` 只由有租约的任务写 ⇒ **`revalidation_audit` 永远没有行**，它的状态只在 `audit_log`（主键列 `affected_ids`）。手工触发后台任务走 `admin/cron.mjs` 的 `MANUAL_RUN_TYPES`，别自己写 SQL 入队。
 - mode 为 `off` 时 `mainLoop` 在 `scheduleCronTasks` 前就 `continue`；`mainLoop` 空闲睡 300 s／活跃 30 s，wake 文件能打断。
 - `cron list --issues` 列 24 h 内失败任务；`diagnose` 的 `failures_24h` 统计所有 `_error`/`_failed` audit（#635）。`stats` 的告警行写 "a record, not a to-do"。

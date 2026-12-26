@@ -83,10 +83,10 @@ test('any task type whose dispatch skipped is recorded skipped with its reason (
 });
 
 // The real dispatcher: an old daemon's queued contradiction_audit row (#698 retirement) settles skipped, and the
-// metrics rollup does not count it as an LLM call.
+// metrics report does not count it as an LLM call.
 test('a queued retired contradiction_audit row settles skipped and is not an LLM call (#750)', async () => {
   const { dispatchTask } = await import('../../scripts/daemon/dispatch.mjs');
-  const { writeMetricsDailyRollup } = await import('../../scripts/lib/metrics-rollup.mjs');
+  const { getMetricsDiagnostics } = await import('../../scripts/lib/admin/metrics-report.mjs');
   const db = openDb();
   db.prepare('DELETE FROM tasks').run();
   const yesterday = Date.now() - 86_400_000;
@@ -99,9 +99,9 @@ test('a queued retired contradiction_audit row settles skipped and is not an LLM
   db.prepare(`INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, error_excerpt, outcome)
     VALUES ('summarize_pending', '{}', ?, ?, ?, ?, 'failed', ?, 'skip')`)
     .run(yesterday, yesterday, yesterday, yesterday + 1, "skipped: no-transcript (this tasks.status CHECK cannot store 'skipped')");
-  writeMetricsDailyRollup(db);
-  const rollup = db.prepare('SELECT llm_calls, llm_failures FROM metrics_daily_rollup ORDER BY day_key DESC LIMIT 1').get();
-  assert.deepEqual({ ...rollup }, { llm_calls: 0, llm_failures: 0 });
+  db.prepare("INSERT INTO audit_log (ts, action, details) VALUES (?, 'fixture', '{}')").run(yesterday);
+  const { total, failures } = getMetricsDiagnostics(db, { days: 2 }).llm;
+  assert.deepEqual({ total, failures }, { total: 0, failures: 0 });
 });
 
 // On a store whose tasks.status CHECK predates 'skipped', every type keeps the compatible 'failed' with a suffix that says

@@ -25,81 +25,6 @@ const CLI = path.join(ROOT, 'scripts/cli.mjs');
 const { openDb } = await import('../../scripts/lib/db.mjs');
 const { cmdStats } = await import('../../scripts/lib/cmd/stats.mjs');
 
-function seedRollupRow(db, {
-  dayKey,
-  sessionStartP50 = 40,
-  sessionStartP95 = 120,
-  promptSubmitP50 = 30,
-  promptSubmitP95 = 70,
-  stopP50 = 35,
-  stopP95 = 90,
-  llmCalls = 4,
-  llmTotalDurationMs = 8000,
-  llmFailures = 0,
-  llmDeadLetters = 0,
-  secQuarantined = 0,
-  secAlertsEmitted = 0,
-  revalQuarantined = 0,
-  revalFlagged = 0,
-  revalScanned = 0,
-  tier15Clusters = 0,
-  memsActive = 5,
-  memsProbation = 1,
-  memsQuarantine = 0,
-  memsArchived = 1,
-  writtenAt = Date.now()
-} = {}) {
-  db.prepare(
-    `INSERT INTO metrics_daily_rollup (
-      day_key,
-      hook_session_start_p50,
-      hook_session_start_p95,
-      hook_prompt_submit_p50,
-      hook_prompt_submit_p95,
-      hook_stop_p50,
-      hook_stop_p95,
-      llm_calls,
-      llm_total_duration_ms,
-      llm_failures,
-      llm_dead_letters,
-      sec_quarantined,
-      sec_alerts_emitted,
-      reval_quarantined,
-      reval_flagged,
-      reval_scanned,
-      tier15_clusters,
-      mems_active,
-      mems_probation,
-      mems_quarantine,
-      mems_archived,
-      written_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    dayKey,
-    sessionStartP50,
-    sessionStartP95,
-    promptSubmitP50,
-    promptSubmitP95,
-    stopP50,
-    stopP95,
-    llmCalls,
-    llmTotalDurationMs,
-    llmFailures,
-    llmDeadLetters,
-    secQuarantined,
-    secAlertsEmitted,
-    revalQuarantined,
-    revalFlagged,
-    revalScanned,
-    tier15Clusters,
-    memsActive,
-    memsProbation,
-    memsQuarantine,
-    memsArchived,
-    writtenAt
-  );
-}
-
 function resetStatsTables(db) {
   db.prepare(`DELETE FROM daemon_lock`).run();
   db.prepare(`DELETE FROM task_runs`).run();
@@ -111,7 +36,6 @@ function resetStatsTables(db) {
   db.prepare(`DELETE FROM promote_candidates`).run();
   db.prepare(`DELETE FROM audit_log_targets`).run();
   db.prepare(`DELETE FROM audit_log`).run();
-  db.prepare(`DELETE FROM metrics_daily_rollup`).run();
   db.prepare(`DELETE FROM injection_cache`).run();
   db.prepare(`DELETE FROM memories`).run();
 }
@@ -239,6 +163,24 @@ test('cmdStats aggregates runtime state and opportunistic maintenance', async ()
   assert.equal(result.buckets.archived, 1);
   assert.equal(lease.status, 'completed');
   assert.equal(typeof lease.completed_at, 'number');
+  db.close();
+});
+
+// #820: one definition of a feedback outcome's class, for stats, the recall report and its split by agent.
+test('stats and recall-report count the same feedback, and neither counts what the extraction judged', async () => {
+  const { cmdRecallReport } = await import('../../scripts/lib/admin/recall-report.mjs');
+  const db = openDb();
+  resetStatsTables(db);
+  const now = Date.now();
+  const add = db.prepare('INSERT INTO memory_feedback (session_id, injection_source, injected_ids, outcome, recorded_at, agent) VALUES (?, ?, ?, ?, ?, ?)');
+  add.run('s1', 'prompt_submit', '[1]', 'helpful_implicit', now, 'codex');
+  add.run('s2', 'prompt_submit', '[1]', 'unhelpful_self_correct', now, 'codex');
+  add.run('s3', 'summarize_pending', '[1]', 'helpful_implicit', now, 'codex');
+  const stats = (await cmdStats(db, {})).feedback;
+  const report = await cmdRecallReport(db, { days: 14, byAgent: true });
+  assert.deepEqual(stats, { helpful: 1, unhelpful: 1, unknown: 0 });
+  assert.deepEqual([report.feedback.helpful, report.feedback.unhelpful, report.feedback.rows], [1, 1, 2]);
+  assert.deepEqual(report.by_agent.map((row) => [row.agent, row.feedback_rows, row.helpful]), [['codex', 2, 1]]);
   db.close();
 });
 
@@ -392,13 +334,6 @@ test('cli stats prints the tuning hint when suggestions are available', () => {
   resetStatsTables(db);
   seedStatsFixture(db);
   const now = Date.now();
-  for (let day = 0; day < 7; day += 1) {
-    const ts = now - (day * 86400000);
-    seedRollupRow(db, {
-      dayKey: new Date(ts).toISOString().slice(0, 10),
-      writtenAt: ts
-    });
-  }
   for (let i = 0; i < 10; i += 1) {
     db.prepare(
       `INSERT INTO audit_log (ts, action, affected_ids, details)

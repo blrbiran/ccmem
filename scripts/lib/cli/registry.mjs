@@ -50,7 +50,7 @@ const DIAGNOSE_VIEWS = {
   key: 'the project key of this directory and where it comes from',
   sessions: 'recent sessions and what was injected into them',
   security: 'the last security audit and the quarantine pool',
-  tuning: 'threshold suggestions from the daily rollups',
+  tuning: 'threshold suggestions from the audit log',
   metrics: 'hook latency, LLM calls and pool flow',
   retrieval: 'lexical share, candidates, vectors',
   injections: 'injection volume, scores and coverage',

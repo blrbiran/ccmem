@@ -85,7 +85,7 @@ function printSessions(result) {
 
   for (const session of result.sessions) {
     process.stdout.write(
-      `session ${session.session_id} msgs=${session.message_count} tools=${session.tool_calls} duration_ms=${session.duration_ms} last_seq=${session.last_seq}\n`
+      `session ${session.session_id} msgs=${session.message_count} tools=${session.tool_calls} last_seq=${session.last_seq}\n`
     );
 
     for (const injection of session.recent_injections) {
@@ -174,7 +174,7 @@ function printSynthesis(result) {
   process.stdout.write(`Synthesis pipeline (last ${syn.days} days, ${syn.weekly_runs} weekly runs)\n\n`);
   process.stdout.write('  Input quality\n');
   process.stdout.write(`    transcript cleaner:  avg ${Math.round(syn.avg_stripped_pct)}% chars stripped (${syn.cleaner_runs} runs)\n`);
-  process.stdout.write(`    quality gate:        ${syn.gate_total} rejected / ${syn.proposed + syn.gate_total} proposed (${(syn.proposed + syn.gate_total) > 0 ? Math.round((syn.gate_total / (syn.proposed + syn.gate_total)) * 100) : 0}% reject rate)\n`);
+  process.stdout.write(`    quality gate:        ${syn.gate_total} rejected\n`);
   if (syn.gate_reasons.length > 0) {
     process.stdout.write(`    reject reasons:      ${syn.gate_reasons.map((row) => `${row.reason}=${row.count}`).join('  ')}\n`);
   }
@@ -318,8 +318,11 @@ function printMetrics(result) {
     ['Stop', metrics.hooks.stop]
   ];
 
+  // A part whose records do not reach the start of the window says how many days it covers.
+  const covered = (part) => part.days < metrics.days ? ` (${part.days} days)` : '';
+
   process.stdout.write(`Metrics (last ${metrics.days} days)\n\n`);
-  process.stdout.write('  Hook latency (ms, p50 / p95)\n');
+  process.stdout.write(`  Hook latency (ms, p50 / p95)${covered(metrics.hooks)}\n`);
   for (const [label, hook] of hooks) {
     process.stdout.write(
       `    ${label.padEnd(16)} ${String(hook.p50 ?? '-').padStart(3)} / ${String(hook.p95 ?? '-').padEnd(4)}  (budget: ${hook.budget.p50}/${hook.budget.p95})  ${hook.status}\n`
@@ -332,7 +335,7 @@ function printMetrics(result) {
     }
   }
 
-  process.stdout.write('\n  LLM calls\n');
+  process.stdout.write(`\n  LLM calls${covered(metrics.llm)}\n`);
   process.stdout.write(`    total:        ${metrics.llm.total}        (avg ${metrics.llm.avg_per_day}/day)\n`);
   process.stdout.write(`    duration:     ${formatMinutes(metrics.llm.duration_ms)} min total (avg ${metrics.llm.avg_duration_s}s/call)\n`);
   process.stdout.write(
@@ -340,7 +343,7 @@ function printMetrics(result) {
   );
   process.stdout.write(`    dead-letters: ${metrics.llm.dead_letters}         ${metrics.llm.dead_letters > 0 ? 'WARN' : 'OK'}\n`);
 
-  process.stdout.write('\n  Pool flow\n');
+  process.stdout.write(`\n  Pool flow${covered(metrics.flow)}\n`);
   process.stdout.write(`    Tier 1.5 clusters quarantined: ${metrics.flow.tier15_clusters}\n`);
   process.stdout.write(`    security_audit quarantined:    ${metrics.flow.security_quarantined}\n`);
   process.stdout.write(
@@ -353,12 +356,12 @@ function printMetrics(result) {
     `    contradictions detected:       ${metrics.flow.contradictions_detected}\n`
   );
 
-  process.stdout.write('\n  Embedding\n');
+  process.stdout.write(`\n  Embedding${covered(metrics.embedding)}\n`);
   process.stdout.write(`    embedded: ${metrics.embedding.embedded}\n`);
   process.stdout.write(`    pending:  ${metrics.embedding.pending}\n`);
   process.stdout.write(`    rate:     ${Math.round(metrics.embedding.avg_rate_per_day)}/day avg\n`);
 
-  process.stdout.write(`\n  Memory pool (end of ${metrics.memory_pool.day_key})\n`);
+  process.stdout.write('\n  Memory pool (now)\n');
   process.stdout.write(
     `    active: ${metrics.memory_pool.active}  probation: ${metrics.memory_pool.probation}  quarantine: ${metrics.memory_pool.quarantine}  archived: ${metrics.memory_pool.archived}\n`
   );

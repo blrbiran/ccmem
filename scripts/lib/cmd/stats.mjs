@@ -2,6 +2,7 @@ import { isLockRowAlive } from '../../daemon/lock.mjs';
 import { loadConfig } from '../config.mjs';
 import { LIVE_PAIR_ALERT_SQL } from '../contradiction-resolve.mjs';
 import { getTuningDiagnostics } from '../admin/diagnose.mjs';
+import { FEEDBACK_COUNTS_SQL } from '../feedback.mjs';
 import { getProvider } from '../embedding/provider.mjs';
 import { countNeverInjected } from '../recent-injections.mjs';
 import { transformersLocal } from '../embedding/transformers-local.mjs';
@@ -11,22 +12,6 @@ const FEEDBACK_WINDOW_MS = 14 * 86400000;
 
 function toCount(value) {
   return Number(value ?? 0);
-}
-
-function toFeedbackMap(rows) {
-  const counts = {
-    helpful: 0,
-    unhelpful: 0,
-    unknown: 0
-  };
-
-  for (const row of rows) {
-    if (row.outcome in counts) {
-      counts[row.outcome] = Number(row.n ?? 0);
-    }
-  }
-
-  return counts;
 }
 
 function toPendingMap(rows) {
@@ -124,12 +109,7 @@ export async function cmdStats(db, { buckets = false } = {}) {
        AVG(trust_score) AS avg_trust
      FROM memories`
   ).get();
-  const feedbackRows = db.prepare(
-    `SELECT outcome, COUNT(*) AS n
-     FROM memory_feedback
-     WHERE recorded_at >= ?
-     GROUP BY outcome`
-  ).all(now - FEEDBACK_WINDOW_MS);
+  const feedback = db.prepare(`SELECT ${FEEDBACK_COUNTS_SQL}`).get(now - FEEDBACK_WINDOW_MS);
   const pendingRows = db.prepare(
     `SELECT type, COUNT(*) AS n
      FROM tasks
@@ -232,7 +212,7 @@ export async function cmdStats(db, { buckets = false } = {}) {
       alerts_acknowledged: toCount(alertsRow?.acknowledged),
       contradictions_pending: toCount(contradictionsRow?.n)
     },
-    feedback: toFeedbackMap(feedbackRows),
+    feedback: { helpful: toCount(feedback.helpful), unhelpful: toCount(feedback.unhelpful), unknown: toCount(feedback.unknown) },
     tuning: {
       insufficient: tuning.insufficient,
       suggestion_count: tuning.suggestion_count,

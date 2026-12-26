@@ -36,13 +36,12 @@ export function registerSession(db, { sessionId, projectKey, attribution, transc
       project_key,
       tool_calls,
       message_count,
-      duration_ms,
       last_seq,
       updated_at,
       agent,
       transcript_path,
       transcript_agent
-    ) VALUES (?, ?, 0, 0, 0, 0, ?, ?, ?, ?)
+    ) VALUES (?, ?, 0, 0, 0, ?, ?, ?, ?)
     ON CONFLICT(session_id) DO UPDATE SET
       project_key = excluded.project_key,
       updated_at = excluded.updated_at,

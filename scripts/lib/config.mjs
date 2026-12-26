@@ -241,8 +241,6 @@ export const DEFAULT_CONFIG = {
     }
   },
   metrics_rollup: {
-    enabled: true,
-    retention_days: 90,
     min_days_for_tuning: 7
   },
   metrics: {

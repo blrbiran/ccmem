@@ -1,6 +1,5 @@
 import { loadConfig } from '../../lib/config.mjs';
 import { writeAudit } from '../../lib/audit.mjs';
-import { writeMetricsDailyRollup } from '../../lib/metrics-rollup.mjs';
 import { revalidationAuditCore } from '../../lib/revalidation.mjs';
 import { optimizeFts, pruneMigrationBackups, runInTransaction } from '../../lib/db.mjs';
 import { archiveFlaggedInTxn, changeDecayStatus, changeDecayStatusInTxn, flagForExpiryInTxn, UNARCHIVED } from '../../lib/lifecycle.mjs';
@@ -182,16 +181,6 @@ export async function runDailyMaintenance(db, task) {
         error: String(error?.message ?? error).slice(0, 200),
         embedded_before_fail: 0
       });
-    }
-
-    if (cfg.metrics_rollup?.enabled !== false) {
-      try {
-        writeMetricsDailyRollup(db);
-      } catch (error) {
-        writeAudit(db, 'metrics_rollup_error', null, {
-          error: String(error?.message ?? error).slice(0, 200)
-        });
-      }
     }
 
     if (Number(new Date(now).getDate()) === 1 && cfg.consolidation?.monthly?.enabled !== false) {

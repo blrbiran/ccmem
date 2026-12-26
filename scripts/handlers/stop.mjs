@@ -43,19 +43,17 @@ export async function handleStop(db, hookData, deps = {}) {
       project_key,
       tool_calls,
       message_count,
-      duration_ms,
       last_seq,
       updated_at,
       agent,
       transcript_path,
       transcript_agent,
       target_byte
-    ) VALUES (:sid, :project, :tools, :messages, 0, :messages, :now, :agent, :path, :parser, :complete_end)
+    ) VALUES (:sid, :project, :tools, :messages, :messages, :now, :agent, :path, :parser, :complete_end)
     ON CONFLICT(session_id) DO UPDATE SET
       project_key = excluded.project_key,
       tool_calls = excluded.tool_calls,
       message_count = excluded.message_count,
-      duration_ms = excluded.duration_ms,
       last_seq = excluded.last_seq,
       updated_at = excluded.updated_at,
       agent = excluded.agent,

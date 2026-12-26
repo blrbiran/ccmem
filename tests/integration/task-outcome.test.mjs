@@ -22,7 +22,7 @@ const { getDbPath, openDb } = await import('../../scripts/lib/db.mjs');
 const { runTask } = await import('../../scripts/daemon/loop.mjs');
 const { cmdAdminCron } = await import('../../scripts/lib/admin/cron.mjs');
 const { describeExtractionHealth } = await import('../../scripts/lib/admin/daemon.mjs');
-const { writeMetricsDailyRollup } = await import('../../scripts/lib/metrics-rollup.mjs');
+const { getMetricsDiagnostics } = await import('../../scripts/lib/admin/metrics-report.mjs');
 const { frozenStore } = await import('../helpers/frozen-store.mjs');
 
 const CLI = fileURLToPath(new URL('../../scripts/cli.mjs', import.meta.url));
@@ -36,7 +36,7 @@ const throwing = (error) => async () => { throw error; };
 function open(t) {
   const db = openDb();
   t.after(() => db.close());
-  db.exec('DELETE FROM tasks; DELETE FROM task_runs; DELETE FROM metrics_daily_rollup');
+  db.exec('DELETE FROM tasks; DELETE FROM task_runs');
   return db;
 }
 
@@ -93,13 +93,11 @@ test('B5.2/B5.3: a real failure beside them is the one failure health, cron issu
   assert.deepEqual(of('backend_retry_24h').map(({ backend_retry, last_error }) => ({ backend_retry, last_error })),
     [{ backend_retry: 3, last_error: 'codex exec timeout after 300000ms' }]);
 
-  // R16: a backend retry is still a call, never a failure. The rollup reads yesterday (UTC).
-  const now = new Date();
-  const yesterday = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - 3_600_000;
+  // R16: a backend retry is still a call, never a failure.
+  const yesterday = Date.now() - 86_400_000;
   db.prepare(`UPDATE tasks SET started_at = ?, finished_at = ? WHERE status <> 'queued'`).run(yesterday, yesterday + 10);
-  writeMetricsDailyRollup(db);
-  const rollup = db.prepare('SELECT llm_calls, llm_failures FROM metrics_daily_rollup').get();
-  assert.deepEqual({ ...rollup }, { llm_calls: 5, llm_failures: 1 });
+  const { total, failures } = getMetricsDiagnostics(db, { days: 2 }).llm;
+  assert.deepEqual({ total, failures }, { total: 5, failures: 1 });
 });
 
 test('a day of backend retries only is visible in daemon status and cron issues, and is not called a failure', async (t) => {

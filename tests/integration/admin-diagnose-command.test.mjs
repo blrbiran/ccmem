@@ -33,7 +33,7 @@ const { fallbackProjectKey } = await import('../../scripts/lib/project-key.mjs')
 const { handleSessionStart } = await import('../../scripts/handlers/session-start.mjs');
 const { handlePromptSubmit } = await import('../../scripts/handlers/prompt-submit.mjs');
 const { recordMetric } = await import('../../scripts/lib/metrics.mjs');
-const { writeMetricsDailyRollup } = await import('../../scripts/lib/metrics-rollup.mjs');
+const { getMetricsDiagnostics } = await import('../../scripts/lib/admin/metrics-report.mjs');
 const { probeFile } = await import('../../scripts/daemon/tasks/embed-latency-probe.mjs');
 
 test('unknown top-level admin verb is rejected before opening the database', () => {
@@ -71,7 +71,6 @@ function resetDiagnoseTables(db) {
   db.prepare(`DELETE FROM cross_scope_alerts`).run();
   db.prepare(`DELETE FROM audit_log_targets`).run();
   db.prepare(`DELETE FROM audit_log`).run();
-  db.prepare(`DELETE FROM metrics_daily_rollup`).run();
   db.prepare(`DELETE FROM context_write_log`).run();
   db.prepare(`DELETE FROM context_snapshots`).run();
   db.prepare(`DELETE FROM config_kv`).run();
@@ -108,82 +107,13 @@ function seedAliveDaemon(db, now = Date.now()) {
   ).run(now - 4000);
 }
 
-function seedRollupRow(db, {
-  dayKey,
-  sessionStartP50 = 40,
-  sessionStartP95 = 120,
-  promptSubmitP50 = 30,
-  promptSubmitP95 = 70,
-  stopP50 = 35,
-  stopP95 = 90,
-  llmCalls = 4,
-  llmTotalDurationMs = 8000,
-  llmFailures = 0,
-  llmDeadLetters = 0,
-  secQuarantined = 0,
-  secAlertsEmitted = 0,
-  revalQuarantined = 0,
-  revalFlagged = 0,
-  revalScanned = 0,
-  tier15Clusters = 0,
-  contraDetected = 0,
-  memsActive = 5,
-  memsProbation = 1,
-  memsQuarantine = 0,
-  memsArchived = 1,
-  writtenAt = Date.now()
-} = {}) {
-  db.prepare(
-    `INSERT INTO metrics_daily_rollup (
-      day_key,
-      hook_session_start_p50,
-      hook_session_start_p95,
-      hook_prompt_submit_p50,
-      hook_prompt_submit_p95,
-      hook_stop_p50,
-      hook_stop_p95,
-      llm_calls,
-      llm_total_duration_ms,
-      llm_failures,
-      llm_dead_letters,
-      sec_quarantined,
-      sec_alerts_emitted,
-      reval_quarantined,
-      reval_flagged,
-      reval_scanned,
-      tier15_clusters,
-      contra_detected,
-      mems_active,
-      mems_probation,
-      mems_quarantine,
-      mems_archived,
-      written_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    dayKey,
-    sessionStartP50,
-    sessionStartP95,
-    promptSubmitP50,
-    promptSubmitP95,
-    stopP50,
-    stopP95,
-    llmCalls,
-    llmTotalDurationMs,
-    llmFailures,
-    llmDeadLetters,
-    secQuarantined,
-    secAlertsEmitted,
-    revalQuarantined,
-    revalFlagged,
-    revalScanned,
-    tier15Clusters,
-    contraDetected,
-    memsActive,
-    memsProbation,
-    memsQuarantine,
-    memsArchived,
-    writtenAt
-  );
+/** One audit row on each of the last `days` local days, today included. */
+function seedAuditDays(db, days) {
+  const now = new Date();
+  for (let back = 0; back < days; back += 1) {
+    db.prepare(`INSERT INTO audit_log (ts, action, details) VALUES (?, 'fixture', '{}')`)
+      .run(back === 0 ? now.getTime() : new Date(now.getFullYear(), now.getMonth(), now.getDate() - back, 12).getTime());
+  }
 }
 
 async function seedSecurityDiagnostics(db, now = Date.now()) {
@@ -476,10 +406,10 @@ test('cli admin diagnose --sessions prints active sessions and recent injections
   });
 
   assert.match(output, /ccmem: sessions 2/);
-  assert.match(output, /session s-1 msgs=5 tools=2 duration_ms=1200 last_seq=9/);
+  assert.match(output, /session s-1 msgs=5 tools=2 last_seq=9/);
   assert.match(output, /inject prompt=2 source=user_prompt_submit mems=1,2/);
   assert.match(output, /inject prompt=0 source=session_start mems=3/);
-  assert.match(output, /session s-2 msgs=2 tools=1 duration_ms=300 last_seq=4/);
+  assert.match(output, /session s-2 msgs=2 tools=1 last_seq=4/);
 });
 
 test('cli admin diagnose --sessions reflects hook-produced session diagnostics', async () => {
@@ -515,7 +445,7 @@ test('cli admin diagnose --sessions reflects hook-produced session diagnostics',
   });
 
   assert.match(output, /ccmem: sessions 1/);
-  assert.match(output, /session s-hook msgs=0 tools=0 duration_ms=0 last_seq=0/);
+  assert.match(output, /session s-hook msgs=0 tools=0 last_seq=0/);
   assert.match(output, new RegExp(`inject prompt=1 source=user_prompt_submit mems=${retrieved.id}`));
   assert.match(output, new RegExp(`inject prompt=0 source=window_start mems=${globalMem.id},${projectMem.id}`));
 });
@@ -541,12 +471,11 @@ test('cli admin diagnose --security prints security diagnostics', async () => {
   assert.match(output, /Cross-scope alerts: 1 pending \/ 1 acknowledged/);
 });
 
-test('cli admin diagnose --tuning reports insufficient data before 7 rollup days', () => {
+test('cli admin diagnose --tuning reports insufficient data before 7 days of audit rows', () => {
   const db = openDb();
   resetDiagnoseTables(db);
-  for (let day = 1; day <= 6; day += 1) {
-    seedRollupRow(db, { dayKey: `2026-06-0${day}` });
-  }
+  seedAuditDays(db, 6);
+  seedAuditDays(db, 1); // a second row on one day is not another day
   db.close();
 
   const output = execFileSync(NODE, [CLI, 'admin', '--', 'diagnose', '--tuning'], {
@@ -558,42 +487,16 @@ test('cli admin diagnose --tuning reports insufficient data before 7 rollup days
   assert.match(output, /ccmem: insufficient data \(have 6 days, need >=7\)/);
 });
 
-test('metrics rollup persists v0.12 retrieval path counts', () => {
-  const db = openDb();
-  resetDiagnoseTables(db);
-  rmSync(path.join(dataRoot, 'metrics.jsonl'), { force: true });
-
-  const now = new Date();
-  const dayEnd = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-  const dayStart = dayEnd - 86400000;
-  recordMetric({ hook: 'prompt_submit', ts: dayStart + 1000, ms_total: 10, retrieval_path: 'A', retrieval_fallback: false });
-  recordMetric({ hook: 'prompt_submit', ts: dayStart + 2000, ms_total: 11, retrieval_path: 'B-fail', retrieval_fallback: true });
-  writeMetricsDailyRollup(db);
-
-  const row = db.prepare(
-    `SELECT path_a_count, path_b_fail_count, path_b_off_count, path_b_circuit_count, embed_error_rate
-     FROM metrics_daily_rollup
-     ORDER BY written_at DESC
-     LIMIT 1`
-  ).get();
-  assert.equal(row.path_a_count, 1);
-  assert.equal(row.path_b_fail_count, 1);
-  assert.equal(row.path_b_off_count, 0);
-  assert.equal(row.path_b_circuit_count, 0);
-  assert.equal(row.embed_error_rate, 0.5);
-  db.close();
-});
-
-test('the latency probe does not contaminate the daily LLM rollup', () => {
+test('the latency probe does not count as LLM calls', () => {
   // 探针每 5 分钟一次 ≈ 288 行/天。若被计进 llm_calls / llm_total_duration_ms，
-  // 这三个字段会从个位数变成三位数、并混入探针自己的延迟，而 rollup 行里看不出来 ——
+  // 这三个字段会从个位数变成三位数、并混入探针自己的延迟，而报告里看不出来 ——
   // 一个新仪器扰动了旧的测量面（#144 守的正是同一类失效）。
   const db = openDb();
   resetDiagnoseTables(db);
   rmSync(path.join(dataRoot, 'metrics.jsonl'), { force: true });
 
   const now = new Date();
-  const dayEnd = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const dayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const dayStart = dayEnd - 86400000;
   const insert = db.prepare(
     `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, status, started_at, finished_at, outcome)
@@ -602,26 +505,19 @@ test('the latency probe does not contaminate the daily LLM rollup', () => {
   insert.run('summarize_pending', dayStart, dayStart, 'success', dayStart + 1000, dayStart + 3000, 'success');
   insert.run('embed_latency_probe', dayStart, dayStart, 'success', dayStart + 4000, dayStart + 4700, 'success');
   insert.run('embed_latency_probe', dayStart, dayStart, 'failed', dayStart + 5000, dayStart + 15000, 'failure');
-  writeMetricsDailyRollup(db);
-
-  const row = db.prepare(
-    `SELECT llm_calls, llm_total_duration_ms, llm_failures
-     FROM metrics_daily_rollup
-     ORDER BY written_at DESC
-     LIMIT 1`
-  ).get();
-  assert.equal(row.llm_calls, 1, 'probe rows are not LLM calls; counting them makes this field meaningless once the probe is on');
-  assert.equal(row.llm_total_duration_ms, 2000, 'the probe\'s own latency must not be summed into the LLM duration trend');
-  assert.equal(row.llm_failures, 0, 'a probe timeout is the sample being collected, not an LLM task failure');
+  const { llm } = getMetricsDiagnostics(db, { days: 2 });
+  assert.equal(llm.total, 1, 'probe rows are not LLM calls; counting them makes this field meaningless once the probe is on');
+  assert.equal(llm.duration_ms, 2000, 'the probe\'s own latency must not be summed into the LLM duration trend');
+  assert.equal(llm.failures, 0, 'a probe timeout is the sample being collected, not an LLM task failure');
   db.close();
 });
 
-test('daily LLM rollup excludes a 41,218-row backfill burst and other non-LLM work (#507)', () => {
+test('the LLM calls exclude a 41,218-row backfill burst and other non-LLM work (#507)', () => {
   const db = openDb();
   try {
     resetDiagnoseTables(db);
     const now = new Date();
-    const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1);
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime();
     db.prepare(`WITH RECURSIVE burst(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM burst WHERE n < 41218)
       INSERT INTO tasks (type, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, outcome)
       SELECT 'vec_backfill', ?, ?, ?, ?, 'failed', 3, 'failure' FROM burst`).run(start, start, start, start + 17_000);
@@ -634,41 +530,39 @@ test('daily LLM rollup excludes a 41,218-row backfill burst and other non-LLM wo
     for (const [status, outcome] of [['skipped', 'skip'], ['superseded', null]]) {
       insert.run('summarize_pending', start, start, start, start + 250, status, outcome);
     }
-    writeMetricsDailyRollup(db);
-    const row = db.prepare('SELECT * FROM metrics_daily_rollup').get();
-    assert.equal(row.llm_calls, 1, 'only a generative task belongs in the LLM rollup');
-    assert.equal(row.llm_failures, 0);
-    assert.equal(row.llm_dead_letters, 0);
-    assert.equal(row.llm_total_duration_ms, 2_000);
+    const { llm } = getMetricsDiagnostics(db, { days: 2 });
+    assert.equal(llm.total, 1, 'only a generative task is an LLM call');
+    assert.equal(llm.failures, 0);
+    assert.equal(llm.dead_letters, 0);
+    assert.equal(llm.duration_ms, 2_000);
   } finally {
     db.close();
   }
 });
 
-test('a historical reclaimed task contributes no wall time to the LLM rollup (#507)', () => {
+test('a historical reclaimed task contributes no wall time to the LLM calls (#507)', () => {
   const db = openDb();
   try {
     resetDiagnoseTables(db);
     const now = new Date();
-    const yesterday = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1) + 1_000;
+    const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime() + 1_000;
     const age = 7359 * 3_600_000;
     db.prepare(`INSERT INTO tasks (type, scheduled_for, enqueued_at, started_at, finished_at, status, duration_ms, error_excerpt, outcome)
       VALUES ('summarize_pending', ?, ?, ?, ?, 'failed', ?, 'daemon exited while this task was running', 'reclaimed')`)
       .run(yesterday - age, yesterday - age, yesterday - age, yesterday, age);
-    writeMetricsDailyRollup(db);
-    assert.equal(db.prepare('SELECT llm_total_duration_ms FROM metrics_daily_rollup').get().llm_total_duration_ms, 0,
+    assert.equal(getMetricsDiagnostics(db, { days: 2 }).llm.duration_ms, 0,
       'time waiting for a new daemon is not model runtime');
   } finally {
     db.close();
   }
 });
 
-test('daily LLM rollup reads the stored outcome for failures, calls, duration and dead letters', () => {
+test('the LLM calls read the stored outcome for failures, calls, duration and dead letters', () => {
   const db = openDb();
   try {
     resetDiagnoseTables(db);
     const now = new Date();
-    const dayEnd = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const dayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
     const dayStart = dayEnd - 86400000;
     const insert = db.prepare(
       `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, duration_ms, error_excerpt, outcome)
@@ -697,63 +591,8 @@ test('daily LLM rollup reads the stored outcome for failures, calls, duration an
     add({ status: 'failed', attempts: 3, error: legacy('a real error worded like a skip'), outcome: 'failure' });
     add({ type: 'vec_backfill', status: 'failed', attempts: 3, error: 'unrelated task type', outcome: 'failure', duration: 900 });
 
-    writeMetricsDailyRollup(db);
-    const row = db.prepare(
-      `SELECT llm_calls, llm_total_duration_ms, llm_failures, llm_dead_letters
-       FROM metrics_daily_rollup
-       ORDER BY written_at DESC
-       LIMIT 1`
-    ).get();
-    assert.deepEqual({ ...row }, {
-      llm_calls: 9,
-      llm_total_duration_ms: 7500,
-      llm_failures: 6,
-      llm_dead_letters: 5
-    });
-  } finally {
-    db.close();
-  }
-});
-
-test('daily rollup leaves prior day aggregates and source task rows untouched', () => {
-  const db = openDb();
-  try {
-    resetDiagnoseTables(db);
-    const now = new Date();
-    const dayEnd = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-    const dayStart = dayEnd - 86400000;
-    const priorDay = new Date(dayStart - 86400000).toISOString().slice(0, 10);
-    db.prepare(
-      `INSERT INTO metrics_daily_rollup (day_key, llm_calls, llm_failures, llm_dead_letters, written_at)
-       VALUES (?, 77, 66, 55, ?)`
-    ).run(priorDay, dayStart - 1000);
-    const insert = db.prepare(
-      `INSERT INTO tasks (type, payload, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, duration_ms, error_excerpt, outcome)
-       VALUES ('summarize_pending', '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-    insert.run(dayStart + 1000, dayStart + 1000, dayStart + 1000, dayStart + 2000, 'success', 1, 1000, null, 'success');
-    insert.run(dayStart + 3000, dayStart + 3000, dayStart + 3000, dayStart + 5000, 'failed', 3, 2000, 'provider exit 2', 'failure');
-    insert.run(dayStart + 6000, dayStart + 6000, dayStart + 6000, dayStart + 9000, 'failed', 3, 3000, 'daemon exited while this task was running', 'reclaimed');
-    const taskSql = `SELECT id, type, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, duration_ms, error_excerpt, reclaimed_ms, outcome
-                     FROM tasks ORDER BY id`;
-    const tasksBefore = db.prepare(taskSql).all();
-    const priorBefore = db.prepare(`SELECT * FROM metrics_daily_rollup WHERE day_key = ?`).get(priorDay);
-
-    writeMetricsDailyRollup(db);
-
-    assert.deepEqual(db.prepare(taskSql).all(), tasksBefore);
-    assert.deepEqual(db.prepare(`SELECT * FROM metrics_daily_rollup WHERE day_key = ?`).get(priorDay), priorBefore);
-    const current = db.prepare(
-      `SELECT llm_calls, llm_total_duration_ms, llm_failures, llm_dead_letters
-       FROM metrics_daily_rollup
-       WHERE day_key = ?`
-    ).get(new Date(dayStart).toISOString().slice(0, 10));
-    assert.deepEqual({ ...current }, {
-      llm_calls: 3,
-      llm_total_duration_ms: 3000,
-      llm_failures: 1,
-      llm_dead_letters: 1
-    });
+    const { total, duration_ms, failures, dead_letters } = getMetricsDiagnostics(db, { days: 2 }).llm;
+    assert.deepEqual({ total, duration_ms, failures, dead_letters }, { total: 9, duration_ms: 7500, failures: 6, dead_letters: 5 });
   } finally {
     db.close();
   }
@@ -938,70 +777,53 @@ test('cli admin retrieval-check prints recall and writes retrieval_check_run aud
   assert.match(retrievalOutput, /Benchmark: recall@3=/);
 });
 
-test('cli admin diagnose --metrics prints rollup summary', () => {
+test('cli admin diagnose --metrics prints what the raw records say, with the days a part covers', () => {
   const db = openDb();
   resetDiagnoseTables(db);
-  seedRollupRow(db, {
-    dayKey: '2026-06-05',
-    sessionStartP50: 45,
-    sessionStartP95: 150,
-    promptSubmitP50: 35,
-    promptSubmitP95: 95,
-    stopP50: 40,
-    stopP95: 110,
-    llmCalls: 6,
-    llmTotalDurationMs: 12000,
-    llmFailures: 1,
-    secQuarantined: 2,
-    secAlertsEmitted: 1,
-    revalQuarantined: 1,
-    revalFlagged: 3,
-    tier15Clusters: 2,
-    contraDetected: 2,
-    memsActive: 8,
-    memsProbation: 2,
-    memsQuarantine: 1,
-    memsArchived: 4
-  });
-  db.prepare(
-    `INSERT INTO audit_log (ts, action, affected_ids, details)
-     VALUES (?, 'security_alert_acknowledged', NULL, ?)`
-  ).run(Date.parse('2026-06-05T12:00:00Z'), JSON.stringify({ alert_id: 1, action: 'keep_global' }));
+  rmSync(path.join(dataRoot, 'metrics.jsonl'), { force: true });
+  const now = Date.now();
+  recordMetric({ hook: 'session_start', ms_total: 45 });
+  const audit = db.prepare('INSERT INTO audit_log (ts, action, details) VALUES (?, ?, ?)');
+  audit.run(now - 20 * 86_400_000, 'fixture', '{}'); // the store is older than the window
+  audit.run(now, 'security_audit_run', JSON.stringify({ quarantined: 2, alerts_emitted: 1 }));
+  audit.run(now, 'revalidation_audit_run', JSON.stringify({ quarantined: 1, flagged: 3 }));
+  audit.run(now, 'security_alert_acknowledged', '{}');
+  audit.run(now, 'contradiction_detected', '{}');
+  audit.run(now, 'vec_backfill_run', JSON.stringify({ embedded: 28 }));
+  db.prepare(`INSERT INTO tasks (type, scheduled_for, enqueued_at, started_at, finished_at, status, attempts, outcome)
+    VALUES ('summarize_pending', ?, ?, ?, ?, 'success', 1, 'success')`).run(now, now, now - 2000, now);
   db.close();
 
-  const output = execFileSync(NODE, [CLI, 'admin', '--', 'diagnose', '--metrics', '--days', '14'], {
-    cwd: diagnoseCwd,
-    env,
-    encoding: 'utf8'
-  });
+  const output = execFileSync(NODE, [CLI, 'admin', '--', 'diagnose', '--metrics', '--days', '14'], { cwd: diagnoseCwd, env, encoding: 'utf8' });
 
   assert.match(output, /Metrics \(last 14 days\)/);
-  assert.match(output, /Hook latency \(ms, p50 \/ p95\)/);
-  assert.match(output, /SessionStart\s+45 \/ 150/);
-  assert.match(output, /LLM calls/);
-  assert.match(output, /total:\s+6/);
+  assert.match(output, /Hook latency \(ms, p50 \/ p95\) \(1 days\)/);
+  assert.match(output, /SessionStart\s+45 \/ 45/);
+  assert.match(output, /LLM calls\n\s+total:\s+1 /);
+  assert.match(output, /security_audit quarantined:\s+2/);
   assert.match(output, /revalidation quarantined:\s+1\s+flagged: 3/);
   assert.match(output, /cross-scope alerts emitted:\s+1\s+acknowledged: 1/);
-  assert.match(output, /contradictions detected:\s+2/);
-  assert.match(output, /Embedding/);
-  assert.match(output, /embedded: 0/);
-  assert.match(output, /pending:\s+0/);
-  assert.match(output, /rate:\s+0\/day avg/);
-  assert.match(output, /Memory pool \(end of 2026-06-05\)/);
-  assert.match(output, /active: 8  probation: 2  quarantine: 1  archived: 4/);
+  assert.match(output, /contradictions detected:\s+1/);
+  assert.match(output, /rate:\s+2\/day avg/);
+  assert.match(output, /Memory pool \(now\)/);
+});
+
+test('cli admin diagnose --synthesis gives the gate a count of its own, not a share of another funnel (#817)', () => {
+  const db = openDb();
+  resetDiagnoseTables(db);
+  for (let i = 0; i < 3; i += 1) {
+    db.prepare("INSERT INTO audit_log (ts, action, details) VALUES (?, 'quality_gate_reject', ?)").run(Date.now(), JSON.stringify({ reason: 'too_short' }));
+  }
+  db.close();
+  const output = execFileSync(NODE, [CLI, 'admin', '--', 'diagnose', '--synthesis'], { cwd: diagnoseCwd, env, encoding: 'utf8' });
+  assert.match(output, /quality gate: +3 rejected\n +reject reasons: +too_short=3\n/);
 });
 
 test('cli admin diagnose --tuning prints actionable suggestions when signals are present', () => {
   const db = openDb();
   resetDiagnoseTables(db);
   const now = Date.now();
-  for (let day = 0; day < 7; day += 1) {
-    const ts = now - (day * 86400000);
-    seedRollupRow(db, {
-      dayKey: new Date(ts).toISOString().slice(0, 10),
-      writtenAt: ts
-    });
-  }
+  seedAuditDays(db, 7);
   for (let i = 0; i < 10; i += 1) {
     db.prepare(
       `INSERT INTO audit_log (ts, action, affected_ids, details)

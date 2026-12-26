@@ -3,6 +3,14 @@ import { readWindow } from './delivery.mjs';
 import { recordDecisionMetric } from './metrics.mjs';
 import { parseIdList } from './recent-injections.mjs';
 
+/** `memory_feedback` rows by what they say of the memories, without the ones the extraction model judged. */
+export const FEEDBACK_COUNTS_SQL = `COUNT(*) AS rows_n,
+       COALESCE(SUM(outcome LIKE 'helpful%'), 0) AS helpful,
+       COALESCE(SUM(outcome LIKE 'unhelpful%'), 0) AS unhelpful,
+       COALESCE(SUM(outcome = 'unknown'), 0) AS unknown
+     FROM memory_feedback
+     WHERE recorded_at >= ? AND injection_source <> 'summarize_pending'`;
+
 const SELF_CORRECT = /(actually|on second thought|i was wrong|更准确地说|我之前.*错了)/i;
 
 function getLastAssistantText(transcriptPath, agent = 'claude-code', entries = undefined) {

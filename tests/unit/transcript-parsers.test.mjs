@@ -341,8 +341,8 @@ test('count and stats are taken from the agent\'s normalized entries', () => {
   // normalized entries, not raw lines (the codex fixture has 19 raw lines).
   assert.equal(countTranscriptLines(CODEX_FIXTURE, 'codex'), 6);
   assert.equal(countTranscriptLines(OMP_FIXTURE, 'omp'), 5);
-  assert.deepEqual(computeSessionStats(CODEX_FIXTURE, 'codex'), { toolCalls: 2, messageCount: 6, durationMs: 0 });
-  assert.deepEqual(computeSessionStats(OMP_FIXTURE, 'omp'), { toolCalls: 1, messageCount: 5, durationMs: 0 });
+  assert.deepEqual(computeSessionStats(CODEX_FIXTURE, 'codex'), { toolCalls: 2, messageCount: 6 });
+  assert.deepEqual(computeSessionStats(OMP_FIXTURE, 'omp'), { toolCalls: 1, messageCount: 5 });
 });
 
 test('stop: a codex session is counted and learned from through the codex parser', async () => {

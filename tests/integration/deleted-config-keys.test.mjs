@@ -39,7 +39,10 @@ const DELETED = [
   'security.audit.pool_c',
   'security.quarantine.resurrect_trust',
   // #705 F1: its only reader, the prompt-submit regex/cosine positive-feedback write, was removed.
-  'feedback.l1_positive'
+  'feedback.l1_positive',
+  // 2026-12-26 (#814): the daily table they configured is no longer written.
+  'metrics_rollup.enabled',
+  'metrics_rollup.retention_days'
 ];
 
 function get(obj, keyPath) {
@@ -68,7 +71,8 @@ test('a user config still holding the deleted keys loads, and diagnose lists exa
       }
     },
     consolidation: { minBatchSize: 5 },
-    feedback: { l1_positive: { enabled: true, cosine_threshold: 0.65 } }
+    feedback: { l1_positive: { enabled: true, cosine_threshold: 0.65 } },
+    metrics_rollup: { enabled: false, retention_days: 30 }
   }));
 
   const cfg = loadConfig();

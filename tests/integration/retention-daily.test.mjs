@@ -117,3 +117,16 @@ test('a backlog is drained in bounded runs, not in one long delete (#507)', asyn
     db.close();
   }
 });
+
+// Spec 2026-12-26-stats-on-read R1e: the table waits for a migration to be dropped; until then nothing touches its rows.
+test('daily maintenance neither writes nor deletes a metrics_daily_rollup row', async () => {
+  const db = openDb();
+  try {
+    reset(db);
+    db.exec("DELETE FROM metrics_daily_rollup; INSERT INTO metrics_daily_rollup (day_key, llm_calls, written_at) VALUES ('2020-01-01', 7, 1)");
+    await runDailyMaintenance(db, { id: 1, payload: '{}' });
+    assert.deepEqual(db.prepare('SELECT day_key, llm_calls FROM metrics_daily_rollup').all().map((row) => ({ ...row })), [{ day_key: '2020-01-01', llm_calls: 7 }]);
+  } finally {
+    db.close();
+  }
+});

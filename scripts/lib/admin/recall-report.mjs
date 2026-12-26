@@ -1,4 +1,5 @@
 import { loadConfig } from '../config.mjs';
+import { FEEDBACK_COUNTS_SQL } from '../feedback.mjs';
 import { INJECTABLE_WHERE } from '../injectable.mjs';
 
 // #570: "is .ccmem any use?" had no answer -- nothing joined what was injected with what was referenced. This report is
@@ -73,7 +74,6 @@ const UNATTRIBUTED = 'unattributed';
 
 // #570 R1.4: the extraction's judgment rows (injection_source 'summarize_pending') are their own bucket; counting them
 // as feedback rows would lower the unknown share without any reply having been judged.
-const NOT_EXTRACTION = "injection_source <> 'summarize_pending'";
 
 // #570 follow-up: below this much extraction judgment the "never used" headline is noise, and the report says so
 // instead of printing a ratio. 30 memories across 5 sessions: enough that one odd session cannot set the number.
@@ -107,9 +107,7 @@ function byAgent(db, since) {
     row(r.agent).distinct_memories = Number(r.n);
   }
   for (const r of db.prepare(
-    `SELECT agent, count(*) AS rows_n, COALESCE(sum(outcome LIKE 'helpful%'), 0) AS helpful,
-            COALESCE(sum(outcome = 'unknown'), 0) AS unknown
-     FROM memory_feedback WHERE recorded_at >= ? AND ${NOT_EXTRACTION} GROUP BY agent`
+    `SELECT agent, ${FEEDBACK_COUNTS_SQL} GROUP BY agent`
   ).all(since)) {
     Object.assign(row(r.agent), { feedback_rows: Number(r.rows_n), helpful: Number(r.helpful), unknown: Number(r.unknown) });
   }
@@ -153,13 +151,7 @@ export function cmdRecallReport(db, { days, top = 10, byAgent: splitByAgent = fa
 
   const injected = new Set(memories.map((row) => row.id));
   const injectable = db.prepare(`SELECT id FROM memories WHERE 1 = 1 ${INJECTABLE_WHERE}`).all().map((row) => Number(row.id));
-  const feedback = db.prepare(
-    `SELECT count(*) AS rows_n,
-            COALESCE(sum(outcome = 'unknown'), 0) AS unknown,
-            COALESCE(sum(outcome LIKE 'helpful%'), 0) AS helpful,
-            COALESCE(sum(outcome LIKE 'unhelpful%'), 0) AS unhelpful
-     FROM memory_feedback WHERE recorded_at >= ? AND ${NOT_EXTRACTION}`
-  ).get(since);
+  const feedback = db.prepare(`SELECT ${FEEDBACK_COUNTS_SQL}`).get(since);
   const judgedIds = (outcome) => `SELECT count(DISTINCT CAST(j.value AS INTEGER)) AS n
      FROM memory_feedback f, json_each(${json('f.injected_ids')}) j
      WHERE f.recorded_at >= ? AND f.injection_source = 'summarize_pending' AND f.outcome = '${outcome}'`;

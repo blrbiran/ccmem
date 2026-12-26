@@ -51,16 +51,17 @@ Claude Code、Codex、OMP、Pi 共用的**跨会话记忆**：三个钩子（`Se
 
 ## 1. 当前状态
 
-### 1.最新 2026-12-26（Orca 会话 `bb3525a7`）—— 旧表形状自动修好；统计改成读的时候现算
+### 1.最新 2026-12-26（Orca 会话 `1eec4433`）—— 新装时几个会话同时启动不再撞
 
-- **旧库里的旧 CHECK 会自己修好**（#810，也是 #761 的来源；主题行 `fix(schema): every shipped table converges to its definition…` 及其后一笔；spec `docs/superpowers/specs/2026-12-19-daemon-schema-repair-design.md`）：以前修复和诊断手工点名两张表，别的表留着旧 CHECK，写入静默失败。现在以发布的 schema 本身为清单，每张表都向它收敛；先备份，按 rowid 核对，触发器放回去；一张表修不了只挡它自己，并点名被新 CHECK 拒绝的行。**没有新迁移**，schema 仍是 27。
-- **送达不再依赖记账**：会话开始时记录写不进去，规则照样送出；记账最多等 300 ms；`diagnose` 报最近 24 小时的 hook 错误，并写明哪些仍然送到了。
-- **`admin diagnose --metrics` 直接从原始记录算**（#814、#815、#817、#819、#820；spec `docs/superpowers/specs/2026-12-26-stats-on-read-design.md`）：以前夜里汇总一次，日界是 UTC，定时任务是本地时间，会缺天。现在按本地日历日，每部分带自己覆盖的 `days`。「有用」只有一个定义（`FEEDBACK_COUNTS_SQL`）。去掉了从来没有值的会话时长和分母错误的百分比。放弃的：90 天趋势和 JSON 里的 `rows`。
-- **旧日报表 `metrics_daily_rollup` 已没人写也没人读**，留到下一次本来就要做的迁移里删；配置键 `metrics_rollup.*` 已删。
-- 量过（真实库的副本）：`--metrics` 14 天 787 ms（冷，各一次），90 天 96 ms（热）。本机 daemon 已换到新代码，迁移诊断正常。
+- **新库一次出现就是完整的**（主题行 `fix(db): a new store appears whole…`）：以前几个会话同时在空目录上首次启动，会互相踩到建了一半的库（66 个进程只有 24 个正常）。现在 `openDb` 发现没有库，就在旁边的私有草稿 `.global.db.new-<uuid>` 里建完整、切好 WAL，再原子地 link 过去；谁先到用谁的，不加锁。死进程留下的草稿满一分钟后由下一次建库清掉。已有的库走原路，没有迁移。
+- `closed-pipe.test` 自己的连接补了 `busy_timeout`（负载下红过一次 `database is locked`，是测试的问题，不是产品的）。
+- 整套分两半跑，0 红；daemon 在合入那一刻已换代。
 
 ### 1.2 前几轮留下、现在仍成立的（细节在括号里的 R 节）
 
+- **旧库里的旧 CHECK 自己修好**（#810、#761 的来源；spec `docs/superpowers/specs/2026-12-19-daemon-schema-repair-design.md`）：以发布的 schema 为清单，每张表都向它收敛；先备份、按 rowid 核对；一张表修不了只挡它自己。没有新迁移，schema 仍是 27。
+- **送达不依赖记账**：会话开始时记录写不进去，规则照样送出；记账最多等 300 ms；`diagnose` 报最近 24 小时的 hook 错误。
+- **`admin diagnose --metrics` 直接从原始记录算**（spec `docs/superpowers/specs/2026-12-26-stats-on-read-design.md`）：按本地日历日，每部分带自己覆盖的 `days`；「有用」只有一个定义（`FEEDBACK_COUNTS_SQL`）。**旧日报表 `metrics_daily_rollup` 没人写也没人读**，留到下一次本来就要做的迁移里删。
 - **run 的记忆用提示词那一套排序**（spec `2026-12-25-run-memory-one-ranking-design.md`，含 Correction 1）：`export --json --current-for-run --query-stdin` 按目标挑，后面接本项目常驻规则，去重，协议 v2。新目标中位 283 ms，见过的 151 ms。`inject.max_per_prompt: 0` 只停目标匹配。它没过事先写好的盲评线，是人看过数据后定的。
 - **排序的 embedding 签名在加载之后再读一次**；加载失败计入熔断，「没配凭据、没装包」不算故障。新的 Orca 纠正马上排队算向量。
 - **删了** `ccmem eval build|judge|report`（旧臂最后存在于 `eae0971`）；`history-eval` 照旧可用。
@@ -121,7 +122,7 @@ Claude Code、Codex、OMP、Pi 共用的**跨会话记忆**：三个钩子（`Se
 - `task_runs` 只由有租约的任务写；手工触发后台任务走 `ccmem admin cron run`，别自己写 SQL 入队。
 - mode 为 `off` 时 daemon 不排任何 cron；空闲睡 300 s／活跃 30 s。
 - v1 `orca-correction upsert` 的迟到旧输入可覆盖新值，未修（stdin 无权威源序）。
-- 多进程同时冷启动**全新空库**会撞并发 migration（`duplicate column name`），未修、未立项（2026-12-25 读码仍在：空库走不加锁的旧迁移路径）。
+- 多进程同时冷启动全新空库已修（2026-12-26，见 §1）。库文件**已存在但是空的或很旧**时仍走原来的迁移路径。
 - Qoder 的 `post-commit`／`post-checkout` git 钩子已停用（人授权；主仓里两个都改名为 `*.qoder-backup.*`，改回原名即可恢复）。Qoder 再启动可能重写，首次提交前看一眼 `.git/hooks`。
 - `~/.ccmem-inspect-reminder.log`（「通知有没有送达」的唯一证据）与改名为 `.disabled-20260826` 的巡检提醒 plist 是刻意保留的，别当垃圾删。
 
@@ -193,7 +194,7 @@ Claude Code、Codex、OMP、Pi 共用的**跨会话记忆**：三个钩子（`Se
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-26，Orca 会话 `bb3525a7`：Orca 与本仓之间的接口没变。run 的记忆是「Orca 给目标，本仓挑」，协议 `orca-run-memory-v2`；Orca 严格校验，加字段要两边一起改，任一边旧，run 就不带记忆并记下原因，升级先本仓后 Orca。`list --json` 的 `score` 是 `fused/semantic/lexical`，Orca 只读 `fused`。`work/2026-12-24-batch-extraction` 不合入，和 #698 一起等 12-31 后的数据。其余看 Orca handoff §三。
+- 2026-12-26，Orca 会话 `1eec4433`：Orca 与本仓之间的接口没变。run 的记忆是「Orca 给目标，本仓挑」，协议 `orca-run-memory-v2`；Orca 严格校验，加字段要两边一起改，任一边旧，run 就不带记忆并记下原因，升级先本仓后 Orca。`list --json` 的 `score` 是 `fused/semantic/lexical`，Orca 只读 `fused`。`work/2026-12-24-batch-extraction` 不合入，和 #698 一起等 12-31 后的数据。其余看 Orca handoff §三。
 
 ---
 

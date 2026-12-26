@@ -1779,12 +1779,13 @@ export function describeExtractionHealth(db, now = Date.now(), scanRows = EXTRAC
      WHERE id > ? AND type = 'summarize_pending' AND finished_at >= ?`
   ).get(floor, since) : null;
   const count = (name) => (known ? Number(counts[name]) : null);
-  const newestError = (where, ...params) => {
+  // The same day the counts cover: an older error beside `failed_24h: 0` read as a failure still going on.
+  const newestError = (where) => {
     const row = known ? db.prepare(
       `SELECT error_excerpt FROM tasks
-       WHERE id > ? AND type = 'summarize_pending' AND ${where}
+       WHERE id > ? AND type = 'summarize_pending' AND ${where} AND finished_at >= ?
        ORDER BY id DESC LIMIT 1`
-    ).get(floor, ...params) : null;
+    ).get(floor, since) : null;
     return row ? String(row.error_excerpt ?? '').replace(/\s+/g, ' ').trim().slice(0, 120) : null;
   };
   // The audit also covers bad payloads that older builds recorded as successes.
@@ -1813,7 +1814,7 @@ export function describeExtractionHealth(db, now = Date.now(), scanRows = EXTRAC
     bad_payload_24h: Number(badPayload24h?.n ?? 0),
     stop_swept_24h: Number(stopSwept24h?.n ?? 0),
     last_error: newestError(TASK_FAILURE_SQL),
-    last_backend_error: newestError(`outcome = '${TASK_OUTCOME.BACKEND_RETRY}' AND finished_at >= ?`, since),
+    last_backend_error: newestError(`outcome = '${TASK_OUTCOME.BACKEND_RETRY}'`),
     scanned_rows: floor > 0 ? scanRows : null
   };
 }

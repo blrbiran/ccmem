@@ -68,6 +68,10 @@ test('extraction health respects task type, scan and time bounds (#661)', (t) =>
   assert.equal(health.scanned_rows, 5);
   assert.equal(health.backend_retry_24h, 0);
   assert.equal(health.last_backend_error, null, 'the backend error explains the 24 h count beside it');
+  // The same holds for the failure: 'outside 24 h' must not read as a failure still going on beside failed_24h=0.
+  db.prepare("DELETE FROM tasks WHERE error_excerpt = 'counted'").run();
+  const later = describeExtractionHealth(db, now, 5);
+  assert.deepEqual([later.failed_24h, later.last_error], [0, null]);
 });
 
 test('the bad-payload and skipped counts are 24h windows, not totals (#496)', () => {

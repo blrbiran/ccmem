@@ -29,3 +29,12 @@ export function injectableWhere(alias = '') {
 
 /** The same predicate for a bare `id IN (…)` reader, whose columns need no alias. */
 export const INJECTABLE_WHERE = injectableWhere();
+
+/**
+ * What a window is given at its start, before anything is asked: this project's rules, and the global rows a person pinned
+ * or saved. A global row a model inferred waits for a prompt that matches it (session-scoped recall spec, Correction
+ * 2026-12-26: at the start 9 of 1,129 judged deliveries were used, on a match 585 of 4,670).
+ * The cache writers and the reader both apply it, so a row that loses its pin leaves at once.
+ */
+export const STANDING_WHERE = `${INJECTABLE_WHERE}
+       AND (scope = 'project' OR pinned = 1 OR source = 'user_explicit')`;

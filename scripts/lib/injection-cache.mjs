@@ -1,5 +1,5 @@
 import { computePriority } from './priority.mjs';
-import { injectableWhere } from './injectable.mjs';
+import { STANDING_WHERE } from './injectable.mjs';
 
 function rankRows(rows) {
   return [...rows].sort((a, b) =>
@@ -15,7 +15,7 @@ export function rebuildInjectionScope(db, projectKey) {
             last_touched_at, consolidation_depth, temporal_type
      FROM memories
      WHERE ${projectKey === null ? "scope = 'global'" : "scope = 'project' AND project_key = ?"}
-       ${injectableWhere()}`
+       ${STANDING_WHERE}`
   ).all(...(projectKey === null ? [] : [projectKey]));
   const ranked = rankRows(rows);
   db.prepare(

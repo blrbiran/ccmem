@@ -64,7 +64,7 @@ function seed() {
   const insert = db.prepare(
     `INSERT INTO memories (scope, project_key, type, content, source, trust_score,
                            status, decay_status, created_at, updated_at, last_touched_at)
-     VALUES (?, ?, 'rule', ?, 'auto_inferred', 0.5, 'active', 'active', ?, ?, ?)`
+     VALUES (?, ?, 'rule', ?, 'user_explicit', 0.5, 'active', 'active', ?, ?, ?)`
   );
   insert.run('global', null, 'GLOBAL-MARK', now, now, now);
   insert.run('project', KEY_A, 'PROJ-A-MARK', now, now, now);
@@ -100,6 +100,23 @@ function captureStderr() {
 test('session_start reads only own project + global when the switch is off', async () => {
   seed();
   assert.deepEqual(marks(await runSessionStart(false)), ['GLOBAL-MARK', 'PROJ-A-MARK']);
+});
+
+// WHY (session-scoped recall spec, Correction 2026-12-26): a global row a model inferred fits some project, rarely this
+// one; it waits for a prompt that matches it. A person's own global rule, pinned or saved, is standing everywhere.
+test('session_start sends a global row only when a person pinned or saved it', async () => {
+  const db = seed();
+  db.exec("UPDATE memories SET source = 'auto_inferred'");
+  // The caches still name the row: the reader applies the rule too. Mutation: only the cache writer does -> red.
+  assert.deepEqual(marks(await runSessionStart(false, 's-stale-cache')), ['PROJ-A-MARK']);
+  rebuildInjectionCache(db, KEY_A);
+  const members = db.prepare("SELECT member_ids FROM injection_cache WHERE scope = 'global'").get().member_ids;
+  assert.equal(members, '[]', 'the global cache names standing rows only');
+  db.exec("UPDATE memories SET pinned = 1 WHERE scope = 'global'");
+  rebuildInjectionCache(db, KEY_A);
+  // mutation: drop the pinned clause -> red
+  assert.deepEqual(marks(await runSessionStart(false, 's-pinned')), ['GLOBAL-MARK', 'PROJ-A-MARK']);
+  // mutation: drop the source clause -> 'session_start reads only own project + global' above goes red
 });
 
 test('session_start reads every row, global first, when the switch is on', async () => {

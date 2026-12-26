@@ -269,3 +269,30 @@ is accepted (kept-tail rows may repeat); 20 by moving the notice to session star
 with separate evidence, merged together, because the file path is what makes both halves complicated.
 
 The paper (`ccmem_paper`) reproduces from ccmem `0bbb546`, the last commit with the arms `no-trust` and `touched`.
+
+## Correction, 2026-12-26: a global row a model inferred is not standing
+
+Replaces "unchanged selection" in the SessionStart row of §3.1. The person approved it on 2026-12-26 (「都按你的建议走」).
+
+A window starts with this project's rows, and with the global rows a person pinned or saved (`source = 'user_explicit'`).
+Every other global row reaches a window only through a prompt that matches it. One predicate, `STANDING_WHERE`
+(`scripts/lib/injectable.mjs`), used by the cache writers and the reader.
+
+Why, on this machine's store (read-only, 2026-12-26; extraction's own judgement of which delivered rows were used):
+
+| delivered by | judged | used | |
+|---|---|---|---|
+| session start, global | 1,129 | 9 | 0.8% |
+| session start, project | 1,011 | 125 | 12.4% |
+| a matching prompt, global | 4,670 | 585 | 12.5% |
+
+The same rows are useful when something asks for them. There were no pinned and no saved rows, so the global half of the
+section was entirely rows nobody chose, ranked by a constant trust score.
+
+Costs: a general rule is unseen until a prompt matches it. "Used" is a model's judgement on the first 200 characters of a
+row and may miss a rule that is followed silently. The byte cap, the 2 KiB project share and their order stay: they still
+arbitrate between a person's global rules and the project's. The last fill step (project rows beyond their share, in the room
+the globals left) goes: it would have put 2 KiB of lower-ranked project rows where the global ones were. So the project half
+is what it was, and the section of a project with no global rule of a person's is about half as long.
+On a copy of the store: Orca 4,093 to 2,106 bytes and 12,598 to 7,169 rows read; ccloop 4,082 to 2,110 bytes, 6,560 to 1,131 rows. Caches written before this name more rows until their next
+rebuild; the reader drops them. Rollback is a revert: no migration, and the next rebuild fills the caches again.

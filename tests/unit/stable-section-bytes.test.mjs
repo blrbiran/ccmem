@@ -22,8 +22,7 @@ function oldBuildStableSection(projectKey, stableRows, { quiet = false } = {}) {
   const phases = [
     { rows: [...pinned.filter(isProject), ...pinned.filter((row) => !isProject(row))] },
     { rows: unpinnedProject, projectShare: true },
-    { rows: rows.filter((row) => !row.pinned && !isProject(row)) },
-    { rows: unpinnedProject }
+    { rows: rows.filter((row) => !row.pinned && !isProject(row)) }
   ];
 
   const kept = [];

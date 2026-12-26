@@ -1,9 +1,9 @@
-import { INJECTABLE_WHERE } from './injectable.mjs';
+import { STANDING_WHERE } from './injectable.mjs';
 import { parseIdList } from './recent-injections.mjs';
 import { renderStableContext } from './render.mjs';
 
 export const STABLE_SECTION_MAX_BYTES = 4096;
-// Project lines reserved inside the stable section before globals fill it.
+// The most unpinned project lines take of the stable section; filled before the globals.
 export const PROJECT_STABLE_SHARE_BYTES = 2048;
 
 // Stable rows in the injection cache's ranked order (rankRows: pinned,
@@ -24,12 +24,12 @@ export function selectStableRows(db, projectKey, { disableScopeIsolation = false
     return [];
   }
 
-  // #585: the same predicate the cache writers fill member_ids with (`injectableWhere`). Without it a cache that still
+  // #585: the same predicate the cache writers fill member_ids with (`STANDING_WHERE`). Without it a cache that still
   // names a row archived or expired after the last rebuild injected content the person had already forgotten, and the
   // 4 KiB stable section is full on real data, so each stale row also crowded out a live rule. The reader's earlier
   // hand-copy had dropped the retrieval-only term, so an Orca correction could still be injected here.
   const byId = new Map(db.prepare(
-    `SELECT id, scope, content, pinned FROM memories WHERE id IN (SELECT value FROM json_each(?)) ${INJECTABLE_WHERE}`
+    `SELECT id, scope, content, pinned FROM memories WHERE id IN (SELECT value FROM json_each(?)) ${STANDING_WHERE}`
   ).all(JSON.stringify(ids)).map((row) => [row.id, row]));
   return ids.map((id) => byId.get(id)).filter(Boolean);
 }
@@ -63,10 +63,9 @@ function stableLineMeasure() {
 // (each group keeps the cache's rank order):
 //   (a) pinned rows, project before global;
 //   (b) project rows while project lines stay within PROJECT_STABLE_SHARE_BYTES;
-//   (c) global rows;
-//   (d) project rows left over from (b).
-// Without (b) a few KB of globals starve every project rule (the global cache
-// alone is MBs on real data). A row that does not fit is skipped and the fill
+//   (c) the global rows a person saved.
+// (b) comes first so that those cannot starve every project rule, and is a limit, not a floor: what (c) leaves free stays
+// free, since a project row beyond it is one prompt match away. A row that does not fit is skipped and the fill
 // goes on; a row too big for the section on its own is named on stderr, and
 // any cut is reported (spec A4).
 export function buildStableSection(projectKey, stableRows, { quiet = false } = {}) {
@@ -77,8 +76,7 @@ export function buildStableSection(projectKey, stableRows, { quiet = false } = {
   const phases = [
     { rows: [...pinned.filter(isProject), ...pinned.filter((row) => !isProject(row))] },
     { rows: unpinnedProject, projectShare: true },
-    { rows: rows.filter((row) => !row.pinned && !isProject(row)) },
-    { rows: unpinnedProject }
+    { rows: rows.filter((row) => !row.pinned && !isProject(row)) }
   ];
 
   // The size renderStableContext(projectKey, kept + row) would have, kept as running sums instead of re-rendering the
@@ -87,13 +85,9 @@ export function buildStableSection(projectKey, stableRows, { quiet = false } = {
   const measure = stableLineMeasure();
   const size = stableSectionSizer(projectKey, measure);
   const kept = [];
-  const keptIds = new Set();
   let projectBytes = 0;
   for (const phase of phases) {
     for (const row of phase.rows) {
-      if (keptIds.has(row.id)) {
-        continue;
-      }
       const lineBytes = measure(row).bytes + 1;
       if (phase.projectShare && projectBytes + lineBytes > PROJECT_STABLE_SHARE_BYTES) {
         continue;
@@ -103,7 +97,6 @@ export function buildStableSection(projectKey, stableRows, { quiet = false } = {
       }
       size.add(row);
       kept.push(row);
-      keptIds.add(row.id);
       if (isProject(row)) {
         projectBytes += lineBytes;
       }

@@ -1,13 +1,12 @@
 import { attributionOf, storableAgent } from '../lib/agents.mjs';
 import { loadConfig } from '../lib/config.mjs';
-import { openDb } from '../lib/db.mjs';
-import { deliverToPrompt } from '../lib/delivery.mjs';
+import { deliverToPrompt, openForDelivery, recordSession } from '../lib/delivery.mjs';
 import { frozenError, frozenMetricFields } from '../lib/hook-safety.mjs';
 import { getMode } from '../lib/mode.mjs';
 import { removeSessionContextFile } from '../lib/old-context-files.mjs';
 import { resolveProjectKey } from '../lib/project-key.mjs';
 import { QUERY_TEXT_MAX_CHARS, rankMemories } from '../lib/retrieval.mjs';
-import { registerSession, sessionOf } from '../lib/session-context.mjs';
+import { sessionOf } from '../lib/session-context.mjs';
 import { personWords } from '../lib/transcripts/conversation.mjs';
 
 const SHADOW_NOTICE = 'ccmem: mode=shadow (read-only diagnostic — no writes, no inject)\n';
@@ -16,7 +15,7 @@ const SHADOW_NOTICE = 'ccmem: mode=shadow (read-only diagnostic — no writes, n
 export async function handlePromptSubmit(hookData, { vectorIndex, live = () => true } = {}) {
   // Frozen = an additive migration is pending and this is a read-only connection: retrieval runs, every write is skipped
   // (spec 2026-12-03-read-on-pending-migration-design.md §3.2).
-  const db = openDb({ readStale: true });
+  const db = openForDelivery();
   const frozen = db.pendingMigration !== undefined;
 
   try {
@@ -27,7 +26,7 @@ export async function handlePromptSubmit(hookData, { vectorIndex, live = () => t
     const projectKey = resolveProjectKey(hookData.cwd);
     const sessionId = hookData.session_id;
     const attribution = attributionOf(hookData);
-    if (!frozen) registerSession(db, sessionOf(hookData, projectKey, attribution));
+    const sessionError = frozen ? null : recordSession(db, sessionOf(hookData, projectKey, attribution));
     removeSessionContextFile(hookData.cwd, sessionId);
 
     // A background task's notice or another agent's message starts a turn too. Nobody asked anything, so nothing is
@@ -43,6 +42,7 @@ export async function handlePromptSubmit(hookData, { vectorIndex, live = () => t
       record: Boolean(sessionId) && !frozen && config?.eval?.disable_scope_isolation !== true,
       live
     });
+    const deliveryError = sessionError ?? delivery.error;
     const { timing } = ranking;
     const path = ranking.retrievalPath ?? 'none';
 
@@ -51,7 +51,7 @@ export async function handlePromptSubmit(hookData, { vectorIndex, live = () => t
       _metricFields: {
         matched: delivery.rows.length,
         delivered_bytes: Buffer.byteLength(delivery.text),
-        ...(delivery.error === undefined ? {} : { delivery_error: delivery.error }),
+        ...(deliveryError === undefined ? {} : { delivery_error: deliveryError }),
         // Rows above the minimum that this conversation already holds.
         retrieval_repeated: delivery.repeated,
         retrieval_gated: ranking.rows.length - delivery.relevant,

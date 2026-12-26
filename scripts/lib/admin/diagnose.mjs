@@ -1211,10 +1211,10 @@ function hookErrors24h() {
   for (const { hook, error, delivery_error: unrecorded } of readMetricsLines(1)) {
     const message = error ?? unrecorded;
     if (typeof hook !== 'string' || typeof message !== 'string') continue;
-    const key = JSON.stringify([hook, message]);
+    const key = JSON.stringify([hook, message, typeof error !== 'string']);
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
-  return [...counts].map(([key, count]) => { const [hook, error] = JSON.parse(key); return { hook, error, count }; })
+  return [...counts].map(([key, count]) => { const [hook, error, delivered] = JSON.parse(key); return { hook, error, delivered, count }; })
     .sort((a, b) => b.count - a.count);
 }
 
@@ -1360,7 +1360,6 @@ export async function cmdAdminDiagnose(
     synthesis: synthesisDiagnostics,
     injections: injectionDiagnostics,
     restart_history: restartHistory ? loadRestartHistory(db) : null,
-    memory_feedback_schema: null,
     ...schemaDiagnostics,
     migrations: migrations
       ? migrationRows.map((row) => ({

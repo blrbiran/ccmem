@@ -22,8 +22,8 @@ export function normalizeSchemaSql(sql) {
 function checkClauses(sql) {
   // Unlike exact repair's historical normalization, this scanner keeps '$' and non-ASCII identifier bytes
   // together, and folds only ASCII in unquoted tokens (SQLite's identifier case behavior).
-  const tokens = schemaTokens(sql, CHECK_TOKENS).filter(token => token !== '﻿')
-    .map(token => /^[\w$\u0080-￿]/.test(token) ? token.replace(/[A-Z]/g, ch => ch.toLowerCase()) : token);
+  const found = [...sql.matchAll(CHECK_TOKENS)].filter(([token]) => token !== '﻿' && !token.startsWith('--') && !token.startsWith('/*'));
+  const tokens = found.map(([token]) => /^[\w$\u0080-￿]/.test(token) ? token.replace(/[A-Z]/g, ch => ch.toLowerCase()) : token);
   if (tokens[0] !== 'create' || tokens[1] !== 'table' || tokens[3] !== '(') return null;
 
   const clauses = [];
@@ -38,7 +38,8 @@ function checkClauses(sql) {
     if (token === ')') {
       if (--depth === 0) return clauses;
       if (depth === 1 && start !== -1) {
-        clauses.push(tokens.slice(start, i + 1));
+        // `condition`: the parenthesized expression as written, which SQLite can evaluate; the tokens only compare.
+        clauses.push({ tokens: tokens.slice(start, i + 1), condition: sql.slice(found[start + 1].index, found[i].index + 1) });
         start = -1;
       }
     }
@@ -158,10 +159,9 @@ export const indexDifferenceIsEmpty = ({ missing, extra, changed }) => missing.l
 /**
  * Spec rev4 R4.1/R4.8/R4.9: a rebuild converges the table's indexes to the shipped ones and is refused only when a shipped
  * unique index is missing or changed (a damaged store; its rows may not satisfy it) or a shipped index name is held by
- * another table's object (CREATE INDEX would fail after the backup). Returns null or `{ reason, message }`. The repair's
- * gate and the diagnosis both ask this.
+ * another table's object (CREATE INDEX would fail after the backup). Returns null or `{ reason, message }`.
  */
-export function indexBlocker(db, reference, table) {
+function indexBlocker(db, reference, table) {
   const live = tableIndexes(db, table);
   const byName = new Map(live.map((index) => [index.name, index]));
   for (const index of tableIndexes(reference, table)) {
@@ -181,6 +181,43 @@ export function indexBlocker(db, reference, table) {
   return null;
 }
 
+/** The shipped CHECK a stored row does not satisfy, as SQL, or null. The rebuild's copy would stop on that row. */
+function violatedCheck(db, reference, table) {
+  // A CHECK holds unless it is false, so a NULL result passes; NOT(NULL) is not true either.
+  return (checkClauses(tableDefinition(reference, table)) ?? []).map(({ condition }) => condition)
+    .find((check) => db.prepare(`SELECT 1 FROM main.${table} WHERE NOT ${check} LIMIT 1`).get() !== undefined) ?? null;
+}
+
+const isAutoincrement = (sql) => /\bautoincrement\b/.test(normalizeSchemaSql(sql));
+
+/** Only an AUTOINCREMENT table has a sequence, at or past its highest rowid; anything else is state to look at (rev5 R5.2). */
+export function sequenceState(db, reference, table) {
+  const count = db.prepare(`SELECT count(*) AS rows, max(rowid) AS maxId FROM main.${table}`);
+  count.setReadBigInts(true);
+  const { rows, maxId } = count.get();
+  const sequence = db.prepare('SELECT name, seq FROM main.sqlite_sequence WHERE name = ? COLLATE NOCASE LIMIT 2');
+  sequence.setReadBigInts(true);
+  const entries = sequence.all(table);
+  const entry = entries[0];
+  const valid = entries.length <= 1 && (isAutoincrement(tableDefinition(reference, table)) ? Boolean(entry) || rows === 0n : entry === undefined)
+    && (!entry || (entry.name === table && typeof entry.seq === 'bigint' && entry.seq >= 0n && (maxId === null || entry.seq >= maxId)));
+  return { valid, rows: rows.toString(), sequence: entry?.seq.toString() ?? null };
+}
+
+/**
+ * Why a table with the shipped columns still cannot be rebuilt, as `{ reason, message }`, or null. Asked before the backup;
+ * the repair's gate and the diagnosis both ask it, so the diagnosis promises a rebuild only when one will happen.
+ */
+export function rebuildBlocker(db, reference, table) {
+  const index = indexBlocker(db, reference, table);
+  if (index) return index;
+  if (!sequenceState(db, reference, table).valid) {
+    return { reason: `sequence_${table}`, message: `${table} has missing, invalid or ambiguous sqlite_sequence state.` };
+  }
+  const check = violatedCheck(db, reference, table);
+  return check && { reason: `rows_${table}`, message: `${table} has rows the shipped CHECK ${check} does not admit.` };
+}
+
 function tableDefinition(db, table) {
   return db.prepare("SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = ?").get(table)?.sql || null;
 }
@@ -190,7 +227,7 @@ export const METADATA_TABLES = ['schema_meta', 'daemon_lock', 'config_kv', 'sche
 
 /**
  * Rev5 R5.1: the tables a rebuild can converge, read from the shipped schema itself: every ordinary table with rowids that
- * is not metadata. FTS5's virtual and shadow tables are not `table` rows, and SQLite's own tables are named apart.
+ * is not metadata. `PRAGMA table_list` types FTS5's tables `virtual` and `shadow`, and SQLite's own tables are named apart.
  */
 export function repairableTables(reference) {
   return reference.prepare('PRAGMA main.table_list').all()
@@ -232,9 +269,9 @@ function schemaDifference(db, reference, table, tableMissing) {
     extraColumnCount: live.size - shipped.length + missingColumns.length, changedColumns };
 }
 
-// Spec rev4 R4.3/I9: the "daemon can rebuild" wording appears exactly when the repair's two table gates admit the table.
+// Spec rev4 R4.3/I9: the "daemon can rebuild" wording appears exactly when the repair's gates admit the table.
 function rebuildWording(db, reference, table) {
-  const blocker = indexBlocker(db, reference, table);
+  const blocker = rebuildBlocker(db, reference, table);
   return blocker ? `${blocker.message} Back up the database and ask a ccmem maintainer to help repair it.` : DAEMON_REBUILDS(table);
 }
 
@@ -265,8 +302,9 @@ function describeShape(db, table, reference, differences) {
   };
   if (differences) {
     verdict.difference = difference;
-    const liveChecks = actualSql == null ? null : checkClauses(actualSql);
-    const shippedChecks = checkClauses(expectedSql);
+    const checks = (sql) => checkClauses(sql)?.map(({ tokens }) => tokens) ?? null;
+    const liveChecks = actualSql == null ? null : checks(actualSql);
+    const shippedChecks = checks(expectedSql);
     if (liveChecks !== null && shippedChecks !== null && !isDeepStrictEqual(liveChecks, shippedChecks)) {
       verdict.difference.checkConstraintsDiffer = true;
     }

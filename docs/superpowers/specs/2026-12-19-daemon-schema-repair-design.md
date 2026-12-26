@@ -406,12 +406,20 @@ undiagnosed. The shipped migrations never had either CHECK.
 - R5.4 Plan revision `v3`. `diagnose --migrations` prints one line, not one per table, when a migration is pending.
 - R5.5 **Delivery does not depend on its record.** A refused `window_start` row used to throw away the stable rules. Both
   hooks now send and put `delivery_error` in their metrics line; `admin diagnose` counts `error` and `delivery_error` of
-  the last 24 h per hook and message (`hook_errors_24h`).
+  the last 24 h per hook and message (`hook_errors_24h`). Registering the session is such a record too. A delivering
+  hook waits at most 300 ms for another writer: the host drops a session start after 2 s, and its memories with it.
+- R5.6 (independent review, same day) **More tables, so more ways for one to hold up the rest.** (a) A row the shipped CHECK
+  does not admit refuses its own table as `rows_<table>` before the backup, by evaluating the CHECK on the rows. (b) A missing
+  table no longer refuses the others; R4.4 kept that for two core tables. (c) The attempt marker is keyed by the plan
+  revision and the definitions (`attempt` in the preview report), not by the plan ID: with tables that hooks write, a failed
+  repair got a new plan ID at each start, and so a new backup that pushed an older one out. (d) `stale_plan`, a hook's row
+  between preview and apply, is previewed again once; it does not count as an attempt. (e) The diagnosis asks the same
+  `rebuildBlocker` as the repair, `sqlite_sequence` included, so it promises only a rebuild that will happen.
 
 Rollback: the repair writes `global.db.bak.<epoch>` first; with every ccmem process stopped, the report's `recovery` steps
 restore it.
 
 Measured (2026-12-26, a fresh backup copy of the development store, 374 MB, 27,148 memories, one run each): the start-time
 check of a matching store 20 ms; `recent_injections` alone 2.9 s under the write lock; with `memories` 4.6 s. The backup and
-two integrity checks take most of it. It happens once per store; hooks meanwhile read, and a delivery they cannot record is
-sent anyway (R5.5).
+two integrity checks take most of it. It happens once per store; hooks meanwhile read, and send what they cannot record
+(R5.5).

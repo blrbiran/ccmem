@@ -138,10 +138,37 @@ test('a start whose record is refused still sends the rules, and diagnose counts
     recordMetric({ hook: 'session_start', error: null });
     const { hook_errors_24h: errors } = await withDb((db) => cmdAdminDiagnose(db, { cwd }));
     assert.deepEqual(errors.sort((a, b) => `${a.hook}${a.error}`.localeCompare(`${b.hook}${b.error}`)), [
-      { hook: 'prompt_submit', error: 'no record', count: 1 }, { hook: 'session_start', error: 'no record', count: 1 },
-      { hook: 'session_start', error: 'timeout', count: 1 }]);
+      { hook: 'prompt_submit', error: 'no record', delivered: true, count: 1 }, { hook: 'session_start', error: 'no record', delivered: true, count: 1 },
+      { hook: 'session_start', error: 'timeout', delivered: false, count: 1 }]);
   } finally {
     await withDb((db) => db.exec('DROP TRIGGER refuse'));
+  }
+});
+
+test('neither a session the store refuses to register nor a busy store costs a hook its memories', async () => {
+  const both = async (s) => [await handleSessionStart({ session_id: s, cwd, source: 'startup' }), await handlePromptSubmit({ session_id: s, cwd, prompt: 'walrus port' })];
+  const sent = ([started, asked], error) => {
+    assert.match(started.additionalContext, /Stable rule: run the linter first/);
+    assert.match(asked.additionalContext, /7311/);
+    for (const { _metricFields } of [started, asked]) assert.match(_metricFields.delivery_error, error);
+  };
+  await withDb((db) => db.exec("CREATE TRIGGER refuse BEFORE INSERT ON session_context WHEN new.session_id = 'unregistered' BEGIN SELECT RAISE(ABORT, 'no session'); END"));
+  try {
+    // mutation: register the session outside the record -> the handler throws, red
+    sent(await both('unregistered'), /no session/);
+  } finally {
+    await withDb((db) => db.exec('DROP TRIGGER refuse'));
+  }
+  const writer = openDb();
+  try {
+    writer.exec('BEGIN IMMEDIATE');
+    const began = Date.now();
+    sent(await both('busy'), /locked/);
+    // The host gives a session start 2 s. mutation: keep the store's own 5 s patience -> over 10 s, red
+    assert.ok(Date.now() - began < 3000, `${Date.now() - began} ms`);
+  } finally {
+    writer.exec('ROLLBACK');
+    writer.close();
   }
 });
 

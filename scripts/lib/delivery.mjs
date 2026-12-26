@@ -1,7 +1,8 @@
-import { runInTransaction } from './db.mjs';
+import { openDb, runInTransaction } from './db.mjs';
 import { RETRIEVABLE_WHERE } from './injectable.mjs';
 import { parseIdList, writeRecentInjection } from './recent-injections.mjs';
 import { promptLimit, scoreOf, selectRanked } from './retrieval.mjs';
+import { registerSession } from './session-context.mjs';
 
 /*
  * What a session has been given, and what it is given next (spec 2026-12-24-session-scoped-recall-design.md §3).
@@ -33,6 +34,17 @@ export function renderDelivery(rows, maxBytes = DELIVERY_MAX_BYTES) {
     kept.push(row);
   }
   return { text: kept.length ? lines.join('\n') : '', rows: kept };
+}
+
+/**
+ * The store as a delivering hook uses it: read whatever its schema's age, and written with little patience. Another writer
+ * can hold the store for seconds (a schema repair), and the host drops a hook that waits that long, with its memories.
+ */
+const RECORD_WAIT_MS = 300;
+export function openForDelivery() {
+  const db = openDb({ readStale: true });
+  if (db.pendingMigration === undefined) db.exec(`PRAGMA busy_timeout = ${RECORD_WAIT_MS}`);
+  return db;
 }
 
 const windowRow = (db, sessionId) => db.prepare(
@@ -81,6 +93,9 @@ function recording(write) {
     return { error: error.message };
   }
 }
+
+/** Registers the session a hook speaks for; answers like `recordStart`. */
+export const recordSession = (db, session) => recording(() => registerSession(db, session)).error ?? null;
 
 /** Records the text a session start sends; answers the error of a record that could not be written, else null. */
 export const recordStart = (db, sessionId, ids, agent) =>

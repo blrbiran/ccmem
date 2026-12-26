@@ -390,8 +390,8 @@ function printOverview(result) {
     const total = rows.reduce((sum, row) => sum + row.count, 0);
     process.stdout.write(`ccmem: ${total} ${label} in the last 24 h (${rows.map((row) => `${row.error_class} ${row.count}`).join(', ')}); audit_log has the details\n`);
   }
-  for (const { hook, error, count } of result.hook_errors_24h) {
-    process.stdout.write(`ccmem: ${count} ${hook} hook errors in the last 24 h: ${error}\n`);
+  for (const { hook, error, delivered, count } of result.hook_errors_24h) {
+    process.stdout.write(`ccmem: ${hook} hook, last 24 h: ${count} ${delivered ? 'sent but not recorded' : 'failed'}: ${error}\n`);
   }
 
   // A launchd job that execs a path that no longer exists is a KeepAlive

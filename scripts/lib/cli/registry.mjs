@@ -298,7 +298,7 @@ export const COMMANDS = [
   },
   {
     path: ['admin', 'repair-legacy-schema'],
-    summary: 'preview (the default) or apply the repair of a known legacy CHECK; stop the daemon, disable automatic restarts and drain database clients before --apply',
+    summary: 'preview (the default) or apply the rebuild of a table whose constraints differ from the shipped ones; stop the daemon, disable automatic restarts and drain database clients before --apply',
     options: {
       table: { type: 'string', multiple: true, required: true, value: '<table>', help: 'a shipped table that `admin diagnose --migrations` names; repeat it for more' },
       'dry-run': { type: 'boolean', help: 'preview only (the default)' },

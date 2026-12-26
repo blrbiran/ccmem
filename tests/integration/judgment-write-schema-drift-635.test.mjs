@@ -327,12 +327,12 @@ test('#635/#661 a pending migration keeps even catalogue-exact tables not_checke
   }
 });
 
-test('#635 the ordinary JSON diagnosis gains no tasks_schema key', () => {
+// Rewritten 2026-12-26 (rev5, approved that day): it kept a null memory_feedback_schema, the one table the check then had.
+test('#635 the ordinary JSON diagnosis has no table verdicts', () => {
   setSchema();
   const result = spawnSync(process.execPath, [CLI, 'admin', 'diagnose', '--json'],
     { cwd: dataRoot, env: process.env, encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   const report = JSON.parse(result.stdout);
-  assert.equal(report.memory_feedback_schema, null);
-  assert.equal('tasks_schema' in report, false, 'tasks_schema is additive only on --migrations');
+  assert.deepEqual(Object.keys(report).filter((key) => key.endsWith('_schema')), [], 'verdicts come with --migrations');
 });

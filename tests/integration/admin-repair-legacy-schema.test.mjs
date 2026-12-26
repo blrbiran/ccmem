@@ -306,7 +306,8 @@ test('refuses ambiguous metadata, unreviewed DDL and unsafe dependencies', async
     ['future ledger destination', 'invalid_migration_ledger', `INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) VALUES (${V}, ${V + 1}, 'future', 0, 'manual')`, legacy],
     ['future ledger source with historical destination', 'invalid_migration_ledger', `INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) VALUES (${V + 1}, ${V - 1}, 'future source', 0, 'manual')`, legacy],
     ['noninteger ledger source with historical destination', 'invalid_migration_ledger', `INSERT INTO schema_migrations (from_version, to_version, description, applied_at, applied_by) VALUES (${V - 1.5}, ${V - 1}, 'invalid source', 0, 'manual')`, legacy],
-    ['missing unselected feedback', 'shape_memory_feedback', 'DROP TABLE memory_feedback', { ...legacy, feedback: 'mismatch' }],
+    // Rev5 R5.6: missing, a table refuses its own repair and no other's (auto-schema-repair.test.mjs).
+    ['missing feedback', 'shape_memory_feedback', 'DROP TABLE memory_feedback', { ...legacy, feedback: 'mismatch', tables: ['memory_feedback'] }],
     ['missing tasks', 'shape_tasks', 'DROP TABLE tasks', { ...legacy, tasks: 'mismatch' }],
     // Rev4 R4.4/R4.10: an unselected target's shape no longer refuses another table's repair; selected, it does.
     ['no-agent feedback', 'shape_memory_feedback', `DROP TABLE memory_feedback; ${LEGACY_FEEDBACK.replace(/  agent .+\n/, '')}`, { ...legacy, feedback: 'mismatch', tables: ['memory_feedback'] }],

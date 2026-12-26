@@ -14,17 +14,17 @@ export const REPAIR_MARKER = 'legacy-schema-repair.json';
 function readMarker(file) {
   try {
     const marker = JSON.parse(readFileSync(file, 'utf8'));
-    return typeof marker?.planId === 'string' ? marker : null;
+    return typeof marker?.attempt === 'string' ? marker.attempt : null;
   } catch {
     return null;
   }
 }
 
-function writeMarker(file, planId, now) {
+function writeMarker(file, attempt, now) {
   const temp = `${file}.${process.pid}.tmp`;
   const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC, 0o600);
   try {
-    writeSync(fd, `${JSON.stringify({ planId, at: now })}\n`);
+    writeSync(fd, `${JSON.stringify({ attempt, at: now })}\n`);
     fsyncSync(fd);
   } finally {
     closeSync(fd);
@@ -63,9 +63,10 @@ export function autoRepairLegacySchema(db, { dbPath, owner, dataRoot = getDataRo
       }
     }
     let report = null;
+    const preview = () => previewLegacySchemaRepair({ dbPath, tables: admitted, reference });
     if (admitted.length > 0) {
       try {
-        report = previewLegacySchemaRepair({ dbPath, tables: admitted, reference });
+        report = preview();
       } catch (error) {
         // Tables that pass alone can still refuse together (a shipped index name held by the other table, rev4 R4.9).
         if (!error.report) throw error;
@@ -76,19 +77,23 @@ export function autoRepairLegacySchema(db, { dbPath, owner, dataRoot = getDataRo
     const refusalKey = refused.length ? `refused:${refused.map(({ table, reason }) => `${table}:${reason}`).join('|')}` : null;
     const refusedDetails = refused.length ? { refused } : {};
     if (report === null) {
-      if (readMarker(marker)?.planId === refusalKey) return { status: 'skipped', reason: refused[0].reason, tables, ...refusedDetails };
+      if (readMarker(marker) === refusalKey) return { status: 'skipped', reason: refused[0].reason, tables, ...refusedDetails };
       writeMarker(marker, refusalKey, now());
       return record({ status: 'refused', reason: refused[0].reason, tables, ...refusedDetails });
     }
     planId = report.planId;
-    if (readMarker(marker)?.planId === planId) return { status: 'skipped', reason: 'attempted', tables: admitted, planId, ...refusedDetails };
-    writeMarker(marker, planId, now());
-    const { report: result } = apply({ dbPath, tables: admitted, confirm: planId, owner, rehearse: false, prune: true });
+    // Rev5 R5.6: by definitions, not by plan ID. A hook's row between two starts gives another plan for the same failure.
+    if (readMarker(marker) === report.attempt) return { status: 'skipped', reason: 'attempted', tables: admitted, planId, ...refusedDetails };
+    writeMarker(marker, report.attempt, now());
+    const run = (confirm) => apply({ dbPath, tables: admitted, confirm, owner, rehearse: false, prune: true }).report;
+    let result = run(planId);
+    // A hook wrote one of these tables since the preview; nothing was done yet. A second loss of the race waits for the next start.
+    if (result.reason === 'stale_plan') result = run(preview().planId);
     if (result.status === 'applied' || result.status === 'no_change') {
       // Rev4 R4.12: the refusals recorded in this row are not audited again at the next start.
       if (refusalKey) writeMarker(marker, refusalKey, now());
       else rmSync(marker, { force: true });
-    }
+    } else if (result.reason === 'stale_plan') rmSync(marker, { force: true });
     return record({
       status: result.status, tables: admitted, ...(result.reason ? { reason: result.reason } : {}), ...(result.error ? { error: result.error } : {}),
       ...(result.phase ? { phase: result.phase } : {}), backup: result.backup?.path ?? null,

@@ -1,14 +1,13 @@
 import { proposalNotice } from '../daemon/backend-state.mjs';
 import { attributionOf, storableAgent } from '../lib/agents.mjs';
 import { loadConfig } from '../lib/config.mjs';
-import { openDb } from '../lib/db.mjs';
-import { DELIVERY_MAX_BYTES, hasStartText, lastDelivered, recordStart, renderDelivery } from '../lib/delivery.mjs';
+import { DELIVERY_MAX_BYTES, hasStartText, lastDelivered, openForDelivery, recordSession, recordStart, renderDelivery } from '../lib/delivery.mjs';
 import { frozenError, frozenMetricFields, frozenNotice } from '../lib/hook-safety.mjs';
 import { getMode } from '../lib/mode.mjs';
 import { removeStaleContextFiles } from '../lib/old-context-files.mjs';
 import { resolveProjectKey } from '../lib/project-key.mjs';
 import { promptLimit } from '../lib/retrieval.mjs';
-import { registerSession, sessionOf } from '../lib/session-context.mjs';
+import { sessionOf } from '../lib/session-context.mjs';
 import { buildStableSection, selectStableRows } from '../lib/stable-section.mjs';
 import { runSessionStartMiniPrelude } from '../lib/tier15.mjs';
 
@@ -38,7 +37,7 @@ function backendNotice(db, frozen) {
 export async function handleSessionStart(hookData, { live = () => true } = {}) {
   // With only additive migrations pending the store is read as it is, on a read-only connection ("frozen"): every write
   // below is skipped and the person is told (spec 2026-12-03-read-on-pending-migration-design.md §3.2).
-  const db = openDb({ readStale: true });
+  const db = openForDelivery();
   const frozen = db.pendingMigration !== undefined;
 
   try {
@@ -56,11 +55,10 @@ export async function handleSessionStart(hookData, { live = () => true } = {}) {
     const projectKey = resolveProjectKey(hookData.cwd);
     const sessionId = hookData.session_id;
     const attribution = attributionOf(hookData);
-    if (!frozen) registerSession(db, sessionOf(hookData, projectKey, attribution));
+    let deliveryError = frozen ? null : recordSession(db, sessionOf(hookData, projectKey, attribution));
     removeStaleContextFiles(hookData.cwd);
 
     const sections = [backendNotice(db, frozen)];
-    let deliveryError = null;
     if (HISTORY_DROPPED.has(hookData.source) || !hasStartText(db, sessionId)) {
       const stable = buildStableSection(projectKey, selectStableRows(db, projectKey, { disableScopeIsolation }));
       const again = hookData.source === 'compact'
@@ -70,7 +68,7 @@ export async function handleSessionStart(hookData, { live = () => true } = {}) {
       sections.unshift(stable.text, again.text);
       if (sessionId && !frozen && !disableScopeIsolation && live()) {
         const ids = [...stable.ids, ...again.rows.map((row) => row.id)];
-        deliveryError = recordStart(db, sessionId, ids, storableAgent(attribution));
+        deliveryError ??= recordStart(db, sessionId, ids, storableAgent(attribution));
       }
     }
     if (!frozen) {

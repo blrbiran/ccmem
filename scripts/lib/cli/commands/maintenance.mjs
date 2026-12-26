@@ -60,10 +60,11 @@ function repairReadout(report) {
   if (report.transaction === 'committed' && report.status === 'failed') lines.push('The repair committed before cleanup failed.');
   if (report.transaction === 'indeterminate') lines.push('Keep clients stopped and perform offline readback before deciding on recovery.');
   if (report.path) lines.push(`Store: ${report.path}`, `Schema version: ${report.version}, expected ${report.expectedVersion}`);
-  for (const table of ['memory_feedback', 'tasks']) {
-    const verdict = report[`${table}_schema`];
-    if (verdict) lines.push(`${table}: ${verdict.status} (${verdict.message})`);
+  const verdicts = Object.entries(report).filter(([key]) => key.endsWith('_schema'));
+  for (const [key, { status, message }] of verdicts) {
+    if (status !== 'match') lines.push(`${key.slice(0, -'_schema'.length)}: ${status} (${message})`);
   }
+  if (verdicts.length) lines.push(`${verdicts.filter(([, { status }]) => status === 'match').length} of ${verdicts.length} tables match the shipped schema`);
   if (report.planId && report.status === 'preview') lines.push(`Plan ID: ${report.planId}`);
   for (const { name, action, rows, sequence, changes, dependencies } of report.tables ?? []) {
     lines.push(`${name}: ${action}, ${rows} rows, sequence ${sequence ?? 'absent'}`,

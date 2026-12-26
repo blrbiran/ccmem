@@ -6,8 +6,8 @@ import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { createMigrationBackup, DB_BUSY_TIMEOUT_MS, fileHash, FTS_TRIGGER_SQL, latestMigrationVersion } from '../db.mjs';
 import {
-  buildMigrationSchemaReference, convergibleLayout, describeMigrationSchemas, indexBlocker, indexDifference, indexDifferenceIsEmpty,
-  METADATA_TABLES as METADATA, normalizedIndexes, normalizeSchemaSql, repairableTables, tableIndexes, tableLayout
+  buildMigrationSchemaReference, convergibleLayout, describeMigrationSchemas, indexDifference, indexDifferenceIsEmpty,
+  METADATA_TABLES, normalizedIndexes, normalizeSchemaSql, rebuildBlocker, repairableTables, sequenceState, tableIndexes, tableLayout
 } from './feedback-schema.mjs';
 import { matchesDaemonCredential, readDaemonLock } from '../../daemon/lock.mjs';
 
@@ -100,7 +100,7 @@ function planFills(db, reference, name, live, shipped, verdicts) {
 }
 
 function readVersion(db, reference) {
-  for (const name of METADATA) {
+  for (const name of METADATA_TABLES) {
     const liveSql = tableSql(db, name);
     const shippedSql = tableSql(reference, name);
     if (!liveSql || !shippedSql || normalizeSchemaSql(liveSql) !== normalizeSchemaSql(shippedSql)
@@ -161,27 +161,6 @@ function inspectForeignKeys(db, tables, verdicts) {
   return keys;
 }
 
-// Rev5 R5.2: only an AUTOINCREMENT table has a sequence; for any other shipped table an entry is a leftover to look at.
-const isAutoincrement = (sql) => /\bautoincrement\b/.test(normalizeSchemaSql(sql));
-
-function readTableSize(db, name, autoincrement, verdicts) {
-  // The caller admits only names of the shipped schema before constructing this query.
-  const count = db.prepare(`SELECT count(*) AS rows, max(rowid) AS maxId FROM main.${name}`);
-  count.setReadBigInts(true);
-  const { rows, maxId } = count.get();
-  const sequence = db.prepare(`
-    SELECT name, seq FROM main.sqlite_sequence WHERE name = ? COLLATE NOCASE LIMIT 2
-  `);
-  sequence.setReadBigInts(true);
-  const entries = sequence.all(name);
-  const entry = entries[0];
-  if (entries.length > 1 || (autoincrement ? !entry && rows !== 0n : entry !== undefined)
-    || (entry && (entry.name !== name || typeof entry.seq !== 'bigint' || entry.seq < 0n || (maxId !== null && entry.seq < maxId)))) {
-    refusal(`sequence_${name}`, `${name} has missing, invalid or ambiguous sqlite_sequence state.`, verdicts);
-  }
-  return { rows: rows.toString(), sequence: entry?.seq.toString() ?? null };
-}
-
 // The caller supplies a transaction on the target and owns both connections.
 function buildLegacySchemaRepairPlan(db, reference, store, tables) {
   const recorded = readVersion(db, reference);
@@ -190,22 +169,21 @@ function buildLegacySchemaRepairPlan(db, reference, store, tables) {
   if (recorded > BigInt(REPAIR_VERSION)) refusal('newer_store', 'The store is newer than the supported repair version.');
   const version = Number(recorded);
   const validLedger = hasValidMigrationLedger(db);
-  // With exact metadata tables and version REPAIR_VERSION, both shape verdicts are usable even in a ledger refusal.
+  // With exact metadata tables and version REPAIR_VERSION, the shape verdicts are usable even in a ledger refusal.
   const targets = repairableTables(reference);
   const verdicts = describeMigrationSchemas(db, reference);
   if (!validLedger) {
     refusal('invalid_migration_ledger', `Expected one valid ${REPAIR_VERSION - 1}→${REPAIR_VERSION} migration entry and no later or ambiguous entry.`, verdicts);
   }
   // Spec §2.1 / rev2 R2.4 / rev4 R4.4: an unregistered definition with the shipped column layout is constraint-only drift,
-  // repairable when the index rule below holds; a selected target of any other shape is refused by name. An unselected
-  // target is refused only when it is missing (a store without it is not a ccmem store); its other problems belong to its
-  // own repair, so one table never blocks the other's.
-  for (const name of targets) {
+  // repairable when rebuildBlocker below has nothing; a selected target of any other shape is refused by name. An unselected
+  // target's problems, a missing table included, belong to its own repair, so one table never blocks another's.
+  for (const name of tables) {
     const verdict = verdicts[`${name}_schema`];
     const present = Boolean(tableSql(db, name));
     const constraintsOnly = verdict.status === 'mismatch' && present
       && convergibleLayout(tableLayout(db, name), tableLayout(reference, name));
-    if (!tables.includes(name) ? !present : verdict.status !== 'match' && verdict.status !== 'known_legacy' && !constraintsOnly) {
+    if (verdict.status !== 'match' && verdict.status !== 'known_legacy' && !constraintsOnly) {
       refusal(`shape_${name}`, verdict.message, verdicts);
     }
   }
@@ -226,13 +204,14 @@ function buildLegacySchemaRepairPlan(db, reference, store, tables) {
     // The layout gate cannot see column COLLATE, conflict clauses or AUTOINCREMENT; the rebuild converges them to the
     // shipped definition, and the rows and sqlite_sequence are verified against the snapshot (rev2 R2.4). Rev4 R4.1: the
     // rebuild also converges the indexes (the old ones go with the old table, the shipped ones are created), refused only
-    // by the shared index rule.
+    // by the rule the diagnosis shares.
     const indexes = tableIndexes(reference, name);
     const checkedIndexes = normalizedIndexes(tableIndexes(db, name));
-    const blocker = indexBlocker(db, reference, name);
+    const blocker = rebuildBlocker(db, reference, name);
     if (blocker) refusal(blocker.reason, blocker.message, verdicts);
     const indexChanges = indexDifference(checkedIndexes, indexes);
-    const size = readTableSize(db, name, isAutoincrement(sql), verdicts);
+    const { rows, sequence } = sequenceState(db, reference, name);
+    const size = { rows, sequence };
     const status = verdicts[`${name}_schema`].status;
     const requiresRebuild = status !== 'match';
     const fills = requiresRebuild ? planFills(db, reference, name, liveLayout, layout, verdicts) : [];
@@ -254,6 +233,9 @@ function buildLegacySchemaRepairPlan(db, reference, store, tables) {
     definitions.push({ name, before: normalizeSchemaSql(before), after: normalizeSchemaSql(sql), indexes: checkedIndexes, ...size, fills });
   }
   // SQL orders variable inventories by binary names and the caller sorts the explicit selection.
+  // The daemon tries a set of definitions once (rev5 R5.6). The plan ID cannot say that: rows written since change it.
+  const attempt = createHash('sha256').update(JSON.stringify({ revision: PLAN_REVISION, version,
+    definitions: definitions.map(({ name, before, after, indexes }) => ({ name, before, after, indexes })) })).digest('hex');
   const contract = {
     revision: PLAN_REVISION, path: store.path, dev: store.dev.toString(), ino: store.ino.toString(),
     version, expectedVersion, verdicts: targets.map((name) => verdicts[`${name}_schema`].status),
@@ -262,7 +244,7 @@ function buildLegacySchemaRepairPlan(db, reference, store, tables) {
   const digest = createHash('sha256').update(JSON.stringify(contract)).digest('hex');
   return {
     report: {
-      status: 'preview', planId: `${PLAN_REVISION}:${digest}`, path: store.path, version, expectedVersion,
+      status: 'preview', planId: `${PLAN_REVISION}:${digest}`, attempt, path: store.path, version, expectedVersion,
       ...verdicts, tables: selected,
       backup: { naming: `${store.path}.bak.<epoch>` },
       recovery: [
@@ -421,7 +403,7 @@ function checkInventory(db, reference, selected, rebuilt = []) {
   }
   for (const entry of selected) checkSelectedRows(db, entry, rebuilt.find(({ name }) => name === entry.name)?.fills);
   checkMultiset(db, 'sqlite_sequence', ['name', 'seq']);
-  for (const name of METADATA) {
+  for (const name of METADATA_TABLES) {
     checkMultiset(db, name, tableLayout(reference, name).columns.map((column) => column.name));
   }
   for (const [name, columns] of Object.entries(PLANNER_STATS)) {
@@ -622,7 +604,7 @@ export function applyLegacySchemaRepair({ dbPath, tables, confirm, onVerifiedBac
     cleanupError = undefined;
   }
   if (error) {
-    const { planId: _planId, ...details } = report ?? {};
+    const { planId: _planId, attempt: _attempt, ...details } = report ?? {};
     const { phase: _preflight, ...refusalReport } = error.report ?? {};
     const errcode = error.errcode ?? error.cause?.errcode;
     return {

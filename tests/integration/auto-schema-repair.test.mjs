@@ -515,3 +515,45 @@ test('every table the shipped migrations create is checked, except metadata and 
   // mutation: a list written by hand -> the next migration's table is missing from it, red
   assert.deepEqual(Object.keys(describeMigrationSchemas(f.db)).sort(), tables.filter((name) => !metadata.includes(name)).map((name) => `${name}_schema`).sort());
 });
+
+test('one table with a row the shipped CHECK refuses, or one that is missing, does not hold up the others', (t) => {
+  const f = store(t);
+  t.after(() => f.db.close());
+  // Without its shipped similarity CHECK, holding a similarity no shipped store admits.
+  const { sql } = f.db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'cross_scope_alerts'").get();
+  const loose = sql.replace("CHECK (similarity >= 0.0 AND similarity <= 1.0),", '');
+  assert.notEqual(loose, sql);
+  f.db.exec(`DROP TABLE cross_scope_alerts; ${loose}`);
+  f.db.exec("INSERT INTO cross_scope_alerts(global_mem_id, project_mem_id, project_key, similarity, detected_at) VALUES (1, 2, 'p', 1.0000001, 1)");
+  f.db.exec('DROP TABLE context_write_log');
+  const owner = acquireDaemonLock(f.db).credential;
+  const result = autoRepairLegacySchema(f.db, { dbPath: f.dbPath, owner, dataRoot: f.root });
+  // mutation: copy without asking the shipped CHECK -> the one transaction fails after its backup and repairs nothing, red
+  // mutation: refuse a plan when any shipped table is missing -> refused, red
+  assert.equal(result.status, 'applied', JSON.stringify(result));
+  assert.deepEqual(result.tables, ['memory_feedback']);
+  assert.deepEqual(result.refused, [{ table: 'context_write_log', reason: 'shape_context_write_log' }, { table: 'cross_scope_alerts', reason: 'rows_cross_scope_alerts' }]);
+  // The diagnosis asks the same gate, so it does not promise a rebuild.
+  assert.match(describeMigrationSchemas(f.db).cross_scope_alerts_schema.message, /rows the shipped CHECK .* does not admit/);
+  assert.equal(autoRepairLegacySchema(f.db, { dbPath: f.dbPath, owner, dataRoot: f.root }).status, 'skipped');
+  assert.equal(backups(f.root).length, 1);
+});
+
+test('a failed repair is not tried again because a hook wrote a row since; a lost race is', (t) => {
+  const f = store(t);
+  t.after(() => f.db.close());
+  const owner = acquireDaemonLock(f.db).credential;
+  const write = () => f.db.exec("INSERT INTO memory_feedback(session_id, injection_source, injected_ids, recorded_at) VALUES ('s', 'session_start', '[]', 1)");
+  const failing = () => ({ report: { status: 'failed', phase: 'live', reason: 'repair_failed' } });
+  const run = (apply) => autoRepairLegacySchema(f.db, { dbPath: f.dbPath, owner, dataRoot: f.root, apply });
+  assert.equal(run(failing).status, 'failed');
+  write();
+  // mutation: key the marker by plan id -> a second attempt, with a second backup, red
+  assert.equal(run(failing).status, 'skipped');
+  rmSync(path.join(f.root, REPAIR_MARKER));
+  let calls = 0;
+  const racing = (options) => { if (calls++ === 0) write(); return applyLegacySchemaRepair(options); };
+  // mutation: do not preview again -> refused stale_plan, red
+  assert.equal(run(racing).status, 'applied');
+  assert.equal(calls, 2);
+});

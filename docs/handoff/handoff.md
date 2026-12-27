@@ -200,7 +200,7 @@ Claude Code、Codex、OMP、Pi 共用的**跨会话记忆**：三个钩子（`Se
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-27，Orca 会话 `bb37f3c7`：Orca 与本仓之间的接口没变，删掉的命令和队列 Orca 都没用过。run 的记忆是「Orca 给目标，本仓挑」，协议 `orca-run-memory-v2`；Orca 严格校验，加字段要两边一起改，任一边旧，run 就不带记忆并记下原因，升级先本仓后 Orca。`list --json` 的 `score` 是 `fused/semantic/lexical`，Orca 只读 `fused`。`work/2026-12-24-batch-extraction` 不合入，和 #698 一起等 12-31 后的数据。其余看 Orca handoff §三。
+- 2026-12-27：本仓无代码改动，接口仍是 §6.1；run 记忆改协议须两边同步、升级先本仓，`list --json` 的分数 Orca 只读 `fused`。新提示词的 03:47 安全审计完成，扫 50、隔离 0、调用 2 次；本机周综合完成不算 #761 的严格旧库复验。#698 仍等 12-31 后，看替换／撤回／近似条目和 `diagnose --injections`；攒批不合。#806 原报告不在本机，若仍在用优先固定生产方样本；不改 Orca 通用规则。
 
 ---
 

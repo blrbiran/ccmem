@@ -106,7 +106,8 @@ test('writes stay gated while frozen: Stop records nothing, save refuses (spec �
 
 // Spec §2.2 / §6 T7: code that reads what its own pending migration adds (the GAP 2 shape) fails at prepare on the old
 // store; while frozen that SQLite error is the migration's, so memory is off with today's notice, never a half answer.
-const READS_PENDING_COLUMN = { 'lib/injectable.mjs': [['  "status = \'active\'",\n', '  "status = \'active\'",\n  "zz_test IS NULL",\n']] };
+const DECAY_TERM = "  `AND ${prefix}decay_status IN ('active', 'probation')`,\n";
+const READS_PENDING_COLUMN = { 'lib/injectable.mjs': [[DECAY_TERM, `${DECAY_TERM}  'AND zz_test IS NULL',\n`]] };
 
 test('SessionStart whose code reads a column the pending migration adds: memory off with the notice (spec §6 T7)', (t) => {
   const copy = scriptsCopy(t, { patch: READS_PENDING_COLUMN });

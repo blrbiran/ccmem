@@ -158,6 +158,20 @@ function cli(cwd, ...args) {
   });
 }
 
+test('unarchive still suggests revert for a manually replaced row', (t) => {
+  const db = openDb();
+  t.after(() => db.close());
+  reset(db);
+  const old = insert(db, { content: 'Manual predecessor' });
+  const replacement = insert(db, { content: 'Manual replacement' });
+  supersedeMemory(db, { oldId: old, newId: replacement, by: 'user' });
+  const forgotten = cli(ROOT, 'forget', String(old));
+  assert.equal(forgotten.status, 0, forgotten.stderr);
+  const unarchived = cli(ROOT, 'unarchive', String(old));
+  assert.equal(unarchived.status, 0, unarchived.stderr);
+  assert.match(unarchived.stdout, new RegExp(`still replaced by m${replacement}: ccmem revert ${old}`));
+});
+
 test('#14 save --replaces across projects is refused before anything is written', () => {
   const db = openDb();
   reset(db);

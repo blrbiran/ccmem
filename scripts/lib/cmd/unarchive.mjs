@@ -2,6 +2,7 @@ import { rebuildInjectionCache } from '../injection-cache.mjs';
 import { runInTransaction } from '../db.mjs';
 import { changeDecayStatusInTxn, UNARCHIVED_BY_PERSON } from '../lifecycle.mjs';
 import { parseMemoryId } from '../memory-id.mjs';
+import { readReplacementReceipt } from '../supersede.mjs';
 
 const refuse = (reason) => ({ status: 'refused', reason });
 
@@ -51,7 +52,9 @@ export function cmdUnarchive(db, { id }) {
       ids: [memoryId], from: ['archived'], to, action: UNARCHIVED_BY_PERSON,
       details: { archived_by: before.action, ...(undated ? { dropped_expires_at: row.expires_at } : {}) }, now
     });
-    return { status: 'restored', id: memoryId, restoredTo: to, undated, supersededBy: row.status === 'superseded' ? row.superseded_by : null, auditId, projectKey: row.project_key ?? null };
+    const supersededBy = row.status === 'superseded' ? row.superseded_by : null;
+    const automaticReplacement = supersededBy != null && readReplacementReceipt(db, memoryId, supersededBy)?.details.by === 'converge';
+    return { status: 'restored', id: memoryId, restoredTo: to, undated, supersededBy, automaticReplacement, auditId, projectKey: row.project_key ?? null };
   });
   if (outcome?.status === 'restored') rebuildInjectionCache(db, outcome.projectKey);
   return outcome;

@@ -481,7 +481,7 @@ test('N5: admin cron shows restated= for a shadow summarize run, and not for an 
 
 const row = (id) => db.prepare('SELECT status, superseded_by, type, content, decay_status FROM memories WHERE id = ?').get(id);
 
-test('apply: a correction retires the row it corrects, even when dedup would call the two the same; revert restores it', async (t) => {
+test('apply: a correction retires the row it corrects despite dedup; revert restores the old row and archives the correction', async (t) => {
   const { cmdRevert } = await import('../../scripts/lib/cmd/revert.mjs');
   const { DEFAULT_CONFIG } = await import('../../scripts/lib/config.mjs');
   assert.equal(DEFAULT_CONFIG.converge.mode, 'apply');
@@ -505,8 +505,9 @@ test('apply: a correction retires the row it corrects, even when dedup would cal
   const replaced = db.prepare("SELECT details FROM audit_log WHERE action = 'memory_replaced' ORDER BY id DESC LIMIT 1").get();
   assert.equal(JSON.parse(replaced.details).by, 'converge');
 
-  assert.equal(cmdRevert(db, { id: old }).status, 'restored');
+  assert.equal(cmdRevert(db, { id: old }).status, 'replacement_undone');
   assert.equal(row(old).status, 'active');
+  assert.equal(row(fresh).decay_status, 'archived');
 });
 
 test('apply: every refusal leaves the old row active and sends the item on today\'s path', async (t) => {

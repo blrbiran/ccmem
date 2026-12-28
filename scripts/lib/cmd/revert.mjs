@@ -1,39 +1,100 @@
 import { writeAudit, writeAuditMany } from '../audit.mjs';
+import { injectableWhere } from '../injectable.mjs';
 import { rebuildInjectionCache, rebuildInjectionCachesOf } from '../injection-cache.mjs';
-import { revertBatch } from '../lifecycle.mjs';
+import { changeDecayStatusInTxn, revertBatch, UNARCHIVED_BY_PERSON } from '../lifecycle.mjs';
 import { parseMemoryId } from '../memory-id.mjs';
+import { REPLACEMENT_UNDO_VERSION, readReplacementReceipt, replacementUndoDigest } from '../supersede.mjs';
+
+const MERGE_SOURCES_RESTORED = 'memory_merge_sources_restored';
 
 function refuse(reason) {
   return { status: 'unsupported', reason };
 }
 
-// Fact supersession (spec 2026-12-02 §2): the undo of supersedeMemory. Taken only when the newest `memory_replaced`
-// audit naming the target names exactly (target, its superseded_by) -- a merge source is also superseded with a
-// pointer, but has no such audit, and is left to the merge branch's own rules. Runs inside cmdRevert's transaction.
+function restoreReplacedRow(db, id, replacementId, now) {
+  if (Number(db.prepare(
+    `UPDATE memories SET status = 'active', superseded_by = NULL, updated_at = ?
+     WHERE id = ? AND status = 'superseded' AND superseded_by = ?`
+  ).run(now, id, replacementId).changes) !== 1) {
+    throw new Error(`memory changed during revert: ${id}`);
+  }
+}
+
+// Seek the target PK from the original audit ID. CROSS JOIN makes SQLite filter pair membership on the covering
+// key before probing audit_log by rowid. Lifecycle changes write the shared marker; the named actions cover
+// replacement/merge and explicit decisions that may have no marker (including a revalidation "keep").
+function laterReplacementDecision(db, originalAuditId, targetId, replacementId) {
+  return db.prepare(
+    `SELECT a.id, a.action
+     FROM audit_log_targets t CROSS JOIN audit_log a ON a.id = t.audit_id
+     WHERE t.audit_id > ? AND t.mem_id IN (?, ?)
+       AND (a.action IN ('memory_replaced', 'memory_replacement_reverted', 'memory_reverted',
+                         'synthesis_dedup_merged', '${MERGE_SOURCES_RESTORED}', 'forget', '${UNARCHIVED_BY_PERSON}',
+                         'revalidation_resurrect')
+            OR CASE WHEN json_valid(a.details) THEN json_extract(a.details, '$.lifecycle.to') IS NOT NULL END)
+     ORDER BY t.audit_id LIMIT 1`
+  ).get(originalAuditId, targetId, replacementId);
+}
+
+function undoAutomaticReplacement(db, target, replacementId, originalAuditId, evidence) {
+  const id = Number(target.id);
+  const isDigest = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+  if (evidence?.version !== REPLACEMENT_UNDO_VERSION || !isDigest(evidence.replaced_digest) || !isDigest(evidence.replacement_digest)) {
+    return refuse('the automatic replacement has no usable undo evidence');
+  }
+  const members = db.prepare('SELECT mem_id FROM audit_log_targets WHERE audit_id = ?').all(originalAuditId);
+  if (members.length !== 2 || !members.some((row) => Number(row.mem_id) === replacementId)) {
+    return refuse('replacement audit membership does not match the pair');
+  }
+
+  const now = Date.now();
+  const replacement = db.prepare(
+    `SELECT * FROM memories WHERE id = ?1 AND superseded_by IS NULL ${injectableWhere('', { nowSql: '?2' })}`
+  ).get(replacementId, now);
+  if (!replacement) return refuse(`replacement m${replacementId} is not a live current memory`);
+  if (replacement.pinned) return refuse(`replacement m${replacementId} is pinned`);
+  if (replacementUndoDigest(target) !== evidence.replaced_digest || replacementUndoDigest(replacement) !== evidence.replacement_digest) {
+    return refuse('one of the two memories has changed since the automatic replacement');
+  }
+  const canRestore = db.prepare(
+    `SELECT 1 FROM memories WHERE id = ?1 ${injectableWhere('', { assumeActive: true, nowSql: '?2' })}`
+  ).get(id, now);
+  if (!canRestore) return refuse(`m${id} would not be injectable after restore (expired or no longer eligible)`);
+  if (db.prepare("SELECT 1 FROM memories WHERE superseded_by = ? AND id != ? AND status = 'superseded' LIMIT 1").get(replacementId, id)) {
+    return refuse(`another superseded memory depends on m${replacementId}`);
+  }
+  const decision = laterReplacementDecision(db, originalAuditId, id, replacementId);
+  if (decision) return refuse(`a later decision (${decision.action}, audit ${decision.id}) applies to this pair`);
+
+  restoreReplacedRow(db, id, replacementId, now);
+  const { rows } = changeDecayStatusInTxn(db, {
+    ids: [replacementId], from: [replacement.decay_status], to: 'archived',
+    action: 'memory_replacement_undo_archived', now
+  });
+  if (rows.length !== 1) throw new Error(`replacement changed during revert: ${replacementId}`);
+  writeAuditMany(db, 'memory_replacement_reverted', [id, replacementId], {
+    replaced_id: id, replacement_id: replacementId, original_audit_id: originalAuditId
+  });
+  rebuildInjectionCachesOf(db, [target, replacement]);
+  return { status: 'replacement_undone', id, replacementId };
+}
+
+// Fact supersession (spec 2026-12-02 §2): the undo of supersedeMemory, inside cmdRevert's transaction.
 function revertReplacement(db, target) {
   const replacementId = Number(target.superseded_by);
-  const audit = db.prepare(
-    `SELECT a.details FROM audit_log a
-     JOIN audit_log_targets t ON t.audit_id = a.id
-     WHERE t.mem_id = ? AND a.action = 'memory_replaced'
-     ORDER BY a.id DESC
-     LIMIT 1`
-  ).get(target.id);
-  let details = null;
-  try {
-    details = JSON.parse(audit?.details ?? 'null');
-  } catch {}
-  if (Number(details?.replaced_id) !== Number(target.id) || Number(details?.replacement_id) !== replacementId) {
+  const receipt = readReplacementReceipt(db, target.id, replacementId);
+  if (!receipt) {
     db.exec('ROLLBACK');
     return refuse('replacement audit is missing or does not match');
   }
 
-  if (Number(db.prepare(
-    `UPDATE memories SET status = 'active', superseded_by = NULL, updated_at = ?
-     WHERE id = ? AND status = 'superseded' AND superseded_by = ?`
-  ).run(Date.now(), target.id, replacementId).changes) !== 1) {
-    throw new Error(`memory changed during revert: ${target.id}`);
+  if (receipt.details.by === 'converge') {
+    const result = undoAutomaticReplacement(db, target, replacementId, receipt.id, receipt.details.undo);
+    db.exec(result.status === 'unsupported' ? 'ROLLBACK' : 'COMMIT');
+    return result;
   }
+
+  restoreReplacedRow(db, target.id, replacementId, Date.now());
   writeAuditMany(db, 'memory_replacement_reverted', [target.id, replacementId], {
     replaced_id: Number(target.id),
     replacement_id: replacementId
@@ -137,10 +198,12 @@ export function cmdRevert(db, { id }) {
       }
     }
 
-    writeAudit(db, 'memory_reverted', memoryId, {
+    const revertAuditId = writeAudit(db, 'memory_reverted', memoryId, {
       restored_ids: sourceIds,
       merge_version: Number(target.version)
     });
+    // Keep the existing output receipt intact; name the actual restored rows so later decisions can find their history.
+    writeAuditMany(db, MERGE_SOURCES_RESTORED, sourceIds, { merge_id: memoryId, revert_audit_id: revertAuditId });
     db.exec('COMMIT');
     rebuildInjectionCache(db, target.project_key ?? null);
     return { status: 'reverted', id: memoryId, restoredIds: sourceIds };

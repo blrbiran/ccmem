@@ -22,7 +22,7 @@ export function unarchive({ id }, { openStore }) {
   const notes = [
     ...(result.undated ? ['its passed expiry date was removed'] : []),
     ...(result.restoredTo === 'quarantine' ? ['still hidden: ccmem resurrect --quarantined decides about it'] : []),
-    ...(result.supersededBy === null ? [] : [`still replaced by m${result.supersededBy}: ccmem revert ${result.id}`])
+    ...(result.supersededBy === null ? [] : [`still replaced by m${result.supersededBy}${result.automaticReplacement ? '' : `: ccmem revert ${result.id}`}`])
   ];
   process.stdout.write(`ccmem: unarchived #m${result.id} -> ${result.restoredTo}${notes.map((note) => `; ${note}`).join('')}\n`);
 }
@@ -31,7 +31,9 @@ export function revert({ id }, { openStore }) {
   const result = cmdRevert(openStore(), { id });
   if (result.status === 'not_found') throw notFound(id);
   if (result.status === 'unsupported') throw new CliError(`cannot revert memory #m${id}: ${result.reason}`, { exitCode: 64, status: 'refused', id });
-  if (result.status === 'restored') {
+  if (result.status === 'replacement_undone') {
+    process.stdout.write(`ccmem: restored #m${result.id}; archived #m${result.replacementId} (automatic replacement undone)\n`);
+  } else if (result.status === 'restored') {
     const live = ['active', 'probation'].includes(result.decayStatus);
     process.stdout.write(`ccmem: restored #m${result.id} (it had been replaced by m${result.replacementId}, which stays)${live ? '' : `, but it is not injectable (decay_status=${result.decayStatus})`}\n`);
   } else {

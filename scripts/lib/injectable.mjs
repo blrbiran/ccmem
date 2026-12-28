@@ -8,23 +8,19 @@ import { notRetrievalOnlySql } from './retrieval-only.mjs';
 //
 // `alias` is the memories table alias ('' when there is none). A caller that adds a term here changes what every
 // injection path admits at once — which is the point.
-const TERMS = [
-  "status = 'active'",
-  "decay_status IN ('active', 'probation')",
-];
-
-const visibleTerms = (prefix) => [
-  ...TERMS.map((term) => `AND ${prefix}${term}`),
-  `AND (${prefix}expires_at IS NULL OR ${prefix}expires_at > (strftime('%s','now') * 1000))`
+const visibleTerms = (prefix, { assumeActive = false, nowSql = "(strftime('%s','now') * 1000)" } = {}) => [
+  ...(assumeActive ? [] : [`AND ${prefix}status = 'active'`]),
+  `AND ${prefix}decay_status IN ('active', 'probation')`,
+  `AND (${prefix}expires_at IS NULL OR ${prefix}expires_at > ${nowSql})`
 ];
 
 /** What a prompt may be given: live and unexpired. The caller adds the scope. */
 export const RETRIEVABLE_WHERE = visibleTerms('').join('\n       ');
 
-/** What may be injected unasked: the same, without retrieval-only rows. */
-export function injectableWhere(alias = '') {
+/** What may be injected unasked. Revert can check a row as if active, at a bound millisecond instant. */
+export function injectableWhere(alias = '', options) {
   const prefix = alias ? `${alias}.` : '';
-  return [...visibleTerms(prefix), `AND ${notRetrievalOnlySql(alias)}`].join('\n       ');
+  return [...visibleTerms(prefix, options), `AND ${notRetrievalOnlySql(alias)}`].join('\n       ');
 }
 
 /** The same predicate for a bare `id IN (…)` reader, whose columns need no alias. */

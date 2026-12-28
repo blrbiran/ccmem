@@ -51,16 +51,14 @@ Claude Code、Codex、OMP、Pi 共用的**跨会话记忆**：三个钩子（`Se
 
 ## 1. 当前状态
 
-### 1.最新 2026-12-27（Orca 会话 `bb37f3c7`）—— 不再产出没人处理的待办
+### 1.最新 2026-12-29 —— #698 撤回自动替换
 
-- **删了三个只等人处理的队列**（主题行 `feat: nothing waits for a person who never comes`；spec `2026-12-27-no-unanswered-queues-design.md`）：矛盾告警、跨作用域告警、跨项目提升候选。本机累计 2,735／38／1 条，一条都没被人处理过。随它们一起删的：周日 04:47 的 `cross_project_patterns` 任务、`resurrect --alerts|--contradictions|--promote-candidates|--all`、`stats`／`diagnose` 里的对应行、相关配置键。
-- **`resurrect` 只剩 `--quarantined` 和 `--revalidation`**，不带参数 exit 64。想把记忆升为全局：`ccmem promote <id> --global`。
-- **周安全审计只有两种结论**：没问题、隔离。和全局规则说法不同不再是问题，不会因此隔离。真模型上小样本试过（3 次）：投毒的那条每次都隔离，说法不同的那条每次都放行。
-- **没有迁移**：三张表留着，每日维护把满 60 天的行清掉；等下一次本来就要做的迁移再删表（要先改 `repair-trust-expiry.mjs`，它还读其中的表）。旧 daemon 排进来的这两类任务会以 `skipped` 结束，并归还租约。
-- 配置里还留着旧键不会出错，`ccmem admin diagnose --config` 会点名（本机还有一个更早退役的 `contradiction.audit.enabled`，可以自己删）。
-- 退回用 `git revert`。整套 0 红、0 跳过，daemon 已换代。
+- `fix(memory): undo a verified automatic replacement atomically`（spec `2026-12-28-automatic-replacement-undo-design.md`）：`revert <旧 id>` 对有证据且未变化的自动替换恢复旧条、归档新条；两条历史、审计和缓存同事务。后继已变、已过期、其他前驱仍依赖或有后续决定时拒绝。旧自动记录不补造证据，仍会明确拒绝；手工替换仍只恢复旧条。不追溯独立综合产物；显式撤销合并给恢复的来源留下审计。无迁移、不改检索或攒批。回退代码不会撤销已执行的操作；旧二进制恢复旧命令语义。没有在真实库执行撤回或手工重启 daemon。
+- 默认并发的整套曾在旧后台预算的清醒对照间歇红，原文件复跑通过；限制并发的全文件套件通过。这不是生产换代或严格旧库实测。
 
 ### 1.2 前几轮留下、现在仍成立的（细节在括号里的 R 节）
+
+- **退役无人处理的队列**（`2026-12-27-no-unanswered-queues-design.md`）：矛盾/跨作用域告警和跨项目提升候选不再产出；随之删 `cross_project_patterns`、对应命令参数、统计和配置。`resurrect` 只剩 `--quarantined` 和 `--revalidation`，无参 exit 64；提升仍用 `promote <id> --global`。旧任务结为 `skipped` 并归还租约；旧键由 `diagnose --config` 点名。三表留到下次迁移（先改 `repair-trust-expiry.mjs`），过 60 天的行每日裁。每周安全审计只判没问题或隔离，不因与全局规则说法不同隔离；已有小样本真模型证据，见原 spec。
 
 - **机器推断的全局规则不在会话开头送**（spec `2026-12-24-session-scoped-recall-design.md` 末尾 Correction 2026-12-26），prompt 匹配到才送；开头只送本项目规则和人自己置顶、保存的全局规则。规则只有一处：`scripts/lib/injectable.mjs` 的 `STANDING_WHERE`。12-31 后和 #698 一起看 `ccmem admin diagnose --injections`，开头那段的「用上」比例应当上升（它是模型看每条前 200 字判的，默默照做的规则会漏掉）。
 - `last_error` 和 `failed_24h` 看同一个 24 小时。
@@ -78,7 +76,7 @@ Claude Code、Codex、OMP、Pi 共用的**跨会话记忆**：三个钩子（`Se
 - **投递**（R2.1）：记忆直接进对话，每条只送一次（最近 20 条 prompt 内送过的不再送），压缩后重送。不再写 `.ccmem/context-*.md`。`injection.*` 开关已删。
 - **召回**（R1）：只有人的话触发；一个分数＝余弦＋词面−时间；下限按 embedding 签名标定，**换 embedding 模型要重新标定**。没有向量时另有两处词面处理，**不要搬到有向量的路上**。`list` 与 `show` 不写库。
 - **抽取**（R3）：每个会话一个字节游标，每段对话只抽一次，只收人的 prompt 和 agent 正文。没拿到回答的调用不算到内容头上。最后一次 Stop 丢了由 daemon 扫尾补。
-- **会话内替换**（R3.2）：`converge.mode` 默认 `apply`。查 `ccmem audit list --action memory_replaced`（`by: converge`）；撤 `ccmem revert <旧 id>`；停：`config.json` 设 `converge.mode: "shadow"`。跨会话自动替换没做。攒批抽取没过付费对照，没上线。
+- **会话内替换**（R3.2）：`converge.mode` 默认 `apply`。查 `ccmem audit list --action memory_replaced`（`by: converge`）；撤回有证据的当前替换见 §1；停：`config.json` 设 `converge.mode: "shadow"`。跨会话自动替换没做。攒批抽取没过付费对照，没上线。
 - **忘与恢复**（R4）：`forget` 是归档；`ccmem unarchive <id>` 恢复；自动过期可用 `ccmem revert --batch <审计号>` 整批撤。周矛盾审计已退役。
 - **daemon**（R5）：代码变了自己重启并跑迁移；后端连续失败自动切后端；额度用完先问人。任务怎么结束只看 `tasks.outcome` 一列；`backend_retry` 不算失败。
 - **CLI**（R6.3）：所有命令走一张表 `scripts/lib/cli/registry.mjs`；坏参数 exit 64 且不开库，`show --json` 找不到 exit 2。Orca 依赖的调用形状由 `tests/integration/cli-contracts.test.mjs` 钉住，**改之前先看它**。
@@ -200,7 +198,7 @@ Claude Code、Codex、OMP、Pi 共用的**跨会话记忆**：三个钩子（`Se
 
 ### 6.2 Orca 滚动状态（**本小节每轮就地整段替换，不许增长；只放指针**）
 
-- 2026-12-28：本仓无代码改动；#670 的自动回收分批不涉及 ccmem。接口仍是 §6.1，改 run 协议须两边同步、升级先本仓；Orca 只读 `list --json` 的 `fused`。12-27 周安全审计已完成。#761 要严格旧库上的周综合回执，本机成功不替代。#698 等 12-31 后看替换、撤回、近似条目及 `diagnose --injections`；不合攒批。#806 仅在原报告仍在用时用生产方样本修该消费者，不加 Orca 通用规则。
+- 2026-12-29：#698 撤回见 §1，仍等 12-31 后观察；#777 结账与 #670 诊断只改 Orca，接口 §6.1 不变。改 run 协议须两边同步、升级先本仓；Orca 只读 `list --json` 的 `fused`。#761 等严格旧库周综合回执。#806 仅在原报告仍在用时按生产方样本修消费者。
 
 ---
 
